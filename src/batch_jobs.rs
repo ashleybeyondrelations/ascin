@@ -297,6 +297,11 @@ pub(crate) fn remove_cancelled_placements(db: &Connection, job: &str) -> store::
         WHERE origin.job=? AND p.removed_revision IS NULL AND (d.attempt IS NULL OR EXISTS(
             SELECT 1 FROM production_batches b WHERE b.id=d.attempt
             AND b.stage IN ('accepted','rejected','recovered')
+            AND coalesce(json_extract(b.proof,'$.cancelled_publication.held'),0)=0
+            AND NOT (json_type(b.proof,'$.cancelled_publication') IS NULL
+                AND b.detail='selected issue cancelled before production dispatch'
+                AND (coalesce(json_type(b.proof,'$.publish.id'),'')='text'
+                    OR coalesce(json_type(b.proof,'$.accept_combined.report'),'')='text'))
             AND coalesce(json_extract(b.proof,'$.cancelled_preparation.held'),0)=0
             AND NOT (json_type(b.proof,'$.cancelled_preparation') IS NULL
                 AND b.detail='selected issue cancelled before production dispatch'
@@ -359,7 +364,13 @@ pub async fn revise(
     // Every revised candidate requires another explicit request and fresh verification.
     let revision=tx.query_row("UPDATE batch_drafts SET revision=revision+1,attempt=NULL
         WHERE job=?1 AND revision=?2 AND attempt IS ?3 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM production_batches
-            WHERE id=batch_drafts.attempt AND stage IN ('rejected','recovered'))) RETURNING revision",
+            WHERE id=batch_drafts.attempt AND stage IN ('rejected','recovered')
+            AND coalesce(json_extract(proof,'$.cancelled_publication.held'),0)=0
+            AND NOT (json_type(proof,'$.cancelled_publication') IS NULL
+                AND detail='selected issue cancelled before production dispatch'
+                AND coalesce(json_type(request,'$.expected_main'),'')='text'
+                AND (coalesce(json_type(proof,'$.publish.id'),'')='text'
+                    OR coalesce(json_type(proof,'$.accept_combined.report'),'')='text')))) RETURNING revision",
         params![batch,input.expected_revision,input.supersedes],|r|r.get::<_,u64>(0),
     ).optional().map_err(internal)?.ok_or_else(|| conflict("batch revision or completed attempt changed"))?;
     for member in input.defer {
@@ -765,6 +776,11 @@ pub async fn advance_followup(State(hub):State<Hub>,Extension(actor):Extension<A
             JOIN batch_drafts d ON d.job=p.job LEFT JOIN production_batches b ON b.id=d.attempt
             WHERE p.removed_revision IS NULL AND (d.attempt IS NULL OR (
                 b.stage IN ('accepted','rejected','recovered')
+                AND coalesce(json_extract(b.proof,'$.cancelled_publication.held'),0)=0
+            AND NOT (json_type(b.proof,'$.cancelled_publication') IS NULL
+                AND b.detail='selected issue cancelled before production dispatch'
+                AND (coalesce(json_type(b.proof,'$.publish.id'),'')='text'
+                    OR coalesce(json_type(b.proof,'$.accept_combined.report'),'')='text'))
                 AND coalesce(json_extract(b.proof,'$.cancelled_preparation.held'),0)=0
                 AND NOT (json_type(b.proof,'$.cancelled_preparation') IS NULL
                     AND b.detail='selected issue cancelled before production dispatch'

@@ -1074,6 +1074,8 @@ class Flow:
         batch = self.delivery.call("PUT", "/production-batch-queue")
         self.batch_uses_disposable = bool(batch and (
             batch["stage"] in ("migration-baselines","planning-migration","migration-source","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","acceptance-testing","planning-disposable-repair")
+            or batch["stage"] == "cancelled-publication"
+            or (batch.get("proof", {}).get("cancelled_publication") or {}).get("held")
             or (batch.get("proof", {}).get("cancelled_preparation") or {}).get("held")))
         if not batch:
             return

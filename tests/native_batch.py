@@ -13,6 +13,7 @@ from git_pin import HUB, PROJECT
 
 sys.path.insert(0, str(PROJECT/"flow"))
 from native_batch import BatchTargets, CanonicalGit, write_once
+from git_publication import PublicationPending
 
 
 def git(repo, *args):
@@ -448,6 +449,46 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             with self.assertRaises(ValueError):
                 canonical.publish(base,candidates[0][1])
             self.assertEqual(canonical.head(),candidate)
+
+    def test_cancelled_publication_observes_only_original_effect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, remote = root/"work", root/"origin"
+            repo.mkdir()
+            remote.mkdir()
+            git(repo,"init","-qb","main")
+            git(repo,"config","user.name","Fixture")
+            git(repo,"config","user.email","fixture@example.invalid")
+            git(remote,"init","--bare","-q")
+            (repo/"data").write_text("base")
+            git(repo,"add",".")
+            git(repo,"commit","-qm","base")
+            base = git(repo,"rev-parse","HEAD")
+            git(repo,"push",str(remote),"HEAD:refs/heads/main")
+            (repo/"data").write_text("candidate")
+            git(repo,"commit","-qam","candidate")
+            candidate = git(repo,"rev-parse","HEAD")
+            receiver = object.__new__(BatchTargets)
+            receiver.git = CanonicalGit(repo,str(remote))
+            receiver.ledger = root/"ledger"
+            receiver.ledger.mkdir()
+            hold = {"held":True,"invocation":"original","base":base,"candidate":candidate,
+                    "operation":{"id":"original","state":"failed"}}
+            batch = {"id":"batch","stage":"cancelled-publication","request":{"expected_main":base},
+                     "proof":{"source":candidate,"cancelled_publication":hold}}
+            inputs = {"batch":"batch","phase":"cancelled-publication-observation","expected_main":base}
+            self.assertTrue(receiver.generation("observe",inputs,batch)["no_effect"])
+            (receiver.ledger/"git-publication-original.json").write_text("{}")
+            with self.assertRaises(PublicationPending):
+                receiver.generation("observe",inputs,batch)
+            self.assertEqual(receiver.git.head(),base)
+            git(repo,"push",str(remote),"HEAD:refs/heads/main")
+            result = receiver.generation("observe",inputs,batch)
+            self.assertEqual(result["main"],candidate)
+            self.assertEqual(receiver.generation("observe",inputs,batch),result)
+            self.assertEqual((receiver.ledger/"git-publication-original.json").read_text(),"{}")
+            with self.assertRaises(ValueError):
+                receiver.promote("install",{},batch)
 
     def test_composition_retains_and_repairs_only_the_frozen_conflict(self):
         with tempfile.TemporaryDirectory() as directory:

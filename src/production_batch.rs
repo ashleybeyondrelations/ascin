@@ -39,8 +39,14 @@ pub(crate) fn disposable_reserved(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM production_batches
         WHERE json_type(request,'$.batch_job')='text' AND (
           stage IN ('migration-baselines','planning-migration','migration-source','disposable-readiness','planning-review','prepare','disposable-runtime','verify','combined-accepting','acceptance-testing','planning-disposable-repair')
+          OR stage='cancelled-publication'
           OR (stage='rejected' AND (
-            json_extract(proof,'$.cancelled_preparation.held')=1
+            json_extract(proof,'$.cancelled_publication.held')=1
+            OR (json_type(proof,'$.cancelled_publication') IS NULL AND detail='selected issue cancelled before production dispatch'
+                AND json_type(request,'$.expected_main')='text'
+                AND (json_type(proof,'$.publish.id')='text'
+                    OR json_type(proof,'$.accept_combined.report')='text'))
+            OR json_extract(proof,'$.cancelled_preparation.held')=1
             OR (json_type(proof,'$.cancelled_preparation') IS NULL
                 AND detail='selected issue cancelled before production dispatch'
                 AND json_type(proof,'$.prepare.id')='text'
@@ -608,7 +614,14 @@ fn admit_in(db: &Connection, actor: &Actor, id: &str, input: Trigger) -> Result<
             "SELECT e.member FROM production_eligibility e JOIN calls c ON c.id=e.issue
              WHERE e.issue=?1 AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job)
              AND NOT EXISTS(SELECT 1 FROM production_batches b, json_each(b.members) m
-                WHERE json_extract(m.value,'$.issue')=e.issue AND b.stage NOT IN ('recovered','rejected'))",
+                WHERE json_extract(m.value,'$.issue')=e.issue AND (b.stage NOT IN ('recovered','rejected')
+                    OR (b.stage='rejected' AND (
+                        json_extract(b.proof,'$.cancelled_publication.held')=1
+                        OR (json_type(b.proof,'$.cancelled_publication') IS NULL
+                            AND b.detail='selected issue cancelled before production dispatch'
+                            AND json_type(b.request,'$.expected_main')='text'
+                            AND (json_type(b.proof,'$.publish.id')='text'
+                                OR json_type(b.proof,'$.accept_combined.report')='text'))))))",
             [issue], |r| r.get(0),
         ).optional().map_err(internal)?
             .ok_or_else(|| conflict("every selected issue must be eligible and available"))?;
@@ -648,6 +661,7 @@ pub async fn get(
     if batch["stage"] == "accepting" {
         member_work(&db, &mut batch)?;
     }
+    expose_publication_hold(&mut batch)?;
     Ok(Json(batch))
 }
 
@@ -705,6 +719,15 @@ pub(crate) fn flow_status(db: &Connection, draft: Value, id: &str) -> Result<Val
         "stage":batch["stage"],"detail":batch["detail"],"members":members,
         "proof":{"acceptances":proof["acceptances"],"production":production}});
     let mut delivery = delivery;
+    if publication_held(&batch) || !proof["cancelled_publication"].is_null() {
+        let hold = &proof["cancelled_publication"];
+        delivery["proof"]["cancelled_publication"] = if hold.is_null() {
+            json!({"held":true,"invocation":original_publication(&batch)?})
+        } else { hold.clone() };
+        if publication_held(&batch) {
+            delivery["stage"] = json!("cancelled-publication");
+        }
+    }
     if !proof["cancelled_preparation"].is_null() {
         let hold = &proof["cancelled_preparation"];
         delivery["proof"]["cancelled_preparation"] = json!({
@@ -732,11 +755,12 @@ pub async fn issue_batches(
     let batches = ids.map(|id| {
         let batch = get_in(&db, &id.map_err(internal)?)?.ok_or_else(missing)?;
         Ok(json!({
-            "id":batch["id"], "stage":batch["stage"], "detail":batch["detail"],
+            "id":batch["id"], "stage":if publication_held(&batch) { json!("cancelled-publication") } else { batch["stage"].clone() }, "detail":batch["detail"],
             "expected_generation":batch["request"]["expected_generation"],
             "acceptance":batch["proof"]["acceptances"][issue.as_str()],
             "batch_job":batch["request"]["batch_job"],"revision":batch["request"]["revision"],
             "cleanup":batch["proof"]["cleanup"],"production":batch["proof"]["production"],
+            "cancelled_publication":batch["proof"]["cancelled_publication"],
         }))
     }).collect::<Result<Vec<_>, HttpError>>()?;
     if batches.is_empty() {
@@ -1081,6 +1105,8 @@ fn invocation_for(batch: &Value, stage: &str) -> Result<String, HttpError> {
             batch["proof"]["migration_mediation"]["report"].as_str()).unwrap_or("")
     } else if stage == "cancelled-prepare-observation" {
         batch["proof"]["cancelled_preparation"]["invocation"].as_str().ok_or_else(missing)?
+    } else if stage == "cancelled-publication-observation" {
+        batch["proof"]["cancelled_publication"]["invocation"].as_str().ok_or_else(missing)?
     } else if stage=="cleanup" {
         batch["proof"]["cleanup_request"].as_str().unwrap_or("")
     } else if stage == "acceptance-testing" {
@@ -1154,6 +1180,66 @@ fn batch_disposable_target(prepared: &Value, verified: &Value, composition: &Val
         && prepared["membership_sha256"] == membership
         && prepared.as_object().is_some_and(|selection|
             selection.iter().all(|(key, expected)| verified.get(key) == Some(expected)))
+}
+
+/// Build the authoritative initial source disposition from retained, confirmed
+/// publication/recovery evidence. Never copy a later draft's membership or
+/// infer that a rollback (or deferral) rewrote the canonical Git ref.
+fn retain_source_disposition(db: &Connection, batch: &mut Value, receipt: &Value)
+    -> Result<(), HttpError>
+{
+    if !batch["proof"]["source_disposition"].is_null() {
+        // A recovery replay must not overwrite any explicit delta resolutions.
+        return Ok(());
+    }
+    let publication = &batch["proof"]["publish"];
+    let (Some(invocation), Some(mut published)) =
+        (publication["id"].as_str(), publication["result"].as_object().cloned()) else {
+        // Older or incomplete evidence must not fabricate a publication.
+        return Ok(());
+    };
+    if publication["state"] != "succeeded" || !hex(&publication["result"]["new"], &[40, 64])
+        || !hex(&publication["result"]["artifact_sha256"], &[64])
+    {
+        return Ok(());
+    }
+    published.insert("invocation".into(), json!(invocation));
+    let mut members = Vec::new();
+    let mut deltas = Map::new();
+    for member in batch["members"].as_array().ok_or_else(missing)? {
+        let issue = member["issue"].as_str().ok_or_else(missing)?;
+        let commit = member["publication"]["commit"].as_str().ok_or_else(missing)?;
+        // Bind the historical placement of the frozen revision, not today's draft.
+        let placement = if let (Some(job), Some(revision)) =
+            (batch["request"]["batch_job"].as_str(), batch["request"]["revision"].as_u64())
+        {
+            let placed: Option<u64> = db.query_row(
+                "SELECT revision FROM batch_placements WHERE job=?1 AND issue=?2
+                 AND revision<=?3 AND (removed_revision IS NULL OR removed_revision>?3)",
+                params![job, issue, revision], |row| row.get(0),
+            ).optional().map_err(internal)?;
+            placed.map(|revision| json!({"job":job,"revision":revision}))
+                .unwrap_or_else(|| member["placement"].clone())
+        } else { member["placement"].clone() };
+        members.push(json!({"issue":issue, "placement":placement,
+            "case_manifest":member["case_manifest"], "publication_receipt":member["publication_receipt"],
+            "publication":member["publication"]}));
+        let hash = format!("{:x}", Sha256::digest(json!([batch["id"], invocation, issue, commit]).to_string()));
+        let delta = format!("delta-{}", &hash[..58]);
+        deltas.insert(delta.clone(), json!({"id":delta, "issue":issue, "commit":commit, "status":"unresolved"}));
+    }
+    let reconciliation = &batch["proof"]["routine_recovery"];
+    let operation = if reconciliation.is_object() && reconciliation["request"] == batch["proof"]["recovery_request"] {
+        &reconciliation["operation"]
+    } else { &receipt["id"] };
+    let result = &receipt["result"];
+    let disposition = json!({"version":1,"batch":batch["id"],
+        "batch_job":batch["request"]["batch_job"],"revision":batch["request"]["revision"],
+        "published":published,
+        "recovery":{"operation":operation,"resolution":result["resolution"],"selected":result["selected"]},
+        "members":members,"deltas":deltas});
+    batch["proof"]["source_disposition"] = disposition;
+    Ok(())
 }
 
 fn set(db: &Connection, batch: &Value, stage: &str, detail: &str) -> Result<(), HttpError> {
@@ -1751,13 +1837,143 @@ fn reconcile_cancelled_preparation(db: &Connection, batch: &mut Value) -> Result
     set(db, batch, "rejected", PREPARATION_CANCELLED)
 }
 
+// Rejected legacy records used the preparation cancellation detail even at
+// publish/promote. Older in-flight calls were not copied into proof until
+// settlement. Adopt the explicit link if present, otherwise derive the same
+// deterministic admission identity. Never replace the original publish proof.
+fn legacy_publication(batch: &Value) -> bool {
+    batch["stage"] == "rejected" && batch["detail"] == PREPARATION_CANCELLED
+        && batch["proof"]["cancelled_publication"].is_null()
+        && batch["request"]["expected_main"].is_string()
+        && (batch["proof"]["publish"]["id"].is_string()
+            || batch["proof"]["accept_combined"]["report"].is_string())
+}
+
+fn publication_held(batch: &Value) -> bool {
+    batch["stage"] == "cancelled-publication"
+        || batch["proof"]["cancelled_publication"]["held"] == true
+        || legacy_publication(batch)
+}
+
+// Project legacy rejected-but-held rows as nonterminal without rewriting the
+// indexed stage (which could conflict with an active post-upgrade batch).
+fn expose_publication_hold(batch: &mut Value) -> Result<(), HttpError> {
+    if publication_held(batch) {
+        if batch["proof"]["cancelled_publication"].is_null() {
+            batch["proof"]["cancelled_publication"] = json!({
+                "held":true,"invocation":original_publication(batch)?,
+                "base":batch["request"]["expected_main"],"candidate":batch["proof"]["source"]
+            });
+        }
+        batch["stage"] = json!("cancelled-publication");
+    }
+    Ok(())
+}
+
+fn original_publication(batch: &Value) -> Result<String, HttpError> {
+    if let Some(id) = batch["proof"]["publish"]["id"].as_str() {
+        Ok(id.to_owned())
+    } else {
+        invocation_for(batch, "publish")
+    }
+}
+
+fn cancel_publication(db: &Connection, batch: &mut Value) -> Result<(), HttpError> {
+    let invocation = original_publication(batch)?;
+    let receipt = store::receipt(db, &invocation).map_err(internal)?;
+    if receipt.is_none() && batch["proof"]["publish"]["id"].is_null()
+        && !store::retired(db, &invocation).map_err(internal)?
+    {
+        batch["proof"]["cancelled_publication"] = json!({
+            "held":false,"disposition":"not-admitted","base":batch["request"]["expected_main"],
+            "candidate":batch["proof"]["source"]
+        });
+        return set(db, batch, "rejected", "selected issue cancelled before publication admission");
+    }
+    if receipt.as_ref().is_some_and(|r| r.tool != PUBLISH) {
+        return Err(conflict("cancelled publication invocation has a different tool"));
+    }
+    batch["proof"]["cancelled_publication"] = json!({
+        "held":true,"invocation":invocation,
+        "base":batch["request"]["expected_main"],"candidate":batch["proof"]["source"],
+        "state_at_cancellation":receipt.map(|r| r.state)
+    });
+    // Legacy rejected rows can coexist with a later active row. Do not change
+    // their indexed stage until reconciliation; the queue prioritizes the hold.
+    let stage = if batch["stage"] == "rejected" { "rejected" } else { "cancelled-publication" };
+    set(db, batch, stage, PREPARATION_CANCELLED)
+}
+
+fn reconcile_cancelled_publication(db: &Connection, batch: &mut Value) -> Result<(), HttpError> {
+    if batch["proof"]["cancelled_publication"].is_null() {
+        return cancel_publication(db, batch);
+    }
+    let invocation = batch["proof"]["cancelled_publication"]["invocation"]
+        .as_str().ok_or_else(missing)?.to_owned();
+    let Some(receipt) = store::receipt(db, &invocation).map_err(internal)? else {
+        return Ok(());
+    };
+    if receipt.tool != PUBLISH {
+        return Err(conflict("cancelled publication invocation has a different tool"));
+    }
+    if !matches!(receipt.state.as_str(), "succeeded" | "failed" | "interrupted" | "cancelled" | "expired") {
+        return Ok(());
+    }
+    let bound: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM calls
+        WHERE id=?1 AND job=?2 AND tool=?3
+          AND json_extract(input,'$.batch')=?4
+          AND json_extract(input,'$.expected_main')=?5
+          AND json_extract(input,'$.source')=?6)",
+        params![invocation,PRODUCTION_JOB,PUBLISH,batch["id"].as_str(),
+            batch["request"]["expected_main"].as_str(),batch["proof"]["source"].as_str()],
+        |row| row.get(0)).map_err(internal)?;
+    if !bound {
+        return Err(conflict("original publisher is not bound to the cancelled batch source"));
+    }
+    batch["proof"]["cancelled_publication"]["operation"] = json!({
+        "id":invocation,"state":receipt.state,"result":receipt.result,"detail":receipt.detail
+    });
+    let stage = if batch["stage"] == "rejected" { "rejected" } else { "cancelled-publication" };
+    set(db, batch, stage, PREPARATION_CANCELLED)?;
+    let args = json!({"batch":batch["id"],"phase":"cancelled-publication-observation",
+        "expected_main":batch["request"]["expected_main"]});
+    let Some(observation) = call(db, batch, "cancelled-publication-observation", GENERATION, args)? else {
+        return Ok(());
+    };
+    let result = &observation["result"];
+    let hold = &batch["proof"]["cancelled_publication"];
+    let matches = observation["state"] == "succeeded" && result["batch"] == batch["id"]
+        && result["original"] == invocation && result["base"] == hold["base"]
+        && result["candidate"] == hold["candidate"]
+        && hex(&hold["base"], &[40,64]) && hex(&hold["candidate"], &[40,64]);
+    let disposition = if matches && result["main"] == hold["candidate"] {
+        Some("published")
+    } else if matches && result["main"] == hold["base"]
+        && hold["operation"]["state"] == "failed" && result["no_effect"] == true {
+        Some("unpublished")
+    } else { None };
+    batch["proof"]["cancelled_publication"]["observation"] = observation;
+    if let Some(disposition) = disposition {
+        batch["proof"]["cancelled_publication"]["held"] = json!(false);
+        batch["proof"]["cancelled_publication"]["disposition"] = json!(disposition);
+        return set(db, batch, "rejected", "selected issue cancelled; source publication reconciled");
+    }
+    set(db, batch, stage, PREPARATION_CANCELLED)
+}
+
 fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Result<(), HttpError> {
     let id = batch["id"].as_str().ok_or_else(missing)?.to_owned();
     let stage = batch["stage"].as_str().ok_or_else(missing)?.to_owned();
+    if publication_held(batch) {
+        return reconcile_cancelled_publication(db, batch);
+    }
     if stage == "rejected" {
         return reconcile_cancelled_preparation(db, batch);
     }
     if stage == "queued" {
+        if batch["proof"]["awaiting_utility"].is_null() && member_cancelled(db, &stage, batch)? {
+            return set(db, batch, "rejected", "selected issue cancelled before publication admission");
+        }
         if crate::owner_test_scope::apply_remembered(db,batch)? { return Ok(()); }
         if let Some(tool) = batch["proof"]["awaiting_utility"].as_str().map(str::to_owned) {
             if member_cancelled(db, &stage, batch)? {
@@ -1809,6 +2025,9 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     {
         if stage == "prepare" && batch["request"]["batch_job"].is_string() {
             return cancel_preparation(db, batch);
+        }
+        if matches!(stage.as_str(), "publish" | "promote") && batch["request"]["batch_job"].is_string() {
+            return cancel_publication(db, batch);
         }
         return set(db, batch, "rejected", PREPARATION_CANCELLED);
     }
@@ -2092,7 +2311,11 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     && current["artifact_sha256"] == previous["artifact_sha256"]
                     && current["generation"].as_u64() >= previous["generation"].as_u64()))
         {
-            return set(db, batch, "recovered", "production recovery confirmed by receiver");
+            retain_source_disposition(db, batch, &receipt)?;
+            let detail = if batch["proof"]["source_disposition"].is_object() {
+                "installed recovery confirmed; published source disposition retained"
+            } else { "production recovery confirmed by receiver" };
+            return set(db, batch, "recovered", detail);
         }
         if tracked {
             batch["proof"]["recovery_failure"]=receipt;
@@ -2324,7 +2547,12 @@ fn next(db: &Connection) -> Result<Option<String>, HttpError> {
     let held: Option<String> = db.query_row(
         "SELECT id FROM production_batches WHERE stage='rejected'
          AND json_type(request,'$.batch_job')='text' AND (
-            json_extract(proof,'$.cancelled_preparation.held')=1
+            json_extract(proof,'$.cancelled_publication.held')=1
+            OR (json_type(proof,'$.cancelled_publication') IS NULL AND detail='selected issue cancelled before production dispatch'
+                AND json_type(request,'$.expected_main')='text'
+                AND (json_type(proof,'$.publish.id')='text'
+                    OR json_type(proof,'$.accept_combined.report')='text'))
+            OR json_extract(proof,'$.cancelled_preparation.held')=1
             OR (json_type(proof,'$.cancelled_preparation') IS NULL
                 AND detail='selected issue cancelled before production dispatch'
                 AND json_type(proof,'$.prepare.id')='text'
@@ -2413,13 +2641,60 @@ pub async fn advance(
     }
     if matches!(updated["stage"].as_str(), Some("accepted" | "recovered" | "rejected"))
         && updated["proof"]["cancelled_preparation"]["held"] != true
+        && !publication_held(&updated)
     {
         if let Some(case) = updated["request"]["batch_job"].as_str() {
             crate::provision_wake::settled(&tx, case, Some(&id));
         }
     }
+    expose_publication_hold(&mut updated)?;
     tx.commit().map_err(internal)?;
     Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceDeltaResolution {
+    decision: String,
+}
+
+fn resolve_source_delta_in(
+    db: &Connection, id: &str, delta: &str, request: &str, decision: &str,
+) -> Result<Value, HttpError> {
+    validate_id(id)?;
+    validate_id(delta)?;
+    validate_id(request)?;
+    if decision.trim().is_empty() || decision.len() > 4096 {
+        return Err(conflict("source delta resolution requires a bounded explicit decision"));
+    }
+    let resolution = json!({"request":request,"decision":decision});
+    let changed = db.execute(include_str!("source_delta_resolution.sql"),
+        params![id, delta, resolution.to_string()]).map_err(internal)?;
+    let batch = get_in(db, id)?.ok_or_else(missing)?;
+    let retained = &batch["proof"]["source_disposition"]["deltas"][delta];
+    if changed == 1 || (batch["stage"] == "recovered" && retained["id"] == delta
+        && retained["status"] == "resolved" && retained["resolution"] == resolution)
+    {
+        return Ok(batch);
+    }
+    Err(conflict("unknown or already resolved source delta; only an exact decision replay is allowed"))
+}
+
+/// Records an operator's disposition of one published delta; it neither changes
+/// Git nor authorizes deployment. Later releases must independently verify code.
+pub async fn resolve_source_delta(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path((id, delta, request)): Path<(String, String, String)>,
+    Json(input): Json<SourceDeltaResolution>,
+) -> Result<Json<Value>, HttpError> {
+    operator(&actor)?;
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    writable(&tx)?;
+    let batch = resolve_source_delta_in(&tx, &id, &delta, &request, &input.decision)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(batch))
 }
 
 pub async fn retry_recovery(
@@ -2707,6 +2982,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_delta_resolution_preserves_frozen_provenance_and_replays_exactly() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("production_batch.sql")).unwrap();
+        db.execute_batch("CREATE TABLE batch_placements(job TEXT, issue TEXT, revision INTEGER, removed_revision INTEGER);
+            INSERT INTO batch_placements VALUES('draft','one',1,4),('draft','two',2,NULL),('draft','one',5,NULL);").unwrap();
+        let mut batch = json!({"id":"attempt","stage":"recovered","request":{"batch_job":"draft","revision":2},
+            "members":[{"issue":"one","publication":{"commit":"3".repeat(40)},"case_manifest":{"sha256":"e".repeat(64)}},
+                       {"issue":"two","publication":{"commit":"4".repeat(40)},"case_manifest":{"sha256":"f".repeat(64)}}],
+            "proof":{"publish":{"id":"publish","state":"succeeded","result":{"old":"1".repeat(40),
+                "new":"2".repeat(40),"artifact_sha256":"a".repeat(64)}}}});
+        let receipt = json!({"id":"recovery","result":{"resolution":"restored","selected":{
+            "release":"prior","commit":"1".repeat(40),"artifact_sha256":"b".repeat(64),"generation":9}}});
+        retain_source_disposition(&db, &mut batch, &receipt).unwrap();
+        let initial = batch["proof"]["source_disposition"].clone();
+        assert_eq!(initial["members"][0]["placement"], json!({"job":"draft","revision":1}));
+        assert_eq!(initial["members"][1]["placement"], json!({"job":"draft","revision":2}));
+        let delta = initial["deltas"].as_object().unwrap().iter().find(|(_, d)| d["issue"] == "one")
+            .unwrap().0.clone();
+        assert_eq!(initial["deltas"].as_object().unwrap().len(), 2);
+        assert_eq!(delta, format!("delta-{}", &format!("{:x}", Sha256::digest(
+            json!(["attempt","publish","one","3".repeat(40)]).to_string()))[..58]));
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,stage,proof)
+            VALUES(?1,?2,?3,1,1,'recovered',?4)",
+            params!["attempt",batch["request"].to_string(),batch["members"].to_string(),batch["proof"].to_string()]).unwrap();
+
+        let resolved = resolve_source_delta_in(&db,"attempt",&delta,"decision","reviewed disposition").unwrap();
+        let mut expected = initial.clone();
+        expected["deltas"][delta.as_str()]["status"] = json!("resolved");
+        expected["deltas"][delta.as_str()]["resolution"] = json!({"request":"decision","decision":"reviewed disposition"});
+        assert_eq!(resolved["proof"]["source_disposition"], expected);
+        assert_eq!(resolved["members"], batch["members"]);
+        assert_eq!(resolved["proof"]["publish"], batch["proof"]["publish"]);
+        assert_eq!(resolve_source_delta_in(&db,"attempt",&delta,"decision","reviewed disposition").unwrap(),resolved);
+        assert!(resolve_source_delta_in(&db,"attempt",&delta,"decision","different decision").is_err());
+        assert!(resolve_source_delta_in(&db,"attempt",&delta,"another","reviewed disposition").is_err());
+        assert!(resolve_source_delta_in(&db,"attempt","delta-unknown","decision","reviewed disposition").is_err());
+        let mut replay = get_in(&db,"attempt").unwrap().unwrap();
+        retain_source_disposition(&db,&mut replay,&receipt).unwrap();
+        assert_eq!(replay,resolved);
+    }
+
+    #[test]
     fn batch_verification_requires_the_original_guest_identity() {
         let composition = json!("composed");
         let membership = "a".repeat(64);
@@ -2820,6 +3137,34 @@ mod tests {
         assert!(!disposable_reserved(&db).unwrap());
         assert_eq!(next(&db).unwrap().as_deref(), Some("second"));
         assert_eq!(get_in(&db,"first").unwrap().unwrap()["proof"]["prepare"]["id"],"original");
+    }
+
+    #[test]
+    fn legacy_cancelled_publication_retains_frozen_proof_and_reservation() {
+        let db = test_db();
+        let proof = json!({"source":"c".repeat(40),"prepare":{"id":"prepared","state":"succeeded"},
+            "publish":{"id":"original","state":"remote-running"}});
+        let request = json!({"batch_job":"draft-one","expected_main":"b".repeat(40)});
+        let members = json!([{"issue":"alpha","publication_receipt":"member-publication"}]);
+        db.execute("INSERT INTO production_batches VALUES
+            ('first',?1,?2,1,2,'rejected',?3,?4),
+            ('second','{\"batch_job\":\"draft-two\"}','[]',1,2,'queued','{}','')",
+            params![request.to_string(),members.to_string(),proof.to_string(),PREPARATION_CANCELLED]).unwrap();
+        assert!(disposable_reserved(&db).unwrap());
+        assert_eq!(next(&db).unwrap().as_deref(), Some("first"));
+        let mut batch = get_in(&db,"first").unwrap().unwrap();
+        assert!(publication_held(&batch));
+        assert_eq!(original_publication(&batch).unwrap(),"original");
+        batch["proof"]["cancelled_publication"] = json!({"held":false,"invocation":"original",
+            "disposition":"published","operation":{"id":"original","state":"succeeded"}});
+        set(&db,&batch,"rejected","selected issue cancelled; source publication reconciled").unwrap();
+        assert!(!disposable_reserved(&db).unwrap());
+        assert_eq!(next(&db).unwrap().as_deref(), Some("second"));
+        let after = get_in(&db,"first").unwrap().unwrap();
+        assert_eq!(after["request"],request);
+        assert_eq!(after["members"],members);
+        assert_eq!(after["proof"]["publish"],proof["publish"]);
+        assert_eq!(after["proof"]["source"],proof["source"]);
     }
 
     #[test]

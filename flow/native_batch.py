@@ -496,6 +496,14 @@ class BatchTargets:
                 raise
             proof = batch.get("proof", {})
             hold = proof.get("cancelled_preparation") or {}
+            publication = proof.get("cancelled_publication") or {}
+            if (batch["stage"] == "cancelled-publication" or publication.get("held")
+                    or (batch["stage"] == "rejected" and not publication
+                        and batch.get("detail") == "selected issue cancelled before production dispatch"
+                        and batch["request"].get("expected_main")
+                        and ((proof.get("publish") or {}).get("id")
+                             or (proof.get("accept_combined") or {}).get("report")))):
+                continue
             if hold.get("held") or (batch["stage"] == "rejected"
                     and not hold and batch.get("detail") == "selected issue cancelled before production dispatch"
                     and (proof.get("prepare") or {}).get("id")
@@ -513,6 +521,8 @@ class BatchTargets:
                     continue
 
     def generation(self, ident, input, batch):
+        if input["phase"] == "cancelled-publication-observation":
+            return self.observe_cancelled_publication(input, batch)
         if input["phase"] == "observe":
             promoted = batch["proof"]["promote"]
             switch=self.confirmed(self.host,self.transaction(promoted["id"]),promoted["result"]["selected"]["release"])
@@ -1734,6 +1744,35 @@ class BatchTargets:
                 "batch_acceptance":{"binding":member["batch_acceptance"],"target":selection,"recipe":ref,
                                     "steps":steps, "results_inbox":inbox}}
 
+    def observe_cancelled_publication(self, input, batch):
+        hold = batch["proof"]["cancelled_publication"]
+        operation = hold["operation"]
+        original = identifier(hold["invocation"])
+        base = oid(hold["base"])
+        candidate = oid(hold["candidate"])
+        if (batch["stage"] not in ("rejected", "cancelled-publication")
+                or not hold["held"] or operation["id"] != original
+                or operation["state"] not in ("succeeded", "failed", "interrupted", "cancelled", "expired")
+                or base != input["expected_main"] or base != batch["request"]["expected_main"]
+                or candidate != batch["proof"]["source"]):
+            raise ValueError("cancellation observation requires the settled original publisher")
+        # Observation only; the original publisher's durable write-ahead
+        # record is never removed or modified. A failed operation with no
+        # write boundary crossed is a positive no-effect proof at base.
+        record = self.ledger/("git-publication-"+original+".json")
+        observed = self.git.publication_head()
+        if not self.ledger.is_dir():
+            raise PublicationPending("original publication ledger is unavailable")
+        try:
+            record.stat()
+            no_effect = False
+        except FileNotFoundError:
+            no_effect = operation["state"] == "failed"
+        if observed != candidate and not (observed == base and no_effect):
+            raise PublicationPending("cancelled publication remains unresolved at canonical main " + observed)
+        return {"original":original,"base":base,"candidate":candidate,
+                "main":observed,"no_effect":no_effect}
+
     def publish(self, ident, input, batch, *, attempt=None):
         verified=batch["proof"]["verify"]
         if (batch["proof"]["accept_combined"]["report"]!=input["combined_acceptance"]
@@ -1769,6 +1808,9 @@ class BatchTargets:
                 "combined_acceptance":input["combined_acceptance"]}
 
     def promote(self, ident, input, batch):
+        if (batch.get("stage") in ("rejected", "cancelled-publication")
+                or (batch["proof"].get("cancelled_publication") or {}).get("held")):
+            raise ValueError("cancelled batch cannot install a published candidate")
         published=batch["proof"]["publish"]
         if (published["id"]!=input["git_publication"] or published["result"]["new"]!=input["source"]
                 or published["result"]["artifact_sha256"]!=input["artifact_sha256"]
@@ -1850,6 +1892,41 @@ class BatchTargets:
             raise ValueError("installed batch artifact differs from approved release")
         return self.current(self.host,ident)[1]
 
+    def retain_source_disposition(self, effect, batch, resolution, selected):
+        # The local receipt is the immutable initial disposition. Core retains
+        # the authoritative status of each delta separately from recovery replay.
+        publication = batch["proof"]["publish"]
+        members = [
+            {"issue": member["issue"], "placement": member.get("placement"),
+             "case_manifest": member.get("case_manifest"),
+             "publication_receipt": member.get("publication_receipt"),
+             "publication": member["publication"]}
+            for member in batch["members"]
+        ]
+        deltas = {}
+        for member in members:
+            commit = member["publication"]["commit"]
+            # This ID identifies one affected member of this publication, not
+            # an assertion that its entire patch is still absent from installation.
+            delta = "delta-" + digest([batch["id"], publication["id"], member["issue"], commit])[:58]
+            deltas[delta] = {"id": delta, "issue": member["issue"], "commit": commit,
+                             "status": "unresolved"}
+        record = {
+            "version": 1,
+            "batch": batch["id"],
+            "batch_job": batch["request"].get("batch_job"),
+            "revision": batch["request"].get("revision"),
+            "published": {"invocation": publication["id"], **publication["result"]},
+            "recovery": {"operation": effect, "resolution": resolution, "selected": selected},
+            "members": members,
+            "deltas": deltas,
+        }
+        # Publication is a historical fact, not an observation of current main.
+        # Persist before acknowledging the switch; never mutate Git or membership.
+        path = self.ledger/identifier(batch["id"])/("source-disposition-"+identifier(effect)+".json")
+        write_once(path, record)
+        return {"resolution": resolution, "selected": selected, "source_disposition": record}
+
     def recover(self, ident, input, batch):
         prior=input["previous"]
         reconciliation = batch["proof"].get("routine_recovery")
@@ -1859,10 +1936,10 @@ class BatchTargets:
         previous_recovery=read(self.host/"journal.json")["transactions"].get(self.transaction(effect))
         if previous_recovery and previous_recovery["phase"]=="confirmed":
             self.confirmed(self.host,self.transaction(effect),prior["release"])
-            return {"resolution":"restored","selected":self.current(self.host,ident)[1]}
-        _, selected=self.current(self.host,ident)
+            return self.retain_source_disposition(effect,batch,"restored",self.current(self.host,effect)[1])
+        _, selected=self.current(self.host,effect)
         if all(selected[k]==prior[k] for k in ("generation","release","artifact_sha256","commit")):
-            return {"resolution":"no-effect","selected":selected}
+            return self.retain_source_disposition(effect,batch,"no-effect",selected)
         previous=batch["proof"]["promote"]
         if (not self.policy.get("compatible_rollback") or selected["artifact_sha256"]!=input["artifact_sha256"]
                 or selected["generation"]!=prior["generation"]+1 or selected["schema_version"]!=prior["schema_version"]):
@@ -1874,7 +1951,7 @@ class BatchTargets:
         stage={"publication":target["release_id"], "manifest_sha256":target["manifest_sha256"],
                "release_evidence_sha256":target["release_evidence_sha256"],"artifact_sha256":target["artifact_sha256"]}
         restored=self.install(effect,stage,selected,rollback=True)
-        return {"resolution":"restored","selected":restored}
+        return self.retain_source_disposition(effect,batch,"restored",restored)
 
 
     def clean(self, ident, input, batch):
