@@ -278,7 +278,14 @@ def scope_notice_schema(enrollment_schema):
     properties["enrollment"] = enrollment_schema
     properties["decisions"] = {"type":"array", "items":object_schema({
         "type":{"type":"string"}, "non_blank":{"type":"boolean"}, "max_bytes":{"type":"integer"}})}
-    return object_schema(properties)
+    return object_schema({**properties, "evidence":{"type":"array", "items":object_schema({
+        "id":{"type":"string"}, "tool":{"type":"string"}})}}, list(properties))
+
+
+def thread_notice_schema(enrollment_schema):
+    scope = scope_notice_schema(enrollment_schema)
+    properties = {**scope["properties"], **{field:{"type":"string"} for field in thread.ACCEPTANCE_FIELDS}}
+    return object_schema(properties, ["issue", "notice", "enrollment"])
 
 
 def enroll_callback_inbox(url, keys, put, register, participant, enrollment_schema, token_digest):
@@ -321,7 +328,7 @@ def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema
     put(f"/receivers/{thread.RECEIVER}/credential", {"token_sha256":token_digest})
     put(f"/connectors/{thread.RECEIVER}/operations/{thread.TOOL}", {
         "description":"Post the opted-in owner scope question in the originating app thread",
-        "input_schema":scope_notice_schema(enrollment_schema),
+        "input_schema":thread_notice_schema(enrollment_schema),
         "output_schema":object_schema({key:{"type":"string"} for key in ("thread", "notice", "follow_up")})})
     role = "thread-delivery.v1"
     register({"kind":"scoped-role", "id":role, "definition":{
@@ -332,9 +339,11 @@ def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema
     participant(thread.DELIVERY, role, thread.RECEIVER)
     client = Client(url, credential(keys, thread.DELIVERY))
     client.call("PUT", f"/jobs/{thread.JOB}", {"job_type":"ascin.monitor.v1", "receiver":thread.RECEIVER})
-    client.call("PUT", f"/jobs/{thread.JOB}/subscriptions/flow-owner-scope", {
-        "topic":thread.TOPIC, "sender":"participant:" + thread.DELIVERY, "tool":thread.TOOL,
-        "template":{"$packet":"/body"}})
+    for subscription, topic in (("flow-owner-scope", thread.TOPIC),
+                                ("flow-owner-acceptance", thread.ACCEPTANCE_TOPIC)):
+        client.call("PUT", f"/jobs/{thread.JOB}/subscriptions/{subscription}", {
+            "topic":topic, "sender":"participant:" + thread.DELIVERY, "tool":thread.TOOL,
+            "template":{"$packet":"/body"}})
     if enable_wake:
         put(f"/connectors/{thread.RECEIVER}/operations/{provisioner.TOOL}", {
             "description":"Wake the enrolled Provisioner to release settled role lanes",

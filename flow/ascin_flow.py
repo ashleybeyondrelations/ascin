@@ -92,6 +92,10 @@ def open_store(path):
         CREATE TABLE IF NOT EXISTS originating_thread_notices(
             issue TEXT NOT NULL REFERENCES originating_threads(issue), gate TEXT NOT NULL,
             packet TEXT NOT NULL, PRIMARY KEY(issue,gate));
+        CREATE TABLE IF NOT EXISTS originating_thread_outbox(
+            packet TEXT PRIMARY KEY, issue TEXT NOT NULL REFERENCES originating_threads(issue),
+            job TEXT NOT NULL, topic TEXT NOT NULL, body TEXT NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
         -- Older Flow versions recorded a Core-approved decision only in its first handoff.
         INSERT OR IGNORE INTO case_decisions
             SELECT issue,json_extract(input,'$.parent'),position,
@@ -151,10 +155,13 @@ def mediation_route(spec, history, result):
 
 class Flow:
     def __init__(self, db, core, receiver, definition, delivery, compiler=None, *,
-                 thread_delivery=None, thread_public_key=None, thread_job=thread.JOB):
+                 thread_delivery=None, thread_public_key=None, thread_job=thread.JOB,
+                 acceptance_delivery=None, acceptance_job=None):
         self.thread_delivery = thread_delivery
         self.thread_job = thread_job
         self.thread_public_key = thread_public_key
+        self.acceptance_delivery = acceptance_delivery if acceptance_job else thread_delivery
+        self.acceptance_job = acceptance_job or thread_job
         self.delivery = delivery
         self.compiler = compiler
         self.disposable_approver = None
@@ -283,29 +290,85 @@ class Flow:
             self.db.execute("INSERT INTO originating_threads VALUES(?,?)", (ident, encode(enrollment)))
         return {"issue":ident,"definition":definition_digest}
 
-    def notify_scope_gate(self, issue, predecessor):
+    def enqueue_owner_notice(self, issue, job, topic, packet, fields):
+        enrollment = self.db.execute(
+            "SELECT enrollment FROM originating_threads WHERE issue=?", (issue,)).fetchone()
+        if enrollment:
+            body = {**fields, "issue":issue, "notice":packet,
+                    "enrollment":json.loads(enrollment["enrollment"])}
+            self.db.execute(
+                "INSERT INTO originating_thread_outbox(packet,issue,job,topic,body) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(packet) DO NOTHING", (packet, issue, job, topic, encode(body)))
+
+    def queue_scope_notice(self, issue, predecessor):
         scope = predecessor.get("scope_gate")
-        if not scope or self.thread_delivery is None:
+        if not predecessor.get("awaiting_owner") or not scope or self.thread_delivery is None:
             return
         gate = predecessor["id"]
-        enrollment = self.db.execute(
-            "SELECT enrollment FROM originating_threads WHERE issue=? AND NOT EXISTS("
-            "SELECT 1 FROM originating_thread_notices WHERE issue=? AND gate=?)",
-            (issue, issue, gate)).fetchone()
-        if not enrollment:
+        if self.db.execute("SELECT 1 FROM originating_thread_notices WHERE issue=? AND gate=?",
+                           (issue, gate)).fetchone():
             return
-        packet = thread.packet_id(issue, gate)
-        notice = {**scope, "issue":issue, "gate":gate, "notice":packet,
-                  "enrollment":json.loads(enrollment["enrollment"])}
+        evidence = {entry["id"]:entry["tool"] for entry in predecessor.get("exports", [])}
+        fields = {**scope, "gate":gate,
+                  "evidence":[{"id":ref, "tool":evidence[ref]} for ref in sorted(evidence)]}
+        self.enqueue_owner_notice(issue, self.thread_job, thread.TOPIC, thread.packet_id(issue, gate), fields)
+
+    def queue_acceptance_notice(self, issue, result, history, next_action):
+        if self.acceptance_delivery is None or not self.db.execute(
+            "SELECT 1 FROM originating_threads WHERE issue=?", (issue,)).fetchone():
+            return
+        decisions = {entry["parent"] for entry in self.case_decisions(issue)}
+        if not any(entry.get("scope_gate") and entry["id"] in decisions for entry in history):
+            return
+        if self.db.execute("SELECT 1 FROM originating_thread_outbox WHERE issue=? AND topic=?",
+                           (issue, thread.ACCEPTANCE_TOPIC)).fetchone():
+            return
+        deployed = next((entry["observed"] for entry in reversed(history)
+                         if entry["stage"] == "Deploy" and entry["report"]["outcome"] == "passed"), {})
+        artifact = deployed.get("artifact_sha256")
+        if not artifact:
+            return
+        report = result["report_id"]
+        fields = {"report":report, "outcome":"passed", "target":deployed.get("target_hub") or "disposable",
+                  "artifact":artifact, "next_action":next_action}
+        self.enqueue_owner_notice(issue, self.acceptance_job, thread.ACCEPTANCE_TOPIC,
+                                  thread.acceptance_packet_id(issue, report), fields)
+
+    def publish_owner_notice(self):
+        routes = {thread.TOPIC:(self.thread_job, self.thread_delivery),
+                  thread.ACCEPTANCE_TOPIC:(self.acceptance_job, self.acceptance_delivery)}
+        pending = self.db.execute(
+            "SELECT * FROM originating_thread_outbox WHERE sent=0 "
+            "AND ((topic=? AND job=?) OR (topic=? AND job=?)) ORDER BY attempts,rowid LIMIT 1",
+            (thread.TOPIC, self.thread_job if self.thread_delivery else None,
+             thread.ACCEPTANCE_TOPIC, self.acceptance_job if self.acceptance_delivery else None)).fetchone()
+        if not pending:
+            return
+        packet, topic = pending["packet"], pending["topic"]
+        job, delivery = routes[topic]
+        body = json.loads(pending["body"])
+        path = f"/jobs/{job}/messages/{packet}"
         try:
-            self.thread_delivery.call("PUT", f"/jobs/{self.thread_job}/messages/{packet}",
-                                      {"topic":thread.TOPIC, "body":notice})
+            try:
+                delivery.call("PUT", path, {"topic":topic, "body":body})
+            except HTTPError as error:
+                if error.code != 409 or topic != thread.TOPIC:
+                    raise
+                # Recover a pre-upgrade packet committed by Core before Flow saved its acknowledgment.
+                body.pop("evidence")
+                delivery.call("PUT", path, {"topic":topic, "body":body})
         except (URLError, TimeoutError, ConnectionError) as error:
-            print(f"Owner scope notice {packet} could not be queued: {error}", file=sys.stderr, flush=True)
+            with self.db:
+                self.db.execute("UPDATE originating_thread_outbox SET attempts=attempts+1 WHERE packet=?",
+                                (packet,))
+            print(f"Owner notice {packet} could not be queued: {error}", file=sys.stderr, flush=True)
             return
         with self.db:
-            self.db.execute("INSERT OR IGNORE INTO originating_thread_notices VALUES(?,?,?)",
-                            (issue, gate, packet))
+            self.db.execute("UPDATE originating_thread_outbox SET body=?,sent=1 WHERE packet=?",
+                            (encode(body), packet))
+            if topic == thread.TOPIC:
+                self.db.execute("INSERT OR IGNORE INTO originating_thread_notices VALUES(?,?,?)",
+                                (pending["issue"], body["gate"], packet))
 
     def receive(self):
         work = self.receiver.call("POST","/claim")
@@ -483,7 +546,8 @@ class Flow:
         if report.get("outcome")=="passed":
             self.delivery.call("PUT",f"/production-batches/{batch['id']}/acceptance/{issue['id']}/{key}",{"parent":key})
         elif result.get("awaiting_owner"):
-            self.notify_scope_gate(issue["id"],result)
+            with self.db:
+                self.queue_scope_notice(issue["id"], result)
 
     def disposable_owner(self):
         row=self.db.execute("""SELECT i.id FROM issues i
@@ -496,6 +560,8 @@ class Flow:
         return row["id"] if row else None
 
     def tick(self):
+        if self.thread_delivery or self.acceptance_delivery:
+            self.publish_owner_notice()
         owns_disposable=self.definition.get("batch_placement") and self.disposable_owner()
         if not owns_disposable and not self.definition.get("handoff_rehearsal") and (self.definition.get("batch_placement")
                 or self.definition["steps"].get("Acceptor", {}).get("passed") == "$production-eligible"):
@@ -667,7 +733,7 @@ class Flow:
                 if predecessor["awaiting_owner"]:
                     with self.db:
                         self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",("owner decision required: "+context.get("compile_diagnostic", predecessor["report"]["detail"]),issue["id"]))
-                    self.notify_scope_gate(issue["id"], predecessor)
+                        self.queue_scope_notice(issue["id"], predecessor)
                     return
                 if predecessor["continuation"]:
                     decision=predecessor["continuation"]
@@ -880,6 +946,14 @@ class Flow:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",(encode(result),issue["id"],issue["position"]))
             self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
                 (successor or stage,state,detail,parent,issue["id"],issue["position"]))
+            if stage == "Acceptor" and outcome == "passed":
+                if successor:
+                    next_action = f"Continue to {successor}."
+                elif state == "eligible":
+                    next_action = "Review the disposable acceptance receipt for production eligibility."
+                else:
+                    next_action = "Review the passing disposable acceptance receipt."
+                self.queue_acceptance_notice(issue["id"], result, history, next_action)
 
     @staticmethod
     def installed_context(stage, history, latest, context, evidence, mediator):
@@ -1193,6 +1267,7 @@ def main():
     core=Client(args.core,os.environ["ASCIN_FLOW_TOKEN"])
     thread_public_key = args.thread_public_key
     thread_job = thread.JOB
+    acceptance_job = acceptance_delivery = None
     fixture = args.state.parent/thread.DISPOSABLE_SETUP/"flow.json"
     if not thread_public_key and fixture.is_file():
         enrollment = json.loads(fixture.read_text())
@@ -1201,6 +1276,9 @@ def main():
         thread_public_key = Path(enrollment["public_key"])
         thread_job = enrollment["scope_job"]
         thread_token = Path(enrollment["credential_file"]).read_text().strip()
+        acceptance_job = enrollment["acceptance_job"]
+        acceptance_token = Path(enrollment["acceptance_credential_file"]).read_text().strip()
+        acceptance_delivery = Client(args.core, acceptance_token)
     thread_delivery = Client(args.core, thread_token) if thread_public_key else None
     receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
     definition=json.loads(args.definition.read_text())
@@ -1222,7 +1300,8 @@ def main():
         compiler = Client(args.core, compiler_token) if compiler_token else None
         delivery = Client(args.core, os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"]))
         flow = Flow(db, core, receiver, definition, delivery, compiler,
-                    thread_delivery=thread_delivery, thread_public_key=thread_public_key, thread_job=thread_job)
+                    thread_delivery=thread_delivery, thread_public_key=thread_public_key, thread_job=thread_job,
+                    acceptance_delivery=acceptance_delivery, acceptance_job=acceptance_job)
         if approver_token:
             flow.disposable_approver = Client(args.core, approver_token)
         runtime_status = os.environ.get("ASCIN_FLOW_RUNTIME_STATUS")

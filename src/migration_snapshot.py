@@ -338,6 +338,36 @@ def _upgrade_flow_start(old: dict) -> dict:
     return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
 
 
+_OWNER_SCOPE_RECEIVERS = {
+    "flow.owner-scope-inbox.v1": "flow-callback-inbox",
+    "flow.owner-scope-notice.v1": "flow-thread-relay",
+}
+
+
+def _upgrade_owner_scope_notice(old: dict) -> dict:
+    def object_schema(properties, required):
+        return {"additionalProperties":False, "properties":dict(sorted(properties.items())),
+                "required":required, "type":"object"}
+
+    string = {"type":"string"}
+    required = ["issue", "gate", "notice", "question", "role", "enrollment", "decisions"]
+    fields = dict.fromkeys(required[:5], string)
+    binding = ["app_user", "host", "issue", "job", "owner", "signature", "thread"]
+    fields["enrollment"] = object_schema(dict.fromkeys(binding, string), binding)
+    decision = {"type":string, "non_blank":{"type":"boolean"}, "max_bytes":{"type":"integer"}}
+    fields["decisions"] = {"items":object_schema(decision, list(decision)), "type":"array"}
+    definition = json.loads(old["definition"])
+    if (definition.get("protocol") != "receiver-json.v1"
+            or definition.get("input_schema") != object_schema(fields, required)):
+        return old
+    fields["evidence"] = {"items":object_schema({"id":string, "tool":string}, ["id", "tool"]), "type":"array"}
+    if old["id"] == "flow.owner-scope-notice.v1":
+        fields.update(dict.fromkeys(("artifact", "next_action", "outcome", "report", "target"), string))
+        required = ["issue", "notice", "enrollment"]
+    definition["input_schema"] = object_schema(fields, required)
+    return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
+
+
 def _upgrade_managed_job_open(old: dict) -> dict:
     definition = json.loads(old["definition"])
     prior = {
@@ -436,6 +466,10 @@ def verify_continuity(before: dict, after: dict, patch: dict | None = None) -> N
                 old = _upgrade_flow_start(old)
             elif category == "tools" and key == ("job.open.v1",) and start < 38 <= end:
                 old = _upgrade_managed_job_open(old)
+            elif (category == "tools" and start < 41 <= end and key[0] in _OWNER_SCOPE_RECEIVERS
+                    and any(row["receiver"] == _OWNER_SCOPE_RECEIVERS[key[0]] and row["tool"] == key[0]
+                            for row in before["records"]["receiver_operations"])):
+                old = _upgrade_owner_scope_notice(old)
             if key not in new_rows:
                 raise ValueError(f"missing historical record in {category}: {key!r}")
             new = new_rows[key]
