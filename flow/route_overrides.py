@@ -107,8 +107,8 @@ def apply(db, issue, plan):
         {'entry':entry, 'state':'pending'} for entry in plan['steps']]}
     save(db, issue['id'], state)
 
-def pending(db, issue):
-    state = read(db, issue['id'])
+def pending(db, issue, *, state=None):
+    state = read(db, issue['id']) if state is None else state
     active = state['active']
     if not active or active.get('suspended'):
         return None

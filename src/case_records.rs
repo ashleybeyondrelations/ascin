@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
 
+#[path = "case_approved_views.rs"]
+mod approved_views;
+
 pub(crate) const ASSIGNMENT_CONTEXT: &str = "case.assignment-context.read.v1";
 
 /// Idempotent admission binding, retaining the original intake and source pins once.
@@ -132,7 +135,22 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         if namespace == "restricted" {
             return Err("restricted case section is machine owned".into());
         }
-        if req.section == "reviewed/manifest" {
+        if req.section.starts_with(approved_views::PREFIX) {
+            if !req.section.starts_with(&approved_views::prefix(&occurrence))
+                || req.revision.is_some_and(|revision| revision != 1)
+                || req.offset.is_some() || req.limit.is_some() || req.purpose.is_some()
+            {
+                return Err("case view outside admitted snapshot".into());
+            }
+            let job: String = tx.query_row(
+                "SELECT job FROM calls WHERE id=? AND caller='assignment:'||?",
+                params![work.id, occurrence], |r| r.get(0),
+            )?;
+            if !Actor::Assignment(occurrence.clone()).action(&tx, &job, &work.tool.id, &work.input)? {
+                return Err("case view outside caller authority".into());
+            }
+            read(&tx, &case, &req.section, Some(1))?.ok_or("case view revision not found")?
+        } else if req.section == "reviewed/manifest" {
             if req.revision.is_none() {crate::case_manifest::refresh(&tx,&case,&work.id)?;}
             if req.offset.is_some() || req.limit.is_some() || req.purpose.is_some() {
                 crate::case_manifest::catalog(&tx,&case,req.revision,req.purpose.as_deref(),req.offset.unwrap_or(0),req.limit.unwrap_or(16))?
@@ -213,12 +231,17 @@ fn assignment_context(db: &Connection, work: &Work, case: &str, occurrence: &str
     let section = format!("reviewed/handoff-{occurrence}");
     let handoff = read(db, case, &section, Some(1))?.ok_or("admitted handoff unavailable")?;
     let manifest = &handoff["content"]["manifest"];
+    let saved = approved_views::materialize(db, case, occurrence, &job, &request, context)?;
     Ok(json!({
         "objective": objective,
         "views": {
             "intake": {"section":"reviewed/intake","revision":1},
             "manifest": manifest,
             "scope": {"section":section,"revision":1},
+            "approved_scope": saved["approved_scope"],
+            "plan": saved["plan"],
+            "decision": saved["decision"],
+            "criteria": saved["criteria"],
         },
     }))
 }
@@ -330,6 +353,22 @@ mod tests {
             "ALTER TABLE calls ADD COLUMN caller TEXT;
              ALTER TABLE occurrences ADD COLUMN request TEXT;
              ALTER TABLE occurrences ADD COLUMN worker TEXT;
+             ALTER TABLE occurrences ADD COLUMN parent TEXT;
+             ALTER TABLE occurrences ADD COLUMN definition TEXT DEFAULT 'definition';
+             ALTER TABLE occurrences ADD COLUMN dispatcher TEXT DEFAULT 'dispatcher';
+             ALTER TABLE occurrences ADD COLUMN report TEXT;
+             CREATE TABLE continuations(parent TEXT PRIMARY KEY,owner TEXT,answer TEXT);
+             INSERT INTO occurrences(id,issue) VALUES('owner-first','case'),('owner-later','case');
+             INSERT INTO calls(id,job,input,state,tool) VALUES
+                 ('owner-first','origin','{}','succeeded','agent.provision.v1'),
+                 ('owner-later','origin','{}','succeeded','agent.provision.v1');
+             UPDATE occurrences SET parent='owner-first' WHERE id='tester';
+             UPDATE occurrences SET parent='tester' WHERE id='owner-later';
+             UPDATE occurrences SET parent='owner-later' WHERE id='reviewer';
+             INSERT INTO continuations VALUES
+                 ('owner-first','participant:owner','Initial owner rationale'),
+                 ('owner-later','participant:owner','{\"choice\":\"approve\"}');
+             UPDATE calls SET caller='assignment:reviewer' WHERE id='rread';
              CREATE TABLE jobs(id TEXT PRIMARY KEY,owner TEXT,receiver TEXT,job_type TEXT,source_set TEXT);
              CREATE TABLE participants(id TEXT PRIMARY KEY,role TEXT,receiver TEXT);
              CREATE TABLE agent_roles(id TEXT PRIMARY KEY,job_type TEXT,source_set TEXT);
@@ -382,22 +421,59 @@ mod tests {
 
         retain("tester", json!({
             "instructions": json!({"handoff_overflow":"tester","instruction":"Read the handoff"}).to_string(),
-            "handoff_overflow": {"request":"Original objective","history":{"prior":"retained"}},
+            "handoff_overflow": {
+                "request":"Original objective", "history":{"prior":"retained"},
+                "batch_acceptance":{"tester":{"report":"initial-plan"},
+                    "plan":{"criterion":"combined proof","assertions":["one"]}},
+            },
         }), 1)?;
         let original = lookup("before")?;
-        assert_eq!(original, json!({
-            "objective":"Original objective",
-            "views":{
-                "intake":{"section":"reviewed/intake","revision":1},
-                "manifest":{"section":"reviewed/manifest","revision":1},
-                "scope":{"section":"reviewed/handoff-tester","revision":1},
-            },
-        }));
-        retain("reviewer", json!({"instructions":"Revised objective"}), 2)?;
+        assert_eq!(original["objective"], "Original objective");
+        assert_eq!(original["views"]["intake"], json!({"section":"reviewed/intake","revision":1}));
+        assert_eq!(original["views"]["manifest"], json!({"section":"reviewed/manifest","revision":1}));
+        assert_eq!(original["views"]["scope"], json!({"section":"reviewed/handoff-tester","revision":1}));
+        retain("reviewer", json!({"instructions":json!({
+            "objective":"Revised objective",
+            "applied_scope":{"revised_criteria":["corrected scope"]},
+            "batch_acceptance":{"mediator":{"report":"corrected-plan"},
+                "plan":{"criterion":"combined proof","assertions":["one","two"]}},
+        }).to_string()}), 2)?;
         assert_eq!(lookup("after")?, original);
         let fresh = lookup("fresh")?;
         assert_eq!(fresh["objective"], "Revised objective");
         assert_eq!(fresh["views"]["manifest"]["revision"], 2);
+        let saved = |reference: &Value| -> Result<Value> {
+            Ok(read(&db.lock().unwrap(), "case", reference["section"].as_str().unwrap(),
+                reference["revision"].as_u64())?.unwrap()["content"].clone())
+        };
+        let original_plan = saved(&original["views"]["plan"])?;
+        assert_eq!(original_plan["batch_acceptance"]["tester"]["report"], "initial-plan");
+        assert!(original_plan.get("history").is_none());
+        let corrected_plan = saved(&fresh["views"]["plan"])?;
+        assert_eq!(corrected_plan["batch_acceptance"]["mediator"]["report"], "corrected-plan");
+        let scope = saved(&fresh["views"]["approved_scope"])?;
+        assert_eq!(scope["request"], "original");
+        assert_eq!(scope["applied_scope"]["revised_criteria"], json!(["corrected scope"]));
+        let criteria = saved(&fresh["views"]["criteria"])?;
+        assert_eq!(criteria["batch_acceptance"], json!({
+            "criterion":"combined proof", "assertions":["one","two"],
+            "stage":"batch-test-acceptor", "status":"pending",
+        }));
+        let first = saved(&original["views"]["decision"])?;
+        assert_eq!(first["decision"]["parent"], "owner-first");
+        let decision = saved(&fresh["views"]["decision"])?;
+        assert_eq!(decision["decision"]["parent"], "owner-later");
+        assert_eq!(decision["decision"]["choice"], "approve");
+        let history = saved(&decision["history"])?;
+        assert_eq!(history[1]["parent"], "owner-first");
+        assert_eq!(saved(&history[1]["rationale"])?["case_continuation"], "Initial owner rationale");
+
+        assert!(run(&db, Path::new("."), &work("rread", "case.record.read.v1",
+            original["views"]["plan"].clone())).is_err());
+        assert!(run(&db, Path::new("."), &work("oread", "case.record.read.v1",
+            fresh["views"]["plan"].clone())).is_err());
+        run(&db, Path::new("."), &work("rread", "case.record.read.v1",
+            fresh["views"]["plan"].clone()))?;
         assert!(lookup("forged").is_err());
         let error = run(
             &db,

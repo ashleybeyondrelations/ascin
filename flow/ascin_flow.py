@@ -1406,9 +1406,12 @@ class Flow:
                             ' For a reconciled failure that cannot be retried, report failed with JSON detail '
                             '{"disposition":"terminal","reason":"explain the reconciled outcome"}. '
                             "Flow will verify reset on the original reservation before rework.")
-            route_step = routes.pending(self.db, issue) if spec.get("route_overrides") else None
+            route_state = routes.read(self.db, issue["id"]) if spec.get("route_overrides") else None
+            route_step = routes.pending(self.db, issue, state=route_state) if route_state else None
             if route_step and route_step["entry"]["stage"] == stage:
                 context["route_work"] = route_step["entry"]
+                context["selected_route"] = {key: route_state["active"][key]
+                                             for key in ("revision", "action_receipt", "proposer")}
                 context["instruction"] += " Complete route_work using its authorized receipt references."
                 for reference in route_step["entry"]["evidence"]:
                     evidence.setdefault(reference, {"id":reference,"tool":routing_receipts(history)[reference]})
@@ -1467,6 +1470,11 @@ class Flow:
             review_approval = None
             if checks_enabled:
                 review_approval = self.installed_context(stage, history, latest, context, evidence)
+                if not review_approval and "batch_acceptance" not in context:
+                    selected = next((r["installed_tester"] for r in reversed(history) if r.get("installed_tester")), {})
+                    if recipe := selected.get("recipe"):
+                        context["selected_recipe"] = recipe
+                        evidence.setdefault(recipe["invocation"], {"id":recipe["invocation"], "tool":"artifact.put.v1"})
                 if review_approval:
                     context["review_approval_ref"] = ident
                     context["instruction"] += (
