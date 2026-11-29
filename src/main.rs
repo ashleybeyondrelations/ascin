@@ -1,0 +1,222 @@
+mod jobs;
+mod store;
+mod worker;
+
+use axum::{
+    extract::{Path as UrlPath, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, put},
+    Json, Router,
+};
+use rusqlite::Connection;
+use serde::Deserialize;
+use std::{
+    fs::{self, OpenOptions},
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+};
+use store::{Admission, Receipt, Tool};
+
+#[derive(Clone)]
+struct Hub {
+    db: Arc<Mutex<Connection>>,
+    wake: mpsc::SyncSender<()>,
+    authorization: Arc<str>,
+}
+
+type HttpError = (StatusCode, String);
+
+async fn authorize(
+    State(hub): State<Hub>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if request
+        .headers()
+        .get("authorization")
+        .and_then(|s| s.to_str().ok())
+        != Some(&hub.authorization)
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(request).await)
+}
+
+fn internal(error: impl std::fmt::Display) -> HttpError {
+    eprintln!("coordination error: {error}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "coordination error".into(),
+    )
+}
+
+async fn tools(State(hub): State<Hub>) -> Result<Json<Vec<Tool>>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    Ok(Json(store::list(&db).map_err(internal)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    tool: String,
+    job: Option<String>,
+}
+
+fn validate_id(id: &str) -> Result<(), HttpError> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "use 1-64 letters, digits or hyphens for the request ID".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn registry(State(hub): State<Hub>) -> Result<Json<serde_json::Value>, HttpError> {
+    jobs::catalog(&hub.db.lock().expect("database lock"))
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn open_job(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+    Json(request): Json<jobs::OpenJob>,
+) -> Result<Json<jobs::Job>, HttpError> {
+    validate_id(&id)?;
+    match jobs::open(&mut hub.db.lock().expect("database lock"), &id, &request).map_err(internal)? {
+        jobs::Opening::Open(job) => Ok(Json(job)),
+        jobs::Opening::Conflict => Err((
+            StatusCode::CONFLICT,
+            "job ID already used with another receiver or job type".into(),
+        )),
+        jobs::Opening::Unbound => Err((
+            StatusCode::FORBIDDEN,
+            "no eligible source binding for receiver and job type".into(),
+        )),
+    }
+}
+
+async fn get_job(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<jobs::Job>, HttpError> {
+    jobs::lookup(&hub.db.lock().expect("database lock"), &id)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown job".into()))
+}
+
+async fn submit(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+    Json(call): Json<Call>,
+) -> Result<(StatusCode, Json<Receipt>), HttpError> {
+    validate_id(&id)?;
+    let result = store::admit(
+        &hub.db.lock().expect("database lock"),
+        &id,
+        &call.tool,
+        call.job.as_deref(),
+    )
+    .map_err(internal)?;
+    match result {
+        Admission::Accepted(receipt) => {
+            let status = if matches!(receipt.state.as_str(), "queued" | "running") {
+                let _ = hub.wake.try_send(());
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            Ok((status, Json(receipt)))
+        }
+        Admission::Conflict => Err((
+            StatusCode::CONFLICT,
+            "ID already used for a different tool or job".into(),
+        )),
+        Admission::JobRequired => Err((
+            StatusCode::BAD_REQUEST,
+            "new invocations require a job ID".into(),
+        )),
+        Admission::UnknownJob => Err((StatusCode::NOT_FOUND, "unknown job".into())),
+        Admission::Forbidden => Err((
+            StatusCode::FORBIDDEN,
+            "job does not permit tool and source operation".into(),
+        )),
+        Admission::UnknownTool => Err((StatusCode::NOT_FOUND, "unregistered tool".into())),
+    }
+}
+
+async fn lookup(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Receipt>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    store::receipt(&db, &id)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown invocation".into()))
+}
+
+#[tokio::main]
+async fn main() -> store::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() != 2 {
+        return Err("usage: ascin <source-workspace> <private-state-directory>".into());
+    }
+    let token = std::env::var("ASCIN_TOKEN")?;
+    if token.trim().is_empty() {
+        return Err("set ASCIN_TOKEN to a private local token".into());
+    }
+    let source = fs::canonicalize(&args[0])?;
+    if !source.join("Cargo.lock").is_file() {
+        return Err("missing source workspace Cargo.lock".into());
+    }
+    let state = PathBuf::from(&args[1]);
+    fs::create_dir_all(&state)?;
+    let state = fs::canonicalize(state)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.join("hub.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    for dir in ["artifacts", "logs"] {
+        fs::create_dir_all(state.join(dir))?;
+    }
+    let mut connection = Connection::open(state.join("coordination.sqlite"))?;
+    store::initialize(
+        &mut connection,
+        source.to_str().ok_or("source path requires UTF-8")?,
+    )?;
+    let db = Arc::new(Mutex::new(connection));
+    let (wake, receiver) = mpsc::sync_channel(1);
+    let hub = Hub {
+        db: db.clone(),
+        wake,
+        authorization: Arc::from(format!("Bearer {token}")),
+    };
+    let app = Router::new()
+        .route("/tools", get(tools))
+        .route("/registry", get(registry))
+        .route("/jobs/{id}", put(open_job).get(get_job))
+        .route("/invocations/{id}", put(submit).get(lookup))
+        .layer(middleware::from_fn_with_state(hub.clone(), authorize))
+        .with_state(hub);
+    let port: u16 = std::env::var("ASCIN_PORT")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    std::thread::spawn(move || {
+        if let Err(err) = worker::run(db, receiver, state) {
+            eprintln!("worker stopped: {err}");
+            std::process::exit(1);
+        }
+    });
+    println!("http://{}", listener.local_addr()?);
+    axum::serve(listener, app).await?;
+    Ok(())
+}

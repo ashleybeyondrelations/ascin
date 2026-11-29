@@ -1,0 +1,308 @@
+use crate::jobs::Job;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Tool {
+    pub id: String,
+    pub description: String,
+    pub program: String,
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_binary: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Receipt {
+    pub id: String,
+    pub tool: String,
+    pub job: Option<Job>,
+    pub state: String,
+    pub detail: Option<String>,
+    pub artifact_sha256: Option<String>,
+}
+
+pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;
+         CREATE TABLE IF NOT EXISTS workspace(path TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS tools(id TEXT PRIMARY KEY, definition TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS calls(
+             id TEXT PRIMARY KEY, tool TEXT NOT NULL REFERENCES tools(id),
+             state TEXT NOT NULL, detail TEXT, artifact_sha256 TEXT
+         );",
+    )?;
+    let tx = db.transaction()?;
+    let prior: Option<String> = tx
+        .query_row("SELECT path FROM workspace", [], |r| r.get(0))
+        .optional()?;
+    match prior {
+        Some(path) if path != source => {
+            return Err("state belongs to another source workspace".into())
+        }
+        None => {
+            tx.execute("INSERT INTO workspace VALUES (?)", [source])?;
+        }
+        _ => {}
+    }
+
+    let seeds: Vec<Tool> = serde_json::from_str(include_str!("../tools.json"))?;
+    for tool in seeds {
+        let definition = serde_json::to_string(&tool)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO tools VALUES (?, ?)",
+            params![tool.id, definition],
+        )?;
+        let stored: String =
+            tx.query_row("SELECT definition FROM tools WHERE id=?", [&tool.id], |r| {
+                r.get(0)
+            })?;
+        if stored != definition {
+            return Err(format!("changed definition for immutable tool {}", tool.id).into());
+        }
+    }
+    match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
+        0 => tx.execute_batch(include_str!("maintenance.sql"))?,
+        1 => {}
+        n => return Err(format!("unsupported coordination schema {n}").into()),
+    }
+    tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list(db: &Connection) -> Result<Vec<Tool>> {
+    let mut stmt = db.prepare("SELECT definition FROM tools ORDER BY id")?;
+    let mut tools = Vec::new();
+    for entry in stmt.query_map([], |row| row.get::<_, String>(0))? {
+        tools.push(serde_json::from_str(&entry?)?);
+    }
+    Ok(tools)
+}
+
+pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
+    db.query_row(
+        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set
+         FROM calls c LEFT JOIN jobs j ON j.id=c.job WHERE c.id=?",
+        [id],
+        |row| {
+            Ok(Receipt {
+                id: row.get(0)?,
+                tool: row.get(1)?,
+                job: if row.get::<_, Option<String>>(5)?.is_some() {
+                    Some(Job::from_row(row,5)?)
+                } else {None},
+                state: row.get(2)?,
+                detail: row.get(3)?,
+                artifact_sha256: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+}
+
+pub enum Admission {
+    Accepted(Receipt),
+    UnknownTool,
+    UnknownJob,
+    JobRequired,
+    Forbidden,
+    Conflict,
+}
+
+pub fn admit(db: &Connection, id: &str, tool: &str, job: Option<&str>) -> Result<Admission> {
+    if let Some(found) = receipt(db, id)? {
+        let saved = found.job.as_ref().map(|j| j.id.as_str());
+        let same_job = saved == job || (job.is_none() && saved == Some("legacy:queued"));
+        return Ok(if found.tool == tool && same_job {
+            Admission::Accepted(found)
+        } else {
+            Admission::Conflict
+        });
+    }
+    let Some(job) = job else {
+        return Ok(Admission::JobRequired);
+    };
+    if crate::jobs::lookup(db, job)?.is_none() {
+        return Ok(Admission::UnknownJob);
+    }
+    if job == "legacy:queued" {
+        return Ok(Admission::Forbidden);
+    }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tools WHERE id=?)",
+        [tool],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Admission::UnknownTool);
+    }
+    let inserted = db.execute(
+        "INSERT INTO calls(id,tool,job,state) SELECT ?1,tool,job,'queued' FROM job_tool_sources
+         WHERE job=?2 AND tool=?3",
+        params![id, job, tool],
+    )?;
+    if inserted == 0 {
+        return Ok(Admission::Forbidden);
+    }
+    Ok(Admission::Accepted(
+        receipt(db, id)?.ok_or("missing invocation")?,
+    ))
+}
+
+pub struct Work {
+    pub id: String,
+    pub tool: Tool,
+    pub source: std::path::PathBuf,
+}
+
+pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
+    let tx = db.transaction()?;
+    // Settle invalid work so it cannot block other jobs on the queue.
+    tx.execute(
+        "UPDATE calls SET state='failed', detail='Missing job action or source binding'
+        WHERE state='queued' AND NOT EXISTS (
+        SELECT 1 FROM job_tool_sources s WHERE s.job=calls.job AND s.tool=calls.tool)",
+        [],
+    )?;
+    let entry: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT c.id,t.definition,s.path FROM calls c JOIN tools t ON t.id=c.tool
+         JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
+         WHERE c.state='queued' ORDER BY c.rowid LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let claimed = if let Some((id, raw, path)) = entry {
+        let tool = serde_json::from_str(&raw)?;
+        tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
+        Some(Work {
+            id,
+            tool,
+            source: path.into(),
+        })
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(claimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::{open, OpenJob, Opening};
+
+    const BUILD: &str = "coordination.build.v1";
+    const CHECK: &str = "coordination.check.v1";
+    fn maintenance() -> OpenJob {
+        OpenJob {
+            receiver: "ascin.coordination".into(),
+            job_type: "ascin.maintenance.v1".into(),
+        }
+    }
+
+    #[test]
+    fn job_pins_drive_admission_dispatch_and_retries() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db, "original")?;
+        let request = maintenance();
+        let Opening::Open(first) = open(&mut db, "first", &request)? else {
+            panic!("no binding")
+        };
+        assert_eq!(first.source_set, "ascin.build-sources.v1");
+        assert!(matches!(
+            admit(&db, "call", BUILD, None)?,
+            Admission::JobRequired
+        ));
+        assert!(matches!(
+            admit(&db, "call", BUILD, Some("absent"))?,
+            Admission::UnknownJob
+        ));
+        assert!(matches!(
+            admit(&db, "call", "unknown", Some("first"))?,
+            Admission::UnknownTool
+        ));
+        // Merely registering another tool cannot grant access to it.
+        db.execute("INSERT INTO tools VALUES ('another','{}')", [])?;
+        assert!(matches!(
+            admit(&db, "call", "another", Some("first"))?,
+            Admission::Forbidden
+        ));
+        db.execute_batch(
+            "INSERT INTO source_sets VALUES ('v2');
+            UPDATE receiver_bindings SET source_set='v2';",
+        )?;
+        assert!(matches!(
+            open(&mut db, "second", &request)?,
+            Opening::Unbound
+        ));
+        db.execute(
+            "INSERT INTO source_members VALUES ('v2','coordination-source','replacement','read')",
+            [],
+        )?;
+        let Opening::Open(reopened) = open(&mut db, "first", &request)? else {
+            panic!("lost job")
+        };
+        assert_eq!(reopened.source_set, first.source_set);
+        let Opening::Open(second) = open(&mut db, "second", &request)? else {
+            panic!("missing job")
+        };
+        assert_eq!(second.source_set, "v2");
+        admit(&db, "call", BUILD, Some("first"))?;
+        assert!(matches!(
+            admit(&db, "call", BUILD, Some("second"))?,
+            Admission::Conflict
+        ));
+        assert!(matches!(
+            admit(&db, "call", CHECK, Some("first"))?,
+            Admission::Conflict
+        ));
+        assert!(matches!(
+            admit(&db, "call", BUILD, Some("first"))?,
+            Admission::Accepted(_)
+        ));
+        admit(&db, "call2", CHECK, Some("second"))?;
+        let work = claim(&mut db)?.unwrap();
+        assert_eq!(work.source.to_str(), Some("original"));
+        assert_eq!(work.tool.id, BUILD);
+        assert_eq!(
+            claim(&mut db)?.unwrap().source.to_str(),
+            Some("replacement")
+        );
+        initialize(&mut db, "original")?;
+        assert_eq!(receipt(&db, "call")?.unwrap().state, "interrupted");
+        assert!(claim(&mut db)?.is_none());
+        assert!(initialize(&mut db, "another source").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_history_and_pending_work_survive_migration() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY,tool TEXT NOT NULL,state TEXT NOT NULL,detail TEXT,artifact_sha256 TEXT);
+            INSERT INTO calls VALUES ('old','coordination.build.v1','succeeded',NULL,'digest'),
+                                     ('pending','coordination.check.v1','queued',NULL,NULL);")?;
+        initialize(&mut db, "checkout")?;
+        let Admission::Accepted(old) = admit(&db, "old", BUILD, None)? else {
+            panic!("lost receipt")
+        };
+        assert!(old.job.is_none());
+        assert_eq!(old.artifact_sha256.as_deref(), Some("digest"));
+        assert!(matches!(
+            admit(&db, "pending", CHECK, None)?,
+            Admission::Accepted(_)
+        ));
+        assert!(matches!(
+            admit(&db, "fresh", CHECK, Some("legacy:queued"))?,
+            Admission::Forbidden
+        ));
+        assert_eq!(claim(&mut db)?.unwrap().source.to_str(), Some("checkout"));
+        Ok(())
+    }
+}

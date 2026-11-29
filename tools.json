@@ -1,0 +1,15 @@
+[
+  {
+    "id": "coordination.check.v1",
+    "description": "Test the coordination source workspace.",
+    "program": "cargo",
+    "args": ["test", "--locked"]
+  },
+  {
+    "id": "coordination.build.v1",
+    "description": "Build the release coordinator from the registered source workspace.",
+    "program": "cargo",
+    "args": ["build", "--locked", "--release", "--bin", "ascin"],
+    "output_binary": "ascin"
+  }
+]
