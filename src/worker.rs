@@ -24,8 +24,13 @@ fn archive(binary: &Path, directory: &Path, id: &str) -> Result<String> {
     Ok(digest)
 }
 
-fn execute(state: &Path, source: &Path, id: &str, tool: Tool) -> Result<Option<String>> {
-    let target = state.join("build");
+fn execute(
+    state: &Path,
+    source: &Path,
+    id: &str,
+    tool: Tool,
+    target: PathBuf,
+) -> Result<Option<String>> {
     let log = File::create(state.join("logs").join(format!("call-{id}.log")))?;
     let status = Command::new(tool.program)
         .args(tool.args)
@@ -53,8 +58,25 @@ fn execute(state: &Path, source: &Path, id: &str, tool: Tool) -> Result<Option<S
 pub fn run(db: Arc<Mutex<Connection>>, wake: Receiver<()>, state_dir: PathBuf) -> Result<()> {
     loop {
         let next = store::claim(&mut *db.lock().expect("database lock"))?;
-        if let Some(store::Work { id, tool, source }) = next {
-            let (state, detail, digest) = match execute(&state_dir, &source, &id, tool) {
+        if let Some(store::Work {
+            id,
+            tool,
+            source,
+            commit,
+        }) = next
+        {
+            let target = state_dir.join("build");
+            let result = match commit {
+                Some(oid) => crate::git::with_checkout(
+                    &state_dir.join("checkouts"),
+                    &id,
+                    &source,
+                    &oid,
+                    |path| execute(&state_dir, path, &id, tool, target.join(&oid)),
+                ),
+                None => execute(&state_dir, &source, &id, tool, target),
+            };
+            let (state, detail, digest) = match result {
                 Ok(digest) => ("succeeded", None, digest),
                 Err(err) => ("failed", Some(err.to_string()), None),
             };

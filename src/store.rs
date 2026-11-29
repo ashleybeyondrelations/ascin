@@ -66,10 +66,15 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
             return Err(format!("changed definition for immutable tool {}", tool.id).into());
         }
     }
-    match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
-        0 => tx.execute_batch(include_str!("maintenance.sql"))?,
-        1 => {}
-        n => return Err(format!("unsupported coordination schema {n}").into()),
+    let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+    if !(0..=2).contains(&version) {
+        return Err(format!("unsupported coordination schema {version}").into());
+    }
+    if version == 0 {
+        tx.execute_batch(include_str!("maintenance.sql"))?;
+    }
+    if version < 2 {
+        tx.execute_batch(include_str!("git_sources.sql"))?;
     }
     tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
     tx.commit()?;
@@ -95,7 +100,7 @@ pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
                 id: row.get(0)?,
                 tool: row.get(1)?,
                 job: if row.get::<_, Option<String>>(5)?.is_some() {
-                    Some(Job::from_row(row,5)?)
+                    Some(Job::from_row(db,row,5)?)
                 } else {None},
                 state: row.get(2)?,
                 detail: row.get(3)?,
@@ -158,6 +163,7 @@ pub struct Work {
     pub id: String,
     pub tool: Tool,
     pub source: std::path::PathBuf,
+    pub commit: Option<String>,
 }
 
 pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
@@ -166,25 +172,32 @@ pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
     tx.execute(
         "UPDATE calls SET state='failed', detail='Missing job action or source binding'
         WHERE state='queued' AND NOT EXISTS (
-        SELECT 1 FROM job_tool_sources s WHERE s.job=calls.job AND s.tool=calls.tool)",
+        SELECT 1 FROM job_tool_sources s JOIN jobs j ON j.id=s.job
+          JOIN job_actions a ON a.job_type=j.job_type AND a.tool=s.tool
+          LEFT JOIN git_sources g ON g.source_set=j.source_set AND g.role=a.role
+          LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
+          WHERE s.job=calls.job AND s.tool=calls.tool AND (g.branch IS NULL OR p.commit_id IS NOT NULL))",
         [],
     )?;
-    let entry: Option<(String, String, String)> = tx
+    let entry: Option<(String, String, String, Option<String>)> = tx
         .query_row(
-            "SELECT c.id,t.definition,s.path FROM calls c JOIN tools t ON t.id=c.tool
+            "SELECT c.id,t.definition,s.path,p.commit_id FROM calls c JOIN tools t ON t.id=c.tool
+         JOIN jobs j ON j.id=c.job JOIN job_actions a ON a.job_type=j.job_type AND a.tool=c.tool
+         LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
          JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
          WHERE c.state='queued' ORDER BY c.rowid LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let claimed = if let Some((id, raw, path)) = entry {
+    let claimed = if let Some((id, raw, path, commit)) = entry {
         let tool = serde_json::from_str(&raw)?;
         tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
         Some(Work {
             id,
             tool,
             source: path.into(),
+            commit,
         })
     } else {
         None
@@ -211,6 +224,10 @@ mod tests {
     fn job_pins_drive_admission_dispatch_and_retries() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         initialize(&mut db, "original")?;
+        db.execute(
+            "UPDATE receiver_bindings SET source_set='ascin.build-sources.v1'",
+            [],
+        )?;
         let request = maintenance();
         let Opening::Open(first) = open(&mut db, "first", &request)? else {
             panic!("no binding")

@@ -1,0 +1,12 @@
+use std::process::Command;
+
+// Exercise the actual coordination binary and public HTTP contract from Cargo's check chain.
+#[test]
+fn maintenance_jobs_build_their_original_commits() {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let status = Command::new(python)
+        .args(["tests/git_pin.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("Python is required for the external coordination client test");
+    assert!(status.success(), "Git source pin integration test failed");
+}

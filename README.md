@@ -18,11 +18,13 @@ Keep source, examples and documentation in this checkout. Use the Git-ignored `.
 
 ## Check and build in one maintenance job
 
-Coordination registers the checkout as the live `coordination-source` role in `ascin.build-sources.v1`. The `ascin.maintenance.v1` JobType allows `coordination.check.v1` and `coordination.build.v1` to read that role. The receiver `ascin.coordination` binds the type to the set once at bootstrap. Opening a job pins both revision IDs. The worker resolves its working directory from that job on every claim. Cargo scratch files, logs and published binaries use worker-managed storage in the private state directory. A source-set pin identifies a live checkout mapping; a reproducible source snapshot would require a separate source revision. The prototype trusts the local Cargo processes with the host user’s filesystem access.
+New maintenance jobs bind `ascin.build-sources.v2` to the enrolled ascin Git repository and its local `refs/heads/main`. Opening the job resolves that branch to an exact commit for the `coordination-source` role and retains it under `refs/ascin/pins/<commit>`. The job and both tool receipts expose the `source_commits` map. Retrying a job open preserves the original commit across branch changes and coordinator restarts. The job type and tool IDs remain the same.
+
+The worker fetches the retained commit into a fresh detached checkout for each check or build. It uses a Cargo target directory scoped to the commit and records the resulting executable digest. Uncommitted edits and ignored project state stay outside that checkout. The build trusts Git, the enrolled local repository, Cargo and the installed toolchain. The pin covers tracked source; toolchain versions, external build inputs and submodule checkouts are outside this first proof. Back up the repository and its retained refs along with the SQLite job records. Existing v1 jobs keep their live source bindings and have an empty commit map.
 
 The [registry bootstrap](src/maintenance.sql) and [tool definitions](tools.json) seed SQLite. The external example client discovers the definitions and runs both tools under one job. Each receipt includes that job and its pinned bindings. Managed processes can use the same HTTP interface.
 
-From this checkout, with Rust, Cargo and a native C toolchain installed, run the following in a shell. Reuse the project-local state directory between runs. This local prototype trusts the source checkout, its Cargo build scripts and the host user running the coordinator.
+From this checkout, with a committed local main branch, Git, Rust, Cargo, Python 3 and a native C toolchain installed, run the following in a shell. Reuse the project-local state directory between runs. This local prototype trusts the source checkout, its Cargo build scripts and the host user running the coordinator.
 
 ```sh
 export ASCIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -41,7 +43,9 @@ Requests use the bearer token. `GET /registry` returns the source sets, job type
 
 On first startup with a stage-one database, coordination migrates it transactionally. Already completed calls retain their original receipts with a null job. Previously queued calls acquire a dedicated migration job so they can finish against the original checkout. New calls require an explicit maintenance job.
 
-Find the executable at `$state_dir/artifacts/<artifact_sha256>` and the tool output at `$state_dir/logs/call-<id>.log`. Stop the demonstration hub with `kill "$hub_pid"`. Starting a coordinator again with the same source and state directories retains the definitions and call history, resumes queued calls, and marks unfinished running calls interrupted for inspection. Cargo children can outlive a killed hub; inspect an interrupted build before submitting a fresh ID. The source is a live checkout and the registration seed is compiled into the hub in this first slice. Keep changes to tool definitions under new version IDs.
+Find the executable at `$state_dir/artifacts/<artifact_sha256>` and the tool output at `$state_dir/logs/call-<id>.log`. Stop the demonstration hub with `kill "$hub_pid"`. Starting a coordinator again with the same source and state directories retains the definitions and call history, resumes queued calls, and marks unfinished running calls interrupted for inspection. Cargo children can outlive a killed hub; inspect an interrupted build before submitting a fresh ID. The registration seed is compiled into the hub in this first slice. Keep changes to tool definitions under new version IDs.
+
+The registered check tool exercises the Git pin regression as part of `cargo test --locked`. To run it independently, run `python3 tests/git_pin.py` from the root after `cargo build --locked` to exercise Git pinning through HTTP on a disposable repository in `.ascin/scratch/`.
 
 ## Project tracking
 

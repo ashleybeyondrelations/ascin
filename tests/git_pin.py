@@ -1,0 +1,108 @@
+"""Exercise source pinning through the same HTTP API as an external or managed caller."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+PROJECT = Path(__file__).resolve().parents[1]
+HUB = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else PROJECT / "target" / "debug" / ("ascin.exe" if os.name == "nt" else "ascin")
+OPEN = {"receiver": "ascin.coordination", "job_type": "ascin.maintenance.v1"}
+
+
+@contextmanager
+def hub(repo, state):
+    token = secrets.token_hex(32)
+    env = dict(os.environ, ASCIN_TOKEN=token, ASCIN_PORT="0", CARGO_NET_OFFLINE="true")
+    with subprocess.Popen([HUB, repo, state], stdout=subprocess.PIPE, text=True, env=env) as process:
+        try:
+            url = process.stdout.readline().strip()
+            assert url.startswith("http://127.0.0.1:"), "coordinator failed to start"
+
+            def api(path, payload=None):
+                req = Request(url + path, method="GET" if payload is None else "PUT",
+                              headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                              data=None if payload is None else json.dumps(payload).encode())
+                with urlopen(req, timeout=10) as response:
+                    return json.load(response)
+            yield api
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def invoke(api, job, operation, state):
+    invocation = job["id"] + "-" + operation
+    path = "/invocations/" + invocation
+    receipt = api(path, {"job": job["id"], "tool": "coordination." + operation + ".v1"})
+    deadline = time.monotonic() + 120
+    while receipt["state"] in ("queued", "running"):
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{invocation} timed out")
+        time.sleep(0.1)
+        receipt = api(path)
+    assert receipt["job"] == job, receipt
+    if receipt["state"] != "succeeded":
+        raise AssertionError((receipt, (state / "logs" / f"call-{invocation}.log").read_text()))
+    return receipt
+
+
+def exercise(root):
+    repo = root / "source checkout"
+    state = root / "state"
+    (repo / "src").mkdir(parents=True)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=ascin test",
+            "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false", *args],
+            cwd=repo, text=True).strip()
+
+    git("init", "--quiet", "--initial-branch=main")
+    (repo / "Cargo.toml").write_text('[package]\nname="ascin"\nversion="0.1.0"\nedition="2021"\n')
+    program = repo / "src" / "main.rs"
+    program.write_text('fn main() { println!("baseline"); }\n')
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True)
+    with hub(repo, state) as api:
+        try:
+            api("/jobs/first", OPEN)
+        except HTTPError as error:
+            assert error.code == 409
+        else:
+            raise AssertionError("an unborn branch was accepted")
+        git("add", "Cargo.toml", "Cargo.lock", "src/main.rs")
+        git("commit", "--quiet", "-m", "Baseline")
+        first = api("/jobs/first", OPEN)
+        assert first["source_commits"] == {"coordination-source": git("rev-parse", "HEAD")}
+        program.write_text('fn main() { println!("advanced"); }\n')
+        git("commit", "--quiet", "-am", "Advance the fixture branch")
+        second = api("/jobs/second", OPEN)
+        assert second["source_commits"] == {"coordination-source": git("rev-parse", "HEAD")}
+        assert second["source_commits"] != first["source_commits"]
+        program.write_text('compile_error!("the live checkout must never be compiled");\n')
+    with hub(repo, state) as api:
+        assert api("/jobs/first", OPEN) == first
+        for job, expected in [(first, "baseline"), (second, "advanced")]:
+            invoke(api, job, "check", state)
+            receipt = invoke(api, job, "build", state)
+            artifact = state / "artifacts" / receipt["artifact_sha256"]
+            assert hashlib.sha256(artifact.read_bytes()).hexdigest() == artifact.name
+            # Use the platform executable suffix when launching the content-addressed artifact.
+            binary = root / (job["id"] + (".exe" if os.name == "nt" else ""))
+            os.link(artifact, binary)
+            assert subprocess.check_output([binary], text=True).strip() == expected
+            print(job["id"], job["source_commits"]["coordination-source"], expected)
+    assert 'compile_error!' in program.read_text()
+
+
+if __name__ == "__main__":
+    scratch = PROJECT / ".ascin" / "scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="git-pin-", dir=scratch) as directory:
+        exercise(Path(directory))

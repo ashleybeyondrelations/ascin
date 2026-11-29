@@ -8,12 +8,19 @@ pub struct Job {
     pub receiver: String,
     pub job_type: String,
     pub source_set: String,
+    pub source_commits: std::collections::BTreeMap<String, String>,
 }
 
 impl Job {
-    pub fn from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+    pub fn from_row(db: &Connection, row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        let id: String = row.get(start)?;
+        let mut pins = db.prepare("SELECT role,commit_id FROM job_source_commits WHERE job=?")?;
+        let source_commits = pins
+            .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
-            id: row.get(start)?,
+            source_commits,
+            id,
             receiver: row.get(start + 1)?,
             job_type: row.get(start + 2)?,
             source_set: row.get(start + 3)?,
@@ -32,13 +39,14 @@ pub enum Opening {
     Open(Job),
     Conflict,
     Unbound,
+    SourceUnavailable(String),
 }
 
 pub fn lookup(db: &Connection, id: &str) -> rusqlite::Result<Option<Job>> {
     db.query_row(
         "SELECT id,receiver,job_type,source_set FROM jobs WHERE id=?",
         [id],
-        |row| Job::from_row(row, 0),
+        |row| Job::from_row(db, row, 0),
     )
     .optional()
 }
@@ -66,6 +74,36 @@ pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Resul
     if inserted == 0 {
         return Ok(Opening::Unbound);
     }
+    {
+        let mut sources = tx.prepare(
+            "SELECT DISTINCT g.role,m.path,g.branch FROM jobs j
+             JOIN git_sources g ON g.source_set=j.source_set
+             JOIN source_members m ON m.source_set=g.source_set AND m.role=g.role
+             WHERE j.id=?",
+        )?;
+        let bindings = sources.query_map([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for binding in bindings {
+            let (role, path, branch) = binding?;
+            let oid = match crate::git::retain(std::path::Path::new(&path), &branch) {
+                Ok(oid) => oid,
+                Err(error) => {
+                    return Ok(Opening::SourceUnavailable(format!(
+                        "cannot pin {role} at {branch}: {error}"
+                    )))
+                }
+            };
+            tx.execute(
+                "INSERT INTO job_source_commits(job,role,commit_id) VALUES (?,?,?)",
+                params![id, role, oid],
+            )?;
+        }
+    }
     let job = lookup(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     tx.commit()?;
     Ok(Opening::Open(job))
@@ -76,12 +114,12 @@ pub fn catalog(db: &Connection) -> rusqlite::Result<Value> {
     let mut source_sets = Vec::new();
     let mut sets = db.prepare("SELECT id FROM source_sets ORDER BY id")?;
     let mut members = db.prepare(
-        "SELECT role,path,operation FROM source_members WHERE source_set=? ORDER BY role,operation",
+        "SELECT m.role,m.path,m.operation,g.branch FROM source_members m LEFT JOIN git_sources g USING(source_set,role) WHERE m.source_set=? ORDER BY m.role,m.operation",
     )?;
     for id in sets.query_map([], |r| r.get::<_, String>(0))? {
         let id = id?;
         let sources = members.query_map([&id], |r| Ok(json!({
-            "role": r.get::<_,String>(0)?, "path": r.get::<_,String>(1)?, "operation":r.get::<_,String>(2)?
+            "role": r.get::<_,String>(0)?, "path": r.get::<_,String>(1)?, "operation":r.get::<_,String>(2)?, "git_branch":r.get::<_,Option<String>>(3)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         source_sets.push(json!({"id":id,"sources":sources}));
     }

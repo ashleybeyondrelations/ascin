@@ -1,3 +1,4 @@
+mod git;
 mod jobs;
 mod store;
 mod worker;
@@ -93,6 +94,7 @@ async fn open_job(
             StatusCode::CONFLICT,
             "job ID already used with another receiver or job type".into(),
         )),
+        jobs::Opening::SourceUnavailable(reason) => Err((StatusCode::CONFLICT, reason)),
         jobs::Opening::Unbound => Err((
             StatusCode::FORBIDDEN,
             "no eligible source binding for receiver and job type".into(),
@@ -172,9 +174,6 @@ async fn main() -> store::Result<()> {
         return Err("set ASCIN_TOKEN to a private local token".into());
     }
     let source = fs::canonicalize(&args[0])?;
-    if !source.join("Cargo.lock").is_file() {
-        return Err("missing source workspace Cargo.lock".into());
-    }
     let state = PathBuf::from(&args[1]);
     fs::create_dir_all(&state)?;
     let state = fs::canonicalize(state)?;
