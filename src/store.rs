@@ -13,6 +13,10 @@ pub struct Tool {
     pub args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_binary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -23,6 +27,8 @@ pub struct Receipt {
     pub state: String,
     pub detail: Option<String>,
     pub artifact_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
 
 pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
@@ -67,7 +73,7 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
         }
     }
     let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    if !(0..=2).contains(&version) {
+    if !(0..=3).contains(&version) {
         return Err(format!("unsupported coordination schema {version}").into());
     }
     if version == 0 {
@@ -75,6 +81,9 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
     }
     if version < 2 {
         tx.execute_batch(include_str!("git_sources.sql"))?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("authoring.sql"))?;
     }
     tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
     tx.commit()?;
@@ -92,7 +101,7 @@ pub fn list(db: &Connection) -> Result<Vec<Tool>> {
 
 pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
     db.query_row(
-        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set
+        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result
          FROM calls c LEFT JOIN jobs j ON j.id=c.job WHERE c.id=?",
         [id],
         |row| {
@@ -102,6 +111,8 @@ pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
                 job: if row.get::<_, Option<String>>(5)?.is_some() {
                     Some(Job::from_row(db,row,5)?)
                 } else {None},
+                result: row.get::<_,Option<String>>(10)?.map(|s| serde_json::from_str(&s)
+                      .map_err(|e|rusqlite::Error::FromSqlConversionFailure(10,rusqlite::types::Type::Text,Box::new(e)))).transpose()?,
                 state: row.get(2)?,
                 detail: row.get(3)?,
                 artifact_sha256: row.get(4)?,
@@ -116,19 +127,30 @@ pub enum Admission {
     UnknownTool,
     UnknownJob,
     JobRequired,
+    BadInput,
     Forbidden,
     Conflict,
 }
 
-pub fn admit(db: &Connection, id: &str, tool: &str, job: Option<&str>) -> Result<Admission> {
+pub fn admit(
+    db: &Connection,
+    id: &str,
+    tool: &str,
+    job: Option<&str>,
+    input: &serde_json::Value,
+) -> Result<Admission> {
     if let Some(found) = receipt(db, id)? {
         let saved = found.job.as_ref().map(|j| j.id.as_str());
         let same_job = saved == job || (job.is_none() && saved == Some("legacy:queued"));
-        return Ok(if found.tool == tool && same_job {
-            Admission::Accepted(found)
-        } else {
-            Admission::Conflict
-        });
+        let saved_input: String =
+            db.query_row("SELECT input FROM calls WHERE id=?", [id], |r| r.get(0))?;
+        return Ok(
+            if found.tool == tool && same_job && saved_input == input.to_string() {
+                Admission::Accepted(found)
+            } else {
+                Admission::Conflict
+            },
+        );
     }
     let Some(job) = job else {
         return Ok(Admission::JobRequired);
@@ -146,10 +168,18 @@ pub fn admit(db: &Connection, id: &str, tool: &str, job: Option<&str>) -> Result
     )? {
         return Ok(Admission::UnknownTool);
     }
+    let uses_input: bool = db.query_row(
+        "SELECT json_extract(definition,'$.protocol') IS NOT NULL FROM tools WHERE id=?",
+        [tool],
+        |r| r.get(0),
+    )?;
+    if (uses_input && !input.is_object()) || (!uses_input && !input.is_null()) {
+        return Ok(Admission::BadInput);
+    }
     let inserted = db.execute(
-        "INSERT INTO calls(id,tool,job,state) SELECT ?1,tool,job,'queued' FROM job_tool_sources
+        "INSERT INTO calls(id,tool,job,state,input) SELECT ?1,tool,job,'queued',?4 FROM job_tool_sources
          WHERE job=?2 AND tool=?3",
-        params![id, job, tool],
+        params![id, job, tool,input.to_string()],
     )?;
     if inserted == 0 {
         return Ok(Admission::Forbidden);
@@ -164,6 +194,7 @@ pub struct Work {
     pub tool: Tool,
     pub source: std::path::PathBuf,
     pub commit: Option<String>,
+    pub input: serde_json::Value,
 }
 
 pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
@@ -179,24 +210,25 @@ pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
           WHERE s.job=calls.job AND s.tool=calls.tool AND (g.branch IS NULL OR p.commit_id IS NOT NULL))",
         [],
     )?;
-    let entry: Option<(String, String, String, Option<String>)> = tx
+    let entry: Option<(String, String, String, Option<String>,String)> = tx
         .query_row(
-            "SELECT c.id,t.definition,s.path,p.commit_id FROM calls c JOIN tools t ON t.id=c.tool
+            "SELECT c.id,t.definition,s.path,p.commit_id,c.input FROM calls c JOIN tools t ON t.id=c.tool
          JOIN jobs j ON j.id=c.job JOIN job_actions a ON a.job_type=j.job_type AND a.tool=c.tool
          LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
          JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
          WHERE c.state='queued' ORDER BY c.rowid LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
         )
         .optional()?;
-    let claimed = if let Some((id, raw, path, commit)) = entry {
+    let claimed = if let Some((id, raw, path, commit, input)) = entry {
         let tool = serde_json::from_str(&raw)?;
         tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
         Some(Work {
             id,
             tool,
             source: path.into(),
+            input: serde_json::from_str(&input)?,
             commit,
         })
     } else {
@@ -210,6 +242,7 @@ pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
 mod tests {
     use super::*;
     use crate::jobs::{open, OpenJob, Opening};
+    use serde_json::Value::Null;
 
     const BUILD: &str = "coordination.build.v1";
     const CHECK: &str = "coordination.check.v1";
@@ -217,6 +250,7 @@ mod tests {
         OpenJob {
             receiver: "ascin.coordination".into(),
             job_type: "ascin.maintenance.v1".into(),
+            candidate: None,
         }
     }
 
@@ -225,7 +259,7 @@ mod tests {
         let mut db = Connection::open_in_memory()?;
         initialize(&mut db, "original")?;
         db.execute(
-            "UPDATE receiver_bindings SET source_set='ascin.build-sources.v1'",
+            "UPDATE receiver_bindings SET source_set='ascin.build-sources.v1' WHERE job_type='ascin.maintenance.v1'",
             [],
         )?;
         let request = maintenance();
@@ -234,21 +268,21 @@ mod tests {
         };
         assert_eq!(first.source_set, "ascin.build-sources.v1");
         assert!(matches!(
-            admit(&db, "call", BUILD, None)?,
+            admit(&db, "call", BUILD, None, &Null)?,
             Admission::JobRequired
         ));
         assert!(matches!(
-            admit(&db, "call", BUILD, Some("absent"))?,
+            admit(&db, "call", BUILD, Some("absent"), &Null)?,
             Admission::UnknownJob
         ));
         assert!(matches!(
-            admit(&db, "call", "unknown", Some("first"))?,
+            admit(&db, "call", "unknown", Some("first"), &Null)?,
             Admission::UnknownTool
         ));
         // Merely registering another tool cannot grant access to it.
         db.execute("INSERT INTO tools VALUES ('another','{}')", [])?;
         assert!(matches!(
-            admit(&db, "call", "another", Some("first"))?,
+            admit(&db, "call", "another", Some("first"), &Null)?,
             Admission::Forbidden
         ));
         db.execute_batch(
@@ -271,20 +305,20 @@ mod tests {
             panic!("missing job")
         };
         assert_eq!(second.source_set, "v2");
-        admit(&db, "call", BUILD, Some("first"))?;
+        admit(&db, "call", BUILD, Some("first"), &Null)?;
         assert!(matches!(
-            admit(&db, "call", BUILD, Some("second"))?,
+            admit(&db, "call", BUILD, Some("second"), &Null)?,
             Admission::Conflict
         ));
         assert!(matches!(
-            admit(&db, "call", CHECK, Some("first"))?,
+            admit(&db, "call", CHECK, Some("first"), &Null)?,
             Admission::Conflict
         ));
         assert!(matches!(
-            admit(&db, "call", BUILD, Some("first"))?,
+            admit(&db, "call", BUILD, Some("first"), &Null)?,
             Admission::Accepted(_)
         ));
-        admit(&db, "call2", CHECK, Some("second"))?;
+        admit(&db, "call2", CHECK, Some("second"), &Null)?;
         let work = claim(&mut db)?.unwrap();
         assert_eq!(work.source.to_str(), Some("original"));
         assert_eq!(work.tool.id, BUILD);
@@ -306,17 +340,17 @@ mod tests {
             INSERT INTO calls VALUES ('old','coordination.build.v1','succeeded',NULL,'digest'),
                                      ('pending','coordination.check.v1','queued',NULL,NULL);")?;
         initialize(&mut db, "checkout")?;
-        let Admission::Accepted(old) = admit(&db, "old", BUILD, None)? else {
+        let Admission::Accepted(old) = admit(&db, "old", BUILD, None, &Null)? else {
             panic!("lost receipt")
         };
         assert!(old.job.is_none());
         assert_eq!(old.artifact_sha256.as_deref(), Some("digest"));
         assert!(matches!(
-            admit(&db, "pending", CHECK, None)?,
+            admit(&db, "pending", CHECK, None, &Null)?,
             Admission::Accepted(_)
         ));
         assert!(matches!(
-            admit(&db, "fresh", CHECK, Some("legacy:queued"))?,
+            admit(&db, "fresh", CHECK, Some("legacy:queued"), &Null)?,
             Admission::Forbidden
         ));
         assert_eq!(claim(&mut db)?.unwrap().source.to_str(), Some("checkout"));

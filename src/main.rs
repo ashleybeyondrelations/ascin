@@ -1,3 +1,4 @@
+mod authoring;
 mod git;
 mod jobs;
 mod store;
@@ -63,6 +64,8 @@ async fn tools(State(hub): State<Hub>) -> Result<Json<Vec<Tool>>, HttpError> {
 struct Call {
     tool: String,
     job: Option<String>,
+    #[serde(default)]
+    input: serde_json::Value,
 }
 
 fn validate_id(id: &str) -> Result<(), HttpError> {
@@ -123,6 +126,7 @@ async fn submit(
         &id,
         &call.tool,
         call.job.as_deref(),
+        &call.input,
     )
     .map_err(internal)?;
     match result {
@@ -137,7 +141,11 @@ async fn submit(
         }
         Admission::Conflict => Err((
             StatusCode::CONFLICT,
-            "ID already used for a different tool or job".into(),
+            "ID already used for different invocation parameters".into(),
+        )),
+        Admission::BadInput => Err((
+            StatusCode::BAD_REQUEST,
+            "unexpected tool input; see registered contract".into(),
         )),
         Admission::JobRequired => Err((
             StatusCode::BAD_REQUEST,
@@ -163,9 +171,16 @@ async fn lookup(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown invocation".into()))
 }
 
-#[tokio::main]
-async fn main() -> store::Result<()> {
+fn main() -> store::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "source-tool") {
+        return authoring::command(&args[1..]);
+    }
+    serve(args)
+}
+
+#[tokio::main]
+async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     if args.len() != 2 {
         return Err("usage: ascin <source-workspace> <private-state-directory>".into());
     }

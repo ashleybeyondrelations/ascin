@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn run(directory: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn text(directory: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     // A caller that started ascin from a Git hook or worktree must not redirect this operation.
     for name in [
@@ -28,7 +28,26 @@ fn run(directory: &Path, args: &[&str]) -> Result<String> {
     if !output.status.success() {
         return Err(format!("git: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
     }
-    Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+pub(crate) fn run(directory: &Path, args: &[&str]) -> Result<String> {
+    Ok(text(directory, args)?.trim_end().to_owned())
+}
+
+pub fn check_pin(repo: &Path, oid: &str) -> Result<()> {
+    if run(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/ascin/pins/{oid}^{{commit}}"),
+        ],
+    )? != oid
+    {
+        return Err("candidate retention reference changed".into());
+    }
+    Ok(())
 }
 
 pub fn retain(repo: &Path, branch: &str) -> Result<String> {

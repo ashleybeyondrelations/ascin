@@ -47,6 +47,21 @@ Find the executable at `$state_dir/artifacts/<artifact_sha256>` and the tool out
 
 The registered check tool exercises the Git pin regression as part of `cargo test --locked`. To run it independently, run `python3 tests/git_pin.py` from the root after `cargo build --locked` to exercise Git pinning through HTTP on a disposable repository in `.ascin/scratch/`.
 
+## Propose and test a source change
+
+Discover the installed contracts with `GET /tools`. Open an author job on `ascin.coordination` with `ascin.maintenance.v2`. Its `ascin.build-sources.v3` binding adds permission to propose a change. Existing v1 jobs keep their build and check permissions. Both clients currently authenticate as the same trusted local principal.
+
+Submit the following through the usual `PUT /invocations/{id}` route, then poll the receipt. Supply `job`, `tool` and the corresponding `input` object:
+
+| Tool | Input | Successful result |
+|---|---|---|
+| `source.read.v1` | `{}` or `{"path":"src/worker.rs"}` | The pinned commit and tracked paths or exact UTF-8 file content. |
+| `source.apply.v1` | `{"base":"<job commit>","patch":"<unified diff>"}` | The base, candidate commit and actual diff. The invocation ID is the candidate reference. |
+
+A tester opens a separate job using `{"receiver":"ascin.coordination","job_type":"ascin.maintenance.v1","candidate":"<successful Apply change invocation ID>"}`. Coordination checks the receiver and source repository and pins that job to the retained candidate. Use the registered check and build operations and inspect the candidate commit on their receipts. The author continues to see its original pin. Approval and promotion remain separate actions.
+
+The bootstrap source tools use the registered `json-stdio.v1` protocol and the installed coordinator's `source-tool` entry points. Patch application operates on a fresh detached checkout's Git index. The retained commit is a child of the author’s pin. The local repository keeps it under `refs/ascin/pins/`. The prototype accepts UTF-8 source and patches up to 512 KiB. A rejected patch leaves a failed receipt for the caller to inspect.
+
 ## Project tracking
 
 Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The next takeover demonstration needs a registered candidate check and activation handoff to a versioned host launcher.

@@ -54,6 +54,64 @@ def invoke(api, job, operation, state):
     return receipt
 
 
+def authoring_regression(repo, state, git):
+    import difflib
+    author_type = {**OPEN, "job_type": "ascin.maintenance.v2"}
+    path = "src/main.rs"
+
+    def tool(api, name, tool_id, inputs, success=True):
+        payload = {"job": "author", "tool": tool_id, "input": inputs}
+        route = "/invocations/" + name
+        result = api(route, payload)
+        deadline = time.monotonic() + 30
+        while result["state"] in ("queued", "running") and time.monotonic() < deadline:
+            time.sleep(0.05)
+            result = api(route)
+        assert result["state"] == ("succeeded" if success else "failed"), result
+        assert api(route, payload) == result
+        return result.get("result")
+
+    def rejected(code, callback):
+        try:
+            callback()
+        except HTTPError as error:
+            assert error.code == code, error.read()
+        else:
+            raise AssertionError("unexpected acceptance")
+
+    with hub(repo, state) as api:
+        author = api("/jobs/author", author_type)
+        base = author["source_commits"]["coordination-source"]
+        assert path in tool(api,"listing","source.read.v1",{})["files"]
+        source = tool(api,"reading","source.read.v1",{"path":path})["content"]
+        assert source == 'fn main() { println!("advanced"); }\n'
+        new = source.replace("advanced","candidate")
+        patch = "".join(difflib.unified_diff(source.splitlines(True),new.splitlines(True),
+                                             fromfile="a/"+path,tofile="b/"+path))
+        proposal = tool(api,"proposal","source.apply.v1",{"base":base,"patch":patch})
+        assert proposal["base"] == base and "+fn main()" in proposal["diff"]
+        assert git("rev-parse", "refs/heads/main") == base
+        assert git("rev-parse", proposal["commit"]+"^") == base
+        tool(api,"wrong-base","source.apply.v1",{"base":"stale","patch":patch},False)
+        tool(api,"bad-patch","source.apply.v1",{"base":base,"patch":"invalid"},False)
+        tool(api,"private-path","source.read.v1",{"path":"../.git/config"},False)
+        rejected(409,lambda:api("/invocations/reading",{"job":"author","tool":"source.read.v1","input":{}}))
+        rejected(403,lambda:api("/invocations/old-grant",{"job":"first","tool":"source.apply.v1","input":{}}))
+        rejected(403,lambda:api("/jobs/bad-ref",{**OPEN,"candidate":base}))
+        assert api("/jobs/author",author_type) == author
+
+    with hub(repo,state) as api:
+        tester = api("/jobs/tester",{**OPEN,"candidate":"proposal"})
+        assert tester["source_commits"]["coordination-source"] == proposal["commit"]
+        rejected(409,lambda:api("/jobs/tester",OPEN))
+        invoke(api,tester,"check",state)
+        receipt = invoke(api,tester,"build",state)
+        executable = repo.parent / ("accepted-test.exe" if os.name=="nt" else "accepted-test")
+        os.link(state/"artifacts"/receipt["artifact_sha256"],executable)
+        assert subprocess.check_output([executable],text=True).strip() == "candidate"
+        assert api("/jobs/author") == author
+
+
 def exercise(root):
     repo = root / "source checkout"
     state = root / "state"
@@ -98,6 +156,7 @@ def exercise(root):
             os.link(artifact, binary)
             assert subprocess.check_output([binary], text=True).strip() == expected
             print(job["id"], job["source_commits"]["coordination-source"], expected)
+    authoring_regression(repo, state, git)
     assert 'compile_error!' in program.read_text()
 
 

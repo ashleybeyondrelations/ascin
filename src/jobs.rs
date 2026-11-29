@@ -8,6 +8,7 @@ pub struct Job {
     pub receiver: String,
     pub job_type: String,
     pub source_set: String,
+    pub candidate: Option<String>,
     pub source_commits: std::collections::BTreeMap<String, String>,
 }
 
@@ -20,6 +21,7 @@ impl Job {
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             source_commits,
+            candidate: row.get(start + 4)?,
             id,
             receiver: row.get(start + 1)?,
             job_type: row.get(start + 2)?,
@@ -31,6 +33,7 @@ impl Job {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenJob {
+    pub candidate: Option<String>,
     pub receiver: String,
     pub job_type: String,
 }
@@ -44,7 +47,7 @@ pub enum Opening {
 
 pub fn lookup(db: &Connection, id: &str) -> rusqlite::Result<Option<Job>> {
     db.query_row(
-        "SELECT id,receiver,job_type,source_set FROM jobs WHERE id=?",
+        "SELECT id,receiver,job_type,source_set,candidate FROM jobs WHERE id=?",
         [id],
         |row| Job::from_row(db, row, 0),
     )
@@ -55,21 +58,41 @@ pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Resul
     let tx = db.transaction()?;
     if let Some(job) = lookup(&tx, id)? {
         return Ok(
-            if job.job_type == request.job_type && job.receiver == request.receiver {
+            if job.job_type == request.job_type
+                && job.receiver == request.receiver
+                && job.candidate == request.candidate
+            {
                 Opening::Open(job)
             } else {
                 Opening::Conflict
             },
         );
     }
+    // A handoff names a successful proposal receipt; callers cannot supply arbitrary Git IDs.
+    let candidate = if let Some(call) = &request.candidate {
+        let found:Option<(String,String,String)> = tx.query_row(
+            "SELECT parent.receiver,s.path,json_extract(c.result,'$.commit') FROM calls c
+             JOIN jobs parent ON parent.id=c.job JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
+             WHERE c.id=? AND c.tool='source.apply.v1' AND c.state='succeeded'",[call],
+             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((receiver, path, oid)) = found else {
+            return Ok(Opening::Unbound);
+        };
+        if receiver != request.receiver {
+            return Ok(Opening::Unbound);
+        }
+        Some((path, oid))
+    } else {
+        None
+    };
     let inserted = tx.execute(
-        "INSERT INTO jobs(id, receiver, job_type, source_set)
-         SELECT ?1,receiver,job_type,source_set FROM receiver_bindings b
+        "INSERT INTO jobs(id, receiver, job_type, source_set,candidate)
+         SELECT ?1,receiver,job_type,source_set,?4 FROM receiver_bindings b
          WHERE receiver=?2 AND job_type=?3 AND NOT EXISTS (
             SELECT 1 FROM job_actions a WHERE a.job_type=b.job_type AND NOT EXISTS (
                 SELECT 1 FROM source_members m WHERE m.source_set=b.source_set
                   AND m.role=a.role AND m.operation=a.operation))",
-        params![id, request.receiver, request.job_type],
+        params![id, request.receiver, request.job_type, request.candidate],
     )?;
     if inserted == 0 {
         return Ok(Opening::Unbound);
@@ -88,20 +111,37 @@ pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Resul
                 r.get::<_, String>(2)?,
             ))
         })?;
+        let mut selected_candidate = false;
         for binding in bindings {
             let (role, path, branch) = binding?;
-            let oid = match crate::git::retain(std::path::Path::new(&path), &branch) {
-                Ok(oid) => oid,
-                Err(error) => {
-                    return Ok(Opening::SourceUnavailable(format!(
-                        "cannot pin {role} at {branch}: {error}"
-                    )))
+            let oid = if let Some((candidate_path, oid)) =
+                candidate.as_ref().filter(|_| role == "coordination-source")
+            {
+                if &path != candidate_path {
+                    return Ok(Opening::Unbound);
+                }
+                if let Err(error) = crate::git::check_pin(std::path::Path::new(&path), oid) {
+                    return Ok(Opening::SourceUnavailable(error.to_string()));
+                }
+                selected_candidate = true;
+                oid.clone()
+            } else {
+                match crate::git::retain(std::path::Path::new(&path), &branch) {
+                    Ok(oid) => oid,
+                    Err(error) => {
+                        return Ok(Opening::SourceUnavailable(format!(
+                            "cannot pin {role} at {branch}: {error}"
+                        )))
+                    }
                 }
             };
             tx.execute(
                 "INSERT INTO job_source_commits(job,role,commit_id) VALUES (?,?,?)",
                 params![id, role, oid],
             )?;
+        }
+        if candidate.is_some() && !selected_candidate {
+            return Ok(Opening::Unbound);
         }
     }
     let job = lookup(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;

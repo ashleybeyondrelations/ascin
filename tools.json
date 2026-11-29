@@ -3,13 +3,68 @@
     "id": "coordination.check.v1",
     "description": "Test the coordination source workspace.",
     "program": "cargo",
-    "args": ["test", "--locked"]
+    "args": [
+      "test",
+      "--locked"
+    ]
   },
   {
     "id": "coordination.build.v1",
     "description": "Build the release coordinator from the registered source workspace.",
     "program": "cargo",
-    "args": ["build", "--locked", "--release", "--bin", "ascin"],
+    "args": [
+      "build",
+      "--locked",
+      "--release",
+      "--bin",
+      "ascin"
+    ],
     "output_binary": "ascin"
+  },
+  {
+    "id": "source.read.v1",
+    "description": "List tracked paths or read a UTF-8 file at the job pin.",
+    "program": "@ascin",
+    "args": [
+      "source-tool",
+      "read"
+    ],
+    "protocol": "json-stdio.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "source.apply.v1",
+    "description": "Apply a unified patch to a pinned tree and publish a reviewable candidate.",
+    "program": "@ascin",
+    "args": [
+      "source-tool",
+      "apply"
+    ],
+    "protocol": "json-stdio.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "patch": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "base",
+        "patch"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

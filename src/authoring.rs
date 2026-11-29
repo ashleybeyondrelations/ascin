@@ -1,0 +1,142 @@
+// Bootstrap source utilities. The coordinator invokes their registered entry points via JSON stdio.
+use crate::{git, store::Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Serialize, Deserialize)]
+pub struct ToolRequest {
+    pub repository: PathBuf,
+    pub commit: String,
+    pub input: Value,
+}
+
+const MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    path: Option<String>,
+}
+
+fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
+    let Read { path } = serde_json::from_value(input)?;
+    let Some(path) = path else {
+        let raw = git::text(tree, &["ls-tree", "-r", "--name-only", "-z", base])?;
+        if raw.len() > MAX_BYTES {
+            return Err("file listing exceeds 512 KiB".into());
+        }
+        return Ok(json!({"commit":base,"files":raw.split_terminator('\0').collect::<Vec<_>>()}));
+    };
+    if path
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git"))
+        || path.contains(['\\', '\0'])
+    {
+        return Err("expected a tracked repository-relative path".into());
+    }
+    let blob = format!("{base}:{path}");
+    if git::run(tree, &["cat-file", "-t", &blob])? != "blob" {
+        return Err("requested path is not a file".into());
+    }
+    if git::run(tree, &["cat-file", "-s", &blob])?.parse::<usize>()? > MAX_BYTES {
+        return Err("file exceeds 512 KiB".into());
+    }
+    // Reading the Git blob also prevents a tracked symlink from following a host path.
+    let content = git::text(tree, &["cat-file", "blob", &blob])?;
+    Ok(json!({"commit":base,"path":path,"content":content}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    base: String,
+    patch: String,
+}
+
+fn apply(tree: &Path, repository: &Path, base: &str, input: Value) -> Result<Value> {
+    let change: Change = serde_json::from_value(input)?;
+    if change.base != base {
+        return Err("patch base differs from job pin".into());
+    }
+    if change.patch.len() > MAX_BYTES {
+        return Err("patch exceeds 512 KiB".into());
+    }
+    let patchfile = ".git/ascin-input.patch";
+    fs::write(tree.join(patchfile), change.patch)?;
+    git::run(
+        tree,
+        &["apply", "--cached", "--whitespace=nowarn", patchfile],
+    )?;
+    let diff = git::text(
+        tree,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            base,
+            "--",
+        ],
+    )?;
+    if diff.is_empty() || diff.len() > MAX_BYTES {
+        return Err("expected a nonempty diff within 512 KiB".into());
+    }
+    let tree_id = git::run(tree, &["write-tree"])?;
+    let oid = git::run(
+        tree,
+        &[
+            "-c",
+            "user.name=ascin",
+            "-c",
+            "user.email=ascin@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            &tree_id,
+            "-p",
+            base,
+            "-m",
+            "Candidate proposed through ascin coordination",
+        ],
+    )?;
+    // Import only the candidate into the enrolled local repository. Preserve all branch tips.
+    let retained = format!("{oid}:refs/ascin/pins/{oid}");
+    git::run(
+        repository,
+        &[
+            "fetch",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            tree.to_str().ok_or("checkout path requires UTF-8")?,
+            &retained,
+        ],
+    )?;
+    git::check_pin(repository, &oid)?;
+    Ok(json!({"base":base,"commit":oid,"diff":diff}))
+}
+
+pub fn command(args: &[OsString]) -> Result<()> {
+    let [operation] = args else {
+        return Err("expected one source-tool operation".into());
+    };
+    let request: ToolRequest = serde_json::from_reader(io::stdin().lock())?;
+    let tree = std::env::current_dir()?;
+    if git::run(&tree, &["rev-parse", "HEAD"])? != request.commit {
+        return Err("checkout differs from invocation pin".into());
+    }
+    let result = match operation.to_str() {
+        Some("read") => read(&tree, &request.commit, request.input)?,
+        Some("apply") => apply(&tree, &request.repository, &request.commit, request.input)?,
+        _ => return Err("unknown source operation".into()),
+    };
+    serde_json::to_writer(io::stdout().lock(), &result)?;
+    Ok(())
+}
