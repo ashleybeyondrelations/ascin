@@ -62,6 +62,29 @@ A tester opens a separate job using `{"receiver":"ascin.coordination","job_type"
 
 The bootstrap source tools use the registered `json-stdio.v1` protocol and the installed coordinator's `source-tool` entry points. Patch application operates on a fresh detached checkout's Git index. The retained commit is a child of the author’s pin. The local repository keeps it under `refs/ascin/pins/`. The prototype accepts UTF-8 source and patches up to 512 KiB. A rejected patch leaves a failed receipt for the caller to inspect.
 
+## Provision a Maintainer
+
+Inspect `agent_roles` and `agent_profiles` in `GET /registry`. SQLite holds the Maintainer’s purpose, handoff, permitted tools, required JobType and SourceSet, and default inference profile. The bootstrap profile `sol-6.1-medium.v1` selects `gpt-6.1-sol` with `medium` reasoning effort.
+
+Open a job with `ascin.maintenance.v3` on `ascin.coordination`. Send an assignment to `PUT /invocations/{assignment-id}` with a unique ID and the following body.
+
+```json
+{
+  "job": "<opened job ID>",
+  "tool": "agent.provision.v1",
+  "input": {
+    "role": "maintainer.v1",
+    "instructions": "Read README.md and propose the requested documentation change."
+  }
+}
+```
+
+Inspect `GET /assignments/{assignment-id}` for the pinned settings, provider session ID, reported model and effort, child invocation IDs and candidate receipt. Repeating the same request returns the existing invocation. Give the candidate receipt to a separate test job. Each local assignment has one ephemeral inference session. If the hub exits during execution, consult the interrupted assignment and child receipts before submitting another assignment.
+
+Agent Provisioning uses the host’s authenticated Codex app-server and Python 3. Set `ASCIN_CODEX_BIN` on the host to select a compatible executable. Provider credentials stay with the runtime. The adapter uses its assignment pipe to request registered source tools. The hub supplies the job and admits each request through its ordinary tool and source checks. A separate worker runs source calls while the inference session waits.
+
+The registered check runs the provisioning regression with an offline provider. To exercise the signed-in runtime against a disposable one-file repository on Linux, run `python3 -B tests/provisioning.py target/debug/ascin --live` after building the hub.
+
 ## Project tracking
 
 Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The next takeover demonstration needs a registered candidate check and activation handoff to a versioned host launcher.

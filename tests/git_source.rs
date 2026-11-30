@@ -10,3 +10,16 @@ fn maintenance_jobs_build_their_original_commits() {
         .expect("Python is required for the external coordination client test");
     assert!(status.success(), "Git source pin integration test failed");
 }
+
+#[test]
+fn maintainer_provisions_and_returns_a_candidate() {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let status = Command::new(python)
+        .args(["-B", "tests/provisioning.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("Python is required for the provisioning test");
+    assert!(
+        status.success(),
+        "agent provisioning integration test failed"
+    );
+}

@@ -20,6 +20,12 @@ For example, a monitor can bind `inventory` to a site database, `metrics` to a l
 
 Use two monitors with distinguishable readings to check the design. A caller granted access only to the test monitor must get the test reading, and a call to the live monitor must be denied. Running a second worker for the test monitor adds capacity behind the same receiver. Creating another monitor creates a new receiver.
 
+### Registering inference roles
+
+Use agent nouns ending in *-er* for inference roles such as Maintainer. **Agent Provisioning** is the registered tool that starts an inference session. Coordination owns the role, its required context and allowed actions, and its model and effort profile. Snapshot the resolved settings when the assignment is admitted so future changes to defaults preserve the history of earlier assignments.
+
+A local Maintainer receives a pinned maintenance job and can read source and propose a candidate. Coordination associates each tool receipt with the assignment. A tester can open a separate job from the candidate receipt. The initial adapter runs one assignment at a time and records the provider session identity before sending work.
+
 ### Provisioning sources by task
 
 Register a SourceSet for a recurring purpose such as site monitoring or project maintenance. Its definition names each source and the permitted view and operations for that role. The set is the unit of provisioning. Routines admitted to a recurring job use the approved job-type binding; adding another routine that already fits the binding requires no individual source setup. The hub checks the current grant and the source connector enforces the permitted operation. A pinned revision preserves the bindings while revocation can still stop access.

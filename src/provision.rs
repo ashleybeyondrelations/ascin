@@ -1,0 +1,279 @@
+use crate::store::{self, Admission, Result, Tool};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+type Database = Arc<Mutex<Connection>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    role: String,
+    instructions: String,
+}
+
+pub fn reserve(
+    db: &Connection,
+    id: &str,
+    job: &str,
+    input: &Value,
+) -> Result<std::result::Result<(), Admission>> {
+    let Ok(request) = serde_json::from_value::<Request>(input.clone()) else {
+        return Ok(Err(Admission::BadInput));
+    };
+    if request.instructions.trim().is_empty() || request.instructions.chars().count() > 16000 {
+        return Ok(Err(Admission::BadInput));
+    }
+    let count = db.execute(
+        "INSERT INTO assignments(invocation,settings)
+        SELECT ?1,s.settings FROM role_settings s JOIN agent_roles r USING(id)
+        JOIN jobs j ON j.job_type=r.job_type AND j.source_set=r.source_set
+        WHERE s.id=?2 AND j.id=?3",
+        params![id, request.role, job],
+    )?;
+    Ok(if count == 1 {
+        Ok(())
+    } else {
+        Err(Admission::Forbidden)
+    })
+}
+
+pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT json_object('id',c.id,'job',c.job,'state',c.state,
+        'instructions',json_extract(c.input,'$.instructions'),'settings',json(a.settings),
+        'session',a.session,'reported_model',a.reported_model,'reported_effort',a.reported_effort,
+        'result',json(c.result),'detail',c.detail,'calls',json((SELECT json_group_array(invocation)
+        FROM (SELECT invocation FROM assignment_calls WHERE assignment=c.id ORDER BY rowid))))
+        FROM assignments a JOIN calls c ON c.id=a.invocation WHERE c.id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(Into::into)
+}
+
+pub fn adapter() -> Result<()> {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let status = Command::new(python)
+        .args(["-I", "-c", include_str!("codex_adapter.py")])
+        .status()?;
+    if !status.success() {
+        return Err("Codex adapter exited unsuccessfully".into());
+    }
+    Ok(())
+}
+
+struct Assignment {
+    id: String,
+    job: String,
+    settings: Value,
+    instructions: String,
+    tool: Tool,
+}
+
+fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
+    let tx = db.transaction()?;
+    let row = tx
+        .query_row(
+            "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition
+        FROM calls c JOIN assignments a ON c.id=a.invocation JOIN tools t ON t.id=c.tool
+        WHERE c.state='queued' ORDER BY c.rowid LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, job, settings, instructions, definition)) = row else {
+        return Ok(None);
+    };
+    tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
+    tx.commit()?;
+    Ok(Some(Assignment {
+        id,
+        job,
+        settings: serde_json::from_str(&settings)?,
+        instructions,
+        tool: serde_json::from_str(&definition)?,
+    }))
+}
+
+fn invoke(
+    db: &Database,
+    wake: &mpsc::SyncSender<()>,
+    a: &Assignment,
+    tool: &str,
+    input: &Value,
+) -> Result<Value> {
+    if !a.settings["tools"]
+        .as_array()
+        .ok_or("missing tools")?
+        .iter()
+        .any(|t| t["id"] == tool)
+    {
+        return Err("tool outside assignment".into());
+    }
+    let id: String;
+    {
+        let mut connection = db.lock().expect("database lock");
+        let tx = connection.transaction()?;
+        id = tx.query_row("SELECT 'agent-' || lower(hex(randomblob(16)))", [], |r| {
+            r.get(0)
+        })?;
+        match store::admit_in(&tx, &id, tool, Some(&a.job), input)? {
+            Admission::Accepted(_) => (),
+            _ => return Err("coordination declined this tool invocation".into()),
+        }
+        tx.execute(
+            "INSERT INTO assignment_calls(invocation,assignment) VALUES (?,?)",
+            params![id, a.id],
+        )?;
+        tx.commit()?;
+    }
+    let _ = wake.try_send(());
+    loop {
+        let receipt = store::receipt(&db.lock().expect("database lock"), &id)?
+            .ok_or("missing child receipt")?;
+        if !matches!(receipt.state.as_str(), "running" | "queued") {
+            return Ok(serde_json::to_value(receipt)?);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn send(pipe: &mut impl Write, value: &Value) -> Result<()> {
+    serde_json::to_writer(&mut *pipe, value)?;
+    pipe.write_all(b"\n")?;
+    pipe.flush()?;
+    Ok(())
+}
+
+fn execute(
+    db: &Database,
+    wake: &mpsc::SyncSender<()>,
+    a: &Assignment,
+    state: &Path,
+) -> Result<Value> {
+    let cwd = state.join("sessions").join(&a.id);
+    fs::create_dir_all(&cwd)?;
+    let program = if a.tool.program == "@ascin" {
+        std::env::current_exe()?
+    } else {
+        a.tool.program.clone().into()
+    };
+    let mut child = Command::new(program)
+        .args(&a.tool.args)
+        .current_dir(&cwd)
+        .env_remove("ASCIN_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(
+            state.join("logs").join(format!("call-{}.log", a.id)),
+        )?)
+        .spawn()?;
+    let outcome = (|| -> Result<Value> {
+        let mut output = child.stdin.take().ok_or("adapter stdin")?;
+        let reader = BufReader::new(child.stdout.take().ok_or("adapter stdout")?);
+        send(
+            &mut output,
+            &json!({"settings":a.settings,"instructions":a.instructions}),
+        )?;
+        let mut started = false;
+        let mut candidate = None;
+        for line in reader.lines() {
+            let event: Value = serde_json::from_str(&line?)?;
+            match event["event"].as_str() {
+                Some("session") if !started => {
+                    let session = event["session"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("missing session")?;
+                    db.lock().expect("database lock").execute("UPDATE assignments SET session=?,reported_model=?,reported_effort=? WHERE invocation=?",
+                        params![session,event["model"].as_str(),event["effort"].as_str(),a.id])?;
+                    if event["model"] != a.settings["model"]
+                        || event["effort"] != a.settings["effort"]
+                    {
+                        return Err("provider session differs from registered profile".into());
+                    }
+                    started = true;
+                    send(&mut output, &json!({"ok":true}))?;
+                }
+                Some("call") if started => {
+                    let tool = event["tool"].as_str().ok_or("missing tool")?;
+                    let reply = match invoke(db, wake, a, tool, &event["input"]) {
+                        Ok(receipt) => {
+                            if tool == "source.apply.v1" && receipt["state"] == "succeeded" {
+                                candidate = Some(
+                                    json!({"candidate":receipt["id"],"commit":receipt["result"]["commit"]}),
+                                );
+                            }
+                            receipt
+                        }
+                        Err(err) => json!({"state":"failed","detail":err.to_string()}),
+                    };
+                    send(&mut output, &reply)?;
+                }
+                Some("done") if started => {
+                    return candidate
+                        .ok_or("assignment ended without a successful candidate receipt".into())
+                }
+                Some("error") => {
+                    return Err(event["detail"]
+                        .as_str()
+                        .unwrap_or("provider failed")
+                        .to_owned()
+                        .into())
+                }
+                _ => return Err("invalid provisioning event".into()),
+            }
+        }
+        Err("adapter disconnected before completion".into())
+    })();
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    if outcome.is_ok() && !status.success() {
+        return Err("adapter exited unsuccessfully".into());
+    }
+    outcome
+}
+
+pub fn run(
+    db: Database,
+    rx: mpsc::Receiver<()>,
+    wake: mpsc::SyncSender<()>,
+    state: std::path::PathBuf,
+) -> Result<()> {
+    loop {
+        let next = claim(&mut db.lock().expect("database lock"))?;
+        if let Some(a) = next {
+            let (status, reply, detail) = match execute(&db, &wake, &a, &state) {
+                Ok(v) => ("succeeded", Some(v.to_string()), None),
+                Err(e) => ("failed", None, Some(e.to_string())),
+            };
+            db.lock().expect("database lock").execute(
+                "UPDATE calls SET state=?,result=?,detail=? WHERE id=?",
+                params![status, reply, detail, a.id],
+            )?;
+        } else if rx.recv().is_err() {
+            return Ok(());
+        }
+    }
+}

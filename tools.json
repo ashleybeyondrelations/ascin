@@ -66,5 +66,32 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "agent.provision.v1",
+    "description": "Provision a registered inference role for a maintenance assignment. The invocation ID identifies the assignment.",
+    "program": "@ascin",
+    "args": [
+      "agent-provision"
+    ],
+    "protocol": "agent-stdio.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        }
+      },
+      "required": [
+        "role",
+        "instructions"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

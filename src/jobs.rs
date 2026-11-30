@@ -183,5 +183,21 @@ pub fn catalog(db: &Connection) -> rusqlite::Result<Value> {
         "job_type":r.get::<_,String>(1)?,"source_set":r.get::<_,String>(2)?}))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"source_sets":source_sets,"job_types":job_types,"bindings":bindings}))
+    let mut stmt = db.prepare("SELECT settings FROM role_settings ORDER BY id")?;
+    let mut roles = Vec::new();
+    for raw in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        roles.push(serde_json::from_str::<Value>(&raw?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?);
+    }
+    let mut stmt = db.prepare("SELECT id,model,effort FROM agent_profiles ORDER BY id")?;
+    let profiles = stmt
+        .query_map([], |r| {
+            Ok(json!({"id":r.get::<_,String>(0)?,
+        "model":r.get::<_,String>(1)?,"effort":r.get::<_,String>(2)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(
+        json!({"agent_profiles":profiles,"agent_roles":roles,"source_sets":source_sets,"job_types":job_types,"bindings":bindings}),
+    )
 }

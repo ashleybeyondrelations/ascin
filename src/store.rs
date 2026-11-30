@@ -73,7 +73,7 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
         }
     }
     let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    if !(0..=3).contains(&version) {
+    if !(0..=4).contains(&version) {
         return Err(format!("unsupported coordination schema {version}").into());
     }
     if version == 0 {
@@ -84,6 +84,9 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
     }
     if version < 3 {
         tx.execute_batch(include_str!("authoring.sql"))?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("provisioning.sql"))?;
     }
     tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
     tx.commit()?;
@@ -139,6 +142,21 @@ pub fn admit(
     job: Option<&str>,
     input: &serde_json::Value,
 ) -> Result<Admission> {
+    let tx = db.unchecked_transaction()?;
+    let outcome = admit_in(&tx, id, tool, job, input)?;
+    if matches!(outcome, Admission::Accepted(_)) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+pub fn admit_in(
+    db: &Connection,
+    id: &str,
+    tool: &str,
+    job: Option<&str>,
+    input: &serde_json::Value,
+) -> Result<Admission> {
     if let Some(found) = receipt(db, id)? {
         let saved = found.job.as_ref().map(|j| j.id.as_str());
         let same_job = saved == job || (job.is_none() && saved == Some("legacy:queued"));
@@ -184,6 +202,11 @@ pub fn admit(
     if inserted == 0 {
         return Ok(Admission::Forbidden);
     }
+    if tool == "agent.provision.v1" {
+        if let Err(rejection) = crate::provision::reserve(db, id, job, input)? {
+            return Ok(rejection);
+        }
+    }
     Ok(Admission::Accepted(
         receipt(db, id)?.ok_or("missing invocation")?,
     ))
@@ -216,7 +239,7 @@ pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
          JOIN jobs j ON j.id=c.job JOIN job_actions a ON a.job_type=j.job_type AND a.tool=c.tool
          LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
          JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
-         WHERE c.state='queued' ORDER BY c.rowid LIMIT 1",
+         WHERE c.state='queued' AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id) ORDER BY c.rowid LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
         )

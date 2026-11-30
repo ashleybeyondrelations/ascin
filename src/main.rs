@@ -1,6 +1,7 @@
 mod authoring;
 mod git;
 mod jobs;
+mod provision;
 mod store;
 mod worker;
 
@@ -25,6 +26,7 @@ use store::{Admission, Receipt, Tool};
 struct Hub {
     db: Arc<Mutex<Connection>>,
     wake: mpsc::SyncSender<()>,
+    provision_wake: mpsc::SyncSender<()>,
     authorization: Arc<str>,
 }
 
@@ -115,6 +117,16 @@ async fn get_job(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown job".into()))
 }
 
+async fn assignment(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    provision::lookup(&hub.db.lock().expect("database lock"), &id)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown assignment".into()))
+}
+
 async fn submit(
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
@@ -132,7 +144,12 @@ async fn submit(
     match result {
         Admission::Accepted(receipt) => {
             let status = if matches!(receipt.state.as_str(), "queued" | "running") {
-                let _ = hub.wake.try_send(());
+                let wake = if call.tool == "agent.provision.v1" {
+                    &hub.provision_wake
+                } else {
+                    &hub.wake
+                };
+                let _ = wake.try_send(());
                 StatusCode::ACCEPTED
             } else {
                 StatusCode::OK
@@ -176,6 +193,9 @@ fn main() -> store::Result<()> {
     if args.first().is_some_and(|arg| arg == "source-tool") {
         return authoring::command(&args[1..]);
     }
+    if args.len() == 1 && args[0] == "agent-provision" {
+        return provision::adapter();
+    }
     serve(args)
 }
 
@@ -208,12 +228,15 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     )?;
     let db = Arc::new(Mutex::new(connection));
     let (wake, receiver) = mpsc::sync_channel(1);
+    let (provision_wake, provision_rx) = mpsc::sync_channel(1);
     let hub = Hub {
+        provision_wake,
         db: db.clone(),
-        wake,
+        wake: wake.clone(),
         authorization: Arc::from(format!("Bearer {token}")),
     };
     let app = Router::new()
+        .route("/assignments/{id}", get(assignment))
         .route("/tools", get(tools))
         .route("/registry", get(registry))
         .route("/jobs/{id}", put(open_job).get(get_job))
@@ -224,6 +247,14 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .unwrap_or_else(|_| "0".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let provision_db = db.clone();
+    let provision_state = state.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = provision::run(provision_db, provision_rx, wake, provision_state) {
+            eprintln!("provisioning worker stopped: {err}");
+            std::process::exit(1);
+        }
+    });
     std::thread::spawn(move || {
         if let Err(err) = worker::run(db, receiver, state) {
             eprintln!("worker stopped: {err}");
