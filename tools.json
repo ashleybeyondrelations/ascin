@@ -318,5 +318,166 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "toolset.publish.v1",
+    "description": "Publish one immutable producer/consumer set from exact Git implementation revisions.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "producer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "consumer": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "producer",
+        "consumer"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "toolset.validate.v1",
+    "description": "Execute and verify the exact tool set in a separate test job.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "tool_set": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_format": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "tool_set",
+        "expected_format"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "toolset.activate.v1",
+    "description": "Approve an exact tool set for a receiver using a signed generation change.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "tool_set": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "tool_set",
+        "expected_generation",
+        "signature"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "toolset.confirm.v1",
+    "description": "Test the intended tool set for this receiver and confirm the exact generation.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "tool_set": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "tool_set",
+        "generation"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "probe.produce.v1",
+    "description": "Produce a packet and call the consumer pinned by the same tool set.",
+    "program": "python3",
+    "args": [
+      "-I",
+      "examples/set_producer.py"
+    ],
+    "protocol": "git-python.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "hold_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15000
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "probe.consume.v1",
+    "description": "Consume a versioned packet from the producer in the same tool set.",
+    "program": "python3",
+    "args": [
+      "-I",
+      "examples/set_consumer.py"
+    ],
+    "protocol": "git-python.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "format": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "text",
+        "format"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

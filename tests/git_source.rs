@@ -57,3 +57,13 @@ fn tool_rollout_keeps_existing_implementation_pins() {
         .expect("Python is required for the tool revision test");
     assert!(status.success(), "tool revision integration test failed");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn tool_set_rollout_preserves_dependency_pins() {
+    let status = Command::new("python3")
+        .args(["-B", "tests/tool_sets.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("Python is required for the tool-set rollout test");
+    assert!(status.success(), "tool-set rollout integration test failed");
+}

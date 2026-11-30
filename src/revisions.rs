@@ -56,15 +56,15 @@ struct Activate {
 }
 
 #[derive(Serialize)]
-struct Revision {
-    id: String,
-    tool: String,
-    repository: PathBuf,
-    commit: String,
-    candidate: String,
+pub(crate) struct Revision {
+    pub id: String,
+    pub tool: String,
+    pub repository: PathBuf,
+    pub commit: String,
+    pub candidate: String,
 }
 
-fn implementation(db: &Connection, id: &str) -> Result<Option<Revision>> {
+pub(crate) fn implementation(db: &Connection, id: &str) -> Result<Option<Revision>> {
     Ok(db
         .query_row(
             "SELECT r.id,r.tool,r.repository,r.commit_id,r.candidate
@@ -110,7 +110,7 @@ pub fn bindings(db: &Connection, receiver: &str) -> Result<Vec<Value>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn recipe(db: &Connection, tool: &str) -> Result<Tool> {
+pub(crate) fn recipe(db: &Connection, tool: &str) -> Result<Tool> {
     let raw: String = db
         .query_row("SELECT definition FROM tools WHERE id=?", [tool], |r| {
             r.get(0)
@@ -124,7 +124,7 @@ fn recipe(db: &Connection, tool: &str) -> Result<Tool> {
     Ok(definition)
 }
 
-fn completed(db: &Connection, id: &str, result: &Value) -> Result<()> {
+pub(crate) fn completed(db: &Connection, id: &str, result: &Value) -> Result<()> {
     db.execute(
         "UPDATE calls SET state='succeeded', result=? WHERE id=? AND state='running'",
         params![result.to_string(), id],
@@ -188,6 +188,14 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         if same {
             return Err("validation requires a separate tool release job".into());
         }
+        if matches!(
+            revision.tool.as_str(),
+            crate::tool_sets::PRODUCER | crate::tool_sets::CONSUMER
+        ) {
+            return Err(
+                "pipeline implementations must be validated and activated as a tool set".into(),
+            );
+        }
         let tool = recipe(&db, &revision.tool)?;
         (revision, tool)
     };
@@ -218,7 +226,7 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     Ok(())
 }
 
-fn authorize(state: &Path, id: &str, approval: &Value, hex: &str) -> Result<String> {
+pub(crate) fn authorize(state: &Path, id: &str, approval: &Value, hex: &str) -> Result<String> {
     if hex.len() != 128 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected a detached Ed25519 signature as 128 hex characters".into());
     }
@@ -270,6 +278,14 @@ fn activate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     let (revision, receiver) = {
         let db = db.lock().expect("database lock");
         let revision = checked_revision(&db, &input.revision, work)?;
+        if matches!(
+            revision.tool.as_str(),
+            crate::tool_sets::PRODUCER | crate::tool_sets::CONSUMER
+        ) {
+            return Err(
+                "pipeline implementations must be validated and activated as a tool set".into(),
+            );
+        }
         let receiver: String = db.query_row(
             "SELECT j.receiver FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?",
             [&work.id],

@@ -137,6 +137,14 @@ Enroll an independent Ed25519 public key through `ASCIN_TOOL_APPROVAL_KEY`. The 
 
 Open an `ascin.probe.v1` job to call `probe.echo.v1` with `text` and optionally `hold_ms`. Coordination pins the implementation when it accepts the invocation. The receipt exposes that revision and commit separately from the job's source pin. Two slots execute pinned probe calls independently of the normal build worker.
 
+## Roll out a producer and consumer together
+
+Publish the producer and consumer as individual implementation revisions with `tool.publish.v1`. An `ascin.tool-set-release.v1` job can then invoke `toolset.publish.v1` with those IDs as `producer` and `consumer`. The resulting immutable manifest records their exact commits and the dependency edge. A separate job runs `toolset.validate.v1` with `tool_set` and `expected_format` to exercise both members together. Resolve the manifest and validation receipts with `GET /tool-sets/{id}`.
+
+Sign the compact sorted-key JSON object containing `action` (`toolset.activate.v1`), `invocation`, `receiver`, `tool_set`, `manifest_sha256`, and `expected_generation` with the enrolled tool approval key. Submit `toolset.activate.v1` with `tool_set`, `expected_generation` and the detached hex `signature`. This records the intended selection for the job's receiver. `toolset.confirm.v1` takes the exact `tool_set` and `generation`, tests both members and confirms that selection for the receiver. `GET /tool-set-bindings/{receiver}` shows both generations. The prototype provides two local receiver IDs, `ascin.coordination` and `ascin.tool-peer`, and uses the existing local operator credential for readiness checks.
+
+Call `probe.produce.v1` from an `ascin.pipeline.v1` job. The producer pins the receiver's confirmed set when admitted. Coordination records the consumer as a dependent invocation of that same set. The producer can release its worker slot while the consumer is queued. The final receipt includes the producer packet, consumer output and dependent invocation ID. Older manifests remain available for pinned work and rollback.
+
 ## Project tracking
 
 Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The [implementation briefs](IMPLEMENTATION-BRIEFS.md) compare the prototype with that design and define the release, migration, launcher and rollout acceptance work.

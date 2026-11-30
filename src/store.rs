@@ -30,10 +30,12 @@ pub struct Receipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub implementation: Option<crate::revisions::Pin>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_set: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 8] = [
+const MIGRATIONS: [(&str, &str); 9] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -42,6 +44,7 @@ const MIGRATIONS: [(&str, &str); 8] = [
     ("migration.v6", include_str!("migration.sql")),
     ("rollout.v7", include_str!("rollout.sql")),
     ("tool-revisions.v8", include_str!("tool_revisions.sql")),
+    ("tool-sets.v9", include_str!("tool_sets.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -102,6 +105,7 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
     }
     if recover {
         tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
+        crate::tool_sets::recover_waiting(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -118,7 +122,7 @@ pub fn list(db: &Connection) -> Result<Vec<Tool>> {
 
 pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
     db.query_row(
-        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id
+        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id,c.tool_set
          FROM calls c LEFT JOIN jobs j ON j.id=c.job LEFT JOIN tool_revisions r ON r.id=c.tool_revision WHERE c.id=?",
         [id],
         |row| {
@@ -133,6 +137,7 @@ pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
                 state: row.get(2)?,
                 detail: row.get(3)?,
                 artifact_sha256: row.get(4)?,
+                tool_set: row.get(13)?,
                 implementation: row.get::<_,Option<String>>(11)?.map(|revision| {
                     Ok::<_,rusqlite::Error>(crate::revisions::Pin { revision, commit:row.get(12)? })
                 }).transpose()?,
@@ -177,6 +182,17 @@ pub fn admit_in(
     job: Option<&str>,
     input: &serde_json::Value,
 ) -> Result<Admission> {
+    admit_linked(db, id, tool, job, input, None)
+}
+
+pub(crate) fn admit_linked(
+    db: &Connection,
+    id: &str,
+    tool: &str,
+    job: Option<&str>,
+    input: &serde_json::Value,
+    parent: Option<&str>,
+) -> Result<Admission> {
     if let Some(found) = receipt(db, id)? {
         let saved = found.job.as_ref().map(|j| j.id.as_str());
         let same_job = saved == job || (job.is_none() && saved == Some("legacy:queued"));
@@ -190,7 +206,7 @@ pub fn admit_in(
             },
         );
     }
-    if crate::rollout::paused(db)? {
+    if parent.is_none() && crate::rollout::paused(db)? {
         return Ok(Admission::Draining);
     }
     if tool == crate::rollout::TOOL && !crate::rollout::valid(input) {
@@ -228,7 +244,24 @@ pub fn admit_in(
     if inserted == 0 {
         return Ok(Admission::Forbidden);
     }
-    if protocol.as_deref() == Some(crate::revisions::EXECUTION) {
+    if matches!(
+        tool,
+        crate::tool_sets::PRODUCER | crate::tool_sets::CONSUMER
+    ) {
+        if tool == crate::tool_sets::CONSUMER && parent.is_none() {
+            return Ok(Admission::Forbidden);
+        }
+        if !crate::tool_sets::valid_input(tool, input) {
+            return Ok(Admission::BadInput);
+        }
+        let Some((set, revision)) = crate::tool_sets::pin(db, job, tool, parent)? else {
+            return Ok(Admission::Unselected);
+        };
+        db.execute(
+            "UPDATE calls SET tool_set=?,tool_revision=? WHERE id=?",
+            params![set, revision, id],
+        )?;
+    } else if protocol.as_deref() == Some(crate::revisions::EXECUTION) {
         if !crate::revisions::valid_input(input) {
             return Ok(Admission::BadInput);
         }
@@ -281,6 +314,7 @@ pub fn claim(db: &mut Connection, revisable: bool) -> Result<Option<Work>> {
           WHERE s.job=calls.job AND s.tool=calls.tool AND (g.branch IS NULL OR p.commit_id IS NOT NULL))",
         [],
     )?;
+    crate::tool_sets::recover_waiting(&tx)?;
     let entry: Option<(String, String, String, Option<String>,String)> = tx
         .query_row(
             "SELECT c.id,t.definition,s.path,COALESCE(r.commit_id,p.commit_id),c.input FROM calls c JOIN tools t ON t.id=c.tool

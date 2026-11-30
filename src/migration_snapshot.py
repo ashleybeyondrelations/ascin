@@ -37,6 +37,10 @@ _CATEGORIES = (
     ("tool_revisions", "SELECT * FROM tool_revisions ORDER BY id", ("id",), 8),
     ("tool_revision_validations", "SELECT * FROM tool_revision_validations ORDER BY invocation", ("invocation",), 8),
     ("tool_bindings", "SELECT * FROM tool_bindings ORDER BY receiver,tool", ("receiver", "tool"), 8),
+    ("tool_sets", "SELECT * FROM tool_sets ORDER BY id", ("id",), 9),
+    ("tool_set_validations", "SELECT * FROM tool_set_validations ORDER BY invocation", ("invocation",), 9),
+    ("tool_set_bindings", "SELECT * FROM tool_set_bindings ORDER BY receiver", ("receiver",), 9),
+    ("tool_set_dependencies", "SELECT * FROM tool_set_dependencies ORDER BY parent", ("parent",), 9),
 )
 
 

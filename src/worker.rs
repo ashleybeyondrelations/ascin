@@ -103,8 +103,17 @@ pub fn run(
     loop {
         let next = store::claim(&mut *db.lock().expect("database lock"), revisable)?;
         if let Some(work) = next {
-            if work.tool.protocol.as_deref() == Some(crate::revisions::MANAGEMENT) {
-                if let Err(error) = crate::revisions::run(&db, &state_dir, &work) {
+            let managed = match work.tool.protocol.as_deref() {
+                Some(crate::revisions::MANAGEMENT) => {
+                    Some(crate::revisions::run(&db, &state_dir, &work))
+                }
+                Some(crate::tool_sets::MANAGEMENT) => {
+                    Some(crate::tool_sets::run(&db, &state_dir, &work))
+                }
+                _ => None,
+            };
+            if let Some(managed) = managed {
+                if let Err(error) = managed {
                     db.lock().expect("database lock").execute(
                         "UPDATE calls SET state='failed',detail=? WHERE id=? AND state='running'",
                         params![error.to_string(), work.id],
@@ -112,7 +121,14 @@ pub fn run(
                 }
                 continue;
             }
-            let result = if work.tool.protocol.as_deref() == Some("release.v1") {
+            let producer = work.tool.id == crate::tool_sets::PRODUCER;
+            let consumer = work.tool.id == crate::tool_sets::CONSUMER;
+            let original = if producer || consumer {
+                Some(work.input.clone())
+            } else {
+                None
+            };
+            let mut result = if work.tool.protocol.as_deref() == Some("release.v1") {
                 crate::release::run(&db, &state_dir, &work).map(|reply| (None, Some(reply)))
             } else if work.tool.protocol.as_deref() == Some("migration.v1") {
                 crate::migration::run(&db, &state_dir, &work).map(|reply| (None, Some(reply)))
@@ -126,14 +142,35 @@ pub fn run(
                     work.input,
                 )
             };
+            if let (Some(original), Ok((_, Some(output)))) = (&original, &result) {
+                if producer {
+                    match crate::tool_sets::start_child(
+                        &mut db.lock().expect("database lock"),
+                        &work.id,
+                        original,
+                        output,
+                    ) {
+                        Ok(()) => continue,
+                        Err(error) => result = Err(error),
+                    }
+                } else if let Err(error) = crate::tool_sets::verify_consumer(original, output) {
+                    result = Err(error);
+                }
+            }
             let (state, detail, digest, reply) = match result {
                 Ok((digest, reply)) => ("succeeded", None, digest, reply),
                 Err(err) => ("failed", Some(err.to_string()), None, None),
             };
-            db.lock().expect("database lock").execute(
+            let mut conn = db.lock().expect("database lock");
+            let tx = conn.transaction()?;
+            tx.execute(
                 "UPDATE calls SET state=?,detail=?,artifact_sha256=?,result=? WHERE id=?",
                 params![state, detail, digest, reply.map(|v| v.to_string()), work.id],
             )?;
+            if consumer {
+                crate::tool_sets::settle_parent(&tx, &work.id)?;
+            }
+            tx.commit()?;
         } else if wake.lock().expect("worker wake lock").recv().is_err() {
             return Ok(());
         }

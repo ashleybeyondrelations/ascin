@@ -7,6 +7,7 @@ mod release;
 mod revisions;
 mod rollout;
 mod store;
+mod tool_sets;
 mod worker;
 
 use axum::{
@@ -174,12 +175,38 @@ async fn tool_bindings(
         .map_err(internal)
 }
 
+async fn tool_set(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    tool_sets::lookup(&hub.db.lock().expect("database lock"), &id)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown tool set".into()))
+}
+
+async fn tool_set_binding(
+    State(hub): State<Hub>,
+    UrlPath(receiver): UrlPath<String>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    tool_sets::binding(&hub.db.lock().expect("database lock"), &receiver)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown tool-set binding".into()))
+}
+
 async fn submit(
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
     Json(call): Json<Call>,
 ) -> Result<(StatusCode, Json<Receipt>), HttpError> {
     validate_id(&id)?;
+    if id.starts_with("dep-") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "dependency invocation IDs are assigned by coordination".into(),
+        ));
+    }
     let result = store::admit(
         &hub.db.lock().expect("database lock"),
         &id,
@@ -190,7 +217,10 @@ async fn submit(
     .map_err(internal)?;
     match result {
         Admission::Accepted(receipt) => {
-            let status = if matches!(receipt.state.as_str(), "queued" | "running" | "handoff") {
+            let status = if matches!(
+                receipt.state.as_str(),
+                "queued" | "running" | "handoff" | "waiting"
+            ) {
                 let wake = if call.tool == "agent.provision.v1" {
                     &hub.provision_wake
                 } else if receipt.implementation.is_some() {
@@ -305,6 +335,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/tools", get(tools))
         .route("/tool-revisions/{id}", get(tool_revision))
         .route("/tool-bindings/{receiver}", get(tool_bindings))
+        .route("/tool-sets/{id}", get(tool_set))
+        .route("/tool-set-bindings/{receiver}", get(tool_set_binding))
         .route("/registry", get(registry))
         .route("/releases/{id}", get(get_release))
         .route("/jobs/{id}", put(open_job).get(get_job))
