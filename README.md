@@ -87,4 +87,4 @@ The registered check runs the provisioning regression with an offline provider. 
 
 ## Project tracking
 
-Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The next takeover demonstration needs a registered candidate check and activation handoff to a versioned host launcher.
+Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The [implementation briefs](IMPLEMENTATION-BRIEFS.md) compare the prototype with that design and define the release, migration, launcher and rollout acceptance work.
