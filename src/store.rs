@@ -31,7 +31,24 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
+const MIGRATIONS: [(&str, &str); 6] = [
+    ("maintenance.v1", include_str!("maintenance.sql")),
+    ("git-sources.v2", include_str!("git_sources.sql")),
+    ("authoring.v3", include_str!("authoring.sql")),
+    ("provisioning.v4", include_str!("provisioning.sql")),
+    ("release.v5", include_str!("release.sql")),
+    ("migration.v6", include_str!("migration.sql")),
+];
+
+pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
+    MIGRATIONS[from..to].iter().map(|(name, _)| *name).collect()
+}
+
 pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
+    prepare(db, source, true)
+}
+
+pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=FULL;
@@ -72,26 +89,16 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
             return Err(format!("changed definition for immutable tool {}", tool.id).into());
         }
     }
-    let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    if !(0..=5).contains(&version) {
+    let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))?;
+    if version > MIGRATIONS.len() {
         return Err(format!("unsupported coordination schema {version}").into());
     }
-    if version == 0 {
-        tx.execute_batch(include_str!("maintenance.sql"))?;
+    for (_, sql) in &MIGRATIONS[version..] {
+        tx.execute_batch(sql)?;
     }
-    if version < 2 {
-        tx.execute_batch(include_str!("git_sources.sql"))?;
+    if recover {
+        tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
     }
-    if version < 3 {
-        tx.execute_batch(include_str!("authoring.sql"))?;
-    }
-    if version < 4 {
-        tx.execute_batch(include_str!("provisioning.sql"))?;
-    }
-    if version < 5 {
-        tx.execute_batch(include_str!("release.sql"))?;
-    }
-    tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
     tx.commit()?;
     Ok(())
 }

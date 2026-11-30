@@ -90,6 +90,8 @@ pub fn run(db: Arc<Mutex<Connection>>, wake: Receiver<()>, state_dir: PathBuf) -
         if let Some(work) = next {
             let result = if work.tool.protocol.as_deref() == Some("release.v1") {
                 crate::release::run(&db, &state_dir, &work).map(|reply| (None, Some(reply)))
+            } else if work.tool.protocol.as_deref() == Some("migration.v1") {
+                crate::migration::run(&db, &state_dir, &work).map(|reply| (None, Some(reply)))
             } else {
                 execute_worktree(
                     &state_dir,

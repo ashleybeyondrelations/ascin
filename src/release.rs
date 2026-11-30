@@ -52,11 +52,17 @@ pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
     let Some(mut record) = manifest(db, id)? else {
         return Ok(None);
     };
+    record["validations"] = related_calls(db, id, "release.validate.v1")?;
+    record["rehearsals"] = related_calls(db, id, "migration.rehearse.v1")?;
+    Ok(Some(record))
+}
+
+fn related_calls(db: &Connection, id: &str, tool: &str) -> Result<Value> {
     let mut stmt = db.prepare(
-        "SELECT id,state,detail,result FROM calls WHERE tool='release.validate.v1'
-         AND json_extract(input,'$.release_id')=? ORDER BY rowid",
+        "SELECT id,state,detail,result FROM calls WHERE tool=?2
+         AND json_extract(input,'$.release_id')=?1 ORDER BY rowid",
     )?;
-    let rows = stmt.query_map([id], |r| {
+    let rows = stmt.query_map(params![id, tool], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -75,8 +81,7 @@ pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
             json!({"invocation":invocation,"state":state,"detail":detail,"evidence":evidence}),
         );
     }
-    record["validations"] = json!(validations);
-    Ok(Some(record))
+    Ok(json!(validations))
 }
 
 fn evidence(

@@ -169,5 +169,27 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "migration.rehearse.v1",
+    "description": "Rehearse a validated Linux coordination release on an isolated SQLite snapshot and record recovery evidence.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "migration.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "release_id": {
+          "type": "string"
+        },
+        "snapshot": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "release_id"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

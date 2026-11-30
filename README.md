@@ -91,6 +91,14 @@ Open a job with receiver `ascin.coordination` and JobType `ascin.release.v1`. Fo
 
 The publication invocation ID is the release ID. `GET /releases/{id}` returns the immutable manifest, its SHA-256, and validation receipts. The digest covers the compact UTF-8 JSON manifest with object keys sorted. On a separate release job, submit `release.validate.v1` with `{"release_id":"<publication-id>"}`. The tool checks the staged bytes against the digest, boots a temporary instance, and saves its source-read receipt and observed schema. Existing local operator authentication applies to both jobs. A smoke check establishes that the executable works on fresh state. Rehearsal of an existing dataset and activation approval have their own briefs.
 
+## Rehearse a Linux SQLite migration
+
+Publish and validate the target and previous releases. Include the previous release ID in the target manifest. To exercise a historical snapshot, place a consistent SQLite backup at `.ascin/state/rehearsal-inputs/<snapshot-id>.sqlite` and provide the matching retained Git refs and archived artifacts. To rehearse the current database schema, omit the snapshot ID and coordination takes a WAL-aware backup of its database.
+
+Open an `ascin.release.v2` job and invoke `migration.rehearse.v1` with `{"release_id":"<target>","snapshot":"<snapshot-id>"}`. The tool boots no workers during migration. It compares historical rows, verifies retained refs and artifact digests, and lets only a synthetic source read run during the recovery probe. Results appear with the release at `GET /releases/{id}`.
+
+For an upgrade with a compatible rollback claim, the previous executable must complete a probe admitted by the target. Otherwise the previous executable must open the restored pre-write state and the target must recover the admitted probe after a simulated restart. The rehearsal uses disposable copies and records the current user ID. Production service identity and host cutover are part of the launcher work.
+
 ## Project tracking
 
 Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The [implementation briefs](IMPLEMENTATION-BRIEFS.md) compare the prototype with that design and define the release, migration, launcher and rollout acceptance work.

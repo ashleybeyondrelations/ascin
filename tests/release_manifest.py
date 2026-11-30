@@ -69,7 +69,7 @@ def exercise(root):
         encoded = json.dumps(published["manifest"], sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False).encode()
         assert hashlib.sha256(encoded).hexdigest() == published["manifest_sha256"]
-        assert api("/releases/release") == {**published, "validations": []}
+        assert api("/releases/release") == {**published, "validations": [], "rehearsals": []}
         invoke(api, "same-job", "publisher", "release.validate.v1", {"release_id": "release"}, "failed")
         validated = invoke(api, "smoke", "tester", "release.validate.v1", {"release_id": "release"})["result"]
         assert validated["manifest_sha256"] == published["manifest_sha256"]

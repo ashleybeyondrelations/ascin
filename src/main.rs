@@ -1,6 +1,7 @@
 mod authoring;
 mod git;
 mod jobs;
+mod migration;
 mod provision;
 mod release;
 mod store;
@@ -206,6 +207,9 @@ fn main() -> store::Result<()> {
     }
     if args.len() == 1 && args[0] == "agent-provision" {
         return provision::adapter();
+    }
+    if args.first().is_some_and(|arg| arg == "rehearsal-store") {
+        return migration::command(&args[1..]);
     }
     serve(args)
 }
