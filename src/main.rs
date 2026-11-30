@@ -283,6 +283,21 @@ async fn tool_set(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown tool set".into()))
 }
 
+async fn named_set_binding(
+    State(hub): State<Hub>,
+    UrlPath((receiver, name)): UrlPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    compositions::binding(&hub.db.lock().expect("database lock"), &receiver, &name)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "unknown named tool-set binding".into(),
+            )
+        })
+}
+
 async fn tool_set_binding(
     State(hub): State<Hub>,
     UrlPath(receiver): UrlPath<String>,
@@ -300,9 +315,17 @@ async fn submit(
     Json(call): Json<Call>,
 ) -> Result<(StatusCode, Json<Receipt>), HttpError> {
     validate_id(&id)?;
-    if ["dep-", "cb-", "step-", "poll-", "agent-", "wait-"]
-        .iter()
-        .any(|prefix| id.starts_with(prefix))
+    if [
+        "dep-",
+        "cb-",
+        "step-",
+        "poll-",
+        "agent-",
+        "wait-",
+        "set-confirm-",
+    ]
+    .iter()
+    .any(|prefix| id.starts_with(prefix))
     {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -513,6 +536,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/tool-bindings/{receiver}", get(tool_bindings))
         .route("/tool-sets/{id}", get(tool_set))
         .route("/tool-set-bindings/{receiver}", get(tool_set_binding))
+        .route(
+            "/tool-set-bindings/{receiver}/{name}",
+            get(named_set_binding),
+        )
         .route("/receivers/{receiver}/credential", put(receiver::enroll))
         .route("/releases/{id}", get(get_release))
         .layer(middleware::from_fn_with_state(hub.clone(), authorize))
@@ -585,6 +612,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         )
         .route("/bridges/{link}/transfer-acks", put(transfers::ack))
         .route("/receivers/{receiver}/binding", get(receiver::binding))
+        .route(
+            "/receivers/{receiver}/bindings/{name}",
+            get(receiver::named_binding),
+        )
         .route(
             "/receivers/{receiver}/claim",
             axum::routing::post(receiver::claim),

@@ -43,7 +43,7 @@ pub fn retire(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     let hold:Option<String>=tx.query_row("SELECT CASE
         WHEN EXISTS(SELECT 1 FROM chain_runs r,json_each(r.bindings) step
             WHERE r.state IN ('ready','waiting') AND json_extract(step.value,'$.composition')=?1) THEN 'unsettled chain pins tool set'
-        WHEN EXISTS(SELECT 1 FROM composition_bindings WHERE composition=?1) THEN 'receiver selects tool set'
+        WHEN EXISTS(SELECT 1 FROM composition_intents WHERE composition=?1) OR EXISTS(SELECT 1 FROM composition_bindings WHERE composition=?1) THEN 'receiver selects tool set'
         WHEN EXISTS(SELECT 1 FROM composition_members m LEFT JOIN retirement r ON r.publication=m.composition WHERE m.revision=?1 AND r.retired_by IS NULL) THEN 'retained tool set uses revision'
         WHEN EXISTS(SELECT 1 FROM tool_bindings WHERE revision=?1) OR EXISTS(
             SELECT 1 FROM tool_set_bindings WHERE intended=?1 OR confirmed=?1) THEN 'receiver still selects publication'

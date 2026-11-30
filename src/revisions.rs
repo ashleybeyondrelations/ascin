@@ -332,7 +332,7 @@ fn activate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     let signer = authorize(state, &work.id, &approval, &input.signature)?;
     let mut connection = db.lock().expect("database lock");
     let tx = connection.transaction()?;
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM composition_bindings b JOIN composition_members m USING(composition) WHERE b.receiver=? AND m.tool=?)",params![receiver,revision.tool],|r|r.get::<_,bool>(0))? {return Err("tool is selected through its tool set".into());}
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT receiver,composition FROM composition_bindings UNION ALL SELECT receiver,composition FROM composition_intents) b JOIN composition_members m USING(composition) WHERE b.receiver=? AND m.tool=?)",params![receiver,revision.tool],|r|r.get::<_,bool>(0))? {return Err("tool is selected through its tool set".into());}
     let current: Option<(String, i64)> = tx
         .query_row(
             "SELECT revision,generation FROM tool_bindings WHERE receiver=? AND tool=?",

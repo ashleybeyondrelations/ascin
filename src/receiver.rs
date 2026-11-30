@@ -113,6 +113,20 @@ pub async fn binding(
     ))
 }
 
+pub async fn named_binding(
+    State(hub): State<Hub>,
+    Path((receiver, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    authenticate(&db, &receiver, &headers)?;
+    Ok(Json(
+        crate::compositions::binding(&db, &receiver, &name)
+            .map_err(internal)?
+            .unwrap_or(Value::Null),
+    ))
+}
+
 pub async fn claim(
     State(hub): State<Hub>,
     Path(receiver): Path<String>,
@@ -142,6 +156,31 @@ pub async fn claim(
     let mut payload = json!({"id":id,"tool":tool,"input":input});
     if let Some(binding) = crate::connectors::binding(&tx, &id).map_err(internal)? {
         payload["binding"] = binding;
+    }
+    if tool == "toolset.confirm.v2" {
+        match crate::compositions::receiver_plan(&tx, &hub.state, &id, &receiver) {
+            Ok(plan) => payload["set"] = plan,
+            Err(error) => {
+                let running: bool = tx
+                    .query_row(
+                        "SELECT state='remote-running' FROM calls WHERE id=?",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if running {
+                    // A receiver may already have applied this attempt and still hold its durable report.
+                    return Err((StatusCode::CONFLICT, error.to_string()));
+                }
+                tx.execute(
+                    "UPDATE calls SET state='failed',detail=? WHERE id=?",
+                    params![error.to_string(), id],
+                )
+                .map_err(internal)?;
+                tx.commit().map_err(internal)?;
+                return Ok(Json(Value::Null));
+            }
+        }
     }
     if tool == "toolset.confirm.v1" {
         let record = tool_sets::binding(&tx, &receiver)
@@ -223,6 +262,8 @@ pub async fn report(
         .filter(|s| !s.is_empty() && s.len() <= 1024)
     {
         Err(reason.to_owned())
+    } else if tool == "toolset.confirm.v2" {
+        Ok(crate::compositions::confirm(&tx,&id,&receiver,&outcome).map_err(|e|(StatusCode::UNPROCESSABLE_ENTITY,e.to_string()))?)
     } else if tool == "toolset.confirm.v1" {
         let set = input["tool_set"].as_str().unwrap_or("");
         let format = tool_sets::validated_format(&tx, set).map_err(internal)?;

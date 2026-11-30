@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 23] = [
+const MIGRATIONS: [(&str, &str); 24] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -73,6 +73,10 @@ const MIGRATIONS: [(&str, &str); 23] = [
     ),
     ("session-waits.v22", include_str!("waits.sql")),
     ("compositions.v23", include_str!("compositions.sql")),
+    (
+        "remote-compositions.v24",
+        include_str!("remote_compositions.sql"),
+    ),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -373,8 +377,14 @@ pub(crate) fn admit_linked(
     if let Some(rejection) = crate::connectors::pin(db, id, tool, job, input)? {
         return Ok(rejection);
     }
-    if tool == "receiver.interval.v1" || tool == "toolset.confirm.v1" {
+    if matches!(
+        tool,
+        "receiver.interval.v1" | "toolset.confirm.v1" | "toolset.confirm.v2"
+    ) {
         let enrolled: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM receiver_credentials r JOIN jobs j USING(receiver) WHERE j.id=?)",[job],|r|r.get(0))?;
+        if tool == "toolset.confirm.v2" && (!enrolled || !id.starts_with("set-confirm-")) {
+            return Ok(Admission::Forbidden);
+        }
         if tool == "receiver.interval.v1" {
             if !enrolled {
                 return Ok(Admission::Unselected);

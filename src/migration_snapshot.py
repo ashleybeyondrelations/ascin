@@ -59,6 +59,7 @@ _CATEGORIES = (
     ("connector_receivers","SELECT * FROM connector_receivers ORDER BY receiver",("receiver",),16),
     ("connector_bindings","SELECT * FROM connector_bindings ORDER BY receiver,revision",("receiver","revision"),16),
     ("assignment_wait_options","SELECT * FROM assignment_wait_options ORDER BY assignment",("assignment",),22),
+    ("composition_intents", "SELECT * FROM composition_intents ORDER BY receiver,name", ("receiver","name"), 24),
     ("compositions", "SELECT * FROM compositions ORDER BY id", ('id',), 23),
     ("removed_bindings", "SELECT * FROM removed_bindings ORDER BY receiver,tool", ("receiver","tool"), 23),
     ("composition_members", "SELECT * FROM composition_members ORDER BY composition,tool", ('composition', 'tool'), 23),

@@ -918,5 +918,30 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "toolset.confirm.v2",
+    "description": "Check and acknowledge an approved named group on its enrolled receiver.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "tool_set": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "tool_set",
+        "generation"
+      ],
+      "additionalProperties": false
+    }
   }
 ]
