@@ -83,6 +83,9 @@ struct Assignment {
 
 fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
     let tx = db.transaction()?;
+    if crate::rollout::paused(&tx)? {
+        return Ok(None);
+    }
     let row = tx
         .query_row(
             "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition

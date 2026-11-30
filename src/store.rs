@@ -31,13 +31,14 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 6] = [
+const MIGRATIONS: [(&str, &str); 7] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
     ("provisioning.v4", include_str!("provisioning.sql")),
     ("release.v5", include_str!("release.sql")),
     ("migration.v6", include_str!("migration.sql")),
+    ("rollout.v7", include_str!("rollout.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -141,6 +142,7 @@ pub enum Admission {
     UnknownJob,
     JobRequired,
     BadInput,
+    Draining,
     Forbidden,
     Conflict,
 }
@@ -179,6 +181,12 @@ pub fn admit_in(
                 Admission::Conflict
             },
         );
+    }
+    if crate::rollout::paused(db)? {
+        return Ok(Admission::Draining);
+    }
+    if tool == crate::rollout::TOOL && !crate::rollout::valid(input) {
+        return Ok(Admission::BadInput);
     }
     let Some(job) = job else {
         return Ok(Admission::JobRequired);
@@ -249,8 +257,13 @@ pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
          JOIN jobs j ON j.id=c.job JOIN job_actions a ON a.job_type=j.job_type AND a.tool=c.tool
          LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
          JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
-         WHERE c.state='queued' AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id) ORDER BY c.rowid LIMIT 1",
-            [],
+         WHERE c.state='queued' AND c.tool<>'release.activate.v1'
+           AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id)
+           AND (?1=0 OR EXISTS (
+             SELECT 1 FROM assignment_calls ac JOIN calls parent ON parent.id=ac.assignment
+             WHERE ac.invocation=c.id AND parent.state='running'))
+         ORDER BY c.rowid LIMIT 1",
+            [crate::rollout::paused(&tx)?],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
         )
         .optional()?;
@@ -387,6 +400,39 @@ mod tests {
             Admission::Forbidden
         ));
         assert_eq!(claim(&mut db)?.unwrap().source.to_str(), Some("checkout"));
+        Ok(())
+    }
+    #[test]
+    fn rollout_gate_preserves_queued_work_and_admission_retries() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db, "checkout")?;
+        db.execute(
+            "UPDATE receiver_bindings SET source_set='ascin.build-sources.v1' WHERE job_type='ascin.maintenance.v1'",
+            [],
+        )?;
+        assert!(matches!(
+            open(&mut db, "job", &maintenance())?,
+            Opening::Open(_)
+        ));
+        assert!(matches!(
+            admit(&db, "accepted", CHECK, Some("job"), &Null)?,
+            Admission::Accepted(_)
+        ));
+        db.execute("INSERT INTO rollout_gate VALUES (1,'accepted','[]',0)", [])?;
+        assert!(matches!(
+            admit(&db, "new", CHECK, Some("job"), &Null)?,
+            Admission::Draining
+        ));
+        assert!(matches!(
+            admit(&db, "accepted", CHECK, Some("job"), &Null)?,
+            Admission::Accepted(_)
+        ));
+        assert!(claim(&mut db)?.is_none());
+        assert_eq!(receipt(&db, "accepted")?.unwrap().state, "queued");
+        initialize(&mut db, "checkout")?;
+        assert!(claim(&mut db)?.is_none());
+        db.execute("DELETE FROM rollout_gate", [])?;
+        assert_eq!(claim(&mut db)?.unwrap().id, "accepted");
         Ok(())
     }
 }

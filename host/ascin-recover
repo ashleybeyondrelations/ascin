@@ -1,4 +1,7 @@
 #!/bin/sh
 set -eu
 root="${1:?usage: ascin-recover HOST_DIRECTORY}"
+if [ -f "$root/launcher/rollout_host.py" ]; then
+    exec /usr/bin/python3 -B "$root/launcher/rollout_host.py" "$root" drive
+fi
 exec /usr/bin/python3 "$root/launcher/host_launcher.py" "$root" recover

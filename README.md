@@ -115,7 +115,17 @@ A version-1 request specifies `action` (`activate` or `takeover`), `transaction_
 
 Sign the exact request file with the enrolled authority's Ed25519 key using `openssl pkeyutl -sign -rawin -inkey KEY -in REQUEST -out SIGNATURE`. Invoke `python3 "$host_dir/launcher/host_launcher.py" "$host_dir" submit REQUEST SIGNATURE`. A process interruption leaves the same transaction available to `host/ascin-recover "$host_dir"`. A cross-host takeover keeps the selected release and surviving dataset. Its approval must name the former host as `fenced_host` and record the independently performed fencing in `fence_evidence`. The launcher checks local locks before committing ownership.
 
-This interface assumes an operator has quiesced the affected hub and staged a verified dataset. Coordination-driven drain, approval handoff, and receipt reconciliation are the next brief.
+The direct host interface assumes an operator has quiesced the affected hub and staged a verified dataset. A coordination-driven rollout performs these steps through a registered action.
+
+## Activate from a release job
+
+Install `rollout_host.py`, `migration_snapshot.py`, and `release_check.py` alongside the host launcher modules. Bootstrap the initial host selection first, and use the systemd unit to run a coordinator with activation support. The serving dataset must have the release records and referenced artifacts available to its normal tools. Stage the approved release export and executable in the host directory.
+
+Use the signed host request format above, adding `drain_seconds` (1–300) and selecting either the existing compatible dataset or a new dataset ID. Coordination prepares a separate dataset after the drain, so a managed request omits `dataset_sha256`. An independently signed `rollback` request may select the immediately previous compatible release on the same dataset. Retain that release's staged evidence and executable.
+
+Put the signed request at `approvals/<invocation-id>.json` and detached signature at `approvals/<invocation-id>.sig` in the private host directory. Open an `ascin.release.v3` job and submit `release.activate.v1` with `{"release_id":"<release-id>"}`. The invocation ID must match the signed transaction ID. The host journal acknowledges the exact request before coordination pauses new admissions and ordinary claims. Claimed calls can persist outcomes during the drain. A deadline or ambiguous interrupted call aborts before the launcher stops the hub.
+
+The host executes the switch in an independent systemd unit. It verifies the selected service and runs an isolated source-read probe before the replacement opens admissions. Retrieve the terminal result with `GET /invocations/{id}` on the same endpoint. It records the signer key digest, selected generation, migration details, probe receipt and elapsed interruption. If the host process is interrupted, run `host/ascin-recover "$host_dir"` to continue the journal. An incompatible migration recovers forward after selection.
 
 ## Project tracking
 

@@ -191,5 +191,24 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "release.activate.v1",
+    "description": "Hand an approved Linux coordinator release to the enrolled host and record its outcome.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "rollout.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "release_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "release_id"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

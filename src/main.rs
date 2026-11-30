@@ -4,6 +4,7 @@ mod jobs;
 mod migration;
 mod provision;
 mod release;
+mod rollout;
 mod store;
 mod worker;
 
@@ -95,7 +96,13 @@ async fn open_job(
     Json(request): Json<jobs::OpenJob>,
 ) -> Result<Json<jobs::Job>, HttpError> {
     validate_id(&id)?;
-    match jobs::open(&mut hub.db.lock().expect("database lock"), &id, &request).map_err(internal)? {
+    let mut db = hub.db.lock().expect("database lock");
+    if rollout::paused(&db).map_err(internal)?
+        && jobs::lookup(&db, &id).map_err(internal)?.is_none()
+    {
+        return Err(draining());
+    }
+    match jobs::open(&mut db, &id, &request).map_err(internal)? {
         jobs::Opening::Open(job) => Ok(Json(job)),
         jobs::Opening::Conflict => Err((
             StatusCode::CONFLICT,
@@ -139,6 +146,13 @@ async fn get_release(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown release".into()))
 }
 
+fn draining() -> HttpError {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hub is draining for an approved rollout".into(),
+    )
+}
+
 async fn submit(
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
@@ -155,7 +169,7 @@ async fn submit(
     .map_err(internal)?;
     match result {
         Admission::Accepted(receipt) => {
-            let status = if matches!(receipt.state.as_str(), "queued" | "running") {
+            let status = if matches!(receipt.state.as_str(), "queued" | "running" | "handoff") {
                 let wake = if call.tool == "agent.provision.v1" {
                     &hub.provision_wake
                 } else {
@@ -172,6 +186,7 @@ async fn submit(
             StatusCode::CONFLICT,
             "ID already used for different invocation parameters".into(),
         )),
+        Admission::Draining => Err(draining()),
         Admission::BadInput => Err((
             StatusCode::BAD_REQUEST,
             "unexpected tool input; see registered contract".into(),
@@ -244,6 +259,11 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     let db = Arc::new(Mutex::new(connection));
     let (wake, receiver) = mpsc::sync_channel(1);
     let (provision_wake, provision_rx) = mpsc::sync_channel(1);
+    let rollout_db = db.clone();
+    let rollout_wake = wake.clone();
+    let rollout_provision = provision_wake.clone();
+    let rollout_state = state.clone();
+    let host_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from);
     let hub = Hub {
         provision_wake,
         db: db.clone(),
@@ -274,6 +294,18 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     std::thread::spawn(move || {
         if let Err(err) = worker::run(db, receiver, state) {
             eprintln!("worker stopped: {err}");
+            std::process::exit(1);
+        }
+    });
+    std::thread::spawn(move || {
+        if let Err(err) = rollout::run(
+            rollout_db,
+            rollout_wake,
+            rollout_provision,
+            rollout_state,
+            host_root,
+        ) {
+            eprintln!("rollout worker stopped: {err}");
             std::process::exit(1);
         }
     });

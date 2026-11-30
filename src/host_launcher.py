@@ -111,10 +111,10 @@ class Launcher:
         document = json.loads(data)
         fields = {"version", "transaction_id", "action", "host_id", "hub_id", "expected_generation",
                   "release_id", "manifest_sha256", "release_evidence_sha256", "dataset_id"}
-        optional = {"dataset_sha256", "fenced_host", "fence_evidence"}
+        optional = {"dataset_sha256", "fenced_host", "fence_evidence", "drain_seconds"}
         require(isinstance(document, dict) and fields <= document.keys() <= fields | optional,
                 "invalid approval fields")
-        require(document["version"] == 1 and document["action"] in ("activate", "takeover"),
+        require(document["version"] == 1 and document["action"] in ("activate", "takeover", "rollback"),
                 "unsupported approval")
         require(document["host_id"] == self.host_id and document["hub_id"] == self.hub_id,
                 "approval is for a different host or hub")
@@ -165,7 +165,7 @@ class Launcher:
                 "selected executable is missing or differs from its digest")
         return path
 
-    def preflight(self, approval, selected):
+    def preflight(self, approval, selected, *, managed=False, journal=None):
         record = self.release(approval)
         manifest = record["manifest"]
         target = {
@@ -190,6 +190,14 @@ class Launcher:
                             and isinstance(approval.get("fence_evidence"), str)
                             and approval["fence_evidence"].strip(),
                             "takeover requires signed evidence of fencing the former host")
+            elif approval["action"] == "rollback":
+                require(managed and same_dataset and target["schema_version"] == selected["schema_version"],
+                        "rollback requires a compatible, shared dataset")
+                last = next((tx["previous"] for tx in journal["transactions"].values()
+                             if tx["phase"] == "confirmed" and tx["target"] == selected), None)
+                require(last and all(last[key] == target[key] for key in
+                    ("release_id", "manifest_sha256", "dataset_id", "artifact_sha256", "schema_version")),
+                    "rollback must select the previous confirmed executable on the current dataset")
             else:
                 require(selected["host_id"] == self.host_id, "adopt the surviving hub before upgrading")
                 require(manifest["previous_release"] == selected["release_id"],
@@ -205,10 +213,11 @@ class Launcher:
                 if same_dataset:
                     require(target["schema_version"] == selected["schema_version"] and not staged,
                             "a shared dataset must already match the selected schema")
-                else:
+                elif not managed:
                     require(staged is not None, "selection of a new dataset requires its signed digest")
         self.binary(target)
-        self.dataset(target, staged)
+        if not managed or selected is None or target["dataset_id"] == selected["dataset_id"]:
+            self.dataset(target, staged)
         return target
 
     def readiness(self, selected):
@@ -236,6 +245,8 @@ class Launcher:
 
     def submit(self, request, signature):
         approval, fingerprint = self.approval(request, signature)
+        require("drain_seconds" not in approval and approval["action"] != "rollback",
+                "use coordination to submit a managed rollout")
         ident = approval["transaction_id"]
         with maintenance_lock(self.root / "maintenance.lock"):
             record = self.journal()
@@ -273,16 +284,7 @@ class Launcher:
                     locks.enter_context(maintenance_lock(directory / "hub.lock"))
                 dataset = self.dataset(target, tx["approval"].get("dataset_sha256"))
                 binary = self.binary(target)
-                for path in (binary, dataset / "coordination.sqlite", dataset / "dataset.json"):
-                    sync_path(path)
-                wal = dataset / "coordination.sqlite-wal"
-                if wal.is_file():
-                    sync_path(wal)
-                for path in (binary.parent, dataset, dataset.parent):
-                    sync_path(path, os.O_RDONLY | os.O_DIRECTORY)
-                record["selected"] = target
-                tx["phase"] = "selected"
-                durable_json(self.path, record)
+                self.commit(record, tx, binary, dataset)
         require(tx["phase"] == "selected" and record["selected"] == target, "inconsistent host journal")
         try:
             self.service.start()
@@ -294,10 +296,24 @@ class Launcher:
         record["pending"] = None
         durable_json(self.path, record)
 
+    def commit(self, record, tx, binary, dataset):
+        for path in (binary, dataset / "coordination.sqlite", dataset / "dataset.json"):
+            sync_path(path)
+        wal = dataset / "coordination.sqlite-wal"
+        if wal.is_file():
+            sync_path(wal)
+        for path in (binary.parent, dataset, dataset.parent):
+            sync_path(path, os.O_RDONLY | os.O_DIRECTORY)
+        record["selected"] = tx["target"]
+        tx["phase"] = "selected"
+        durable_json(self.path, record)
+
     def recover(self):
         with maintenance_lock(self.root / "maintenance.lock"):
             record = self.journal()
             if record["pending"] is not None:
+                require(not record["transactions"][record["pending"]].get("managed"),
+                        "use the coordinated rollout recovery entry point")
                 self.finish(record)
             return record
 
@@ -307,11 +323,12 @@ class Launcher:
         require(selected and selected["host_id"] == self.host_id, "this host has no selected hub")
         if record["pending"] is not None:
             pending = record["transactions"][record["pending"]]
-            require(pending["phase"] == "selected" and pending["target"] == selected,
+            require((pending["phase"] == "selected" and pending["target"] == selected)
+                    or (pending.get("managed") and pending["phase"] == "prepared" and pending["previous"] == selected),
                     "a pending transaction requires recovery before startup")
         binary = self.binary(selected)
         dataset = self.dataset(selected)
-        env = dict(os.environ, ASCIN_TOKEN=self.token(), ASCIN_PORT=str(self.port))
+        env = dict(os.environ, ASCIN_TOKEN=self.token(), ASCIN_PORT=str(self.port), ASCIN_HOST_ROOT=str(self.root))
         os.execve(binary, [binary, self.repository, dataset], env)
 
 
