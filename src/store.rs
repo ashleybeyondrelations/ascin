@@ -35,7 +35,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 10] = [
+const MIGRATIONS: [(&str, &str); 11] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -46,6 +46,10 @@ const MIGRATIONS: [(&str, &str); 10] = [
     ("tool-revisions.v8", include_str!("tool_revisions.sql")),
     ("tool-sets.v9", include_str!("tool_sets.sql")),
     ("launcher-release.v10", include_str!("launcher_release.sql")),
+    (
+        "maintenance-rollout.v11",
+        include_str!("maintenance_rollout.sql"),
+    ),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -283,6 +287,26 @@ pub(crate) fn admit_linked(
             "UPDATE calls SET tool_revision=? WHERE id=?",
             params![revision, id],
         )?;
+    }
+    if tool == "receiver.interval.v1" || tool == "toolset.confirm.v1" {
+        let enrolled: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM receiver_credentials r JOIN jobs j USING(receiver) WHERE j.id=?)",[job],|r|r.get(0))?;
+        if tool == "receiver.interval.v1" {
+            if !enrolled {
+                return Ok(Admission::Unselected);
+            }
+            if input.as_object().map(|v| v.len()) != Some(1)
+                || !input["seconds"]
+                    .as_u64()
+                    .is_some_and(|v| (1..=86400).contains(&v))
+            {
+                return Ok(Admission::BadInput);
+            }
+        } else if !crate::tool_sets::valid_confirmation(input) {
+            return Ok(Admission::BadInput);
+        }
+        if enrolled {
+            db.execute("UPDATE calls SET state='remote-queued' WHERE id=?", [id])?;
+        }
     }
     if tool == "agent.provision.v1" {
         if let Err(rejection) = crate::provision::reserve(db, id, job, input)? {

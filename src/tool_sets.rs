@@ -63,6 +63,11 @@ struct Confirm {
     generation: i64,
 }
 
+pub fn valid_confirmation(input: &Value) -> bool {
+    serde_json::from_value::<Confirm>(input.clone())
+        .is_ok_and(|v| !v.tool_set.is_empty() && v.generation > 0)
+}
+
 struct Set {
     producer: Revision,
     consumer: Revision,
@@ -70,6 +75,7 @@ struct Set {
 }
 
 fn read_set(db: &Connection, id: &str, source: &Path) -> Result<Set> {
+    crate::retirement::available(db, id)?;
     let (produce, consume, digest): (String, String, String) = db
         .query_row(
             "SELECT producer,consumer,digest FROM tool_sets WHERE id=?",
@@ -86,6 +92,7 @@ fn read_set(db: &Connection, id: &str, source: &Path) -> Result<Set> {
 }
 
 fn member(db: &Connection, id: &str, tool: &str, source: &Path) -> Result<Revision> {
+    crate::retirement::available(db, id)?;
     let revision = revisions::implementation(db, id)?.ok_or("unknown implementation revision")?;
     if revision.tool != tool || revision.repository != source {
         return Err("member must match the tool contract and job repository".into());
@@ -238,7 +245,7 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     Ok(())
 }
 
-fn validated_format(db: &Connection, id: &str) -> Result<u32> {
+pub(crate) fn validated_format(db: &Connection, id: &str) -> Result<u32> {
     db.query_row(
         "SELECT packet_format FROM tool_set_validations WHERE tool_set=? ORDER BY rowid LIMIT 1",
         [id],
@@ -310,9 +317,7 @@ fn confirm(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     let observed = probe(db, state, &work.id, &set, format)?;
     let mut db = db.lock().expect("database lock");
     let tx = db.transaction()?;
-    let changed=tx.execute("UPDATE tool_set_bindings SET confirmed=intended,confirmed_generation=generation,confirmation=?1
-        WHERE receiver=?2 AND intended=?3 AND generation=?4",params![work.id,target,input.tool_set,input.generation])?;
-    if changed != 1 {
+    if !confirm_generation(&tx, &work.id, &target, &input.tool_set, input.generation)? {
         return Err("intended selection changed during confirmation".into());
     }
     revisions::completed(
@@ -323,6 +328,17 @@ fn confirm(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     )?;
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) fn confirm_generation(
+    db: &Connection,
+    id: &str,
+    receiver: &str,
+    set: &str,
+    generation: i64,
+) -> rusqlite::Result<bool> {
+    Ok(db.execute("UPDATE tool_set_bindings SET confirmed=intended,confirmed_generation=generation,confirmation=?1
+        WHERE receiver=?2 AND intended=?3 AND generation=?4",params![id,receiver,set,generation])? == 1)
 }
 
 pub fn pin(

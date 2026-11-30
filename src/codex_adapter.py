@@ -85,8 +85,7 @@ def run(provider, request):
                  model=settings["model"], allowProviderModelFallback=False,
                  config={"model_reasoning_effort": settings["effort"]},
                  developerInstructions=(settings["purpose"] + " " + settings["handoff"] +
-                    " Use the registered source tools for all repository access. Read the file to obtain "
-                    "its current contents and commit. Pass a Git unified diff to the proposal tool."))
+                    " Use only the tools supplied with this assignment."))
     session = thread["thread"]["id"]
     exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
     turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"],

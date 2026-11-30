@@ -31,7 +31,8 @@ def hub(repo, state):
                               headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
                               data=None if payload is None else json.dumps(payload).encode())
                 with urlopen(req, timeout=10) as response:
-                    return json.load(response)
+                    return None if response.status == 204 else json.load(response)
+            api.url = url
             yield api
         finally:
             process.terminate()

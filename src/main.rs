@@ -3,7 +3,9 @@ mod git;
 mod jobs;
 mod migration;
 mod provision;
+mod receiver;
 mod release;
+mod retirement;
 mod revisions;
 mod rollout;
 mod store;
@@ -219,7 +221,7 @@ async fn submit(
         Admission::Accepted(receipt) => {
             let status = if matches!(
                 receipt.state.as_str(),
-                "queued" | "running" | "handoff" | "waiting"
+                "queued" | "running" | "handoff" | "waiting" | "remote-queued" | "remote-running"
             ) {
                 let wake = if call.tool == "agent.provision.v1" {
                     &hub.provision_wake
@@ -324,7 +326,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     let host_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from);
     let rollout_revision = revision_wake.clone();
     let hub = Hub {
-        revision_wake,
+        revision_wake: revision_wake.clone(),
         provision_wake,
         db: db.clone(),
         wake: wake.clone(),
@@ -337,11 +339,18 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/tool-bindings/{receiver}", get(tool_bindings))
         .route("/tool-sets/{id}", get(tool_set))
         .route("/tool-set-bindings/{receiver}", get(tool_set_binding))
+        .route("/receivers/{receiver}/credential", put(receiver::enroll))
         .route("/registry", get(registry))
         .route("/releases/{id}", get(get_release))
         .route("/jobs/{id}", put(open_job).get(get_job))
         .route("/invocations/{id}", put(submit).get(lookup))
         .layer(middleware::from_fn_with_state(hub.clone(), authorize))
+        .route("/receivers/{receiver}/binding", get(receiver::binding))
+        .route(
+            "/receivers/{receiver}/claim",
+            axum::routing::post(receiver::claim),
+        )
+        .route("/receivers/{receiver}/outcomes/{id}", put(receiver::report))
         .with_state(hub);
     let port: u16 = std::env::var("ASCIN_PORT")
         .unwrap_or_else(|_| "0".into())
@@ -350,7 +359,13 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     let provision_db = db.clone();
     let provision_state = state.clone();
     std::thread::spawn(move || {
-        if let Err(err) = provision::run(provision_db, provision_rx, wake, provision_state) {
+        if let Err(err) = provision::run(
+            provision_db,
+            provision_rx,
+            wake,
+            revision_wake,
+            provision_state,
+        ) {
             eprintln!("provisioning worker stopped: {err}");
             std::process::exit(1);
         }

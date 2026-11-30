@@ -168,6 +168,7 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
 }
 
 fn checked_revision(db: &Connection, id: &str, work: &Work) -> Result<Revision> {
+    crate::retirement::available(db, id)?;
     let revision = implementation(db, id)?.ok_or("unknown published implementation")?;
     if revision.repository != work.source {
         return Err("implementation is outside this job's repository".into());
@@ -337,6 +338,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         "tool.publish.v1" => publish(db, work),
         "tool.validate.v1" => validate(db, state, work),
         "tool.activate.v1" => activate(db, state, work),
+        "release.retire-tool.v1" => crate::retirement::retire(db, state, work),
         _ => Err("unknown tool revision operation".into()),
     }
 }

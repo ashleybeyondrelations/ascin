@@ -1,6 +1,7 @@
 """Exercise pinned dependencies and staged tool-set rollout through the HTTP API."""
 from contextlib import closing
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ import time
 from urllib.error import HTTPError
 
 from git_pin import PROJECT, hub
+from provisioning import reject
+sys.path.insert(0,str(PROJECT / "examples"))
+from receiver import request as receiver_request
 
 PRIMARY, PEER = "ascin.coordination", "ascin.tool-peer"
 PRODUCE, CONSUME = "probe.produce.v1", "probe.consume.v1"
@@ -69,11 +73,26 @@ def exercise(repo, state, stage, proposals=None):
         digest = api("/tool-sets/" + tool_set)["manifest_sha256"]
         document = {"action": "toolset.activate.v1", "invocation": ident, "receiver": job["receiver"],
                     "tool_set": tool_set, "manifest_sha256": digest, "expected_generation": generation}
+        return {"tool_set": tool_set, "expected_generation": generation, "signature": signature(document)}
+
+    def signature(document):
         body, detached = stage / "request.json", stage / "request.sig"
         body.write_bytes(json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode())
         subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
                         "-in", body, "-out", detached], check=True)
-        return {"tool_set": tool_set, "expected_generation": generation, "signature": detached.read_bytes().hex()}
+        return detached.read_bytes().hex()
+
+    def retire(api, target, ident, expected=None):
+        doc = {"action":"release.retire-tool.v1","invocation":ident,"publication":target}
+        receipt = call(api,ident,retirement,doc["action"],{"publication":target,"signature":signature(doc)},
+                       "failed" if expected else "succeeded")
+        if expected:
+            assert expected in receipt["detail"], receipt
+
+    secret = secrets.token_hex(32)
+    def run_peer(api, *options):
+        subprocess.run([sys.executable,"-B",PROJECT/"examples/receiver.py",api.url+"/receivers/"+PEER,
+                        repo,stage/"peer.sqlite",*options],check=True,env=dict(os.environ,ASCIN_RECEIVER_TOKEN=secret))
 
     def accept(api, ident, job, tool_set, generation):
         return call(api, ident, job, "toolset.activate.v1", signed(api, ident, job, tool_set, generation))
@@ -97,6 +116,7 @@ def exercise(repo, state, stage, proposals=None):
         return receipt
 
     with hub(repo, state) as api:
+        retirement = open_job(api, PRIMARY, "ascin.retirement.v1")
         publisher = open_job(api, PRIMARY, "ascin.tool-set-release.v1")
         tester = open_job(api, PRIMARY, "ascin.tool-set-release.v1")
         peer = open_job(api, PEER, "ascin.tool-set-release.v1")
@@ -122,6 +142,14 @@ def exercise(repo, state, stage, proposals=None):
         rejected = call(api,"reject-mixed",publisher,"toolset.activate.v1",signed(api,"reject-mixed",publisher,"mixed",1),"failed")
         assert "no successful validation" in rejected["detail"]
         assert binding(api,PRIMARY)["confirmed"] == "set-1"
+        retire(api,"set-1","in-service","receiver still selects")
+        retire(api,"producer-1","in-set","retained tool set")
+        api("/receivers/"+PEER+"/credential",{"token_sha256":hashlib.sha256(secret.encode()).hexdigest()})
+        reject(403,lambda:receiver_request(api.url,secret,"GET","/receivers/"+PRIMARY+"/binding"))
+        reject(403,lambda:receiver_request(api.url,secret,"PUT","/receivers/"+PRIMARY+"/outcomes/wrong",{"attempt":"other","outcome":{}}))
+        reject(401,lambda:receiver_request(api.url,secret,"GET","/registry"))
+        with closing(sqlite3.connect(state/"coordination.sqlite")) as db, db:
+            db.execute("UPDATE retirement_policy SET rollback_seconds=3")
         try:
             submit(api,"direct-consumer",caller,CONSUME,{"text":"direct","format":1})
         except HTTPError as error:
@@ -140,7 +168,9 @@ def exercise(repo, state, stage, proposals=None):
         accept(api,"intend-peer-two",peer,"set-2",1)
         confirm(api,"confirm-primary-two",publisher,"set-2",2)
         assert binding(api,PEER)["confirmed"] == "set-1" and binding(api,PEER)["pending"]
-        stale=confirm(api,"stale-peer",peer,"set-1",1,"failed")
+        submit(api,"stale-peer",peer,"toolset.confirm.v1",{"tool_set":"set-1","generation":1})
+        run_peer(api)
+        stale=wait(api,"stale-peer","failed")
         assert "intended" in stale["detail"]
         fresh=call(api,"new-one",caller,PRODUCE,{"text":"new"})
         verify(api,fresh,"set-2",2)
@@ -169,7 +199,17 @@ def exercise(repo, state, stage, proposals=None):
         preserved=verify(api,wait(api,"restart-parent"),"set-2",2)
         assert preserved["id"] == restart_child
         assert api("/invocations/held") == old
-        confirm(api,"peer-reconnect",peer,"set-2",2)
+        submit(api,"peer-reconnect",peer,"toolset.confirm.v1",{"tool_set":"set-2","generation":2})
+        assert receiver_request(api.url,secret,"GET","/receivers/"+PEER+"/binding")["pending"]
+        run_peer(api)
+        assert wait(api,"peer-reconnect")["result"]["probe"]["consumer"]["accepted_format"]==2
+        retire(api,"set-1","retained-rollback","rollback window")
+        time.sleep(3.1)
+        retire(api,"set-1","retired-old-set")
+        retire(api,"producer-1","retired-old-producer")
+        refused=call(api,"retired-activation",peer,"toolset.activate.v1",signed(api,"retired-activation",peer,"set-1",2),"failed")
+        assert "retired" in refused["detail"]
+        assert api("/tool-sets/set-1")["manifest"] and api("/invocations/held")==old
         verify(api,call(api,"peer-new",peer_caller,PRODUCE,{"text":"peer new"}),"set-2",2)
         assert not binding(api,PEER)["pending"]
     private.unlink()

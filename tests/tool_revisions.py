@@ -40,6 +40,12 @@ def exercise(repo, state, stage, source=None):
     subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True)
     os.environ["ASCIN_TOOL_APPROVAL_KEY"] = str(public)
 
+    if "--live-consumer" not in sys.argv:
+        provider = stage / "offline-codex"
+        provider.write_text("#!" + sys.executable + "\n" + (PROJECT / "tests/fake_codex.py").read_text())
+        provider.chmod(0o700)
+        os.environ["ASCIN_CODEX_BIN"] = str(provider)
+
     with hub(repo, state) as api:
         def open_job(job_type):
             return api("/jobs/"+secrets.token_hex(8), {"receiver":RECEIVER,"job_type":job_type})
@@ -126,6 +132,18 @@ def exercise(repo, state, stage, source=None):
         before=wait(api,"held","succeeded")
         assert before["result"] == {"text":"held","revision":1}
         assert submit("held",TOOL,caller,held) == before
+        consumer = open_job("ascin.consumer.v1")
+        submit("fresh-consumer","agent.provision.v1",consumer,{"role":"consumer.v1",
+               "instructions":"Use your registered echo tool with text managed-consumer."})
+        deadline = time.monotonic() + 320
+        while api("/assignments/fresh-consumer")["state"] in ("queued","running") and time.monotonic() < deadline:
+            time.sleep(.1)
+        managed = api("/assignments/fresh-consumer")
+        assert managed["state"] == "succeeded", managed
+        used = api("/invocations/" + managed["result"]["invocation"])
+        assert used["result"] == {"text":"managed-consumer","revision":2} and used["implementation"]["revision"] == second
+        call("switch-back","tool.activate.v1",publisher,activation("switch-back",first,2))
+        assert call("after-rollback",TOOL,caller,{"text":"after"})["implementation"]["revision"] == first
         selected=api(binding)
     with hub(repo,state) as api:
         assert api(binding) == selected

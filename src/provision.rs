@@ -31,8 +31,9 @@ pub fn reserve(
         return Ok(Err(Admission::BadInput));
     }
     let count = db.execute(
-        "INSERT INTO assignments(invocation,settings)
-        SELECT ?1,s.settings FROM role_settings s JOIN agent_roles r USING(id)
+        "INSERT INTO assignments(invocation,settings,completion_tool)
+        SELECT ?1,s.settings,g.tool FROM role_settings s JOIN agent_roles r USING(id)
+        JOIN role_completion g ON g.role=r.id
         JOIN jobs j ON j.job_type=r.job_type AND j.source_set=r.source_set
         WHERE s.id=?2 AND j.id=?3",
         params![id, request.role, job],
@@ -78,6 +79,7 @@ struct Assignment {
     job: String,
     settings: Value,
     instructions: String,
+    completion_tool: String,
     tool: Tool,
 }
 
@@ -88,7 +90,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
     }
     let row = tx
         .query_row(
-            "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition
+            "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition,a.completion_tool
         FROM calls c JOIN assignments a ON c.id=a.invocation JOIN tools t ON t.id=c.tool
         WHERE c.state='queued' ORDER BY c.rowid LIMIT 1",
             [],
@@ -99,11 +101,12 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
                     r.get::<_, String>(2)?,
                     r.get(3)?,
                     r.get::<_, String>(4)?,
+                    r.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, job, settings, instructions, definition)) = row else {
+    let Some((id, job, settings, instructions, definition, completion_tool)) = row else {
         return Ok(None);
     };
     tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
@@ -113,6 +116,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
         job,
         settings: serde_json::from_str(&settings)?,
         instructions,
+        completion_tool,
         tool: serde_json::from_str(&definition)?,
     }))
 }
@@ -120,6 +124,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
 fn invoke(
     db: &Database,
     wake: &mpsc::SyncSender<()>,
+    revision_wake: &mpsc::SyncSender<()>,
     a: &Assignment,
     tool: &str,
     input: &Value,
@@ -150,10 +155,14 @@ fn invoke(
         tx.commit()?;
     }
     let _ = wake.try_send(());
+    let _ = revision_wake.try_send(());
     loop {
         let receipt = store::receipt(&db.lock().expect("database lock"), &id)?
             .ok_or("missing child receipt")?;
-        if !matches!(receipt.state.as_str(), "running" | "queued") {
+        if !matches!(
+            receipt.state.as_str(),
+            "running" | "queued" | "waiting" | "handoff" | "remote-queued" | "remote-running"
+        ) {
             return Ok(serde_json::to_value(receipt)?);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -170,6 +179,7 @@ fn send(pipe: &mut impl Write, value: &Value) -> Result<()> {
 fn execute(
     db: &Database,
     wake: &mpsc::SyncSender<()>,
+    revision_wake: &mpsc::SyncSender<()>,
     a: &Assignment,
     state: &Path,
 ) -> Result<Value> {
@@ -198,7 +208,7 @@ fn execute(
             &json!({"settings":a.settings,"instructions":a.instructions}),
         )?;
         let mut started = false;
-        let mut candidate = None;
+        let mut completed = None;
         for line in reader.lines() {
             let event: Value = serde_json::from_str(&line?)?;
             match event["event"].as_str() {
@@ -219,12 +229,14 @@ fn execute(
                 }
                 Some("call") if started => {
                     let tool = event["tool"].as_str().ok_or("missing tool")?;
-                    let reply = match invoke(db, wake, a, tool, &event["input"]) {
+                    let reply = match invoke(db, wake, revision_wake, a, tool, &event["input"]) {
                         Ok(receipt) => {
-                            if tool == "source.apply.v1" && receipt["state"] == "succeeded" {
-                                candidate = Some(
-                                    json!({"candidate":receipt["id"],"commit":receipt["result"]["commit"]}),
-                                );
+                            if tool == a.completion_tool && receipt["state"] == "succeeded" {
+                                completed = Some(if tool == "source.apply.v1" {
+                                    json!({"candidate":receipt["id"],"commit":receipt["result"]["commit"]})
+                                } else {
+                                    json!({"invocation":receipt["id"]})
+                                });
                             }
                             receipt
                         }
@@ -233,8 +245,13 @@ fn execute(
                     send(&mut output, &reply)?;
                 }
                 Some("done") if started => {
-                    return candidate
-                        .ok_or("assignment ended without a successful candidate receipt".into())
+                    return completed.ok_or_else(|| {
+                        format!(
+                            "assignment requires a successful {} receipt",
+                            a.completion_tool
+                        )
+                        .into()
+                    })
                 }
                 Some("error") => {
                     return Err(event["detail"]
@@ -262,12 +279,13 @@ pub fn run(
     db: Database,
     rx: mpsc::Receiver<()>,
     wake: mpsc::SyncSender<()>,
+    revision_wake: mpsc::SyncSender<()>,
     state: std::path::PathBuf,
 ) -> Result<()> {
     loop {
         let next = claim(&mut db.lock().expect("database lock"))?;
         if let Some(a) = next {
-            let (status, reply, detail) = match execute(&db, &wake, &a, &state) {
+            let (status, reply, detail) = match execute(&db, &wake, &revision_wake, &a, &state) {
                 Ok(v) => ("succeeded", Some(v.to_string()), None),
                 Err(e) => ("failed", None, Some(e.to_string())),
             };

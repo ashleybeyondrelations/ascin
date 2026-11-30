@@ -22,12 +22,16 @@ for line in sys.stdin:
     elif method == "thread/start":
         p = msg["params"]
         assert p["model"] == "gpt-6.1-sol" and p["config"]["model_reasoning_effort"] == "medium"
-        assert {t["name"] for t in p["dynamicTools"]} == {"source_read_v1","source_apply_v1"}
+        actions = {t["name"] for t in p["dynamicTools"]}
+        assert actions in ({"source_read_v1","source_apply_v1"},{"probe_echo_v1"})
         emit(id=msg["id"],result={"thread":{"id":session},"model":p["model"],"reasoningEffort":"medium"})
     elif method == "turn/start":
         assert msg["params"]["effort"] == "medium"
         emit(id=msg["id"],result={"turn":{"id":turn}})
-        call(10,"source_read_v1",{"path":"README.md"})
+        if actions == {"probe_echo_v1"}:
+            call(11,"probe_echo_v1",{"text":"managed-consumer"})
+        else:
+            call(10,"source_read_v1",{"path":"README.md"})
     elif msg.get("id") == 10:
         data = json.loads(msg["result"]["contentItems"][0]["text"])["result"]
         assert data["content"] == "before\n"

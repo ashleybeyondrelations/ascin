@@ -46,7 +46,7 @@ def run(root, live=False):
         os.environ["ASCIN_CODEX_BIN"] = str(launcher)
     with hub(repo, state) as api:
         registry = api("/registry")
-        role, = registry["agent_roles"]
+        role = next(r for r in registry["agent_roles"] if r["id"] == "maintainer.v1")
         assert registry["agent_profiles"] == [{"id":role["profile"],"model":role["model"],"effort":role["effort"]}]
         assert (role["model"],role["effort"]) == ("gpt-6.1-sol","medium")
         api("/jobs/old", OPEN)

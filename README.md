@@ -141,9 +141,11 @@ Open an `ascin.probe.v1` job to call `probe.echo.v1` with `text` and optionally 
 
 Publish the producer and consumer as individual implementation revisions with `tool.publish.v1`. An `ascin.tool-set-release.v1` job can then invoke `toolset.publish.v1` with those IDs as `producer` and `consumer`. The resulting immutable manifest records their exact commits and the dependency edge. A separate job runs `toolset.validate.v1` with `tool_set` and `expected_format` to exercise both members together. Resolve the manifest and validation receipts with `GET /tool-sets/{id}`.
 
-Sign the compact sorted-key JSON object containing `action` (`toolset.activate.v1`), `invocation`, `receiver`, `tool_set`, `manifest_sha256`, and `expected_generation` with the enrolled tool approval key. Submit `toolset.activate.v1` with `tool_set`, `expected_generation` and the detached hex `signature`. This records the intended selection for the job's receiver. `toolset.confirm.v1` takes the exact `tool_set` and `generation`, tests both members and confirms that selection for the receiver. `GET /tool-set-bindings/{receiver}` shows both generations. The prototype provides two local receiver IDs, `ascin.coordination` and `ascin.tool-peer`, and uses the existing local operator credential for readiness checks.
+Sign the compact sorted-key JSON object containing `action` (`toolset.activate.v1`), `invocation`, `receiver`, `tool_set`, `manifest_sha256`, and `expected_generation` with the enrolled tool approval key. Submit `toolset.activate.v1` with `tool_set`, `expected_generation` and the detached hex `signature`. This records the intended selection for the job's receiver. `toolset.confirm.v1` takes the exact `tool_set` and `generation`, tests both members and confirms that selection for the receiver. `GET /tool-set-bindings/{receiver}` shows both generations. The prototype provides two receiver IDs, `ascin.coordination` and `ascin.tool-peer`. Coordination runs the check for a local receiver. To delegate it to an independently running receiver, enroll a private token's SHA-256 using the operator API at `PUT /receivers/{receiver}/credential`. Coordination queues the same confirmation tool for that receiver. The scoped token can read that binding, claim its own work and return its outcome. The receiver probes the manifest's pinned commits from its enrolled Git mirror.
 
-Call `probe.produce.v1` from an `ascin.pipeline.v1` job. The producer pins the receiver's confirmed set when admitted. Coordination records the consumer as a dependent invocation of that same set. The producer can release its worker slot while the consumer is queued. The final receipt includes the producer packet, consumer output and dependent invocation ID. Older manifests remain available for pinned work and rollback.
+The [example receiver](examples/receiver.py) also implements `receiver.interval.v1`. It stores the setting and pending outcome in a single local transaction. On reconnect it delivers the recorded outcome against the same invocation and attempt. The prototype listener stays on loopback.
+
+Call `probe.produce.v1` from an `ascin.pipeline.v1` job. The producer pins the receiver's confirmed set when admitted. Coordination records the consumer as a dependent invocation of that same set. The producer can release its worker slot while the consumer is queued. The final receipt includes the producer packet, consumer output and dependent invocation ID. Older manifests remain available for pinned work and rollback. The signed `release.retire-tool.v1` action retires an unused publication after active bindings, outstanding pins and the rollback window clear. The default rollback window is 24 hours. Retired manifests and invocation receipts remain readable.
 
 ## Upgrade the Linux host launcher
 
@@ -158,3 +160,16 @@ A takeover already in progress keeps its pinned launcher. After it finishes, run
 ## Project tracking
 
 Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The [implementation briefs](IMPLEMENTATION-BRIEFS.md) compare the prototype with that design and define the release, migration, launcher and rollout acceptance work.
+
+## Run the Linux acceptance tests
+
+Run the repository suite with `cargo test --locked --offline` after preparing the local Rust toolchain. The additional rollout tests use disposable datasets under `.ascin/scratch`.
+
+| Test | How to run |
+|---|---|
+| Native coordinator cutover, compatible rollback and forward migration recovery | `python3 -B tests/native_rollout.py` with Cargo on PATH and a running systemd user manager |
+| Native launcher trial under the service account | `python3 -B tests/launcher_upgrade.py target/debug/ascin --systemd` |
+| Docker takeover, receiver receipt replay and launcher startup recovery | `python3 -B tests/docker_takeover.py target/debug/ascin IMAGE` with an existing Linux image containing Python 3.11+, Git, OpenSSL 3 and a compatible C runtime. The test uses two network-isolated containers and a shared test directory. |
+| Live managed Consumer of the newly approved tool | `python3 -B tests/tool_revisions.py target/debug/ascin --live-consumer` with the enrolled inference runtime signed in |
+
+The Docker test kills the original container before the replacement takes ownership. It then restarts the replacement during a pending launcher trial. A separate Linux cold-boot trial is needed to verify recovery across a host reboot.

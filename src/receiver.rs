@@ -1,0 +1,274 @@
+//! Receiver-scoped delivery. A receiver resumes the same attempt until it acknowledges it.
+use crate::{internal, rollout, tool_sets, HttpError, Hub};
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credential {
+    token_sha256: String,
+}
+
+pub async fn enroll(
+    State(hub): State<Hub>,
+    Path(receiver): Path<String>,
+    Json(input): Json<Credential>,
+) -> Result<StatusCode, HttpError> {
+    let digest = &input.token_sha256;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "expected a lowercase SHA-256 digest".into(),
+        ));
+    }
+    let db = hub.db.lock().expect("database lock");
+    if rollout::paused(&db).map_err(internal)? {
+        return Err(crate::draining());
+    }
+    let local_confirm: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM calls c JOIN jobs j ON j.id=c.job
+        WHERE j.receiver=? AND c.tool='toolset.confirm.v1' AND c.state IN ('queued','running'))",
+            [&receiver],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if local_confirm {
+        return Err((
+            StatusCode::CONFLICT,
+            "local confirmation in progress".into(),
+        ));
+    }
+    let count = db
+        .execute(
+            "INSERT INTO receiver_credentials SELECT ?1,?2 WHERE EXISTS
+        (SELECT 1 FROM receiver_bindings WHERE receiver=?1) AND NOT EXISTS
+        (SELECT 1 FROM receiver_credentials WHERE token_sha256=?2 AND receiver<>?1)
+        ON CONFLICT(receiver) DO UPDATE SET token_sha256=excluded.token_sha256",
+            params![receiver, digest],
+        )
+        .map_err(internal)?;
+    if count == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "unknown receiver or credential already bound".into(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn authenticate(db: &Connection, receiver: &str, headers: &HeaderMap) -> Result<(), HttpError> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| v.len() >= 32)
+        .ok_or((
+            StatusCode::UNAUTHORIZED,
+            "receiver credential required".into(),
+        ))?;
+    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+    let allowed: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receiver_credentials WHERE receiver=? AND token_sha256=?)",
+            params![receiver, digest],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "credential does not grant this receiver".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn binding(
+    State(hub): State<Hub>,
+    Path(receiver): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    authenticate(&db, &receiver, &headers)?;
+    Ok(Json(
+        tool_sets::binding(&db, &receiver)
+            .map_err(internal)?
+            .unwrap_or(Value::Null),
+    ))
+}
+
+pub async fn claim(
+    State(hub): State<Hub>,
+    Path(receiver): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    authenticate(&tx, &receiver, &headers)?;
+    if rollout::paused(&tx).map_err(internal)? {
+        return Err(crate::draining());
+    }
+    let work: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT c.id,c.tool,c.input FROM calls c JOIN jobs j ON j.id=c.job
+        WHERE j.receiver=? AND c.state IN ('remote-running','remote-queued')
+        ORDER BY c.state='remote-running' DESC,c.rowid LIMIT 1",
+            [&receiver],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((id, tool, input)) = work else {
+        return Ok(Json(Value::Null));
+    };
+    let input: Value = serde_json::from_str(&input).map_err(internal)?;
+    let mut payload = json!({"id":id,"tool":tool,"input":input});
+    if tool == "toolset.confirm.v1" {
+        let record = tool_sets::binding(&tx, &receiver)
+            .map_err(internal)?
+            .unwrap_or(Value::Null);
+        if record["intended"] != input["tool_set"] || record["generation"] != input["generation"] {
+            tx.execute(
+                "UPDATE calls SET state='failed',detail='intended selection changed' WHERE id=?",
+                [&id],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            return Ok(Json(Value::Null));
+        }
+        payload["set"] = tool_sets::lookup(&tx, input["tool_set"].as_str().unwrap_or(""))
+            .map_err(internal)?
+            .ok_or_else(|| internal("missing set"))?;
+    }
+    tx.execute("INSERT OR IGNORE INTO receiver_attempts(invocation,attempt) VALUES (?,lower(hex(randomblob(16))))",[&id]).map_err(internal)?;
+    let attempt: String = tx
+        .query_row(
+            "SELECT attempt FROM receiver_attempts WHERE invocation=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    payload["attempt"] = json!(attempt);
+    tx.execute("UPDATE calls SET state='remote-running' WHERE id=?", [id])
+        .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(payload))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    attempt: String,
+    outcome: Value,
+}
+
+pub async fn report(
+    State(hub): State<Hub>,
+    Path((receiver, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(report): Json<Report>,
+) -> Result<Json<Value>, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    authenticate(&tx, &receiver, &headers)?;
+    let work:Option<(String,String,String,Option<String>)>=tx.query_row("SELECT c.tool,c.input,c.state,a.outcome FROM receiver_attempts a
+        JOIN calls c ON c.id=a.invocation JOIN jobs j ON j.id=c.job WHERE a.invocation=? AND j.receiver=? AND a.attempt=?",
+        params![id,receiver,report.attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(internal)?;
+    let conflict = || {
+        (
+            StatusCode::CONFLICT,
+            "attempt or outcome conflicts with the recorded invocation".into(),
+        )
+    };
+    let Some((tool, input, state, previous)) = work else {
+        return Err(conflict());
+    };
+    let outcome = report.outcome;
+    if let Some(previous) = previous {
+        if previous != outcome.to_string() {
+            return Err(conflict());
+        }
+        return Ok(Json(json!({"id":id,"state":state})));
+    }
+    if rollout::paused(&tx).map_err(internal)? {
+        return Err(crate::draining());
+    }
+    if state != "remote-running" {
+        return Err(conflict());
+    }
+    let input: Value = serde_json::from_str(&input).map_err(internal)?;
+    let result = if let Some(reason) = outcome
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 1024)
+    {
+        Err(reason.to_owned())
+    } else if tool == "toolset.confirm.v1" {
+        let set = input["tool_set"].as_str().unwrap_or("");
+        let format = tool_sets::validated_format(&tx, set).map_err(internal)?;
+        let digest: String = tx
+            .query_row("SELECT digest FROM tool_sets WHERE id=?", [set], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        if outcome["manifest_sha256"] != digest
+            || outcome["producer"] != json!({"text":"set-validation","format":format})
+            || tool_sets::verify_consumer(&outcome["producer"], &outcome["consumer"]).is_err()
+        {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "receiver proof differs from validated manifest".into(),
+            ));
+        }
+        if tool_sets::confirm_generation(
+            &tx,
+            &id,
+            &receiver,
+            set,
+            input["generation"].as_i64().unwrap_or(-1),
+        )
+        .map_err(internal)?
+        {
+            Ok(
+                json!({"receiver":receiver,"generation":input["generation"],"tool_set":set,"probe":outcome}),
+            )
+        } else {
+            Err("intended selection changed during confirmation".into())
+        }
+    } else if tool == "receiver.interval.v1" && outcome == input {
+        Ok(outcome.clone())
+    } else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unexpected receiver result".into(),
+        ));
+    };
+    let (state, result, detail) = match result {
+        Ok(v) => ("succeeded", Some(v.to_string()), None),
+        Err(e) => ("failed", None, Some(e)),
+    };
+    tx.execute(
+        "UPDATE calls SET state=?,result=?,detail=? WHERE id=?",
+        params![state, result, detail, id],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "UPDATE receiver_attempts SET outcome=? WHERE invocation=?",
+        params![outcome.to_string(), id],
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(json!({"id":id,"state":state})))
+}

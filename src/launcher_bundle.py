@@ -32,7 +32,7 @@ def build(source, destination):
     contents = {name: (source / name).read_bytes() for name in COMPONENTS}
     contents[MANIFEST] = canonical({
         "version": 1, "target": TARGET, "host_protocol": 1,
-        "journal_versions": [1], "coordinator_schemas": [5, 6, 7, 8, 9, 10],
+        "journal_versions": [1], "coordinator_schemas": [5, 6, 7, 8, 9, 10, 11],
         "components": {name: sha(data) for name, data in contents.items()},
     })
     destination.parent.mkdir(parents=True, exist_ok=True)
