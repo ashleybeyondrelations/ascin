@@ -68,7 +68,11 @@ pub async fn enroll(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn authenticate(db: &Connection, receiver: &str, headers: &HeaderMap) -> Result<(), HttpError> {
+pub(crate) fn authenticate(
+    db: &Connection,
+    receiver: &str,
+    headers: &HeaderMap,
+) -> Result<(), HttpError> {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -120,10 +124,11 @@ pub async fn claim(
     if rollout::paused(&tx).map_err(internal)? {
         return Err(crate::draining());
     }
+    crate::lifetime::expire(&tx).map_err(internal)?;
     let work: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT c.id,c.tool,c.input FROM calls c JOIN jobs j ON j.id=c.job
-        WHERE j.receiver=? AND c.state IN ('remote-running','remote-queued')
+            "SELECT c.id,c.tool,c.input FROM calls c JOIN call_context j ON j.id=c.id
+        WHERE j.receiver=? AND NOT EXISTS(SELECT 1 FROM pool_calls pc WHERE pc.invocation=c.id) AND c.state IN ('remote-running','remote-queued') AND NOT EXISTS(SELECT 1 FROM connector_pins p JOIN connector_bindings b USING(receiver,revision) WHERE p.invocation=c.id AND (b.revoked OR NOT b.connected OR coalesce(b.checked_until,0)<=unixepoch() OR b.confirmation IS NULL))
         ORDER BY c.state='remote-running' DESC,c.rowid LIMIT 1",
             [&receiver],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -135,6 +140,9 @@ pub async fn claim(
     };
     let input: Value = serde_json::from_str(&input).map_err(internal)?;
     let mut payload = json!({"id":id,"tool":tool,"input":input});
+    if let Some(binding) = crate::connectors::binding(&tx, &id).map_err(internal)? {
+        payload["binding"] = binding;
+    }
     if tool == "toolset.confirm.v1" {
         let record = tool_sets::binding(&tx, &receiver)
             .map_err(internal)?
@@ -184,7 +192,7 @@ pub async fn report(
     let tx = db.transaction().map_err(internal)?;
     authenticate(&tx, &receiver, &headers)?;
     let work:Option<(String,String,String,Option<String>)>=tx.query_row("SELECT c.tool,c.input,c.state,a.outcome FROM receiver_attempts a
-        JOIN calls c ON c.id=a.invocation JOIN jobs j ON j.id=c.job WHERE a.invocation=? AND j.receiver=? AND a.attempt=?",
+        JOIN calls c ON c.id=a.invocation JOIN call_context j ON j.id=c.id WHERE a.invocation=? AND j.receiver=? AND a.attempt=?",
         params![id,receiver,report.attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(internal)?;
     let conflict = || {
         (
@@ -246,6 +254,13 @@ pub async fn report(
             )
         } else {
             Err("intended selection changed during confirmation".into())
+        }
+    } else if let Some(raw)=tx.query_row("SELECT t.definition FROM connector_pins p JOIN calls c ON c.id=p.invocation JOIN tools t ON t.id=c.tool WHERE p.invocation=?",[&id],|r|r.get::<_,String>(0)).optional().map_err(internal)? {
+        let recipe:crate::store::Tool=serde_json::from_str(&raw).map_err(internal)?;
+        match recipe.output_schema {
+            Some(schema)=>schema.validate(&outcome).map(|_|outcome.clone()).map_err(|e|e.to_string()),
+            None if outcome.is_object()=>Ok(outcome.clone()),
+            None=>Err("expected a JSON object from the receiver".into())
         }
     } else if tool == "receiver.interval.v1" && outcome == input {
         Ok(outcome.clone())

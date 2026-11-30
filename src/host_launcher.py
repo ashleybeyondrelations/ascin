@@ -128,7 +128,8 @@ class Launcher:
 
     def release(self, approval):
         digest = approval["manifest_sha256"]
-        record = read_json(self.root / "releases" / (digest + ".json"))
+        evidence = self.root / "releases" / (approval["release_evidence_sha256"] + ".json")
+        record = read_json(evidence if evidence.exists() else self.root / "releases" / (digest + ".json"))
         require(manifest_checksum(record) == approval["release_evidence_sha256"],
                 "staged release evidence differs from approval")
         manifest = record["manifest"]
@@ -190,6 +191,7 @@ class Launcher:
         target = {
             "host_id": self.host_id, "generation": approval["expected_generation"] + 1,
             "release_id": approval["release_id"], "manifest_sha256": approval["manifest_sha256"],
+            "release_evidence_sha256": approval["release_evidence_sha256"],
             "dataset_id": approval["dataset_id"], "schema_version": manifest["schema_version"],
             "artifact_sha256": manifest["artifact_sha256"],
         }
@@ -350,6 +352,15 @@ class Launcher:
         binary = self.binary(selected)
         dataset = self.dataset(selected)
         env = dict(os.environ, ASCIN_TOKEN=self.token(), ASCIN_PORT=str(self.port), ASCIN_HOST_ROOT=str(self.root))
+        releases = self.root / "releases"
+        evidence = releases / (selected.get("release_evidence_sha256", selected["manifest_sha256"]) + ".json")
+        manifest = read_json(evidence if evidence.exists() else releases / (selected["manifest_sha256"] + ".json"))["manifest"]
+        require(manifest_checksum(manifest) == selected["manifest_sha256"], "serving source manifest differs")
+        source = manifest.get("source", {})
+        env.pop("ASCIN_SERVING_SOURCE", None)
+        env.pop("ASCIN_SERVING_REPOSITORY", None)
+        if source.get("repository") == str(self.repository) and source.get("commit"):
+            env.update(ASCIN_SERVING_SOURCE=source["commit"], ASCIN_SERVING_REPOSITORY=str(self.repository))
         os.execve(binary, [binary, self.repository, dataset], env)
 
 

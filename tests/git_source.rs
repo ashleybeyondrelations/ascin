@@ -81,3 +81,23 @@ fn launcher_upgrade_recovers_last_confirmed_package() {
         .expect("Python is required for the launcher upgrade regression");
     assert!(status.success(), "launcher upgrade integration test failed");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn enrolled_linux_host_participants_extend_the_registered_toolset() {
+    let status = Command::new("python3")
+        .args(["-B", "tests/capability.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("capability acceptance runtime");
+    assert!(status.success());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn monitor_and_peer_hubs_reconcile() {
+    assert!(Command::new("python3")
+        .args(["-B", "tests/command_bridge.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("monitor runtime")
+        .success());
+}

@@ -40,6 +40,44 @@ _CATEGORIES = (
     ("tool_sets", "SELECT * FROM tool_sets ORDER BY id", ("id",), 9),
     ("receiver_credentials", "SELECT * FROM receiver_credentials ORDER BY receiver", ("receiver",), 11),
     ("receiver_attempts", "SELECT * FROM receiver_attempts ORDER BY invocation", ("invocation",), 11),
+    ("participants","SELECT * FROM participants ORDER BY id",("id",),12),
+    ("handoffs","SELECT * FROM handoffs ORDER BY invocation,recipient",("invocation","recipient"),12),
+    ("grant_managers","SELECT * FROM grant_managers ORDER BY id",("id",),14),
+    ("grants","SELECT * FROM grants ORDER BY id",("id",),14),
+    ("grant_requests","SELECT * FROM grant_requests ORDER BY id",("id",),14),
+    ("kinds","SELECT * FROM kinds ORDER BY kind,revision",("kind","revision"),14),
+    ("kind_defaults","SELECT * FROM kind_defaults ORDER BY kind",("kind",),14),
+    ("instances","SELECT * FROM instances ORDER BY id",("id",),14),
+    ("cancelled_jobs","SELECT * FROM cancelled_jobs ORDER BY job",("job",),14),
+    ("call_lifetimes","SELECT * FROM call_lifetimes ORDER BY invocation",("invocation",),14),
+    ("packets","SELECT * FROM packets ORDER BY position",("position",),15),
+    ("subscriptions","SELECT * FROM subscriptions ORDER BY id",("id",),15),
+    ("deliveries","SELECT * FROM deliveries ORDER BY subscription,packet",("subscription","packet"),15),
+    ("schedules","SELECT * FROM schedules ORDER BY id",("id",),15),
+    ("connector_receivers","SELECT * FROM connector_receivers ORDER BY receiver",("receiver",),16),
+    ("connector_bindings","SELECT * FROM connector_bindings ORDER BY receiver,revision",("receiver","revision"),16),
+    ("receiver_operations","SELECT * FROM receiver_operations ORDER BY receiver,tool",("receiver","tool"),21),
+    ("connector_pins","SELECT * FROM connector_pins ORDER BY invocation",("invocation",),16),
+    ("worker_pools","SELECT * FROM worker_pools ORDER BY receiver,tool",("receiver","tool"),17),
+    ("workers","SELECT * FROM workers ORDER BY id",("id",),17),
+    ("worker_ready","SELECT * FROM worker_ready ORDER BY worker,revision",("worker","revision"),17),
+    ("pool_calls","SELECT * FROM pool_calls ORDER BY invocation",("invocation",),17),
+    ("worker_claims","SELECT * FROM worker_claims ORDER BY worker,request",("worker","request"),17),
+    ("hub_identity","SELECT * FROM hub_identity",("id",),18),
+    ("bridges","SELECT * FROM bridges ORDER BY id",("id",),18),
+    ("bridge_offers","SELECT * FROM bridge_offers ORDER BY id",("id",),18),
+    ("imports","SELECT * FROM imports ORDER BY job,packet",("job","packet"),18),
+    ("migration_previews","SELECT * FROM migration_previews ORDER BY id",("id",),18),
+    ("kind_readiness","SELECT * FROM kind_readiness ORDER BY kind,revision",("kind","revision"),18),
+    ("outgoing_transfers","SELECT * FROM outgoing_transfers ORDER BY link,id",("link","id"),18),
+    ("incoming_transfers","SELECT * FROM incoming_transfers ORDER BY link,id",("link","id"),18),
+    ("chains","SELECT * FROM chains ORDER BY id",("id",),19),
+    ("chain_access","SELECT * FROM chain_access ORDER BY chain,participant",("chain","participant"),19),
+    ("assignment_context","SELECT * FROM assignment_context ORDER BY assignment",("assignment",),20),
+    ("chain_runs","SELECT * FROM chain_runs ORDER BY id",("id",),19),
+    ("step_bindings","SELECT * FROM step_bindings ORDER BY invocation",("invocation",),19),
+    ("native_pins","SELECT * FROM native_pins ORDER BY invocation",("invocation",),13),
+    ("tool_checks","SELECT * FROM tool_checks ORDER BY tool",("tool",),13),
     ("retirement_policy", "SELECT * FROM retirement_policy ORDER BY singleton", ("singleton",), 11),
     ("retirement", "SELECT * FROM retirement ORDER BY publication", ("publication",), 11),
     ("role_completion", "SELECT * FROM role_completion ORDER BY role", ("role",), 11),
@@ -126,6 +164,8 @@ def snapshot_inventory(database: Path) -> dict:
         for row in records["calls"]
         if row["artifact_sha256"] is not None
     }
+    artifacts.update(json.loads(row["envelope"])["sha256"] for row in records["incoming_transfers"] if row["complete"])
+    artifacts.update(row["digest"] for row in records["native_pins"])
     for row in records["calls"]:
         if row["state"] != "succeeded" or row.get("result") is None:
             continue

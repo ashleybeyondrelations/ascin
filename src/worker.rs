@@ -34,7 +34,14 @@ fn execute(
     target: PathBuf,
 ) -> Result<Option<String>> {
     let log = File::create(state.join("logs").join(format!("call-{id}.log")))?;
-    let status = Command::new(tool.program)
+    let mut command = if tool.program == "@isolated-cargo" {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args(["-IB", "-c", include_str!("cargo_worker.py")]);
+        cmd
+    } else {
+        Command::new(tool.program)
+    };
+    let status = command
         .args(tool.args)
         .current_dir(source)
         .env("CARGO_TARGET_DIR", &target)
@@ -51,7 +58,13 @@ fn execute(
             let binary = target
                 .join("release")
                 .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-            Ok(Some(archive(&binary, &state.join("artifacts"), id)?))
+            let resolved = fs::canonicalize(&binary)?;
+            if !resolved.starts_with(fs::canonicalize(&target)?)
+                || !fs::symlink_metadata(&binary)?.is_file()
+            {
+                return Err("build output outside target or not a regular file".into());
+            }
+            Ok(Some(archive(&resolved, &state.join("artifacts"), id)?))
         }
         None => Ok(None),
     }
@@ -63,7 +76,13 @@ fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Valu
     } else {
         PathBuf::from(&tool.program)
     };
-    let mut command = if tool.protocol.as_deref() == Some(crate::revisions::EXECUTION) {
+    let mut command = if tool.output_schema.is_some() {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args(["-IB", "-c", include_str!("python_worker.py")])
+            .arg(&tool.args[1]);
+        cmd.env_clear().env("PATH", "/usr/bin:/bin");
+        cmd
+    } else if tool.protocol.as_deref() == Some(crate::revisions::EXECUTION) {
         let mut command = Command::new("timeout");
         command.args(["--kill-after=1s", "20s"]).arg(program);
         command
@@ -73,15 +92,22 @@ fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Valu
     } else {
         Command::new(program)
     };
+    if tool.output_schema.is_none() {
+        command.args(&tool.args);
+    }
     let mut child = command
-        .args(&tool.args)
         .current_dir(worktree)
         .env_remove("ASCIN_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let written = serde_json::to_writer(child.stdin.take().ok_or("missing tool stdin")?, request);
+    let payload = if tool.output_schema.is_some() {
+        serde_json::json!({"commit":request.commit,"input":request.input["input"],"artifacts":request.input["artifacts"],"sources":request.input["sources"]})
+    } else {
+        serde_json::to_value(request)?
+    };
+    let written = serde_json::to_writer(child.stdin.take().ok_or("missing tool stdin")?, &payload);
     let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(format!(
@@ -91,7 +117,11 @@ fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Valu
         .into());
     }
     written?;
-    Ok(serde_json::from_slice(&output.stdout)?)
+    let reply = serde_json::from_slice(&output.stdout)?;
+    if let Some(schema) = &tool.output_schema {
+        schema.validate(&reply)?;
+    }
+    Ok(reply)
 }
 
 pub fn run(
@@ -102,7 +132,30 @@ pub fn run(
 ) -> Result<()> {
     loop {
         let next = store::claim(&mut *db.lock().expect("database lock"), revisable)?;
-        if let Some(work) = next {
+        if let Some(mut work) = next {
+            if work.participant && work.tool.program == "cargo" {
+                work.tool.program = "@isolated-cargo".into();
+                if work.tool.id == "coordination.check.v1" {
+                    work.tool
+                        .args
+                        .extend(["--", "--skip", "enrolled_linux_host_"].map(String::from));
+                }
+            }
+            if work.tool.id == "source.apply.v1" {
+                let db = db.lock().expect("database lock");
+                match crate::native_tool::resolve(&db, &state_dir, &work.id) {
+                    Ok(path) => {
+                        work.tool.program = path.to_str().ok_or("invalid executable path")?.into()
+                    }
+                    Err(e) => {
+                        db.execute(
+                            "UPDATE calls SET state='failed',detail=? WHERE id=?",
+                            params![e.to_string(), work.id],
+                        )?;
+                        continue;
+                    }
+                }
+            }
             let managed = match work.tool.protocol.as_deref() {
                 Some(crate::revisions::MANAGEMENT) => {
                     Some(crate::revisions::run(&db, &state_dir, &work))
@@ -133,13 +186,17 @@ pub fn run(
             } else if work.tool.protocol.as_deref() == Some("migration.v1") {
                 crate::migration::run(&db, &state_dir, &work).map(|reply| (None, Some(reply)))
             } else {
-                execute_worktree(
-                    &state_dir,
-                    work.source,
-                    work.commit,
-                    &work.id,
-                    work.tool,
-                    work.input,
+                crate::artifacts::input(&db, &state_dir, &work.id, &work.tool, work.input).and_then(
+                    |input| {
+                        execute_worktree(
+                            &state_dir,
+                            work.source,
+                            work.commit,
+                            &work.id,
+                            work.tool,
+                            input,
+                        )
+                    },
                 )
             };
             if let (Some(original), Ok((_, Some(output)))) = (&original, &result) {
@@ -227,8 +284,13 @@ pub(crate) fn execute_worktree(
                         Ok((None, Some(reply)))
                     }
                     Some(_) => Err("unsupported invocation protocol".into()),
-                    None => execute(state_dir, path, id, tool, target.join(&oid))
-                        .map(|digest| (digest, None)),
+                    None => {
+                        let isolated_check =
+                            tool.id == "coordination.check.v1" && tool.program == "@isolated-cargo";
+                        let digest = execute(state_dir, path, id, tool, target.join(&oid))?;
+                        let evidence = isolated_check.then(|| serde_json::json!({"suite":"isolated-build","separate_host_suite":"enrolled_linux_host_"}));
+                        Ok((digest, evidence))
+                    }
                 }
             })
         }

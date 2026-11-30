@@ -54,8 +54,43 @@ pub fn lookup(db: &Connection, id: &str) -> rusqlite::Result<Option<Job>> {
     .optional()
 }
 
+#[cfg(test)]
 pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Result<Opening> {
+    open_as(db, id, request, None)
+}
+
+pub fn open_as(
+    db: &mut Connection,
+    id: &str,
+    request: &OpenJob,
+    owner: Option<&str>,
+) -> rusqlite::Result<Opening> {
     let tx = db.transaction()?;
+    let outcome = open_in(&tx, id, request, owner)?;
+    if matches!(outcome, Opening::Open(_)) {
+        tx.commit()?
+    }
+    Ok(outcome)
+}
+
+pub fn open_in(
+    tx: &Connection,
+    id: &str,
+    request: &OpenJob,
+    owner: Option<&str>,
+) -> rusqlite::Result<Opening> {
+    if let Some(p) = owner {
+        let actor = crate::participants::Actor::Participant(p.to_owned());
+        let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM participants p JOIN agent_roles r ON r.id=p.role JOIN receiver_bindings b ON b.receiver=p.receiver AND b.source_set=r.source_set AND b.job_type=r.job_type WHERE p.id=? AND r.job_type=? AND p.receiver=?)",params![p,request.job_type,request.receiver],|r|r.get(0))?;
+        if !eligible || (lookup(&tx, id)?.is_some() && !actor.job(&tx, id)?) {
+            return Ok(Opening::Unbound);
+        }
+        if let Some(call) = &request.candidate {
+            if !actor.receipt(&tx, call)? {
+                return Ok(Opening::Unbound);
+            }
+        }
+    }
     if let Some(job) = lookup(&tx, id)? {
         return Ok(
             if job.job_type == request.job_type
@@ -86,13 +121,19 @@ pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Resul
         None
     };
     let inserted = tx.execute(
-        "INSERT INTO jobs(id, receiver, job_type, source_set,candidate)
-         SELECT ?1,receiver,job_type,source_set,?4 FROM receiver_bindings b
+        "INSERT INTO jobs(id, receiver, job_type, source_set,candidate,owner)
+         SELECT ?1,receiver,job_type,source_set,?4,?5 FROM receiver_bindings b
          WHERE receiver=?2 AND job_type=?3 AND NOT EXISTS (
-            SELECT 1 FROM job_actions a WHERE a.job_type=b.job_type AND NOT EXISTS (
+            SELECT 1 FROM job_actions a WHERE a.job_type=b.job_type AND a.role<>'' AND NOT EXISTS (
                 SELECT 1 FROM source_members m WHERE m.source_set=b.source_set
                   AND m.role=a.role AND m.operation=a.operation))",
-        params![id, request.receiver, request.job_type, request.candidate],
+        params![
+            id,
+            request.receiver,
+            request.job_type,
+            request.candidate,
+            owner
+        ],
     )?;
     if inserted == 0 {
         return Ok(Opening::Unbound);
@@ -126,7 +167,8 @@ pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Resul
                 selected_candidate = true;
                 oid.clone()
             } else {
-                match crate::git::retain(std::path::Path::new(&path), &branch) {
+                let selected = select_source(&role, &path, &branch);
+                match selected {
                     Ok(oid) => oid,
                     Err(error) => {
                         return Ok(Opening::SourceUnavailable(format!(
@@ -145,7 +187,6 @@ pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Resul
         }
     }
     let job = lookup(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    tx.commit()?;
     Ok(Opening::Open(job))
 }
 
@@ -200,4 +241,17 @@ pub fn catalog(db: &Connection) -> rusqlite::Result<Value> {
     Ok(
         json!({"agent_profiles":profiles,"agent_roles":roles,"source_sets":source_sets,"job_types":job_types,"bindings":bindings}),
     )
+}
+
+pub fn select_source(role: &str, path: &str, branch: &str) -> crate::store::Result<String> {
+    let repo = std::path::Path::new(path);
+    if role == "coordination-source"
+        && std::env::var("ASCIN_SERVING_REPOSITORY").ok().as_deref() == Some(path)
+    {
+        if let Ok(oid) = std::env::var("ASCIN_SERVING_SOURCE") {
+            crate::git::check_pin(repo, &oid)?;
+            return Ok(oid);
+        }
+    }
+    crate::git::retain(repo, branch)
 }

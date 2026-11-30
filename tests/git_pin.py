@@ -32,6 +32,10 @@ def hub(repo, state):
                               data=None if payload is None else json.dumps(payload).encode())
                 with urlopen(req, timeout=10) as response:
                     return None if response.status == 204 else json.load(response)
+            def delete(path):
+                req=Request(url+path,method="DELETE",headers={"Authorization":"Bearer "+token})
+                with urlopen(req,timeout=10) as response: return response.status
+            api.delete=delete
             api.url = url
             yield api
         finally:

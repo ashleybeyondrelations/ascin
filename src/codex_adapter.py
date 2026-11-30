@@ -33,7 +33,7 @@ def run(provider, request):
     settings = request["settings"]
     tools = {t["id"].replace(".", "_"): t for t in settings["tools"]}
     dynamic = [{"type": "function", "name": name, "description": t["description"],
-                "inputSchema": t["input_schema"]} for name, t in tools.items()]
+                "inputSchema": t.get("input_schema", {"type":"object","properties":{},"additionalProperties":False})} for name, t in tools.items()]
     session = None
 
     def next_message():
@@ -59,6 +59,7 @@ def run(provider, request):
             handle(msg)
 
     def handle(msg):
+        nonlocal deadline
         method = msg.get("method")
         fields = msg.get("params", {})
         if method == "model/rerouted":
@@ -72,7 +73,9 @@ def run(provider, request):
         if tool is None:
             result = {"state": "failed", "detail": "unregistered action"}
         else:
-            result = exchange("call", tool=tool["id"], input=fields["arguments"])
+            started=time.monotonic()
+            result = exchange("call", tool=tool["id"], input=fields["arguments"] if tool.get("protocol") else None)
+            deadline+=time.monotonic()-started
         write(provider.stdin, {"id": msg["id"], "result": {
             "success": result["state"] == "succeeded",
             "contentItems": [{"type": "inputText", "text": json.dumps(result)}]}})

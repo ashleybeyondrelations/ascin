@@ -1,0 +1,132 @@
+use crate::{
+    internal,
+    participants::{forbidden, Actor},
+    store, HttpError, Hub,
+};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+pub fn expire(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("UPDATE calls SET state='expired',detail='Start deadline elapsed' WHERE state IN ('queued','remote-queued') AND id IN
+        (SELECT invocation FROM call_lifetimes WHERE deadline_ms IS NOT NULL AND deadline_ms<=unixepoch('subsec')*1000 AND started_ms IS NULL)",[])?;
+    Ok(())
+}
+pub fn deadline(
+    db: &Connection,
+    id: &str,
+    start: Option<i64>,
+    prior: bool,
+) -> Result<(), HttpError> {
+    if prior {
+        let saved: Option<i64> = db
+            .query_row(
+                "SELECT deadline_ms FROM call_lifetimes WHERE invocation=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .flatten();
+        if start != saved {
+            return Err((
+                StatusCode::CONFLICT,
+                "start deadline differs from accepted call".into(),
+            ));
+        }
+    } else if let Some(start) = start {
+        db.execute(
+            "UPDATE call_lifetimes SET deadline_ms=? WHERE invocation=?",
+            params![start, id],
+        )
+        .map_err(internal)?;
+        expire(db).map_err(internal)?;
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cancel {
+    #[serde(default)]
+    linked: bool,
+}
+
+fn cancel(db: &Connection, id: &str, linked: bool) -> rusqlite::Result<()> {
+    db.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation=?1 OR (?2 AND invocation IN(
+        SELECT child FROM tool_set_dependencies WHERE parent=?1 UNION SELECT invocation FROM assignment_calls WHERE assignment=?1))",params![id,linked])?;
+    db.execute("UPDATE calls SET state='cancelled',detail='Cancelled before dispatch' WHERE state IN('queued','remote-queued') AND id IN(
+        SELECT invocation FROM call_lifetimes WHERE cancel_requested=1)",[])?;
+    Ok(())
+}
+pub async fn cancel_call(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    Json(req): Json<Cancel>,
+) -> Result<Json<store::Receipt>, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    if crate::rollout::paused(&tx).map_err(internal)? {
+        return Err(crate::draining());
+    }
+    let receipt = store::receipt(&tx, &id)
+        .map_err(internal)?
+        .ok_or_else(forbidden)?;
+    if !actor
+        .job(
+            &tx,
+            receipt.job.as_ref().map(|j| j.id.as_str()).unwrap_or(""),
+        )
+        .map_err(internal)?
+    {
+        return Err(forbidden());
+    }
+    cancel(&tx, &id, req.linked).map_err(internal)?;
+    let receipt = store::receipt(&tx, &id)
+        .map_err(internal)?
+        .ok_or_else(forbidden)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(receipt))
+}
+pub async fn cancel_job(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    if crate::rollout::paused(&tx).map_err(internal)? {
+        return Err(crate::draining());
+    }
+    if !actor.job(&tx, &id).map_err(internal)?
+        || crate::jobs::lookup(&tx, &id).map_err(internal)?.is_none()
+    {
+        return Err(forbidden());
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO cancelled_jobs VALUES(?,?)",
+        params![id, actor.label()],
+    )
+    .map_err(internal)?;
+    tx.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation IN(SELECT id FROM calls WHERE job=?)",[&id]).map_err(internal)?;
+    tx.execute("UPDATE calls SET state='cancelled',detail='Job cancelled before dispatch' WHERE job=? AND state IN('queued','remote-queued')",[&id]).map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(json!({"job":id,"cancelled":true})))
+}
+pub async fn timing(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    if !actor.receipt(&db, &id).map_err(internal)? {
+        return Err(forbidden());
+    }
+    db.query_row("SELECT accepted_ms,deadline_ms,started_ms,ended_ms,cancel_requested FROM call_lifetimes WHERE invocation=?",[id],|r|Ok(Json(json!({"accepted_ms":r.get::<_,i64>(0)?,"start_by_ms":r.get::<_,Option<i64>>(1)?,"started_ms":r.get::<_,Option<i64>>(2)?,"ended_ms":r.get::<_,Option<i64>>(3)?,"cancel_requested":r.get::<_,bool>(4)?})))).optional().map_err(internal)?.ok_or_else(forbidden)
+}

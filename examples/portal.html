@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ascin coordination</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.5 Inter,system-ui,sans-serif;color:#192927;background:#f5f7f5}
+*{box-sizing:border-box}body{margin:0 auto;max-width:60rem;padding:2rem}header{border-bottom:2px solid #33766a;margin-bottom:2rem}
+h1,h2{font-weight:600;letter-spacing:-.025em}section{margin:2rem 0}form{display:grid;gap:1rem;max-width:42rem}
+label{display:grid;gap:.25rem}input,select,textarea,button{font:inherit;padding:.55rem;border:1px solid #92aaa4;border-radius:.25rem;color:#162824;background:white}
+button{width:fit-content;background:#245d50;color:white;border:0;cursor:pointer}button:disabled{opacity:.6}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #13866c}
+.actions{display:flex;flex-wrap:wrap;gap:.75rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}output{display:block;min-height:1.5rem}fieldset{display:grid;gap:.75rem}nav{display:flex;gap:1.5rem}a{color:#245d50}
+</style>
+<header><h1>ascin coordination</h1></header>
+<form id="login"><label>Access token<input id="token" type="password" required autocomplete="off"></label><button>Connect</button></form>
+<output id="status" role="status"></output>
+<main hidden><nav><a href="#registration">Object registration</a><a href="#requests">Grant requests</a></nav>
+<section id="registration"><h2>Object registration</h2><form id="object"><label>Object ID<input id="objectId" required pattern="[A-Za-z0-9-]{1,64}"></label>
+<label>Type and revision<select id="kind"></select></label><fieldset id="fields"><legend>Fields</legend></fieldset>
+<div class="actions"><button>Save object</button><button id="load" type="button">Load existing object</button></div></form></section>
+<section id="requests"><h2>Grant requests</h2><form id="decision"><label>Request ID<input id="requestId" required pattern="[A-Za-z0-9-]{1,64}"></label>
+<div class="actions"><button type="button" id="review">Review</button><button value="approve">Approve</button><button value="decline">Decline</button></div></form>
+<pre id="record"></pre></section></main>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+let token="",kinds=[],revision=0;
+async function api(path,body){
+ const r=await fetch(path,{method:body===undefined?"GET":"PUT",cache:"no-store",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
+ if(!r.ok)throw Error(r.status+" "+await r.text());
+ return r.status===204?null:r.json();
+}
+function action(fn){return async e=>{e.preventDefault();try{await fn(e)}catch(err){el("status").textContent=err.message}}}
+function controls(values={}){
+ const spec=kinds[el("kind").selectedIndex]?.schema;
+ const group=el("fields");while(group.children.length>1)group.lastChild.remove();
+ for(const [name,field] of Object.entries(spec?.properties||{})){
+  const label=document.createElement("label");label.append(document.createTextNode(name));
+  const complex=["array","object"].includes(field.type);
+  const input=document.createElement(field.type==="boolean"?"select":complex?"textarea":"input");
+  if(field.type==="boolean")for(const v of ["","true","false"])input.add(new Option(v,v));
+  if(["integer","number"].includes(field.type)){input.type="number";input.step=field.type==="number"?"any":"1"}
+  input.dataset.field=name;input.dataset.type=field.type;input.required=(spec.required||[]).includes(name);
+  if(Object.hasOwn(values,name))input.value=field.type==="string"?values[name]:JSON.stringify(values[name]);
+  label.append(input);group.append(label);
+ }
+}
+el("login").onsubmit=action(async()=>{token=el("token").value;kinds=await api("/kinds");el("kind").replaceChildren();
+ for(const k of kinds)el("kind").add(new Option(k.kind+" · v"+k.revision+(k.default?" (default)":""),k.kind));
+ el("kind").selectedIndex=kinds.findIndex(k=>k.default);controls();el("token").value="";el("login").hidden=true;document.querySelector("main").hidden=false;el("status").textContent="Connected";});
+el("objectId").oninput=()=>{revision=0};el("kind").onchange=()=>controls();
+el("load").onclick=action(async()=>{const obj=await api("/objects/"+encodeURIComponent(el("objectId").value));revision=obj.revision;
+ el("kind").selectedIndex=kinds.findIndex(k=>k.kind===obj.kind&&k.revision===obj.schema_revision);controls(obj.fields);el("status").textContent="Loaded revision "+revision});
+el("object").onsubmit=action(async()=>{const k=kinds[el("kind").selectedIndex];if(!k)throw Error("Select a registered type");
+ const values={};for(const f of el("fields").querySelectorAll("[data-field]")){if(f.value!==""||f.required)values[f.dataset.field]=f.dataset.type==="string"?f.value:JSON.parse(f.value)}
+ const obj=await api("/objects/"+encodeURIComponent(el("objectId").value),{kind:k.kind,schema_revision:k.revision,expected_revision:revision,fields:values});
+ revision=obj.revision;el("status").textContent="Saved "+obj.id+" at revision "+revision});
+function requestPath(){return "/grant-requests/"+encodeURIComponent(el("requestId").value)}
+async function review(){el("record").textContent=JSON.stringify(await api(requestPath()),null,2)}
+el("review").onclick=action(review);
+el("decision").onsubmit=action(async e=>{await api(requestPath()+"/decision",{approve:e.submitter.value==="approve"});await review();el("status").textContent="Decision recorded"});
+</script></html>

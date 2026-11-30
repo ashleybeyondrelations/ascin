@@ -136,7 +136,20 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     let input: Publish = serde_json::from_value(work.input.clone())?;
     let mut connection = db.lock().expect("database lock");
     let tx = connection.transaction()?;
-    recipe(&tx, &input.tool)?;
+    let definition = recipe(&tx, &input.tool)?;
+    let job: String = tx.query_row("SELECT job FROM calls WHERE id=?", [&work.id], |r| r.get(0))?;
+    if definition.output_schema.is_none()
+        && tx.query_row(
+            "SELECT owner IS NOT NULL FROM jobs WHERE id=?",
+            [&job],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err("participant publication requires an isolated runtime contract".into());
+    }
+    if !crate::capabilities::accessible(&tx, &job, &input.candidate)? {
+        return Err("candidate outside job authority".into());
+    }
     let commit: String = tx
         .query_row(
             "SELECT json_extract(c.result,'$.commit') FROM calls c
@@ -147,6 +160,23 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         )
         .optional()?
         .ok_or("publication requires a successful source proposal in this repository")?;
+    if definition.output_schema.is_some() {
+        let entry = format!("{}:{}", commit, definition.args[1]);
+        if crate::git::run(&work.source, &["cat-file", "-t", &entry])? != "blob"
+            || !crate::git::run(
+                &work.source,
+                &["ls-tree", &commit, "--", &definition.args[1]],
+            )?
+            .starts_with("100644 blob ")
+                && !crate::git::run(
+                    &work.source,
+                    &["ls-tree", &commit, "--", &definition.args[1]],
+                )?
+                .starts_with("100755 blob ")
+        {
+            return Err("missing regular Python entry at candidate commit".into());
+        }
+    }
     // Source Apply has already retained this commit in the enrolled repository.
     tx.execute(
         "INSERT INTO tool_revisions VALUES (?,?,?,?,?)",
@@ -167,7 +197,7 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     Ok(())
 }
 
-fn checked_revision(db: &Connection, id: &str, work: &Work) -> Result<Revision> {
+pub(crate) fn checked_revision(db: &Connection, id: &str, work: &Work) -> Result<Revision> {
     crate::retirement::available(db, id)?;
     let revision = implementation(db, id)?.ok_or("unknown published implementation")?;
     if revision.repository != work.source {
@@ -198,6 +228,9 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
             );
         }
         let tool = recipe(&db, &revision.tool)?;
+        if tool.output_schema.is_some() {
+            return Err("registered tool requires its enrolled owner check".into());
+        }
         (revision, tool)
     };
     let (_, outcome) = crate::worker::execute_worktree(
@@ -335,6 +368,14 @@ fn activate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
 
 pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     match work.tool.id.as_str() {
+        "release.stage.v1" => crate::staging::stage(db, state, work),
+        "release.deliver.v1" => crate::staging::deliver(db, state, work),
+        "artifact.read.v1" => crate::artifacts::get(db, state, work),
+        "artifact.put.v1" => crate::artifacts::put(db, state, work),
+        "tool.define.v1" => crate::capabilities::define(db, work),
+        "tool.check.v1" => crate::capabilities::check(db, state, work),
+        "job.open.v1" | "receipt.inspect.v1" => crate::contexts::run(db, work),
+        "receipt.share.v1" => crate::capabilities::share(db, work),
         "tool.publish.v1" => publish(db, work),
         "tool.validate.v1" => validate(db, state, work),
         "tool.activate.v1" => activate(db, state, work),

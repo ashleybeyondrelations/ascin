@@ -533,5 +533,285 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "tool.define.v1",
+    "description": "Register an immutable pure Git/Python contract and its repository-relative entry.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "input_schema": {
+          "type": "object"
+        },
+        "output_schema": {
+          "type": "object"
+        },
+        "artifact_field": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "description",
+        "entry",
+        "input_schema",
+        "output_schema"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "tool.check.v1",
+    "description": "Execute a published revision against the independently enrolled check.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "receipt.share.v1",
+    "description": "Hand a successful receipt to an enrolled participant on the same source set.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "invocation": {
+          "type": "string"
+        },
+        "recipient": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "invocation",
+        "recipient"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "artifact.put.v1",
+    "description": "Save a UTF-8 artifact up to 512 KiB after verifying its SHA-256.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content",
+        "sha256"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "release.stage.v1",
+    "description": "Stage a validated coordinator release or launcher build at the enrolled host.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "publication": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "publication"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "release.deliver.v1",
+    "description": "Deliver an exact signed owner approval and return the durable activation ID.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "document": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "document",
+        "signature"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "monitor.health.v1",
+    "description": "Read the health of the selected HTTPS endpoint.",
+    "program": "@receiver",
+    "args": [],
+    "protocol": "https-monitor.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "monitor.interval.v1",
+    "description": "Change the remote sampling interval at the expected state revision.",
+    "program": "@receiver",
+    "args": [],
+    "protocol": "https-monitor.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "expected_revision": {
+          "type": "integer"
+        },
+        "seconds": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "expected_revision",
+        "seconds"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "artifact.read.v1",
+    "description": "Read a verified UTF-8 artifact by receipt or accepted transfer.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "invocation": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "invocation",
+        "sha256",
+        "size"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "release.check-edit.v1",
+    "description": "Run a pinned Apply binary on an independent patch and verify the resulting Git bytes.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "release.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "release_id": {
+          "type": "string"
+        },
+        "before": {
+          "type": "string"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "expected": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "release_id",
+        "before",
+        "patch",
+        "expected"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "job.open.v1",
+    "description": "Open a job under the current participant, receiver and JobType. Within an assignment subsequent tools use that job.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "job": {
+          "type": "string"
+        },
+        "candidate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "receipt.inspect.v1",
+    "description": "Read an authorized job or handed-off invocation receipt.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "invocation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "invocation"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

@@ -12,6 +12,25 @@ One test of this principle is to ask a managed agent to add a tool that ascin la
 
 The [initial design](DESIGN.md) describes jobs, packets, remote HTTP registration, and the Linux x86-64 deployment target and later Windows support.
 
+## Coordination and its clients
+
+Coordination owns the registry, grant decisions, job history, invocation pins and dispatch. Direct clients use its authenticated HTTP API. The optional [operator page](examples/portal.html) is a static client for object registration and grant decisions. To use it, serve the file at `/portal` on a web server that proxies API paths on the same origin to the loopback hub. Use HTTPS for remote access. The page needs a participant token and has no separate database, build step or server process. The hub starts and serves API requests independently.
+
+The [monitor connector](examples/monitor_connector.py) runs HTTPS requests and keeps its credentials at the receiver. The [worker](examples/python_worker.py) executes a pinned Python revision. The [bridge](examples/bridge.py) transports approved messages and artifacts between hubs. Each can be deployed separately.
+
+An external portal can implement a complete object edit with four API calls under the user's bearer token.
+
+| Request | Purpose |
+|---|---|
+| `GET /kinds` | Discover the visible schemas, required fields and current defaults. |
+| `GET /objects?kind=Monitor` | List up to 100 visible registrations. Pass the last ID as `after` for the next page. |
+| `GET /objects/{id}` | Read the registered fields and current revision. |
+| `PUT /objects/{id}` | Supply `kind`, `fields` and `expected_revision`. Use zero to create. A successful edit returns the new revision. A stale edit returns HTTP 409. |
+
+For an externally operated service, enroll its HTTPS binding and use `PUT /connectors/{receiver}/operations/{tool-id}` to register a description and input/output schemas under an operator credential. A participant needs a matching grant to invoke the new action. The receiver implements the action. The example connector supports adding a read endpoint through its local credential entry's `reads` map. An authorized client can inspect the selected location, site identity and recent connectivity at `GET /resolve/receivers/{receiver}`.
+
+A manager can review a request through `GET /grant-requests/{id}` and submit a decision through `PUT /grant-requests/{id}/decision`. Coordination records the manager's identity and checks their authority over the requested scope in the same transaction as the decision.
+
 ## Local project layout
 
 Keep source, examples and documentation in this checkout. Use the Git-ignored `.ascin/state/` for the coordinator database, job logs and digest-addressed executables, and `.ascin/scratch/` for disposable experiments and verification runs. Cargo's ordinary checkout builds go under `target/`. Keep any toolchain installed specifically for this checkout under `.ascin/toolchain/`. On this Linux checkout, source `.ascin/toolchain/env` from the project root to use the local Rust and C compilers.
@@ -49,7 +68,7 @@ The registered check tool exercises the Git pin regression as part of `cargo tes
 
 ## Propose and test a source change
 
-Discover the installed contracts with `GET /tools`. Open an author job on `ascin.coordination` with `ascin.maintenance.v2`. Its `ascin.build-sources.v3` binding adds permission to propose a change. Existing v1 jobs keep their build and check permissions. Both clients currently authenticate as the same trusted local principal.
+Discover the installed contracts with `GET /tools`. Open an author job on `ascin.coordination` with `ascin.maintenance.v2`. Its `ascin.build-sources.v3` binding adds permission to propose a change. Existing v1 jobs keep their build and check permissions. The bootstrap example uses its operator token. Enrolled clients authenticate with individual participant tokens and can hand off specific receipts.
 
 Submit the following through the usual `PUT /invocations/{id}` route, then poll the receipt. Supply `job`, `tool` and the corresponding `input` object:
 
@@ -167,9 +186,13 @@ Run the repository suite with `cargo test --locked --offline` after preparing th
 
 | Test | How to run |
 |---|---|
+| Two managed self-maintenance cycles with an offline provider, real Cargo builds, signed activations and systemd takeover | `python3 -B tests/self_maintenance.py target/debug/ascin` with the enrolled offline Rust toolchain, bubblewrap and the systemd user manager |
+| External browser registration and grant decisions, plus direct administration with the browser portal offline | `python3 -B tests/portal.py target/debug/ascin` with Chromium and a matching WebDriver. Set `CHROMEDRIVER` and `CHROMIUM_BIN` for nonstandard installations. |
 | Native coordinator cutover, compatible rollback and forward migration recovery | `python3 -B tests/native_rollout.py` with Cargo on PATH and a running systemd user manager |
 | Native launcher trial under the service account | `python3 -B tests/launcher_upgrade.py target/debug/ascin --systemd` |
 | Docker takeover, receiver receipt replay and launcher startup recovery | `python3 -B tests/docker_takeover.py target/debug/ascin IMAGE` with an existing Linux image containing Python 3.11+, Git, OpenSSL 3 and a compatible C runtime. The test uses two network-isolated containers and a shared test directory. |
 | Live managed Consumer of the newly approved tool | `python3 -B tests/tool_revisions.py target/debug/ascin --live-consumer` with the enrolled inference runtime signed in |
+
+Participant builds use an offline Cargo worker with a private Linux namespace. Its check receipt names the isolated suite. The separate host suite exercises nested tool isolation on the enrolled Linux host. Running the full Cargo suite there includes both sets of tests.
 
 The Docker test kills the original container before the replacement takes ownership. It then restarts the replacement during a pending launcher trial. A separate Linux cold-boot trial is needed to verify recovery across a host reboot.

@@ -65,6 +65,10 @@ def serve_probe(binary, repository, database, folder, *, continue_probe=False):
             "UPDATE calls SET state='rehearsal-held' WHERE state IN ('queued','running') AND id<>?",
             ("migration-probe" if continue_probe else "",),
         )
+        tables={row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if "schedules" in tables: db.execute("UPDATE schedules SET active=0")
+        if "deliveries" in tables: db.execute("UPDATE deliveries SET outcome='rehearsal-held' WHERE outcome IS NULL")
+        if "chain_runs" in tables: db.execute("UPDATE chain_runs SET state='rehearsal-held' WHERE state IN ('ready','waiting')")
         if not continue_probe:
             historical, = db.execute("SELECT id FROM jobs ORDER BY id LIMIT 1").fetchone()
     token = secrets.token_hex(32)

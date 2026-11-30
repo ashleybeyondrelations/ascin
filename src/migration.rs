@@ -68,8 +68,9 @@ fn admit_probe(db: &mut Connection) -> Result<()> {
         [&parent],
     )?;
     if !matches!(
-        store::admit_in(
+        store::admit_as(
             &tx,
+            &crate::participants::Actor::Operator,
             "migration-probe",
             "source.read.v1",
             Some("migration-probe"),
@@ -129,11 +130,56 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
     fs::create_dir_all(&root)?;
     let dir = root.join(&work.id);
     fs::create_dir(&dir)?;
-    let payload = json!({"snapshot":snapshot,"repository":work.source,"artifacts":state.join("artifacts"),
+    let mut payload = json!({"snapshot":snapshot,"repository":work.source,"artifacts":state.join("artifacts"),
                          "target":target,"previous":previous,"source_name":snapshot.file_name()});
     let result = (|| -> Result<Value> {
         let log = File::create(state.join("logs").join(format!("call-{}.log", work.id)))?;
-        let mut process = Command::new("python3")
+        let mut command = if work.participant {
+            let copy = dir.join("input.sqlite");
+            let readonly =
+                Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            readonly.execute("VACUUM INTO ?", [copy.to_str().ok_or("snapshot path")?])?;
+            payload["snapshot"] = json!("/work/input.sqlite");
+            payload["artifacts"] = json!("/artifacts");
+            let mut cmd = Command::new("/usr/bin/bwrap");
+            cmd.args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--new-session",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--dir",
+            ])
+            .arg(&work.source);
+            let git_dir = work.source.join(".git");
+            cmd.arg("--ro-bind").arg(&git_dir).arg(&git_dir);
+            cmd.arg("--ro-bind")
+                .arg(state.join("artifacts"))
+                .arg("/artifacts")
+                .arg("--bind")
+                .arg(&dir)
+                .args(["/work", "--chdir", "/work", "--", "/usr/bin/python3"]);
+            cmd
+        } else {
+            Command::new("python3")
+        };
+        let mut process = command
             .args([
                 "-I",
                 "-c",

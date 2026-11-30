@@ -23,15 +23,31 @@ for line in sys.stdin:
         p = msg["params"]
         assert p["model"] == "gpt-6.1-sol" and p["config"]["model_reasoning_effort"] == "medium"
         actions = {t["name"] for t in p["dynamicTools"]}
-        assert actions in ({"source_read_v1","source_apply_v1"},{"probe_echo_v1"})
+        scripted = actions not in ({"source_read_v1","source_apply_v1"},{"probe_echo_v1"})
         emit(id=msg["id"],result={"thread":{"id":session},"model":p["model"],"reasoningEffort":"medium"})
     elif method == "turn/start":
         assert msg["params"]["effort"] == "medium"
         emit(id=msg["id"],result={"turn":{"id":turn}})
-        if actions == {"probe_echo_v1"}:
+        scripted=scripted or msg["params"]["input"][0]["text"].startswith("[[")
+        if scripted:
+            steps=json.loads(msg["params"]["input"][0]["text"])
+            receipts=[]
+            name,args=steps[0]
+            call(100,name.replace(".","_"),args)
+        elif actions == {"probe_echo_v1"}:
             call(11,"probe_echo_v1",{"text":"managed-consumer"})
         else:
             call(10,"source_read_v1",{"path":"README.md"})
+    elif isinstance(msg.get("id"),int) and msg["id"]>=100:
+        receipt=json.loads(msg["result"]["contentItems"][0]["text"])
+        assert receipt["state"]=="succeeded",receipt
+        receipts.append(receipt["id"])
+        if len(receipts)==len(steps):
+            emit(method="turn/completed",params={"threadId":session,"turn":{"id":turn,"status":"completed"}})
+        else:
+            name,args=steps[len(receipts)]
+            args={k:receipts[int(v[1:])] if isinstance(v,str) and v.startswith("$") else v for k,v in args.items()}
+            call(100+len(receipts),name.replace(".","_"),args)
     elif msg.get("id") == 10:
         data = json.loads(msg["result"]["contentItems"][0]["text"])["result"]
         assert data["content"] == "before\n"

@@ -1,16 +1,37 @@
+mod artifacts;
 mod authoring;
+mod bridges;
+mod chains;
+mod connectors;
+mod contexts;
+mod events;
 mod git;
+mod grants;
+mod inventory;
 mod jobs;
+mod lifetime;
 mod migration;
+mod native_tool;
+mod objects;
+mod participants;
 mod provision;
+use axum::Extension;
+use participants::Actor;
+mod capabilities;
 mod receiver;
 mod release;
+mod resolve;
 mod retirement;
 mod revisions;
 mod rollout;
+mod schema;
+mod source_sets;
+mod staging;
 mod store;
 mod tool_sets;
+mod transfers;
 mod worker;
+mod workers;
 
 use axum::{
     extract::{Path as UrlPath, Request, State},
@@ -31,6 +52,7 @@ use store::{Admission, Receipt, Tool};
 
 #[derive(Clone)]
 struct Hub {
+    state: PathBuf,
     db: Arc<Mutex<Connection>>,
     wake: mpsc::SyncSender<()>,
     provision_wake: mpsc::SyncSender<()>,
@@ -56,6 +78,30 @@ async fn authorize(
     Ok(next.run(request).await)
 }
 
+async fn identify(
+    State(hub): State<Hub>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let auth = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let actor = if auth == hub.authorization.as_ref() {
+        Actor::Operator
+    } else {
+        let token = auth
+            .strip_prefix("Bearer ")
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        Actor::authenticate(&hub.db.lock().expect("database lock"), token)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::UNAUTHORIZED)?
+    };
+    request.extensions_mut().insert(actor);
+    Ok(next.run(request).await)
+}
+
 fn internal(error: impl std::fmt::Display) -> HttpError {
     eprintln!("coordination error: {error}");
     (
@@ -64,14 +110,24 @@ fn internal(error: impl std::fmt::Display) -> HttpError {
     )
 }
 
-async fn tools(State(hub): State<Hub>) -> Result<Json<Vec<Tool>>, HttpError> {
+async fn tools(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Vec<Tool>>, HttpError> {
     let db = hub.db.lock().expect("database lock");
+    if let Actor::Participant(id) = actor {
+        let settings = participants::settings(&db, &id).map_err(internal)?;
+        return Ok(Json(
+            serde_json::from_value(settings["tools"].clone()).map_err(internal)?,
+        ));
+    }
     Ok(Json(store::list(&db).map_err(internal)?))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
+    start_by_ms: Option<i64>,
     tool: String,
     job: Option<String>,
     #[serde(default)]
@@ -89,13 +145,29 @@ fn validate_id(id: &str) -> Result<(), HttpError> {
     Ok(())
 }
 
-async fn registry(State(hub): State<Hub>) -> Result<Json<serde_json::Value>, HttpError> {
+async fn registry(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    if let Actor::Participant(id) = actor {
+        let db = hub.db.lock().expect("database lock");
+        let settings = participants::settings(&db, &id).map_err(internal)?;
+        let receiver: String = db
+            .query_row("SELECT receiver FROM participants WHERE id=?", [&id], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        return Ok(Json(
+            serde_json::json!({"participant":id,"receiver":receiver,"agent_roles":[settings]}),
+        ));
+    }
     jobs::catalog(&hub.db.lock().expect("database lock"))
         .map(Json)
         .map_err(internal)
 }
 
 async fn open_job(
+    Extension(actor): Extension<Actor>,
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
     Json(request): Json<jobs::OpenJob>,
@@ -107,7 +179,17 @@ async fn open_job(
     {
         return Err(draining());
     }
-    match jobs::open(&mut db, &id, &request).map_err(internal)? {
+    match jobs::open_as(
+        &mut db,
+        &id,
+        &request,
+        match &actor {
+            Actor::Participant(p) => Some(p),
+            _ => None,
+        },
+    )
+    .map_err(internal)?
+    {
         jobs::Opening::Open(job) => Ok(Json(job)),
         jobs::Opening::Conflict => Err((
             StatusCode::CONFLICT,
@@ -122,20 +204,30 @@ async fn open_job(
 }
 
 async fn get_job(
+    Extension(actor): Extension<Actor>,
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<jobs::Job>, HttpError> {
-    jobs::lookup(&hub.db.lock().expect("database lock"), &id)
+    let db = hub.db.lock().expect("database lock");
+    if !actor.job(&db, &id).map_err(internal)? {
+        return Err(participants::forbidden());
+    }
+    jobs::lookup(&db, &id)
         .map_err(internal)?
         .map(Json)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown job".into()))
 }
 
 async fn assignment(
+    Extension(actor): Extension<Actor>,
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
-    provision::lookup(&hub.db.lock().expect("database lock"), &id)
+    let db = hub.db.lock().expect("database lock");
+    if !actor.receipt(&db, &id).map_err(internal)? {
+        return Err(participants::forbidden());
+    }
+    provision::lookup(&db, &id)
         .map_err(internal)?
         .map(Json)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown assignment".into()))
@@ -198,25 +290,47 @@ async fn tool_set_binding(
 }
 
 async fn submit(
+    Extension(actor): Extension<Actor>,
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
     Json(call): Json<Call>,
 ) -> Result<(StatusCode, Json<Receipt>), HttpError> {
     validate_id(&id)?;
-    if id.starts_with("dep-") {
+    if ["dep-", "cb-", "step-", "poll-", "agent-"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "dependency invocation IDs are assigned by coordination".into(),
         ));
     }
-    let result = store::admit(
-        &hub.db.lock().expect("database lock"),
-        &id,
-        &call.tool,
-        call.job.as_deref(),
-        &call.input,
-    )
-    .map_err(internal)?;
+    let result = {
+        let mut db = hub.db.lock().expect("database lock");
+        let tx = db.transaction().map_err(internal)?;
+        let prior = store::receipt(&tx, &id).map_err(internal)?.is_some();
+        let mut result = store::admit_as(
+            &tx,
+            &actor,
+            &id,
+            &call.tool,
+            call.job.as_deref(),
+            &call.input,
+        )
+        .map_err(internal)?;
+        if matches!(result, Admission::Accepted(_)) {
+            lifetime::deadline(&tx, &id, call.start_by_ms, prior)?;
+            if call.start_by_ms.is_some() {
+                result = Admission::Accepted(
+                    store::receipt(&tx, &id)
+                        .map_err(internal)?
+                        .ok_or_else(participants::forbidden)?,
+                );
+            }
+            tx.commit().map_err(internal)?;
+        }
+        result
+    };
     match result {
         Admission::Accepted(receipt) => {
             let status = if matches!(
@@ -264,10 +378,14 @@ async fn submit(
 }
 
 async fn lookup(
+    Extension(actor): Extension<Actor>,
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Receipt>, HttpError> {
     let db = hub.db.lock().expect("database lock");
+    if !actor.receipt(&db, &id).map_err(internal)? {
+        return Err(participants::forbidden());
+    }
     store::receipt(&db, &id)
         .map_err(internal)?
         .map(Json)
@@ -315,6 +433,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         &mut connection,
         source.to_str().ok_or("source path requires UTF-8")?,
     )?;
+    native_tool::enroll(&connection, &state)?;
     let db = Arc::new(Mutex::new(connection));
     let (wake, receiver) = mpsc::sync_channel(1);
     let (revision_wake, revision_rx) = mpsc::sync_channel(2);
@@ -326,25 +445,126 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     let host_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from);
     let rollout_revision = revision_wake.clone();
     let hub = Hub {
+        state: state.clone(),
         revision_wake: revision_wake.clone(),
         provision_wake,
         db: db.clone(),
         wake: wake.clone(),
         authorization: Arc::from(format!("Bearer {token}")),
     };
+    let event_hub = hub.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = events::run(event_hub) {
+            eprintln!("packet dispatcher stopped: {e}");
+            std::process::exit(1)
+        }
+    });
     let app = Router::new()
-        .route("/assignments/{id}", get(assignment))
-        .route("/tools", get(tools))
+        .route("/tool-checks/{id}", put(capabilities::require_check))
+        .route("/consumer-roles/{role}", put(capabilities::expose))
+        .route(
+            "/grant-managers/{id}",
+            put(grants::manager).delete(grants::remove_manager),
+        )
+        .route("/kinds/{kind}/{revision}", put(objects::register))
+        .route(
+            "/connectors/{receiver}/{revision}",
+            put(connectors::register).delete(connectors::revoke),
+        )
+        .route(
+            "/connectors/{receiver}/{revision}/select",
+            put(connectors::select),
+        )
+        .route("/connectors/{receiver}/name", put(connectors::rename))
+        .route(
+            "/workers/{id}",
+            put(workers::enroll).delete(workers::withdraw),
+        )
+        .route("/bridges/{id}", put(bridges::register))
+        .route(
+            "/connectors/{receiver}/operations/{id}",
+            put(connectors::operation),
+        )
+        .route("/source-sets/{id}", put(source_sets::register))
+        .route("/chains/{id}", put(chains::register))
+        .route(
+            "/chains/{chain}/participants/{participant}",
+            put(chains::permit).delete(chains::revoke),
+        )
+        .route("/participants/{id}", put(participants::enroll))
         .route("/tool-revisions/{id}", get(tool_revision))
         .route("/tool-bindings/{receiver}", get(tool_bindings))
         .route("/tool-sets/{id}", get(tool_set))
         .route("/tool-set-bindings/{receiver}", get(tool_set_binding))
         .route("/receivers/{receiver}/credential", put(receiver::enroll))
-        .route("/registry", get(registry))
         .route("/releases/{id}", get(get_release))
+        .layer(middleware::from_fn_with_state(hub.clone(), authorize))
+        .route("/grants", get(grants::list))
+        .route("/grants/{id}", put(grants::grant).delete(grants::revoke))
+        .route(
+            "/grant-requests/{id}",
+            put(grants::request).get(grants::lookup),
+        )
+        .route("/grant-requests/{id}/decision", put(grants::decision))
+        .route("/kinds", get(objects::kinds))
+        .route("/objects", get(objects::list))
+        .route("/objects/{id}", get(objects::get).put(objects::put))
+        .route("/jobs/{job}/messages/{id}", put(events::send))
+        .route("/jobs/{job}/messages", get(events::history))
+        .route("/jobs/{job}/latest/{topic}", get(events::latest))
+        .route(
+            "/jobs/{job}/subscriptions/{id}",
+            put(events::subscribe).delete(events::unsubscribe),
+        )
+        .route("/jobs/{job}/schedules/{id}", put(events::schedule))
+        .route("/resolve/invocations", get(resolve::calls))
+        .route("/resolve/causes/{id}", get(resolve::cause))
+        .route("/resolve/uses/{id}", get(resolve::uses))
+        .route("/resolve/receivers/{receiver}", get(connectors::resolve))
+        .route("/resolve/actions/{job}", get(resolve::actions))
+        .route("/migration-previews/{id}", put(inventory::preview))
+        .route("/migration-previews/{id}/apply", put(inventory::apply))
+        .route("/bridges/{link}/offers/{id}", put(transfers::offer))
+        .route("/jobs/{job}/retentions/{reference}", put(transfers::retain))
+        .route("/jobs/{job}/chains/{id}", put(chains::start))
+        .route("/chain-runs/{id}", get(chains::get))
+        .route("/hub", get(bridges::local))
+        .route("/registry", get(registry))
+        .route("/tools", get(tools))
+        .route("/assignments/{id}", get(assignment))
+        .route("/handoffs/{call}/{recipient}", put(participants::handoff))
+        .route("/invocations/{id}/timing", get(lifetime::timing))
+        .route("/invocations/{id}/cancel", put(lifetime::cancel_call))
+        .route("/jobs/{id}/cancel", put(lifetime::cancel_job))
         .route("/jobs/{id}", put(open_job).get(get_job))
         .route("/invocations/{id}", put(submit).get(lookup))
-        .layer(middleware::from_fn_with_state(hub.clone(), authorize))
+        .layer(middleware::from_fn_with_state(hub.clone(), identify))
+        .route("/workers/{id}/presence", put(workers::presence))
+        .route("/workers/{id}/claims/{request}", put(workers::claim))
+        .route("/workers/{id}/outcomes/{request}", put(workers::report))
+        .route("/workers/{id}/revisions/{revision}", get(workers::code))
+        .route(
+            "/receivers/{receiver}/connectors",
+            get(connectors::bindings),
+        )
+        .route(
+            "/receivers/{receiver}/connectors/{revision}/health",
+            put(connectors::report),
+        )
+        .route("/bridges/{id}/outbox", get(bridges::outbox))
+        .route("/bridges/{id}/inbox", put(bridges::receive))
+        .route("/bridges/{id}/ack", put(bridges::ack))
+        .route(
+            "/bridges/{link}/transfers",
+            get(transfers::outgoing).put(transfers::accept),
+        )
+        .route(
+            "/bridges/{link}/transfers/{id}/content",
+            get(transfers::content)
+                .put(transfers::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/bridges/{link}/transfer-acks", put(transfers::ack))
         .route("/receivers/{receiver}/binding", get(receiver::binding))
         .route(
             "/receivers/{receiver}/claim",

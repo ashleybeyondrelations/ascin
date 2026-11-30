@@ -18,7 +18,7 @@ def request(url, token, method, path, value=None):
     req = Request(url + path, data=body, method=method,
                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     with urlopen(req, timeout=10) as reply:
-        return json.load(reply)
+        return None if reply.status==204 else json.load(reply)
 
 
 def probe(repo, published):

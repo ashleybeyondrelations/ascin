@@ -38,6 +38,33 @@ pub fn reserve(
         WHERE s.id=?2 AND j.id=?3",
         params![id, request.role, job],
     )?;
+    if count == 1 {
+        let owner: Option<String> =
+            db.query_row("SELECT owner FROM jobs WHERE id=?", [job], |r| r.get(0))?;
+        if let Some(p) = owner {
+            let grants = crate::resolve::granted_tools(db, &p, job)?;
+            if !grants.is_empty() {
+                let raw: String = db.query_row(
+                    "SELECT settings FROM assignments WHERE invocation=?",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                let mut settings: Value = serde_json::from_str(&raw)?;
+                let tools = settings["tools"]
+                    .as_array_mut()
+                    .ok_or("invalid role action list")?;
+                for tool in grants {
+                    if !tools.iter().any(|t| t["id"] == tool["id"]) {
+                        tools.push(tool)
+                    }
+                }
+                db.execute(
+                    "UPDATE assignments SET settings=? WHERE invocation=?",
+                    params![settings.to_string(), id],
+                )?;
+            }
+        }
+    }
     Ok(if count == 1 {
         Ok(())
     } else {
@@ -88,6 +115,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
     if crate::rollout::paused(&tx)? {
         return Ok(None);
     }
+    crate::lifetime::expire(&tx)?;
     let row = tx
         .query_row(
             "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition,a.completion_tool
@@ -144,7 +172,22 @@ fn invoke(
         id = tx.query_row("SELECT 'agent-' || lower(hex(randomblob(16)))", [], |r| {
             r.get(0)
         })?;
-        match store::admit_in(&tx, &id, tool, Some(&a.job), input)? {
+        let target = tx
+            .query_row(
+                "SELECT job FROM assignment_context WHERE assignment=?",
+                [&a.id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| a.job.clone());
+        match store::admit_as(
+            &tx,
+            &crate::participants::Actor::Assignment(a.id.clone()),
+            &id,
+            tool,
+            Some(&target),
+            input,
+        )? {
             Admission::Accepted(_) => (),
             _ => return Err("coordination declined this tool invocation".into()),
         }

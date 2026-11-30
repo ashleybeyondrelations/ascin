@@ -53,6 +53,10 @@ pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
         return Ok(None);
     };
     record["validations"] = related_calls(db, id, "release.validate.v1")?;
+    let checks = related_calls(db, id, "release.check-edit.v1")?;
+    if checks.as_array().is_some_and(|v| !v.is_empty()) {
+        record["editor_checks"] = checks;
+    }
     record["rehearsals"] = related_calls(db, id, "migration.rehearse.v1")?;
     Ok(Some(record))
 }
@@ -229,9 +233,49 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> 
         fs::copy(artifact(state, digest)?, &binary)?;
         verify(&binary, digest)?;
         let log = File::create(state.join("logs").join(format!("call-{}.log", work.id)))?;
-        let output = Command::new("python3")
-            .args(["-I", "-c", include_str!("release_check.py")])
+        let mut command = if work.participant {
+            let mut cmd = Command::new("/usr/bin/bwrap");
+            cmd.args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--new-session",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--tmpfs",
+                "/work",
+                "--chdir",
+                "/work",
+                "--ro-bind",
+            ])
             .arg(&binary)
+            .args(["/candidate", "--", "/usr/bin/python3"]);
+            cmd
+        } else {
+            Command::new("python3")
+        };
+        let output = command
+            .args(["-I", "-c", include_str!("release_check.py")])
+            .arg(if work.participant {
+                Path::new("/candidate")
+            } else {
+                &binary
+            })
             .arg(schema.to_string())
             .current_dir(&dir)
             .env_clear()
@@ -258,8 +302,107 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> 
     result
 }
 
+fn edit_check(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Case {
+        release_id: String,
+        before: String,
+        patch: String,
+        expected: String,
+    }
+    let check: Case = serde_json::from_value(work.input.clone())?;
+    let record = {
+        let db = db.lock().expect("database lock");
+        let (job, origin): (String, String) = db.query_row(
+            "SELECT c.job,p.job FROM calls c,calls p WHERE c.id=? AND p.id=?",
+            params![work.id, check.release_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if job == origin || !crate::capabilities::accessible(&db, &job, &check.release_id)? {
+            return Err("independent test job and release reference required".into());
+        }
+        manifest(&db, &check.release_id)?.ok_or("unknown release")?
+    };
+    let digest = record["manifest"]["artifact_sha256"]
+        .as_str()
+        .ok_or("missing artifact")?;
+    let file = artifact(state, digest)?;
+    verify(&file, digest)?;
+    let dir = state.join("edit-checks").join(&work.id);
+    fs::create_dir_all(&dir)?;
+    let result = (|| -> Result<Value> {
+        let mut command = Command::new("/usr/bin/bwrap");
+        command
+            .args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--new-session",
+                "--clearenv",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--tmpfs",
+                "/work",
+                "--chdir",
+                "/work",
+                "--setenv",
+                "HOME",
+                "/tmp",
+                "--setenv",
+                "PATH",
+                "/usr/bin:/bin",
+                "--ro-bind",
+            ])
+            .arg(&file)
+            .args([
+                "/candidate",
+                "--",
+                "/usr/bin/python3",
+                "-IB",
+                "-c",
+                include_str!("edit_check.py"),
+                "/candidate",
+            ]);
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        serde_json::to_writer(
+            child.stdin.take().ok_or("missing check stdin")?,
+            &json!({"before":check.before,"patch":check.patch,"expected":check.expected}),
+        )?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        Ok(
+            json!({"release":check.release_id,"artifact_sha256":digest,"case":format!("{:x}",Sha256::digest(work.input.to_string())),"outcome":serde_json::from_slice::<Value>(&out.stdout)?}),
+        )
+    })();
+    fs::remove_dir_all(dir)?;
+    result
+}
+
 pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
     match work.tool.id.as_str() {
+        "release.check-edit.v1" => edit_check(db, state, work),
         PUBLISH => publish(db, state, work),
         "release.validate.v1" => validate(db, state, work),
         _ => Err("unknown release operation".into()),

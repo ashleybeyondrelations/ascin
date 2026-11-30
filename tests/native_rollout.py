@@ -118,7 +118,7 @@ def scenario(root, fixtures):
         request=Request(address+path,data=None if payload is None else json.dumps(payload).encode(),
                         method="GET" if payload is None else "PUT",
                         headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
-        with urlopen(request,timeout=2) as response:
+        with urlopen(request,timeout=15) as response:
             return None if response.status == 204 else json.load(response)
 
     def submit(ident,tool,job="release",inputs=None):
@@ -145,14 +145,15 @@ def scenario(root, fixtures):
         shutil.copy2(artifact_path,staged)
         archive[name]=checksum(staged)
         shutil.copy2(staged,base/"artifacts"/archive[name])
-        staged.rename(root/"artifacts"/archive[name])
+        staged.unlink()
 
     # Seed provenance for the fixture's prebuilt binaries, then use real publish, smoke and rehearsal actions.
-    with subprocess.Popen([binary,repo,base],env=dict(os.environ,ASCIN_TOKEN=token,ASCIN_PORT=str(port)),
+    with subprocess.Popen([binary,repo,base],env=dict(os.environ,ASCIN_TOKEN=token,ASCIN_PORT=str(port),ASCIN_HOST_ROOT=str(root)),
                           stdout=subprocess.PIPE,text=True) as proc:
         try:
             assert proc.stdout.readline().strip()==address
             api("/jobs/maintenance",{"receiver":"ascin.coordination","job_type":"ascin.maintenance.v2"})
+            api("/jobs/deploy",{"receiver":"ascin.coordination","job_type":"ascin.deployment.v1"})
             api("/jobs/release",{"receiver":"ascin.coordination","job_type":"ascin.release.v3"})
             api("/jobs/tester",{"receiver":"ascin.coordination","job_type":"ascin.release.v3"})
         finally:
@@ -162,7 +163,7 @@ def scenario(root, fixtures):
         db.executemany("INSERT INTO calls(id,tool,job,state,artifact_sha256) VALUES (?,'coordination.build.v1','maintenance','succeeded',?)",
                        [("build-"+name, sha) for name,sha in archive.items()])
     records={}
-    with subprocess.Popen([binary,repo,base],env=dict(os.environ,ASCIN_TOKEN=token,ASCIN_PORT=str(port)),
+    with subprocess.Popen([binary,repo,base],env=dict(os.environ,ASCIN_TOKEN=token,ASCIN_PORT=str(port),ASCIN_HOST_ROOT=str(root)),
                           stdout=subprocess.PIPE,text=True) as proc:
         try:
             assert proc.stdout.readline().strip()==address
@@ -177,13 +178,16 @@ def scenario(root, fixtures):
                     submit("rehearse-"+name,"migration.rehearse.v1","tester",{"release_id":name})
                     finish("rehearse-"+name)
                 records[name]=api("/releases/"+name)
-                durable_json(root/"releases"/(records[name]["manifest_sha256"]+".json"),records[name])
+                submit("stage-"+name,"release.stage.v1","deploy",{"publication":name})
+                assert finish("stage-"+name)["result"]["release_evidence_sha256"]==manifest_checksum(records[name])
         finally:
             proc.terminate();proc.wait(10)
 
-    def sign(ident,name,generation,dataset="current",**options):
+    def sign(ident,name,generation,dataset="current",deliver=False,**options):
         release=records[name]
         doc,sig=root/"approvals"/(ident+".json"),root/"approvals"/(ident+".sig")
+        if deliver:
+            doc,sig=root/"owner-request",root/"owner-signature"
         durable_json(doc,{"version":1,"action":"activate","transaction_id":ident,"host_id":"fixture",
                           "hub_id":"stable-hub","expected_generation":generation,"release_id":name,
                           "manifest_sha256":release["manifest_sha256"],"release_evidence_sha256":manifest_checksum(release),
@@ -244,6 +248,10 @@ def scenario(root, fixtures):
         submit("accepted-before-rollback","source.read.v1","maintenance",{})
         assert state("accepted-before-rollback") == "queued"
 
+        pinned=api("/jobs/maintenance")["source_commits"]["coordination-source"]
+        accepted=submit("apply-before-rollback","source.apply.v1","maintenance",{"base":pinned,
+            "patch":"--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-fixture\n+continued\n"})
+        assert accepted["executable_sha256"]==archive["beta"]
         sign("rollback","alpha",2,action="rollback",drain_seconds=10)
         submit("rollback","release.activate.v1",inputs={"release_id":"alpha"})
         wait(gated)
@@ -254,6 +262,7 @@ def scenario(root, fixtures):
         continued = finish("accepted-before-rollback")
         assert continued["result"]["files"] == ["README.md"]
         assert "fixture_revision" not in continued["result"]
+        assert finish("apply-before-rollback")["executable_sha256"]==archive["beta"]
 
         peer = "/receivers/ascin.tool-peer"
         secret = secrets.token_hex(32)
@@ -264,8 +273,8 @@ def scenario(root, fixtures):
         cycle(address+peer,secret,repo,receiver_db,defer=True)
         assert state("late-remote") == "remote-running"
         (root/"after-migration").touch()
-        sign("migrate","gamma",3,dataset="migrated",drain_seconds=10)
-        submit("migrate","release.activate.v1",inputs={"release_id":"gamma"})
+        doc,sig=sign("migrate","gamma",3,dataset="migrated",deliver=True,drain_seconds=10)
+        submit("deliver-migration","release.deliver.v1","deploy",{"document":doc.read_text(),"signature":sig.read_bytes().hex()})
         wait(lambda:not (root/"after-migration").exists())
         assert service.pid()==0
         assert launcher.journal()["transactions"]["migrate"]["phase"]=="drained"
@@ -275,6 +284,7 @@ def scenario(root, fixtures):
             assert db.execute("SELECT invocation FROM rollout_gate").fetchone()==("migrate",)
         subprocess.run([source/"host/ascin-recover",root],check=True,stdout=subprocess.DEVNULL)
         final=finish("migrate")
+        assert finish("deliver-migration")["result"]["activation"]=="migrate"
         assert final["result"]["target"]["generation"]==4
         assert final["result"]["migration"]["applied_migrations"]==[f"fixture.v{schema+1}"]
         assert finish("late-check")==late

@@ -1,0 +1,268 @@
+"""Exercise two independent hubs, delegated permissions and a TLS monitor."""
+import hashlib
+import json
+import os
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError
+from git_pin import PROJECT,hub
+sys.path.insert(0,str(PROJECT/"examples"))
+from receiver import request
+import monitor_connector
+import bridge
+
+
+@contextmanager
+def service(root):
+    secret=secrets.token_hex(16)
+    class Monitor:
+        revision=0
+        seconds=4
+        samples=0
+        next_sample=time.monotonic()+4
+        commands={}
+        lock=threading.Lock()
+    target=Monitor()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*args):pass
+        def reply(self,v):
+            self.send_response(200);self.end_headers();self.wfile.write(json.dumps(v).encode())
+        def allowed(self):
+            if self.headers.get("Authorization")=="Bearer "+secret:return True
+            self.send_error(403);return False
+        def do_GET(self):
+            if self.allowed():
+                if self.path=="/sensors":self.reply({"sensor_count":2})
+                else:self.reply({"site_id":"test","revision":target.revision,"seconds":target.seconds,"samples":target.samples})
+        def do_PUT(self):
+            if not self.allowed():return
+            body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with target.lock:
+                if self.path not in target.commands:
+                    if body["expected_revision"]!=target.revision:
+                        outcome={"status":"conflict","seconds":target.seconds,"revision":target.revision}
+                    else:
+                        target.revision+=1;target.seconds=body["seconds"];target.next_sample=time.monotonic()+target.seconds
+                        outcome={"status":"applied","seconds":target.seconds,"revision":target.revision}
+                    target.commands[self.path]=outcome
+                self.reply(target.commands[self.path])
+    key,cert=root/"key.pem",root/"cert.pem"
+    subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=localhost",
+        "-addext","subjectAltName=IP:127.0.0.1","-keyout",key,"-out",cert],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    http=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+    ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key)
+    http.socket=ctx.wrap_socket(http.socket,server_side=True)
+    stop=threading.Event()
+    def poll():
+        while not stop.wait(.02):
+            with target.lock:
+                if time.monotonic()>=target.next_sample:
+                    target.samples+=1;target.next_sample=time.monotonic()+target.seconds
+    threads=[threading.Thread(target=http.serve_forever),threading.Thread(target=poll)]
+    for t in threads:t.start()
+    authority=f"127.0.0.1:{http.server_port}"
+    try:yield "https://"+authority,{"site":{"authority":authority,"token":secret,"ca":str(cert)}},target
+    finally:
+        stop.set();http.shutdown();http.server_close()
+        for t in threads:t.join()
+
+
+def denied(fn,code):
+    try:fn()
+    except HTTPError as e:assert e.code==code,(e.code,e.read())
+    else:raise AssertionError("request unexpectedly succeeded")
+
+def digest(s):return hashlib.sha256(s.encode()).hexdigest()
+
+
+def exercise(root):
+    repo=root/"empty";repo.mkdir()
+    state=root/"site";other=root/"operations"
+    private = root / "inventory-owner.pem"
+    public = root / "inventory-owner.pub"
+    subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",private],check=True)
+    subprocess.run(["openssl","pkey","-in",private,"-pubout","-out",public],check=True)
+    os.environ["ASCIN_TOOL_APPROVAL_KEY"]=str(public)
+    with service(root) as (endpoint,credentials,target),hub(repo,state) as admin:
+        def enroll_receiver(name,expected):
+            spec={"endpoint":endpoint,"credential_ref":"site","expected_site":expected}
+            admin(f"/connectors/{name}/1",spec)
+            token=secrets.token_hex(32);admin("/receivers/"+name+"/credential",{"token_sha256":digest(token)})
+            return admin.url+"/receivers/"+name,token,spec
+        url,service_token,spec=enroll_receiver("site","test")
+        def health():monitor_connector.check(url,service_token,credentials)
+        def consume(**kw):monitor_connector.cycle(url,service_token,credentials,root/"receiver.db",**kw)
+        health();admin("/connectors/site/1/select",{"expected_serving":None})
+        otherurl,key,crossed=enroll_receiver("crossed","live")
+        monitor_connector.check(otherurl,key,credentials)
+        denied(lambda:admin("/connectors/crossed/1/select",{}),409)
+        def user(name):
+            token=secrets.token_hex(32)
+            admin("/participants/"+name,{"receiver":"site","role":"monitor.v1","token_sha256":digest(token)})
+            return lambda method,path,value=None:request(admin.url,token,method,path,value)
+        operator=user("site-operator");manager=user("manager");backup=user("backup")
+        job={"receiver":"site","job_type":"ascin.monitor.v1"}
+        operator("PUT","/jobs/watch",job)
+        def submit(id,tool,inputs,**kw):return operator("PUT","/invocations/"+id,{"job":"watch","tool":tool,"input":inputs,**kw})
+        def receipt(id):return operator("GET","/invocations/"+id)
+        def observe(id,status,n=None,at=None,topic="health"):
+            return operator("PUT","/jobs/watch/messages/"+id,{"topic":topic,"sequence":n,"observed_ms":at,"body":{"status":status,"raw":"private sample"}})
+        health_call="monitor.health.v1";edit="monitor.interval.v1"
+        descriptor=operator("GET","/resolve/receivers/site")
+        assert descriptor["serving"]==1 and descriptor["bindings"][0]["online"]
+        denied(lambda:operator("GET","/resolve/receivers/crossed"),403)
+        custom="site.sensors.v1"
+        definition={"description":"Read the number of enrolled sensors.","input_schema":{"type":"object","additionalProperties":False},
+                    "output_schema":{"type":"object","properties":{"sensor_count":{"type":"integer"}},"required":["sensor_count"],"additionalProperties":False}}
+        admin("/connectors/site/operations/"+custom,definition)
+        denied(lambda:admin("/connectors/site/operations/"+custom,{**definition,"description":"conflicting contract"}),409)
+        denied(lambda:submit("ungranted",custom,{}),403)
+        admin("/grants/sensors",{"recipient":"site-operator","tool":custom,"job":"watch"})
+        credentials["site"]["reads"]={custom:"/sensors"}
+        denied(lambda:submit("invalid-sensor-input",custom,{"x":1}),400)
+        submit("sensors",custom,{})
+        consume()
+        assert receipt("sensors")["result"]=={"sensor_count":2}
+        denied(lambda:submit("attempt",edit,{"seconds":1,"expected_revision":0}),403)
+        for name in ["manager","backup"]:
+            admin("/grant-managers/"+name,{"role":"monitor.v1","receiver":"site","tool":edit,"participant":name})
+        spec_grant={"recipient":"site-operator","tool":edit,"job":"watch","input":{"expected_revision":0,"seconds":1},"single_use":True}
+        operator("PUT","/grant-requests/change",spec_grant)
+        manager("PUT","/grant-requests/change/decision",{"approve":True})
+        assert operator("GET","/grant-requests/change")["decision"]=="approved"
+        denied(lambda:manager("PUT","/grants/self",{**spec_grant,"recipient":"manager"}),403)
+        def race(i):
+            try:return submit("compete-"+str(i),edit,spec_grant["input"])["id"]
+            except HTTPError as e:assert e.code==403;return None
+        with ThreadPoolExecutor(2) as pool:winners=[v for v in pool.map(race,[1,2]) if v]
+        assert len(winners)==1
+        winner=winners[0];assert submit(winner,edit,spec_grant["input"])["id"]==winner
+        consume(defer=True);assert receipt(winner)["state"]=="remote-running"
+        operator("PUT","/invocations/"+winner+"/cancel",{})
+        consume();assert receipt(winner)["result"]["seconds"]==1
+        assert len(target.commands)==1 and operator("GET","/invocations/"+winner+"/timing")["cancel_requested"]
+        before=target.samples;time.sleep(1.1);assert target.samples>before
+        manager("PUT","/grants/standing",{"recipient":"site-operator","tool":edit})
+        backup("DELETE","/grants/change")
+        assert any(g["issued_by"]=="participant:manager" and g["revoked_by"]=="participant:backup" for g in backup("GET","/grants"))
+        admin.delete("/grant-managers/manager")
+        denied(lambda:manager("PUT","/grants/new",spec_grant),403)
+        submit("stale",edit,{"seconds":2,"expected_revision":0});consume()
+        assert receipt("stale")["result"]["status"]=="conflict" and target.seconds==1
+        sub="/jobs/watch/subscriptions/notify"
+        operator("PUT",sub,{"topic":"health","tool":health_call,"template":{}})
+        observe("new","healthy",42);late=observe("old","degraded",41)
+        assert late["late"] and observe("old","degraded",41)==late
+        read=lambda topic:operator("GET","/jobs/watch/latest/"+topic)
+        assert read("health")==read("health") and read("health")["sequence"]==42
+        operator("DELETE",sub)
+        observe("later","healthy",43)
+        observe("unordered-one","one",at=105,topic="unsequenced")
+        observe("unordered-two","two",at=100,topic="unsequenced")
+        assert read("unsequenced")["observed_ms"]==100 and read("unsequenced")["order"]=="last_received"
+        for _ in range(30):
+            consume()
+            messages=operator("GET","/jobs/watch/messages")
+            if sum(m["topic"]=="result."+health_call for m in messages)==2:break
+            time.sleep(.05)
+        else:raise AssertionError("two durable callback receipts expected")
+        now=int(time.time()*1000)
+        submit("expired",health_call,{},start_by_ms=now-3000)
+        assert receipt("expired")["state"]=="expired" and submit("expired",health_call,{},start_by_ms=now-3000)["state"]=="expired"
+        admin("/connectors/site/name",{"display_name":"Test monitor"})
+        admin("/connectors/site/2",{**spec,"expected_site":"live"})
+        submit("on-first",health_call,{});consume();assert receipt("on-first")["state"]=="succeeded"
+        admin.delete("/connectors/site/1")
+        denied(lambda:submit("unavailable",health_call,{}),503)
+        admin("/connectors/site/3",spec);health();admin("/connectors/site/3/select",{"expected_serving":1})
+        with hub(repo,other) as ops:
+            ops("/connectors/ops/1",spec);ops("/jobs/summary",{**job,"receiver":"ops"})
+            source=admin("/hub")["hub"];destination=ops("/hub")["hub"];assert source!=destination
+            outbound,inbound=secrets.token_hex(32),secrets.token_hex(32)
+            def link(peer,job,key,pointer):
+                return {"peer":peer,"job":job,"topic":"transition","pointer":pointer,"transitions":True,"ttl":120,"token_sha256":digest(key)}
+            admin("/bridges/site",link(destination,"watch",outbound,"/status"))
+            ops("/bridges/ops",link(source,"summary",inbound,""))
+            for i,status in enumerate(["healthy","healthy","degraded","degraded"]):observe("offline-"+str(i),status,i,topic="transition")
+            a=admin.url+"/bridges/site";b=ops.url+"/bridges/ops"
+            offer=request(a,outbound,"GET","/outbox");ack=request(b,inbound,"PUT","/inbox",offer)
+            assert request(b,inbound,"PUT","/inbox",offer)==ack
+            while bridge.cycle(a,b,outbound,inbound):pass
+            packets=ops("/jobs/summary/messages")
+            assert [p["body"] for p in packets]==["healthy","degraded"]
+            assert all("private sample" not in json.dumps(p) for p in packets)
+            content="diagnostic report"
+            admin("/invocations/bundle",{"job":"watch","tool":"artifact.put.v1","input":{"content":content,"sha256":digest(content)}})
+            for _ in range(100):
+                if receipt("bundle")["state"]=="succeeded":break
+                time.sleep(.02)
+            admin("/bridges/site/offers/report",{"reference":"bundle","expires":int(time.time())+60,"terms":{"retain":True}})
+            copied=bridge.transfer(a,b,outbound,inbound)
+            ops("/jobs/summary/retentions/"+copied["reference"],{})
+            ref={"invocation":copied["reference"],"sha256":copied["sha256"],"size":copied["size"]}
+            ops("/invocations/read-bundle",{"job":"summary","tool":"artifact.read.v1","input":ref})
+            for _ in range(100):
+                result=ops("/invocations/read-bundle")
+                if result["state"] not in ("queued","running"):break
+                time.sleep(.02)
+            assert result["result"]["content"]==content,result
+            assert not bridge.transfer(a,b,outbound,inbound)
+            denied(lambda:ops("/bridges/ops/offers/onward",{"reference":copied["reference"],"expires":int(time.time())+60,"terms":{}}),403)
+        typ={"schema":{"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"}},"additionalProperties":False},"writer_role":"monitor.v1"}
+        admin("/kinds/Monitor/1",typ)
+        denied(lambda:operator("PUT","/objects/test",{"kind":"Monitor","fields":{},"expected_revision":0}),400)
+        created=operator("PUT","/objects/test",{"kind":"Monitor","fields":{"endpoint":endpoint},"expected_revision":0})
+        assert created["revision"]==created["schema_revision"]==1
+        assert operator("GET","/objects?kind=Monitor")==[{"id":"test","kind":"Monitor","revision":1,"schema_revision":1}]
+        assert operator("GET","/objects?kind=Monitor&after=test")==[]
+        assert manager("GET","/objects?kind=Monitor")==[]
+        denied(lambda:manager("GET","/objects/test"),403)
+        denied(lambda:manager("PUT","/objects/test",{"kind":"Monitor","expected_revision":1,"fields":{"endpoint":"other"}}),403)
+        denied(lambda:operator("PUT","/objects/test",{"kind":"Monitor","expected_revision":0,"fields":{"endpoint":"stale"}}),409)
+        assert operator("GET","/objects/test")==created
+        for name in ["ambiguous","stale"]:
+            operator("PUT","/objects/"+name,{"kind":"Monitor","fields":{"endpoint":endpoint},"expected_revision":0})
+        expected={"endpoint":{"type":"string"},"receiver":{"type":"string"},"expectedSite":{"type":"string"}}
+        admin("/kinds/Monitor/2",{"expected_default":1,"schema":{"type":"object","properties":expected,
+              "required":list(expected),"additionalProperties":False},"writer_role":"monitor.v1",
+              "readiness":{"receiver_field":"receiver","site_field":"expectedSite"}})
+        assert operator("GET","/objects/test")["schema_revision"]==1
+        denied(lambda:operator("PUT","/objects/new",{"kind":"Monitor","fields":{"endpoint":endpoint},"expected_revision":0}),400)
+        denied(lambda:operator("PUT","/objects/test",{"kind":"Monitor","schema_revision":2,"expected_revision":1,
+            "fields":{"endpoint":endpoint,"receiver":"site","expectedSite":"wrong"}}),409)
+        admin("/kinds/Inventory/1",{"writer_role":"monitor.v1","schema":{"type":"object",
+            "properties":{"rows":{"type":"array","items":{"type":"object"}}},"required":["rows"]}})
+        rows=[{"id":name,"receiver":"site","site":"test"} for name in ["test","stale","ambiguous","ambiguous"]]
+        operator("PUT","/objects/inventory",{"kind":"Inventory","fields":{"rows":rows},"expected_revision":0})
+        preview=operator("PUT","/migration-previews/sites",{"inventory":"inventory","rows":"/rows","match_field":"id",
+            "target_kind":"Monitor","target_schema":2,"objects":["test","stale","ambiguous"],
+            "fields":{"receiver":"/receiver","expectedSite":"/site"}})
+        operator("PUT","/objects/stale",{"kind":"Monitor","fields":{"endpoint":endpoint+"-edited"},"expected_revision":1})
+        approval={"action":"instances.migrate.v1","preview":"sites","owner":"participant:site-operator","digest":preview["digest"]}
+        decision=root/"approve-inventory.json"
+        decision.write_text(json.dumps(approval,sort_keys=True,separators=(",",":")))
+        sig=subprocess.check_output(["openssl","pkeyutl","-sign","-rawin","-inkey",private,"-in",decision]).hex()
+        body={"digest":preview["digest"],"signature":sig}
+        denied(lambda:operator("PUT","/migration-previews/sites/apply",{**body,"signature":"00"*64}),403)
+        outcome=operator("PUT","/migration-previews/sites/apply",body)
+        assert outcome==operator("PUT","/migration-previews/sites/apply",body)
+        assert {k:v["state"] for k,v in outcome["outcomes"].items()}=={"test":"applied","ambiguous":"pending","stale":"unapplied"},outcome
+        assert operator("GET","/objects/test")["schema_revision"]==2
+        assert operator("GET","/objects/stale")["fields"]["endpoint"].endswith("-edited")
+        operator("PUT","/jobs/watch/cancel",{})
+        denied(lambda:submit("after-cancel",health_call,{}),403)
+        print("TLS monitoring, conditional edits, single-use grants, callbacks, deadlines and two independent hubs passed",flush=True)
+
+
+if __name__=="__main__":
+    scratch=PROJECT/".ascin/scratch";scratch.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="command-bridge-",dir=scratch) as tmp:exercise(Path(tmp))

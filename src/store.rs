@@ -17,10 +17,18 @@ pub struct Tool {
     pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<crate::schema::Schema>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Receipt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_sha256: Option<String>,
     pub id: String,
     pub tool: String,
     pub job: Option<Job>,
@@ -35,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 11] = [
+const MIGRATIONS: [(&str, &str); 21] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -49,6 +57,19 @@ const MIGRATIONS: [(&str, &str); 11] = [
     (
         "maintenance-rollout.v11",
         include_str!("maintenance_rollout.sql"),
+    ),
+    ("participants.v12", include_str!("participants.sql")),
+    ("capabilities.v13", include_str!("capabilities.sql")),
+    ("control.v14", include_str!("control.sql")),
+    ("events.v15", include_str!("events.sql")),
+    ("connectors.v16", include_str!("connectors.sql")),
+    ("worker-pools.v17", include_str!("workers.sql")),
+    ("bridge.v18", include_str!("bridges.sql")),
+    ("chains.v19", include_str!("chains.sql")),
+    ("assignment-context.v20", include_str!("contexts.sql")),
+    (
+        "remote-operations.v21",
+        include_str!("remote_operations.sql"),
     ),
 ];
 
@@ -127,11 +148,12 @@ pub fn list(db: &Connection) -> Result<Vec<Tool>> {
 
 pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
     db.query_row(
-        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id,c.tool_set
+        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id,c.tool_set,c.caller,(SELECT digest FROM native_pins WHERE invocation=c.id)
          FROM calls c LEFT JOIN jobs j ON j.id=c.job LEFT JOIN tool_revisions r ON r.id=c.tool_revision WHERE c.id=?",
         [id],
         |row| {
             Ok(Receipt {
+                caller: row.get(14)?, executable_sha256:row.get(15)?,
                 id: row.get(0)?,
                 tool: row.get(1)?,
                 job: if row.get::<_, Option<String>>(5)?.is_some() {
@@ -165,6 +187,7 @@ pub enum Admission {
     Conflict,
 }
 
+#[cfg(test)]
 pub fn admit(
     db: &Connection,
     id: &str,
@@ -173,21 +196,65 @@ pub fn admit(
     input: &serde_json::Value,
 ) -> Result<Admission> {
     let tx = db.unchecked_transaction()?;
-    let outcome = admit_in(&tx, id, tool, job, input)?;
+    let outcome = admit_as(
+        &tx,
+        &crate::participants::Actor::Operator,
+        id,
+        tool,
+        job,
+        input,
+    )?;
     if matches!(outcome, Admission::Accepted(_)) {
         tx.commit()?;
     }
     Ok(outcome)
 }
 
-pub fn admit_in(
+pub fn admit_as(
     db: &Connection,
+    actor: &crate::participants::Actor,
     id: &str,
     tool: &str,
     job: Option<&str>,
     input: &serde_json::Value,
 ) -> Result<Admission> {
-    admit_linked(db, id, tool, job, input, None)
+    let prior = receipt(db, id)?;
+    let mut grant = None;
+    if !matches!(actor, crate::participants::Actor::Operator) {
+        if !actor.action(db, job.unwrap_or(""), tool, input)? {
+            let job = job.unwrap_or("");
+            if !actor.job(db, job)? {
+                return Ok(Admission::Forbidden);
+            }
+            grant = crate::grants::eligible(db, actor, job, tool, input, id)?;
+            if grant.is_none() {
+                return Ok(Admission::Forbidden);
+            }
+        }
+        if let Some(saved) = &prior {
+            if saved.caller.as_deref() != Some(actor.label().as_str()) {
+                return Ok(Admission::Forbidden);
+            }
+        }
+    }
+    let outcome = admit_linked(db, id, tool, job, input, None)?;
+    if let Admission::Accepted(mut receipt) = outcome {
+        if prior.is_none() {
+            if let Some(grant) = grant {
+                db.execute(
+                    "UPDATE grants SET used_by=? WHERE id=? AND single_use=1",
+                    params![id, grant],
+                )?;
+            }
+            db.execute(
+                "UPDATE calls SET caller=? WHERE id=? AND caller IS NULL",
+                params![actor.label(), id],
+            )?;
+            receipt.caller = Some(actor.label());
+        }
+        return Ok(Admission::Accepted(receipt));
+    }
+    Ok(outcome)
 }
 
 pub(crate) fn admit_linked(
@@ -223,6 +290,13 @@ pub(crate) fn admit_linked(
     if crate::jobs::lookup(db, job)?.is_none() {
         return Ok(Admission::UnknownJob);
     }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?)",
+        [job],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Admission::Forbidden);
+    }
     if job == "legacy:queued" {
         return Ok(Admission::Forbidden);
     }
@@ -243,7 +317,8 @@ pub(crate) fn admit_linked(
     }
     let inserted = db.execute(
         "INSERT INTO calls(id,tool,job,state,input) SELECT ?1,tool,job,'queued',?4 FROM job_tool_sources
-         WHERE job=?2 AND tool=?3",
+         WHERE job=?2 AND tool=?3 AND NOT EXISTS(SELECT 1 FROM step_bindings WHERE invocation=?1)
+         UNION ALL SELECT ?1,a.tool,?2,'queued',?4 FROM step_bindings s JOIN job_actions a ON a.job_type=s.job_type AND a.tool=?3 WHERE s.invocation=?1",
         params![id, job, tool,input.to_string()],
     )?;
     if inserted == 0 {
@@ -267,16 +342,22 @@ pub(crate) fn admit_linked(
             params![set, revision, id],
         )?;
     } else if protocol.as_deref() == Some(crate::revisions::EXECUTION) {
-        if !crate::revisions::valid_input(input) {
+        let definition = crate::revisions::recipe(db, tool)?;
+        let valid = if definition.output_schema.is_some() {
+            crate::capabilities::validate_input(&definition, input).is_ok()
+        } else {
+            crate::revisions::valid_input(input)
+        };
+        if !valid {
             return Ok(Admission::BadInput);
         }
         let revision = db
             .query_row(
-                "SELECT b.revision FROM tool_bindings b JOIN jobs j ON j.receiver=b.receiver
+                "SELECT b.revision FROM tool_bindings b JOIN call_context j ON j.receiver=b.receiver
              JOIN tool_revisions r ON r.id=b.revision
-             JOIN job_tool_sources s ON s.job=j.id AND s.tool=b.tool AND s.path=r.repository
+             JOIN call_sources s ON s.id=j.id AND s.path=r.repository
              WHERE j.id=?1 AND b.tool=?2",
-                params![job, tool],
+                params![id, tool],
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
@@ -287,6 +368,10 @@ pub(crate) fn admit_linked(
             "UPDATE calls SET tool_revision=? WHERE id=?",
             params![revision, id],
         )?;
+    }
+    crate::workers::pin(db, id, job, tool)?;
+    if let Some(rejection) = crate::connectors::pin(db, id, tool, job, input)? {
+        return Ok(rejection);
     }
     if tool == "receiver.interval.v1" || tool == "toolset.confirm.v1" {
         let enrolled: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM receiver_credentials r JOIN jobs j USING(receiver) WHERE j.id=?)",[job],|r|r.get(0))?;
@@ -308,6 +393,9 @@ pub(crate) fn admit_linked(
             db.execute("UPDATE calls SET state='remote-queued' WHERE id=?", [id])?;
         }
     }
+    if tool == "source.apply.v1" {
+        crate::native_tool::pin(db, id)?;
+    }
     if tool == "agent.provision.v1" {
         if let Err(rejection) = crate::provision::reserve(db, id, job, input)? {
             return Ok(rejection);
@@ -319,6 +407,7 @@ pub(crate) fn admit_linked(
 }
 
 pub struct Work {
+    pub participant: bool,
     pub id: String,
     pub tool: Tool,
     pub source: std::path::PathBuf,
@@ -328,25 +417,19 @@ pub struct Work {
 
 pub fn claim(db: &mut Connection, revisable: bool) -> Result<Option<Work>> {
     let tx = db.transaction()?;
+    crate::lifetime::expire(&tx)?;
     // Settle invalid work so it cannot block other jobs on the queue.
     tx.execute(
         "UPDATE calls SET state='failed', detail='Missing job action or source binding'
         WHERE state='queued' AND NOT EXISTS (
-        SELECT 1 FROM job_tool_sources s JOIN jobs j ON j.id=s.job
-          JOIN job_actions a ON a.job_type=j.job_type AND a.tool=s.tool
-          LEFT JOIN git_sources g ON g.source_set=j.source_set AND g.role=a.role
-          LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
-          WHERE s.job=calls.job AND s.tool=calls.tool AND (g.branch IS NULL OR p.commit_id IS NOT NULL))",
+        SELECT 1 FROM call_sources s WHERE s.id=calls.id)",
         [],
     )?;
     crate::tool_sets::recover_waiting(&tx)?;
     let entry: Option<(String, String, String, Option<String>,String)> = tx
         .query_row(
-            "SELECT c.id,t.definition,s.path,COALESCE(r.commit_id,p.commit_id),c.input FROM calls c JOIN tools t ON t.id=c.tool
-         LEFT JOIN tool_revisions r ON r.id=c.tool_revision
-         JOIN jobs j ON j.id=c.job JOIN job_actions a ON a.job_type=j.job_type AND a.tool=c.tool
-         LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
-         JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
+            "SELECT c.id,t.definition,s.path,COALESCE(r.commit_id,s.commit_id),c.input FROM calls c JOIN tools t ON t.id=c.tool
+         LEFT JOIN tool_revisions r ON r.id=c.tool_revision JOIN call_sources s ON s.id=c.id
          WHERE c.state='queued' AND c.tool<>'release.activate.v1' AND (c.tool_revision IS NOT NULL)=?2
            AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id)
            AND (?1=0 OR EXISTS (
@@ -360,7 +443,13 @@ pub fn claim(db: &mut Connection, revisable: bool) -> Result<Option<Work>> {
     let claimed = if let Some((id, raw, path, commit, input)) = entry {
         let tool = serde_json::from_str(&raw)?;
         tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
+        let participant: bool = tx.query_row(
+            "SELECT j.owner IS NOT NULL FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?",
+            [&id],
+            |r| r.get(0),
+        )?;
         Some(Work {
+            participant,
             id,
             tool,
             source: path.into(),

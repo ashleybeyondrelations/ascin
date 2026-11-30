@@ -38,6 +38,7 @@ pub fn paused(db: &Connection) -> rusqlite::Result<bool> {
 }
 
 fn pending(db: &Connection) -> Result<Option<(String, String)>> {
+    crate::lifetime::expire(db)?;
     let entry = db.query_row(
         "SELECT id,json_extract(input,'$.release_id') FROM calls WHERE tool=?1 AND state IN ('handoff','queued')
          ORDER BY state='handoff' DESC,rowid LIMIT 1",
