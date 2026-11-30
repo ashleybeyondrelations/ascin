@@ -216,6 +216,10 @@ def main():
             package.mkdir()
             for module in ("host_launcher.py", "host_journal.py"):
                 shutil.copy2(PROJECT / "src" / module, package / module)
+            bootstrap = root / "bootstrap"
+            bootstrap.mkdir()
+            for relative in ("host/launcher_bootstrap.py", "src/host_journal.py", "src/launcher_bundle.py"):
+                shutil.copy2(PROJECT / relative, bootstrap)
             path = root / unit
             shutil.copy2(PROJECT / "host" / "ascin-hub@.service", path)
             subprocess.run(["systemctl", "--user", "link", "--runtime", str(path)], check=True)

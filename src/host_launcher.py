@@ -111,7 +111,7 @@ class Launcher:
         document = json.loads(data)
         fields = {"version", "transaction_id", "action", "host_id", "hub_id", "expected_generation",
                   "release_id", "manifest_sha256", "release_evidence_sha256", "dataset_id"}
-        optional = {"dataset_sha256", "fenced_host", "fence_evidence", "drain_seconds"}
+        optional = {"dataset_sha256", "fenced_host", "fence_evidence", "drain_seconds", "required_launcher_sha256"}
         require(isinstance(document, dict) and fields <= document.keys() <= fields | optional,
                 "invalid approval fields")
         require(document["version"] == 1 and document["action"] in ("activate", "takeover", "rollback"),
@@ -165,7 +165,26 @@ class Launcher:
                 "selected executable is missing or differs from its digest")
         return path
 
+    def launcher_digest(self):
+        digest = os.environ.get("ASCIN_LAUNCHER_DIGEST")
+        return digest_id(digest) if digest is not None else None
+
+    def pin_launcher(self):
+        digest = self.launcher_digest()
+        selection = self.root / "launcher-selection.json"
+        if selection.exists():
+            require(digest == read_json(selection)["default"], "selected launcher changed before host transaction")
+        else:
+            require(digest is None, "launcher is not enrolled for this host")
+        return digest
+
+    def check_launcher(self, tx):
+        require(tx.get("launcher_digest") == self.launcher_digest(), "host transaction pins a different launcher")
+
     def preflight(self, approval, selected, *, managed=False, journal=None):
+        requested = approval.get("required_launcher_sha256")
+        if requested is not None:
+            require(digest_id(requested) == self.launcher_digest(), "confirm the required launcher release first")
         record = self.release(approval)
         manifest = record["manifest"]
         target = {
@@ -258,7 +277,7 @@ class Launcher:
                 previous = record["selected"]
                 target = self.preflight(approval, previous)
                 transaction = {"phase": "prepared", "approval": approval, "approval_sha256": fingerprint,
-                               "previous": previous, "target": target}
+                               "previous": previous, "target": target, "launcher_digest": self.pin_launcher()}
                 record["pending"] = ident
                 record["transactions"][ident] = transaction
                 durable_json(self.path, record)
@@ -269,6 +288,7 @@ class Launcher:
     def finish(self, record):
         ident = record["pending"]
         tx = record["transactions"][ident]
+        self.check_launcher(tx)
         target, previous = tx["target"], tx["previous"]
         require(target["host_id"] == self.host_id, "pending transaction belongs to another host")
         if tx["phase"] == "prepared":
@@ -323,6 +343,7 @@ class Launcher:
         require(selected and selected["host_id"] == self.host_id, "this host has no selected hub")
         if record["pending"] is not None:
             pending = record["transactions"][record["pending"]]
+            self.check_launcher(pending)
             require((pending["phase"] == "selected" and pending["target"] == selected)
                     or (pending.get("managed") and pending["phase"] == "prepared" and pending["previous"] == selected),
                     "a pending transaction requires recovery before startup")

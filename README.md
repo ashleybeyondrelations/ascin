@@ -101,7 +101,7 @@ For an upgrade with a compatible rollback claim, the previous executable must co
 
 ## Stage a Linux host takeover
 
-The launcher runs under Python 3.11+ outside the coordinator and uses systemd's user manager and OpenSSL 3. Place `src/host_launcher.py` and `src/host_journal.py` in `launcher/` under a private host directory. Use the supplied `host/ascin-hub@.service` template with the instance from `systemd-escape --path --template=ascin-hub@.service "$host_dir"`. The host directory keeps its journal independent of any coordination database.
+The launcher runs under Python 3.11+ outside the coordinator and uses systemd's user manager and OpenSSL 3. Place `src/host_launcher.py` and `src/host_journal.py` in `launcher/` under a private host directory. Install the bootstrap files listed below for the supplied `host/ascin-hub@.service` template, then use the instance from `systemd-escape --path --template=ascin-hub@.service "$host_dir"`. The host directory keeps its journal independent of any coordination database.
 
 | Host entry | Contents |
 |---|---|
@@ -144,6 +144,16 @@ Publish the producer and consumer as individual implementation revisions with `t
 Sign the compact sorted-key JSON object containing `action` (`toolset.activate.v1`), `invocation`, `receiver`, `tool_set`, `manifest_sha256`, and `expected_generation` with the enrolled tool approval key. Submit `toolset.activate.v1` with `tool_set`, `expected_generation` and the detached hex `signature`. This records the intended selection for the job's receiver. `toolset.confirm.v1` takes the exact `tool_set` and `generation`, tests both members and confirms that selection for the receiver. `GET /tool-set-bindings/{receiver}` shows both generations. The prototype provides two local receiver IDs, `ascin.coordination` and `ascin.tool-peer`, and uses the existing local operator credential for readiness checks.
 
 Call `probe.produce.v1` from an `ascin.pipeline.v1` job. The producer pins the receiver's confirmed set when admitted. Coordination records the consumer as a dependent invocation of that same set. The producer can release its worker slot while the consumer is queued. The final receipt includes the producer packet, consumer output and dependent invocation ID. Older manifests remain available for pinned work and rollback.
+
+## Upgrade the Linux host launcher
+
+Keep `host/launcher_bootstrap.py` and `host/launcher_trial.py` together with `src/host_journal.py` and `src/launcher_bundle.py` under the host directory's `bootstrap/`. Keep the recovery entry point outside the replaceable launcher package. The service template runs the bootstrap, which can use the initial `launcher/` package or select a version under `launchers/<sha256>/`.
+
+Use an `ascin.launcher-release.v1` job to run `coordination.check.v1` and `launcher.build.v1` against the same source pin. Put the resulting digest-addressed ZIP in `launcher-artifacts/<sha256>`. The package manifest names its host protocol, readable journal versions, supported coordinator schemas and component digests.
+
+Sign the exact JSON request with the enrolled host approval key. Include `action` set to `launcher.activate.v1`, `transaction_id`, `launcher_sha256`, `expected_generation`, `host_id` and `hub_id`. Invoke `python3 "$host_dir/bootstrap/launcher_bootstrap.py" "$host_dir" upgrade REQUEST SIGNATURE`. The initial package uses expected generation zero. An upgrade trials the candidate with a disposable service under the Linux systemd user account. Only a passing stop, start and interrupted-transaction recovery changes the default launcher.
+
+A takeover already in progress keeps its pinned launcher. After it finishes, run the bootstrap's `resume` operation to trial a waiting update. `ascin-recover` records an abandoned trial and selects the last confirmed launcher for recovery. A coordinated hub approval can also name `required_launcher_sha256` when its launcher must be confirmed first.
 
 ## Project tracking
 

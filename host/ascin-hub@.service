@@ -3,7 +3,7 @@ Description=ascin coordination (%f)
 
 [Service]
 Type=exec
-ExecStart=/usr/bin/python3 -B "%f/launcher/host_launcher.py" "%f" serve
+ExecStart=/usr/bin/python3 -B "%f/bootstrap/launcher_bootstrap.py" "%f" exec serve
 KillMode=control-group
 TimeoutStartSec=15s
 TimeoutStopSec=15s

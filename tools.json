@@ -479,5 +479,15 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "launcher.build.v1",
+    "description": "Build a digest-addressed Linux launcher package from the job's pinned source.",
+    "program": "python3",
+    "args": [
+      "src/launcher_bundle.py",
+      "build"
+    ],
+    "output_binary": "ascin-launcher.zip"
   }
 ]

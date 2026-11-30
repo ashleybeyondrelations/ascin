@@ -67,3 +67,17 @@ fn tool_set_rollout_preserves_dependency_pins() {
         .expect("Python is required for the tool-set rollout test");
     assert!(status.success(), "tool-set rollout integration test failed");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn launcher_upgrade_recovers_last_confirmed_package() {
+    let status = Command::new("python3")
+        .args([
+            "-B",
+            "tests/launcher_upgrade.py",
+            env!("CARGO_BIN_EXE_ascin"),
+        ])
+        .status()
+        .expect("Python is required for the launcher upgrade regression");
+    assert!(status.success(), "launcher upgrade integration test failed");
+}

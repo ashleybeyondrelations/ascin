@@ -43,7 +43,8 @@ class Rollout(Launcher):
             if target["dataset_id"] != previous["dataset_id"]:
                 require(not self.state_path(target).exists(), "new dataset ID is already in use")
             tx = {"managed": True, "phase": "prepared", "approval": approval, "approval_sha256": fingerprint,
-                  "signer_sha256": checksum(self.root / "approval.pub"), "previous": previous, "target": target}
+                  "signer_sha256": checksum(self.root / "approval.pub"), "previous": previous, "target": target,
+                  "launcher_digest": self.pin_launcher()}
             record["pending"] = ident
             record["transactions"][ident] = tx
             durable_json(self.path, record)
@@ -53,9 +54,10 @@ class Rollout(Launcher):
         ident = identifier(ident)
         suffix = hashlib.sha256(f"{self.root}:{ident}".encode()).hexdigest()[:20]
         unit = f"ascin-rollout-{suffix}.service"
-        invocation = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}",
-                      "/usr/bin/python3", "-B", self.root / "launcher/rollout_host.py",
-                      self.root, "drive", ident]
+        invocation = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}"]
+        if self.launcher_digest() is not None:
+            invocation.append(f"--setenv=ASCIN_LAUNCHER_DIGEST={self.launcher_digest()}")
+        invocation.extend(["/usr/bin/python3", "-B", Path(__file__).resolve(), self.root, "drive", ident])
         result = subprocess.run(invocation, capture_output=True, text=True, timeout=15)
         if result.returncode:
             status = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], timeout=5)
@@ -149,6 +151,7 @@ class Rollout(Launcher):
                 return record
             require(ident is None or pending == ident, "a different transaction owns the host")
             tx = record["transactions"][pending]
+            self.check_launcher(tx)
             if not tx.get("managed"):
                 self.finish(record)
                 return record
@@ -183,7 +186,7 @@ class Rollout(Launcher):
                     env = {key: os.environ[key] for key in ("PATH",) if key in os.environ}
                     env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
                     tx["probe"] = json.loads(subprocess.check_output(
-                        ["/usr/bin/python3", "-B", self.root / "launcher/release_check.py",
+                        ["/usr/bin/python3", "-B", Path(__file__).resolve().with_name("release_check.py"),
                          binary, str(target["schema_version"])], cwd=cwd, env=env, text=True, timeout=40,
                     ))
             except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):

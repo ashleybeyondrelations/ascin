@@ -53,10 +53,15 @@ fn pending(db: &Connection) -> Result<Option<(String, String)>> {
 }
 
 fn driver(root: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("python3")
-        .arg("-B")
-        .arg(root.join("launcher/rollout_host.py"))
-        .arg(root)
+    let mut command = Command::new("python3");
+    command.arg("-B");
+    let bootstrap = root.join("bootstrap/launcher_bootstrap.py");
+    if bootstrap.is_file() {
+        command.arg(bootstrap).arg(root).args(["exec", "rollout"]);
+    } else {
+        command.arg(root.join("launcher/rollout_host.py")).arg(root);
+    }
+    let output = command
         .args(args)
         .env_remove("ASCIN_TOKEN")
         .stdin(Stdio::null())
@@ -127,7 +132,7 @@ pub fn run(
                 let evidence = json!({"release_id": release, "transaction_id": id,
                     "approval_sha256":transaction["approval_sha256"], "signer_sha256":transaction["signer_sha256"],
                     "target":transaction["target"], "previous":transaction["previous"],
-                    "migration":transaction["migration"],"probe":transaction["probe"],
+                    "launcher_digest":transaction["launcher_digest"], "migration":transaction["migration"],"probe":transaction["probe"],
                     "interruption_ms":transaction["interruption_ms"]});
                 settle(
                     &mut db.lock().expect("database lock"),
