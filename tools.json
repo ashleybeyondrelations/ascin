@@ -93,5 +93,81 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "release.publish.v1",
+    "description": "Publish an immutable coordination release candidate from matching successful check and build receipts.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "release.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "type": "string",
+          "minLength": 1
+        },
+        "build": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "const": "linux-x86_64"
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "compatible_from_schemas": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "host_protocol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "migrations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "previous_release": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "check",
+        "build",
+        "target",
+        "schema_version"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "release.validate.v1",
+    "description": "Run the published coordinator executable on an isolated dataset and attach its smoke receipt.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "release.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "release_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "release_id"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

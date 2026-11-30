@@ -23,3 +23,17 @@ fn maintainer_provisions_and_returns_a_candidate() {
         "agent provisioning integration test failed"
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn published_release_records_exact_binary_validation() {
+    let status = Command::new("python3")
+        .args([
+            "-B",
+            "tests/release_manifest.py",
+            env!("CARGO_BIN_EXE_ascin"),
+        ])
+        .status()
+        .expect("Python is required for the release manifest test");
+    assert!(status.success(), "release manifest integration test failed");
+}

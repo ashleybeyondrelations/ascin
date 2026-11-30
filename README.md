@@ -10,7 +10,7 @@ A small starting set of tools can bring the hub online. From there, each registe
 
 One test of this principle is to ask a managed agent to add a tool that ascin lacks. The test succeeds when a second managed agent discovers and uses the reviewed version through an ordinary execution chain. If someone has to carry the patch between spaces or wire up the registry entry by hand, that step identifies a development capability the hub still needs.
 
-The [initial design](DESIGN.md) describes jobs, packets, remote HTTP registration, and the 64-bit Linux and Windows deployment targets.
+The [initial design](DESIGN.md) describes jobs, packets, remote HTTP registration, and the Linux x86-64 deployment target and later Windows support.
 
 ## Local project layout
 
@@ -84,6 +84,12 @@ Inspect `GET /assignments/{assignment-id}` for the pinned settings, provider ses
 Agent Provisioning uses the host’s authenticated Codex app-server and Python 3. Set `ASCIN_CODEX_BIN` on the host to select a compatible executable. Provider credentials stay with the runtime. The adapter uses its assignment pipe to request registered source tools. The hub supplies the job and admits each request through its ordinary tool and source checks. A separate worker runs source calls while the inference session waits.
 
 The registered check runs the provisioning regression with an offline provider. To exercise the signed-in runtime against a disposable one-file repository on Linux, run `python3 -B tests/provisioning.py target/debug/ascin --live` after building the hub.
+
+## Publish and validate a Linux release candidate
+
+Open a job with receiver `ascin.coordination` and JobType `ascin.release.v1`. For an off-branch candidate, pass its successful source proposal receipt when opening the job. Then submit `release.publish.v1` with `check` and `build` set to successful receipt IDs for that repository and commit, `target` set to `linux-x86_64`, and `schema_version` set to the schema the candidate opens on fresh state. Optional `compatible_from_schemas`, `host_protocol`, `migrations`, and `previous_release` describe expectations for later rehearsal and takeover.
+
+The publication invocation ID is the release ID. `GET /releases/{id}` returns the immutable manifest, its SHA-256, and validation receipts. The digest covers the compact UTF-8 JSON manifest with object keys sorted. On a separate release job, submit `release.validate.v1` with `{"release_id":"<publication-id>"}`. The tool checks the staged bytes against the digest, boots a temporary instance, and saves its source-read receipt and observed schema. Existing local operator authentication applies to both jobs. A smoke check establishes that the executable works on fresh state. Rehearsal of an existing dataset and activation approval have their own briefs.
 
 ## Project tracking
 

@@ -15,7 +15,7 @@ Evidence in the checkout includes the [registered tools](tools.json), [startup a
 
 ## First milestone
 
-From a maintenance job, a caller requests a tested release on one disposable Linux host and disconnects. The host completes or recovers the handoff while coordination is offline. On reconnect, the caller can retrieve the outcome by the original release ID and see which build and dataset are serving. Run the same acceptance on Windows x86-64 before claiming support there.
+From a maintenance job, a caller requests a tested release on one disposable Linux host and disconnects. The host completes or recovers the handoff while coordination is offline. On reconnect, the caller can retrieve the outcome by the original release ID and see which build and dataset are serving. The current buildout targets Linux x86-64. Windows support follows the Linux buildout.
 
 Start with brief 1. Once the release record has an agreed example, briefs 2 and 3 can use it independently. Brief 4 joins them for the first unattended takeover. Briefs 5 and 6 extend that result to ordinary tool rollout and upgrades of the launcher itself. These numbers describe work items. Registered names and contract versions are decided when their inputs and effects are defined.
 
@@ -33,7 +33,7 @@ Start with brief 1. Once the release record has an agreed example, briefs 2 and 
 
 ### 3. Build the host launcher and recovery entry point
 
-**Build on** the manifest, a disposable service, and a stable logical hub ID. Define one host transaction that stages exact executables, verifies host-bound approval offline, checks the expected current generation, and journals its progress outside the hub database. Install a small recovery entry point that can resume a pending transaction with coordination offline. Start with a Linux process fixture. Preserve the same contract for native service integration on Linux and Windows.
+**Build on** the manifest, a disposable service, and a stable logical hub ID. Define one host transaction that stages exact executables, verifies host-bound approval offline, checks the expected current generation, and journals its progress outside the hub database. Install a small recovery entry point that can resume a pending transaction with coordination offline. Start with a Linux process fixture and carry the contract into Linux service integration.
 
 **Done when** a duplicate release request resolves the recorded transaction, stale or wrong-host requests leave the serving instance alone, and a crash on either side of the executable/dataset selection commit recovers exactly one owner. Exercise operator-initiated takeover against the surviving dataset, including fencing the former owner when the host changes. Retain the previous verified executable. [Hub recovery](DESIGN.md#hub-recovery) and [cutover details](DESIGN.md#cutover-details-to-exercise)
 
@@ -41,7 +41,7 @@ Start with brief 1. Once the release record has an agreed example, briefs 2 and 
 
 **Depends on** briefs 1–3. Expose activation as a restricted registered action. Record who approved the exact release, target and expected generation under authority independent of the candidate author. The host must durably acknowledge the handoff before the hub pauses admissions and claims. Drain to a deadline, preserve outstanding IDs, reconcile ambiguous effects and switch the approved executable/dataset pair. Before reopening dispatch, check hub identity, digest and schema, then run an isolated invocation and verify its receipt.
 
-**Done when** the initiating agent can disconnect and a replacement hub still records one outcome on the original job. Interrupt separate trials after shutdown and after migration. Queue work before cutover, accept work after it, exercise rollback, and account for a late worker receipt exactly once. Record interruption time and the selected generation. Run the native service test on each supported OS. [Unattended execution](DESIGN.md#unattended-execution)
+**Done when** the initiating agent can disconnect and a replacement hub still records one outcome on the original job. Interrupt separate trials after shutdown and after migration. Queue work before cutover, accept work after it, exercise rollback, and account for a late worker receipt exactly once. Record interruption time and the selected generation. Run the native service test on Linux x86-64. [Unattended execution](DESIGN.md#unattended-execution)
 
 ### 5. Roll out a tool or tool set while calls are active
 
@@ -53,7 +53,7 @@ Start with brief 1. Once the release record has an agreed example, briefs 2 and 
 
 **Depends on** the host journal and recovery entry point from brief 3. Build the launcher as its own native release. Pin its digest for every active takeover. Trial a candidate launcher on a disposable service under the real service identity before changing the default. Keep the recovery entry point and last confirmed selection independently usable.
 
-**Done when** a failed trial or reboot restores the last confirmed launcher, an in-flight hub release finishes with its pinned launcher, and a release requiring both upgrades confirms the launcher first. Verify restart and filesystem behavior on Linux and Windows. [Upgrading the host launcher](DESIGN.md#upgrading-the-host-launcher)
+**Done when** a failed trial or reboot restores the last confirmed launcher, an in-flight hub release finishes with its pinned launcher, and a release requiring both upgrades confirms the launcher first. Verify restart and filesystem behavior on Linux x86-64. [Upgrading the host launcher](DESIGN.md#upgrading-the-host-launcher)
 
 ## Remaining design gaps
 

@@ -2,6 +2,7 @@ mod authoring;
 mod git;
 mod jobs;
 mod provision;
+mod release;
 mod store;
 mod worker;
 
@@ -127,6 +128,16 @@ async fn assignment(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown assignment".into()))
 }
 
+async fn get_release(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    release::lookup(&hub.db.lock().expect("database lock"), &id)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown release".into()))
+}
+
 async fn submit(
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
@@ -239,6 +250,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/assignments/{id}", get(assignment))
         .route("/tools", get(tools))
         .route("/registry", get(registry))
+        .route("/releases/{id}", get(get_release))
         .route("/jobs/{id}", put(open_job).get(get_job))
         .route("/invocations/{id}", put(submit).get(lookup))
         .layer(middleware::from_fn_with_state(hub.clone(), authorize))

@@ -73,7 +73,7 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
         }
     }
     let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-    if !(0..=4).contains(&version) {
+    if !(0..=5).contains(&version) {
         return Err(format!("unsupported coordination schema {version}").into());
     }
     if version == 0 {
@@ -87,6 +87,9 @@ pub fn initialize(db: &mut Connection, source: &str) -> Result<()> {
     }
     if version < 4 {
         tx.execute_batch(include_str!("provisioning.sql"))?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("release.sql"))?;
     }
     tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
     tx.commit()?;

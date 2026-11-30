@@ -87,43 +87,18 @@ fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Valu
 pub fn run(db: Arc<Mutex<Connection>>, wake: Receiver<()>, state_dir: PathBuf) -> Result<()> {
     loop {
         let next = store::claim(&mut *db.lock().expect("database lock"))?;
-        if let Some(store::Work {
-            id,
-            tool,
-            source,
-            commit,
-            input,
-        }) = next
-        {
-            let target = state_dir.join("build");
-            let result = match commit {
-                Some(oid) => crate::git::with_checkout(
-                    &state_dir.join("checkouts"),
-                    &id,
-                    &source,
-                    &oid,
-                    |path| match tool.protocol.as_deref() {
-                        Some("json-stdio.v1") => {
-                            let reply = json_tool(
-                                &tool,
-                                path,
-                                &ToolRequest {
-                                    repository: source.clone(),
-                                    commit: oid.clone(),
-                                    input,
-                                },
-                            )?;
-                            Ok((None, Some(reply)))
-                        }
-                        Some(_) => Err("unsupported invocation protocol".into()),
-                        None => execute(&state_dir, path, &id, tool, target.join(&oid))
-                            .map(|digest| (digest, None)),
-                    },
-                ),
-                None if tool.protocol.is_some() => Err("source tool requires a pinned job".into()),
-                None => {
-                    execute(&state_dir, &source, &id, tool, target).map(|digest| (digest, None))
-                }
+        if let Some(work) = next {
+            let result = if work.tool.protocol.as_deref() == Some("release.v1") {
+                crate::release::run(&db, &state_dir, &work).map(|reply| (None, Some(reply)))
+            } else {
+                execute_worktree(
+                    &state_dir,
+                    work.source,
+                    work.commit,
+                    &work.id,
+                    work.tool,
+                    work.input,
+                )
             };
             let (state, detail, digest, reply) = match result {
                 Ok((digest, reply)) => ("succeeded", None, digest, reply),
@@ -131,10 +106,46 @@ pub fn run(db: Arc<Mutex<Connection>>, wake: Receiver<()>, state_dir: PathBuf) -
             };
             db.lock().expect("database lock").execute(
                 "UPDATE calls SET state=?,detail=?,artifact_sha256=?,result=? WHERE id=?",
-                params![state, detail, digest, reply.map(|v| v.to_string()), id],
+                params![state, detail, digest, reply.map(|v| v.to_string()), work.id],
             )?;
         } else if wake.recv().is_err() {
             return Ok(());
         }
+    }
+}
+
+fn execute_worktree(
+    state_dir: &Path,
+    source: PathBuf,
+    commit: Option<String>,
+    id: &str,
+    tool: Tool,
+    input: Value,
+) -> Result<(Option<String>, Option<Value>)> {
+    let target = state_dir.join("build");
+    match commit {
+        Some(oid) => {
+            crate::git::with_checkout(&state_dir.join("checkouts"), id, &source, &oid, |path| {
+                match tool.protocol.as_deref() {
+                    Some("json-stdio.v1") => {
+                        let reply = json_tool(
+                            &tool,
+                            path,
+                            &ToolRequest {
+                                repository: source.clone(),
+                                commit: oid.clone(),
+                                input,
+                            },
+                        )?;
+                        Ok((None, Some(reply)))
+                    }
+                    Some(_) => Err("unsupported invocation protocol".into()),
+                    None => execute(state_dir, path, id, tool, target.join(&oid))
+                        .map(|digest| (digest, None)),
+                }
+            })
+        }
+        None if tool.protocol.is_some() => Err("source tool requires a pinned job".into()),
+        None => execute(state_dir, &source, id, tool, target).map(|digest| (digest, None)),
     }
 }
