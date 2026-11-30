@@ -1,0 +1,804 @@
+ASCIN: QUESTIONS, ANSWERS, AND DECISIONS SO FAR
+Code review project
+Prepared: November 30, 2026 (America/Chicago)
+Canonical repository: https://github.com/ashleybeyondrelations/ascin
+
+PURPOSE AND COVERAGE
+
+This flat text file brings together the recoverable questions, answers,
+decisions, earlier recommendations, and remaining setup details from the
+Ascin planning and Core Coordination discussions through this request.
+
+Questions are organized and paraphrased for review. Their numbering is new
+for this file; it is not the numbering of the original questionnaire. The
+complete original transcript and original questionnaire were not available.
+Some answers come from recovered conversation summaries rather than exact
+messages. This is therefore a consolidated record of everything recovered,
+not a verbatim transcript or a guarantee that no earlier exchange is missing.
+
+STATUS KEY
+
+CONFIRMED: A user decision, preference, or accepted answer was recovered.
+EARLIER PROPOSAL: An assistant recommendation; approval is not established.
+HISTORICAL REPORT: What the assistant previously reported about a review.
+NOT RECOVERED: No definite answer was found in the available record. This
+does not prove the question was never answered.
+
+"Confirmed" describes the discussion, not implementation or test status.
+Source labels in brackets refer to the source notes at the end of this file.
+Later, more specific decisions take precedence over earlier proposals.
+
+CONTENTS
+
+A. Deliverable, phases, and demonstration                 Questions 01-09
+B. Core Coordination, Flow, tools, and Launcher           Questions 10-16
+C. Jobs, roles, approval, and clarification               Questions 17-29
+D. SourceSets, delegated authority, and handoffs          Questions 30-37
+E. Implementation, builds, acceptance, and rework         Questions 38-46
+F. Disconnection, rollback, limits, and artifact retention Questions 47-57
+G. Review findings and remaining setup details            Questions 58-64
+H. Decision corrections and source notes
+
+
+A. DELIVERABLE, PHASES, AND DEMONSTRATION
+
+01. What document is wanted now?
+
+Answer: One flat text file containing the questions and answers gathered so
+far, for review. A Word document or PDF is unnecessary. Preserve decisions
+already made and identify details that are still unresolved or unrecovered.
+
+Status: CONFIRMED. [S1, S3]
+
+02. Which repository is the canonical source for Ascin work?
+
+Answer: https://github.com/ashleybeyondrelations/ascin
+
+The user asked to retain this link in a file so it is not forgotten. Earlier
+review discussion used the main branch. Repository access and branch contents
+have not been rechecked while compiling this conversation record.
+
+Status: CONFIRMED repository; HISTORICAL REPORT for prior review branch. [S2, R1]
+
+03. What is the current direction for Phase Three?
+
+Answer: Develop the defined maintenance workflow and demonstrate reusable
+tools/connectors while preserving the boundary around Core Coordination.
+Core Coordination must remain independently deployable; Ascin Flow is a
+separate workflow component. Full monitoring and more flexible automation
+belong later. The record also says Flow implementation was paused pending
+design; the discussion does not establish that implementation is complete.
+
+Status: CONFIRMED direction; HISTORICAL REPORT for implementation status.
+[R1, R2, R5]
+
+04. Were other phase definitions discussed earlier?
+
+Answer: An earlier assistant proposal described:
+  Phase 0: Establish a reliable baseline.
+  Phase 1: Complete a monitoring workflow.
+  Phase 2: Run two live self-maintenance cycles.
+  Phase 3: Demonstrate recovery in the intended installation.
+  Phase 4: Run a bounded operational pilot.
+
+Later discussion used "Phase Three" for the maintenance/connector and
+coordination-boundary work described above, and moved full monitoring later.
+The earlier numbered outline is retained as history, not as the final
+approved roadmap. A reconciled final numbering was not recovered.
+
+Status: EARLIER PROPOSAL; final phase numbering NOT RECOVERED. [R2]
+
+05. What could the initial connector demonstrate?
+
+Answer: A small connector that can be created, registered, invoked, and return
+data. Temperature/web data was discussed first; random or example data was
+also acceptable. A useful read-only connector reporting active-session or
+agentic-thread usage, such as tokens used, was subsequently accepted as an
+initial scope. These alternatives do not imply that all must be built first.
+
+Status: CONFIRMED. [R2]
+
+06. Must the demonstration return a predetermined database value?
+
+Answer: No. The later clarification allowed random/example data and defined
+success as creating, registering, and successfully calling the connector and
+reporting its runtime values. That supersedes the earlier fixed-value
+requirement for the initial demonstration.
+
+An earlier temperature-data discussion considered comparing received values
+with database values. The assistant explained that an accuracy claim would
+require independently established expected values; comparing a response with
+a database populated from that same response is not independent validation.
+That accuracy-testing advice is separate from the accepted demonstration.
+
+Status: CONFIRMED demonstration requirement; EARLIER PROPOSAL for optional
+accuracy-test method. [R2]
+
+07. What details were proposed for the connector response and tests?
+
+Answer: Earlier recommendations included source, observation time, status,
+provenance, and, for weather data, units and station identity. Suggested tests
+were a saved known-value sample, a live request, and a failed/missing response.
+For session usage, the proposed report included input/output/session totals
+and a thread breakdown when available. Missing counts should be identified
+as unavailable rather than represented as zero.
+
+These are recorded as earlier recommendations; a final response schema and
+exact connector implementation were not recovered.
+
+Status: EARLIER PROPOSAL; exact schema NOT RECOVERED. [R2]
+
+08. Should jobs use tightly scoped lines of source context?
+
+Answer: The user preferred concise, scoped-line context but noted that
+previous restrictions had been too tight and caused overruns. Scoped-line
+editing was treated as optional. No hard line-window rule was recovered.
+
+Status: CONFIRMED preference; precise restriction NOT RECOVERED. [R2]
+
+09. What happens when token or time limits are reached?
+
+Answer: Pause and obtain approval to continue. The recovered discussion
+accepted that approach. Exact token budgets and time allowances were not
+recovered; they should not be invented from the pause policy.
+
+Status: CONFIRMED policy; numeric limits NOT RECOVERED. [R2]
+
+
+B. CORE COORDINATION, FLOW, TOOLS, AND LAUNCHER
+
+10. What must remain inside Core Coordination?
+
+Answer: Authoritative knowledge and enforcement for provenance, security,
+identity/permissions, source/resource bindings, file locations, and API
+information must remain with Core Coordination. The agreed boundary also
+places authoritative job records, source-set revisions, admission, receipts,
+waits, and handoffs there. Extracting utilities must preserve this authority.
+
+Status: CONFIRMED architectural direction. [S2, R1]
+
+11. What belongs in the separate workflow component?
+
+Answer: Workflow choices belong to a separate tool named "Ascin Flow State,"
+shortened to "Ascin Flow." It owns reusable flow patterns, role routing,
+shared-build waits, rework routing, completion criteria, closure choices,
+and the two-attempt workflow policy.
+
+Core Coordination supplies the reusable records, validation, dispatch,
+permission enforcement, pause/counter mechanisms, and handoff services used
+by those workflows. Flow policy and Core's authoritative enforcement should
+remain distinct.
+
+Status: CONFIRMED. [R1, R3, R4]
+
+12. Must Core Coordination work without Ascin Flow?
+
+Answer: Yes. Core Coordination must be independently deployable and usable
+with manually maintained tools and tool chains. Ascin Flow composes those
+reusable capabilities into reusable workflow patterns. Flow is not a
+prerequisite for running the coordination system.
+
+Status: CONFIRMED. [S2, R1]
+
+13. Should utilities be separate tools or scripts?
+
+Answer: Task-specific execution and unrelated utility work may be extracted
+into reusable tools/scripts. The extraction must avoid duplicated logic and
+preserve the agreed role, handoff, permission, and limit rules. Authority over
+connections, resources, provenance, and permissions stays in Core.
+
+Status: CONFIRMED direction. [S2, R1]
+
+14. What should Runner and Launcher do?
+
+Answer: The earlier boundary recommendation assigns operation execution to
+tools/Runner and narrow host transitions, restart, or recovery mechanics to
+Launcher. Launcher should not become a general container for unrelated
+utilities. Deciding a workflow's next step belongs to Flow; authoritative
+authorization and coordination remain in Core.
+
+Status: EARLIER PROPOSAL within the confirmed separation direction. [R1, R6]
+
+15. Where should a job's flow and progress be retained?
+
+Answer: In SQLite. Keep a per-job copy of its flow rules because the route
+may diverge while the job runs. Reuse an existing route definition when one
+is available. Retain the job's position, flags, waiting party, decisions, and
+detours with its flow state.
+
+The exact schema, immutability rules, and update/version procedure for that
+copy were not settled in the recovered record.
+
+Status: CONFIRMED storage and per-job-copy decision; schema NOT RECOVERED.
+[R3]
+
+16. What must survive a boundary refactor?
+
+Answer: The existing questionnaire answers, agreed roles, handoffs, limits,
+and authority rules. The user specifically asked to preserve these while
+continuing the code review and mapping Core Coordination versus Ascin Flow.
+Refactoring must not silently redefine the operating agreement.
+
+Status: CONFIRMED. [S2, R1]
+
+
+C. JOBS, ROLES, APPROVAL, AND CLARIFICATION
+
+17. What is one job?
+
+Answer: One complete requested outcome. A job may pass through several roles,
+waits, tests, clarifications, and rework steps before that outcome is reached.
+
+Status: CONFIRMED. [R3]
+
+18. Which initial job types were identified?
+
+Answer: Ascin maintenance and Workflo maintenance. "Workflo" is spelled
+without a final W. The types use different SourceSets: Ascin project source
+for Ascin work; Workflo database access and the Workflo Java client for
+Workflo work.
+
+Status: CONFIRMED. [R3]
+
+19. What does the Scoper do?
+
+Answer: Receives the numbered user request and assembles the job's authorized
+SourceSet and relevant database/source context. It can answer an information
+request, ask for clarification, or route a defined change into the workflow.
+Missing authority goes to the Mediator. For a defined code change, the Scoper
+hands the work to the Tester.
+
+Status: CONFIRMED. [R3]
+
+20. What does the Tester do?
+
+Answer: Creates the test plan that demonstrates the failure or problem before
+the Coder makes the change. This role is distinct from the later Reviewer
+role that performs broader and regression testing.
+
+Status: CONFIRMED. [R3]
+
+21. What does the Coder do?
+
+Answer: Implements the scoped change and handles code-defect rework returned
+from review or acceptance. If clarification or authority is missing, the
+job can pause and follow the applicable clarification/Mediator path.
+
+Status: CONFIRMED. [R3, R4]
+
+22. What does the Reviewer do?
+
+Answer: Performs the broader/full and regression tests after the coding work.
+Code failures return to the Coder. Passing work and its diff proceed toward
+the configured approval and implementation path.
+
+Status: CONFIRMED. [R3]
+
+23. What is the normal role sequence?
+
+Answer: Scoper, Tester (failure-demonstrating plan), Coder, Reviewer (broader
+and regression testing), user approval where required, Implementer, and
+Deployer. Missing authority involves the Mediator; clarification can pause
+any appropriate step. The Workflo build wait and later acceptance testing
+extend this sequence, as described in Section E.
+
+Status: CONFIRMED. [R3, R4]
+
+24. Does every job require the same approval path?
+
+Answer: No. The job type, SourceSet, and user-configured workflow determine
+the approval path. Routine Ascin scope approval is not required. That scope
+exemption does not remove permission checks or the separately agreed
+approval for untestable potential harm.
+
+Status: CONFIRMED. [R3]
+
+25. What is the initial Workflo scope-approval threshold?
+
+Answer: Scope approval is triggered when changes involve more than six
+files OR more than 100 lines. The threshold is configurable by impact.
+The recovered clarification does not require scope approval for every
+Workflo job simply because it is a Workflo job.
+
+The threshold is strictly "more than," not "at least," and uses OR, not AND.
+How files and changed lines are counted was not recovered.
+
+Status: CONFIRMED initial threshold; counting details NOT RECOVERED. [R3, R4]
+
+26. What if a change could cause harm that cannot be adequately tested?
+
+Answer: Obtain user approval for both Ascin and Workflo work. The permission
+to use best judgment on scope questions does not delegate this harm-approval
+decision away from the user for now.
+
+Status: CONFIRMED. [R3, R4]
+
+27. What does the Mediator handle?
+
+Answer: Missing authority and scope questions, including best-judgment
+handling of scope issues under the configured security rules. It may rescope
+work when clarification changes the job. Per-operation delegated approval
+is configured through the Mediator; it is not unlimited authority.
+
+Status: CONFIRMED. [R3, R5]
+
+28. Is clarification a separate workflow state?
+
+Answer: Clarification is a flag on the job that can be raised at any process
+point, including by the Coder, Tester, or Reviewer. It should not force all
+clarifications into one fixed stage in the route.
+
+Status: CONFIRMED. [R3]
+
+29. Where does work resume after clarification?
+
+Answer: Normally at the step that paused. The Mediator may rescope or reroute
+when the answer changes what the job needs to do. Preserve the paused
+position, the waiting party, and the decision in the job record.
+
+Status: CONFIRMED. [R3]
+
+
+D. SOURCESETS, DELEGATED AUTHORITY, AND HANDOFFS
+
+30. How is a SourceSet tied to Git?
+
+Answer: Pin the SourceSet to a specific Git commit at setup. A job retains
+its pinned source identity/tag rather than silently following a moving
+branch. The complete original spoken sentence was truncated in one visible
+excerpt; this answer comes from the subsequently recovered decision record.
+
+Status: CONFIRMED from recovered history. [S1, R5]
+
+31. How should concurrent jobs avoid interfering with one another?
+
+Answer: Use isolated job workspaces/branches. The Implementer handles merging
+the changes and resolving conflicts as they are brought into the deployment
+source. This supports the agreed concurrent-job model without sharing one
+mutable working tree across the jobs.
+
+Status: CONFIRMED isolation and Implementer responsibility. [R5]
+
+32. At what level is delegated authority granted?
+
+Answer: Per operation. Setup goes through the Mediator, and automatic approval
+is governed by the applicable security rules. Delegation is scoped rather
+than a blanket permission to act across the system.
+
+Status: CONFIRMED. [R5]
+
+33. How are worker and approver permissions scoped?
+
+Answer: By SourceSet and source type, together with the operation's permissions.
+Job owners may approve operations within their assigned scope. Permission
+groups may share scoped permissions.
+
+Status: CONFIRMED. [R5]
+
+34. Are multiple mandatory approvers required in Phase Three?
+
+Answer: No. Shared permission groups are supported in the agreed direction,
+but a requirement for multiple separate approvals was deferred.
+
+Status: CONFIRMED deferral. [R5]
+
+35. What must a role handoff identify?
+
+Answer: The agreed discussion calls for the issue/job identity, stage and
+role, attempt identity, artifact identity and location, completion criteria,
+outcome, and supporting evidence/references. Input version and output version
+must be recorded separately.
+
+This records the agreed information, not a final API field-name schema.
+
+Status: CONFIRMED handoff requirements; exact schema NOT RECOVERED. [R3, R4]
+
+36. What additional information goes to acceptance testing?
+
+Answer: The issue's acceptance criteria, the shared JAR's identity and
+location, and the relevant regression tests. Track which built/deployed
+artifact was tested and the issue's acceptance result.
+
+Status: CONFIRMED. [R4]
+
+37. How do source pins and rework relate?
+
+Answer: The confirmed rule preserves the job's original source pin. A later
+code-review recommendation says revised work needs fresh authorized source
+identities/pins when the inputs change. That recommendation must not be
+treated as permission to silently alter an existing job's pinned source.
+
+The exact mechanism for recording and authorizing revised inputs was not
+recovered as an approved implementation design.
+
+Status: CONFIRMED original-pin rule; EARLIER PROPOSAL for revised-input
+mechanism. [R5, R6]
+
+
+E. IMPLEMENTATION, BUILDS, ACCEPTANCE, AND REWORK
+
+38. How do the Implementer and Deployer differ?
+
+Answer: The Implementer folds the Coder's changes into the source used by the
+Deployer and handles integration conflicts. Packaging/build/deployment work
+belongs on the Deployer path. Code-defect rework returns to the Coder;
+packaging or deployment problems return to the Deployer.
+
+Status: CONFIRMED. [R3, R4, R5]
+
+39. Must Workflo be rebuilt separately for every issue?
+
+Answer: No. Batch several committed issues, pause them after implementation
+while awaiting a shared build, then run the needed test cycles. The user
+described the build chain as taking approximately 15-30 minutes, making
+shared builds preferable to a separate build for every issue.
+
+The duration is the user's reported planning context, not a new benchmark.
+
+Status: CONFIRMED. [R4]
+
+40. How are issues tested after a shared build?
+
+Answer: Test each issue's acceptance criteria against the shared deployed
+JAR. Preserve the build/JAR identity and separate acceptance results for
+the individual issues. Several test cycles can use the same shared build.
+
+Status: CONFIRMED. [R4]
+
+41. Must passing issues wait for every issue in the batch to pass?
+
+Answer: No. The later, specific agreement is shared builds with independent
+issue closure: a passing issue closes individually; a failed issue returns
+to rework; a blocked issue remains awaiting acceptance.
+
+An earlier summary said passing issues would be held for batch acceptance.
+The recovered exchange at approximately 2:33-2:35 p.m. Central establishes
+independent closure as the starting rule. Batch-level issue acceptance was
+provisional/later, not the final starting requirement.
+
+Status: CONFIRMED later clarification. [R4]
+
+42. Does closing an issue automatically approve the shared JAR for production?
+
+Answer: No. Production readiness remains a separate, manual decision
+initially. Individual issue acceptance and the shared artifact's production
+approval are distinct decisions.
+
+Status: CONFIRMED. [R4]
+
+43. What acceptance outcomes are recorded, and where do problems go?
+
+Answer:
+  Passed: Close the accepted issue under the agreed independent-closure rule.
+  Failed: Send code defects to the Coder, or packaging/deployment defects to
+          the Deployer, for the appropriate rework.
+  Blocked: Keep the issue waiting when the required environment or build is
+           unavailable. An unavailable environment is not a failed test.
+
+Status: CONFIRMED. [R4]
+
+44. What is the rework limit?
+
+Answer: After two unsuccessful rework attempts, pause and return to the user.
+The user may authorize two additional attempts. The extension is a user
+decision, not an automatic reset or an unlimited permission to keep trying.
+
+The record does not fully define the counter's database scope or all reset
+conditions. Preserve the agreed limit when that implementation is specified.
+
+Status: CONFIRMED limit; exact counter mechanics NOT RECOVERED. [R4]
+
+45. Do build waits or an unavailable test environment consume rework attempts?
+
+Answer: No. Waiting for the shared build or being blocked by a missing test
+environment does not count as an unsuccessful rework attempt.
+
+Status: CONFIRMED. [R4]
+
+46. Which component owns the rework and closure policy?
+
+Answer: Ascin Flow owns the routing and policy: which role acts next, where
+rework goes, the two-attempt decision, and closure. Core Coordination records
+and enforces the applicable permissions, state, counters, waits, and handoffs.
+
+Status: CONFIRMED. [R1, R4]
+
+
+F. DISCONNECTION, ROLLBACK, LIMITS, AND ARTIFACT RETENTION
+
+47. What happens when an operation loses an external connection?
+
+Answer: Pause and resume using a timeout set for that operation. Resume
+automatically when the operation can continue within its timeout. Once the
+timeout is exceeded, remain paused for the user.
+
+Status: CONFIRMED. [R5]
+
+48. Have the exact timeout values been chosen?
+
+Answer: A per-operation timeout policy was accepted, but specific numeric
+timeouts were not recovered. The policy should not be mistaken for a single
+universal timeout already selected for all operations.
+
+Status: CONFIRMED policy; values NOT RECOVERED. [R5]
+
+49. What is the expected behavior after failure?
+
+Answer: The user expects rollback after failure while retaining an alert or
+warning and a record of what failed and when. The accepted design expresses
+each operation's failure behavior in its API contract: rollback behavior,
+waiting/freezing, timeout, retry safety, and logging.
+
+This is a design requirement. It is not evidence that every existing
+operation already supports rollback or that every external effect can be
+reversed automatically.
+
+Status: CONFIRMED requirement and operation-contract direction. [R5]
+
+50. Should rollback erase the failure record?
+
+Answer: No. Core retains the basic failure record outside the rollback so
+that the alert/history survives. A persistent log file was acceptable in the
+discussion. "Outside rollback" does not establish a particular separate
+database or physical storage architecture.
+
+Status: CONFIRMED. [R5]
+
+51. What restart and retry safeguards were recommended?
+
+Answer: Earlier assistant recommendations were to preserve progress,
+permissions, and history; clean or retry disposable isolated work only when
+the previous execution has stopped or replay cannot duplicate effects; check
+an unknown external outcome before retrying; use automatic rollback only
+under a safe, preauthorized operation plan; otherwise pause affected work.
+Timeout and attempt allowances should not silently reset.
+
+The user subsequently accepted per-operation failure contracts and delegated
+authority. The exact restart/replay implementation and every recommended
+safeguard were not separately confirmed in the recovered record.
+
+Status: EARLIER PROPOSAL, to be implemented consistently with confirmed
+operation-specific authority and rollback requirements. [R5]
+
+52. How many jobs may run concurrently?
+
+Answer: Six jobs at once, for now. This is a settled answer and should not
+remain listed as an undecided setup choice.
+
+Status: CONFIRMED, including directly visible user statement. [S1, R5]
+
+53. When should local job artifacts be cleared?
+
+Answer: After the work has been implemented and approved. Both conditions
+matter. The user requested cleanup because local hard-drive space is limited.
+
+Status: CONFIRMED, including directly visible user statement. [S1, R5]
+
+54. What if some artifacts need to be kept?
+
+Answer: Keep them when needed, but provide a utility to move retained
+artifacts to another location at the end of the work. The system must retain
+knowledge of where they moved. The recovered agreement includes verifying
+the retained copy/location before removing the corresponding local copy.
+
+Status: CONFIRMED. [S1, R5]
+
+55. How does Git affect artifact retention?
+
+Answer: The user pointed out that most work is based on Git commits, so the
+committed artifacts already have a Git representation. The recovered
+agreement is to preserve committed work in remote Git and remove the local
+job workspace after implementation and approval.
+
+This does not establish that every report, log, binary, receipt, or database
+snapshot is tracked in Git. The non-Git retention decision below remains
+relevant to anything that needs to be kept outside the committed source.
+
+Status: CONFIRMED Git-based retention direction; artifact coverage must be
+determined from the actual job. [S1, R5]
+
+56. What should happen to retained non-Git reports and logs?
+
+Answer: Archive them elsewhere, verify and record their location, then clean
+up the local copies. The requirement is to preserve the needed record while
+freeing the limited local disk. No particular storage service, destination,
+or retention duration was recovered as a final selection.
+
+Status: CONFIRMED policy; destination and duration NOT RECOVERED. [R5]
+
+57. Which former setup gaps are already answered?
+
+Answer: Disconnected-operation behavior, the per-operation rollback/failure
+contract, scoped delegated authority, concurrency, and the local cleanup /
+off-drive retention policy now have answers. Earlier lists calling all of
+these undecided are superseded by the later discussion.
+
+Parameters such as exact timeout values and an archive destination are
+separate from those settled policy decisions.
+
+Status: CONFIRMED consolidation of later answers. [S1, R5]
+
+
+G. REVIEW FINDINGS AND REMAINING SETUP DETAILS
+
+58. What review deliverable did the user request?
+
+Answer: Finish the Ascin code review, map the Core Coordination/Flow/tool
+boundaries, provide recommendations, and save that review as a separate
+project file. Preserve the canonical repository link and the already-agreed
+operating rules.
+
+This Q&A file records that request. It is not itself a new source-code review
+or proof that a previous review was added to the project's Files area.
+
+Status: CONFIRMED request. [S2]
+
+59. What boundary-refactoring recommendations were previously reported?
+
+Answer: The earlier assistant recommended starting with worker.rs to extract
+process/build/artifact mechanics, then compositions.rs for execution
+validation, then chains.rs to retain a bounded execution engine while moving
+advanced workflow choices into Flow.
+
+Other reported extraction candidates included Runner special cases,
+source-reading/applying utilities, inventory utilities, and release/migration
+utilities. Launcher was to remain focused on narrow host operations.
+
+Status: HISTORICAL REPORT / EARLIER PROPOSAL; not reverified here. [R6]
+
+60. What code risks or findings had already been discussed?
+
+Answer: Earlier review reports mentioned:
+  - Chain failure behavior terminating despite configured branches.
+  - Revised/rework inputs needing fresh, authorized source identities.
+  - Scoped assignments where a participant can hold multiple roles.
+  - Atomic progress and admission operations.
+  - A migration-preservation check missing a model-change case.
+  - A possible remote-result upgrade stall.
+  - Questions about durable build/artifact retention.
+
+The last two were described as concerns not yet confirmed in at least one
+recovered report. This file preserves what was discussed; it does not
+independently establish these as current defects.
+
+Status: HISTORICAL REPORT with the stated qualification. [R6]
+
+61. Was the earlier review reported complete and tested?
+
+Answer: The recovered reports differ in scope. One reported a completed
+responsibility map for main commit 409ddd5 and inspection of 110 files/blob
+hashes. Another described completion of a five-priority-file/module-level
+pass, while function-level tracing, remaining modules, and runtime behavior
+were still outstanding.
+
+An earlier report said 38 Python files were syntax-checked and 26 migrations
+were tested. The later report said Rust/Cargo was unavailable and runtime
+tests had not been run. Those are historical assistant claims, not checks
+performed to produce this text file. The original review artifact and exact
+test records were not inspected here, so this file does not certify a full
+tested code review or resolve all differences in those earlier status reports.
+
+Status: HISTORICAL REPORT; full validation status NOT REESTABLISHED. [R6]
+
+62. Which implementation details remain without a recovered final value?
+
+Answer: The following are missing parameters or implementation details, not
+new policy questions and not necessarily unanswered original questionnaire
+items:
+
+  - Exact timeout values for each operation.
+  - Exact token/time budgets and continuation settings.
+  - The archive destination, retention period, and detailed artifact list.
+  - Concrete API schemas for failure contracts and role handoffs.
+  - The precise rework counter scope and reset rules.
+  - How Workflo files/lines are counted for its approval threshold.
+  - The version/update procedure for a job's SQLite flow copy.
+  - The authorized procedure for changed/rework inputs while retaining the
+    original job pin and its provenance.
+  - A final reconciled phase numbering and schedule.
+
+The policy answers already recorded above remain in force; these details
+should not cause the settled decisions to be reopened by mistake.
+
+Status: NOT RECOVERED in the available conversation evidence. [R2-R6]
+
+63. Were particular models, providers, hosts, or production targets selected?
+
+Answer: No definitive selection was recovered for specific models/providers,
+host machines, deployment environment, or the first real operational
+monitor/diagnostic. The available record does identify SQLite, Git-based
+SourceSets, the Workflo Java client/shared JAR, and the architectural roles.
+Those facts do not identify a complete installation configuration.
+
+Status: NOT RECOVERED for the unlisted selections. [R2-R5]
+
+64. Does this file reproduce every original question word for word?
+
+Answer: No. It collects all of the substantive Q&A and decisions recovered
+for this request and labels their status. The original questionnaire's exact
+wording, numbering, and complete early transcript were unavailable. Those
+gaps have not been filled with invented quotations or invented answers.
+
+Status: Confirmed limitation of this compilation. [S1-S3, R1-R6]
+
+
+H. DECISION CORRECTIONS AND SOURCE NOTES
+
+CORRECTIONS APPLIED WHILE CONSOLIDATING THE DISCUSSION
+
+1. Six concurrent jobs is settled; earlier "concurrency undecided" notes are
+   out of date.
+2. Cleanup after implementation AND approval is settled. Required retention
+   elsewhere is compatible with freeing the local drive.
+3. Delegation is per operation and scoped. It is no longer an entirely
+   unanswered design topic.
+4. Pause/resume and rollback/failure contracts have accepted policies, even
+   though exact per-operation parameters still need configuration.
+5. Initial connector success does not depend on matching a predetermined
+   number. Random/example data and read-only session usage were accepted.
+6. Workflo uses shared builds with independent issue closure. A separate
+   manual production decision remains for the shared JAR.
+7. The Workflo scope-approval threshold is more than six files OR more than
+   100 lines; it is not a rule that all Workflo jobs always require it.
+8. Routine Ascin scope approval is exempt, but untestable potential harm
+   still returns to the user for both job types.
+9. Earlier numbered phase proposals are retained as history, not silently
+   substituted for the later Phase Three direction.
+10. Historical review claims are not presented as fresh verification.
+
+SOURCE NOTES
+
+All discussions referenced below are dated November 30, 2026. Times, where
+given, are America/Chicago (Central Standard Time). These are source labels
+for conversation evidence, not links to source-code lines. Retrieved history
+was supplied mainly as summaries; most original message wording was not
+available. No unrelated project or personal topics are included.
+
+[S1] "Ascin" project conversation excerpt supplied with this request.
+     Directly visible user statements cover six jobs; cleanup after
+     implementation and approval; moving retained artifacts off the limited
+     local disk and knowing their location; Git commits; and preference for
+     a flat text file. The SourceSet sentence in this excerpt is incomplete.
+
+[S2] "Define Core Coordination" project conversation excerpt supplied with
+     this request. Directly visible user statements cover authoritative file
+     and API information, the repository link, retaining that link, finishing
+     the boundary map/recommendations, and saving a separate review file.
+
+[S3] Current request: "can you put together that flat file that has all of
+     the questions and all of the answers so far that we've gathered."
+
+[R1] Recovered Ascin/Core Coordination discussion, approximately 12:25-3:32
+     p.m. Topics: authority boundary, tool extraction, Ascin Flow naming and
+     responsibilities, independent manual chains, preservation of decisions.
+
+[R2] Recovered earlier planning and connector exchanges, approximately
+     12:31-1:26 p.m. Topics: historical phases, monitoring deferred, example /
+     temperature data, later random-data clarification, active-session usage,
+     optional scoped-line context, and pause/approval for token/time limits.
+
+[R3] Recovered job/role/flow exchanges, approximately 1:39-2:25 p.m. Topics:
+     complete-outcome jobs; numbered requests; Scoper/Tester/Coder/Reviewer;
+     Mediator; Ascin versus Workflo; approval thresholds; untestable harm;
+     clarification flag; per-job SQLite flow copy and position.
+
+[R4] Recovered implementation, build, and acceptance exchanges, approximately
+     2:28-2:46 p.m., plus a targeted reconciliation of the closure rule.
+     The recovered user acceptance around 2:33-2:35 p.m. establishes shared
+     builds with independent issue closure; around 2:38-2:40 p.m. it preserves
+     separate manual production readiness. Also covers handoffs, blocked
+     environments, two reworks, and user-authorized additional attempts.
+
+[R5] Recovered questionnaire continuation, approximately 3:36-4:02 p.m.
+     Topics: disconnection, timeouts, rollback and persistent failure records,
+     per-operation API contracts, scoped delegated authority, deferred
+     multiple-approver requirement, source pins, isolated jobs, six jobs,
+     remote Git, and verified off-drive retention before local cleanup.
+
+[R6] Recovered assistant code-review/status reports, approximately 3:03-3:26
+     p.m. Topics: responsibility map, named refactoring candidates, reported
+     risks, historical check counts, review commit, and verification limits.
+     The underlying review files and repository code were not inspected as
+     part of this Q&A compilation.
+
+END OF RECORD

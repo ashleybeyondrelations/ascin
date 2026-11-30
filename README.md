@@ -16,6 +16,8 @@ The [initial design](DESIGN.md) describes jobs, packets, remote HTTP registratio
 
 Coordination owns the registry, grant decisions, job history, invocation pins and dispatch. Direct clients use its authenticated HTTP API. The optional [operator page](examples/portal.html) is a static client for object registration and grant decisions. To use it, serve the file at `/portal` on a web server that proxies API paths on the same origin to the loopback hub. Use HTTPS for remote access. The page needs a participant token and has no separate database, build step or server process. The hub starts and serves API requests independently.
 
+The design places issue workflow policy in Ascin Flow, an optional client of Core Coordination. Core can serve shared tools, APIs and manually maintained chains on its own. Flow uses those interfaces to assign agent steps and route their outcomes. [Core and Flow ownership](DESIGN.md#core-coordination-and-ascin-flow)
+
 The [monitor connector](examples/monitor_connector.py) runs HTTPS requests and keeps its credentials at the receiver. The [worker](examples/python_worker.py) executes a pinned Python revision. The [bridge](examples/bridge.py) transports approved messages and artifacts between hubs. Each can be deployed separately.
 
 An external portal can implement a complete object edit with four API calls under the user's bearer token.

@@ -2,6 +2,16 @@
 
 Planning draft. ascin is a central monitoring and command bridge as well as a harness for collaborative tool use and development. The hub and central tools currently target Linux x86-64. Windows support follows the Linux buildout. Remote participants register and exchange packets over HTTP, using HTTPS for network deployments.
 
+## Core Coordination and Ascin Flow
+
+Core Coordination is an independently deployable access registry and invocation service. A person, agent or external portal can register an API, discover a shared tool, invoke it manually or run a registered chain with Flow offline. Each call goes through Core's identity, grant, source binding, admission and receipt checks. A chain's declared steps and branch conditions can execute under those checks.
+
+Ascin Flow State (Ascin Flow) is an optional workflow client that depends on Core. Flow owns the versioned workflow definition and an issue's position in it. It interprets role outcomes, chooses the next assignment, waits for a shared build, routes rework and decides when issue acceptance criteria are satisfied. Flow requests transitions through Core under scoped authority. Core records the occurrence, checks the expected prior state and candidate revision, enforces the authorized allowance, and records dispatch and its receipt so a retry can recover the same decision.
+
+For example, if two issues share a build, the Deployer can return one artifact reference. Flow sends each Acceptor its own criteria and the exact deployed version. One issue can close while the other waits or goes back for rework. Production readiness remains a separate user decision. Workers execute scoped tasks and return evidence. Launcher retains host takeover and offline recovery independently of Flow.
+
+This is the agreed ownership boundary for subsequent implementation. The existing Rust chain and composition modules combine reusable execution with authoritative selection and validation. Preserve manual chains and their grants while extracting execution helpers. [Source boundary review](docs/phase-3-review/ascin-core-coordination-and-flow-boundary.md) · [Role handoffs](docs/phase-3-review/ascin-flow-roles-and-handoffs.md)
+
 ## Object model working draft
 
 For review before implementation. The names below describe information the portal needs to represent. Storage tables, classes, endpoints and the choice of runtime remain open.
