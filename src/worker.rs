@@ -63,7 +63,17 @@ fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Valu
     } else {
         PathBuf::from(&tool.program)
     };
-    let mut child = Command::new(program)
+    let mut command = if tool.protocol.as_deref() == Some(crate::revisions::EXECUTION) {
+        let mut command = Command::new("timeout");
+        command.args(["--kill-after=1s", "20s"]).arg(program);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").ok_or("missing tool PATH")?);
+        command
+    } else {
+        Command::new(program)
+    };
+    let mut child = command
         .args(&tool.args)
         .current_dir(worktree)
         .env_remove("ASCIN_TOKEN")
@@ -84,10 +94,24 @@ fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Valu
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-pub fn run(db: Arc<Mutex<Connection>>, wake: Receiver<()>, state_dir: PathBuf) -> Result<()> {
+pub fn run(
+    db: Arc<Mutex<Connection>>,
+    wake: Arc<Mutex<Receiver<()>>>,
+    state_dir: PathBuf,
+    revisable: bool,
+) -> Result<()> {
     loop {
-        let next = store::claim(&mut *db.lock().expect("database lock"))?;
+        let next = store::claim(&mut *db.lock().expect("database lock"), revisable)?;
         if let Some(work) = next {
+            if work.tool.protocol.as_deref() == Some(crate::revisions::MANAGEMENT) {
+                if let Err(error) = crate::revisions::run(&db, &state_dir, &work) {
+                    db.lock().expect("database lock").execute(
+                        "UPDATE calls SET state='failed',detail=? WHERE id=? AND state='running'",
+                        params![error.to_string(), work.id],
+                    )?;
+                }
+                continue;
+            }
             let result = if work.tool.protocol.as_deref() == Some("release.v1") {
                 crate::release::run(&db, &state_dir, &work).map(|reply| (None, Some(reply)))
             } else if work.tool.protocol.as_deref() == Some("migration.v1") {
@@ -110,13 +134,13 @@ pub fn run(db: Arc<Mutex<Connection>>, wake: Receiver<()>, state_dir: PathBuf) -
                 "UPDATE calls SET state=?,detail=?,artifact_sha256=?,result=? WHERE id=?",
                 params![state, detail, digest, reply.map(|v| v.to_string()), work.id],
             )?;
-        } else if wake.recv().is_err() {
+        } else if wake.lock().expect("worker wake lock").recv().is_err() {
             return Ok(());
         }
     }
 }
 
-fn execute_worktree(
+pub(crate) fn execute_worktree(
     state_dir: &Path,
     source: PathBuf,
     commit: Option<String>,
@@ -129,6 +153,30 @@ fn execute_worktree(
         Some(oid) => {
             crate::git::with_checkout(&state_dir.join("checkouts"), id, &source, &oid, |path| {
                 match tool.protocol.as_deref() {
+                    Some(crate::revisions::EXECUTION) => {
+                        let path_in_repository =
+                            tool.args.get(1).ok_or("missing registered entry point")?;
+                        let entry =
+                            crate::git::run(path, &["ls-tree", "HEAD", "--", path_in_repository])?;
+                        if !["100644 blob ", "100755 blob "]
+                            .iter()
+                            .any(|prefix| entry.starts_with(prefix))
+                        {
+                            return Err(
+                                "implementation entry point must be a tracked regular file".into(),
+                            );
+                        }
+                        let reply = json_tool(
+                            &tool,
+                            path,
+                            &ToolRequest {
+                                repository: source.clone(),
+                                commit: oid.clone(),
+                                input,
+                            },
+                        )?;
+                        Ok((None, Some(reply)))
+                    }
                     Some("json-stdio.v1") => {
                         let reply = json_tool(
                             &tool,

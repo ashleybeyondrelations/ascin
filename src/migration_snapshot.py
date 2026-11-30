@@ -34,6 +34,9 @@ _CATEGORIES = (
         ("invocation",),
         4,
     ),
+    ("tool_revisions", "SELECT * FROM tool_revisions ORDER BY id", ("id",), 8),
+    ("tool_revision_validations", "SELECT * FROM tool_revision_validations ORDER BY invocation", ("invocation",), 8),
+    ("tool_bindings", "SELECT * FROM tool_bindings ORDER BY receiver,tool", ("receiver", "tool"), 8),
 )
 
 
@@ -108,7 +111,7 @@ def snapshot_inventory(database: Path) -> dict:
                     dict(row) for row in connection.execute(query)
                 ]
 
-    commits = {row["commit_id"] for row in records["job_source_commits"]}
+    commits = {row["commit_id"] for group in ("job_source_commits", "tool_revisions") for row in records[group]}
     artifacts = {
         row["artifact_sha256"]
         for row in records["calls"]

@@ -127,6 +127,16 @@ Put the signed request at `approvals/<invocation-id>.json` and detached signatur
 
 The host executes the switch in an independent systemd unit. It verifies the selected service and runs an isolated source-read probe before the replacement opens admissions. Retrieve the terminal result with `GET /invocations/{id}` on the same endpoint. It records the signer key digest, selected generation, migration details, probe receipt and elapsed interruption. If the host process is interrupted, run `host/ascin-recover "$host_dir"` to continue the journal. An incompatible migration recovers forward after selection.
 
+## Roll out a tool revision without restarting coordination
+
+Open an `ascin.tool-release.v1` job. Submit `tool.publish.v1` with `tool` set to `probe.echo.v1` and `candidate` set to a successful source proposal receipt. The probe's registered entry point is `examples/revision_probe.py`. The publication invocation ID identifies the immutable implementation. `GET /tool-revisions/{id}` shows its pinned commit and validation receipts.
+
+From a separate tool release job, submit `tool.validate.v1` with the published `revision` and the implementation number as `expected_revision`. The validator runs a source checkout at the exact candidate. The Linux host needs Python 3, Git, OpenSSL 3 and the standard `timeout` utility.
+
+Enroll an independent Ed25519 public key through `ASCIN_TOOL_APPROVAL_KEY`. The signed compact UTF-8 JSON object uses sorted keys and contains `action` set to `tool.activate.v1`, the activation `invocation` ID, `receiver`, `tool`, `revision`, exact Git `commit`, and `expected_generation`. Submit `tool.activate.v1` with `revision`, `expected_generation` and the detached `signature` encoded as hex. Generation zero is the initial selection. `GET /tool-bindings/{receiver}` reports the selected revision and generation. An authorized rollback can select a previously validated revision at the current generation.
+
+Open an `ascin.probe.v1` job to call `probe.echo.v1` with `text` and optionally `hold_ms`. Coordination pins the implementation when it accepts the invocation. The receipt exposes that revision and commit separately from the job's source pin. Two slots execute pinned probe calls independently of the normal build worker.
+
 ## Project tracking
 
 Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The [implementation briefs](IMPLEMENTATION-BRIEFS.md) compare the prototype with that design and define the release, migration, launcher and rollout acceptance work.

@@ -28,10 +28,12 @@ pub struct Receipt {
     pub detail: Option<String>,
     pub artifact_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub implementation: Option<crate::revisions::Pin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 7] = [
+const MIGRATIONS: [(&str, &str); 8] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -39,6 +41,7 @@ const MIGRATIONS: [(&str, &str); 7] = [
     ("release.v5", include_str!("release.sql")),
     ("migration.v6", include_str!("migration.sql")),
     ("rollout.v7", include_str!("rollout.sql")),
+    ("tool-revisions.v8", include_str!("tool_revisions.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -115,8 +118,8 @@ pub fn list(db: &Connection) -> Result<Vec<Tool>> {
 
 pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
     db.query_row(
-        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result
-         FROM calls c LEFT JOIN jobs j ON j.id=c.job WHERE c.id=?",
+        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id
+         FROM calls c LEFT JOIN jobs j ON j.id=c.job LEFT JOIN tool_revisions r ON r.id=c.tool_revision WHERE c.id=?",
         [id],
         |row| {
             Ok(Receipt {
@@ -130,6 +133,10 @@ pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
                 state: row.get(2)?,
                 detail: row.get(3)?,
                 artifact_sha256: row.get(4)?,
+                implementation: row.get::<_,Option<String>>(11)?.map(|revision| {
+                    Ok::<_,rusqlite::Error>(crate::revisions::Pin { revision, commit:row.get(12)? })
+                }).transpose()?,
+
             })
         },
     )
@@ -139,6 +146,7 @@ pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
 pub enum Admission {
     Accepted(Receipt),
     UnknownTool,
+    Unselected,
     UnknownJob,
     JobRequired,
     BadInput,
@@ -204,12 +212,12 @@ pub fn admit_in(
     )? {
         return Ok(Admission::UnknownTool);
     }
-    let uses_input: bool = db.query_row(
-        "SELECT json_extract(definition,'$.protocol') IS NOT NULL FROM tools WHERE id=?",
+    let protocol: Option<String> = db.query_row(
+        "SELECT json_extract(definition,'$.protocol') FROM tools WHERE id=?",
         [tool],
         |r| r.get(0),
     )?;
-    if (uses_input && !input.is_object()) || (!uses_input && !input.is_null()) {
+    if (protocol.is_some() && !input.is_object()) || (protocol.is_none() && !input.is_null()) {
         return Ok(Admission::BadInput);
     }
     let inserted = db.execute(
@@ -219,6 +227,28 @@ pub fn admit_in(
     )?;
     if inserted == 0 {
         return Ok(Admission::Forbidden);
+    }
+    if protocol.as_deref() == Some(crate::revisions::EXECUTION) {
+        if !crate::revisions::valid_input(input) {
+            return Ok(Admission::BadInput);
+        }
+        let revision = db
+            .query_row(
+                "SELECT b.revision FROM tool_bindings b JOIN jobs j ON j.receiver=b.receiver
+             JOIN tool_revisions r ON r.id=b.revision
+             JOIN job_tool_sources s ON s.job=j.id AND s.tool=b.tool AND s.path=r.repository
+             WHERE j.id=?1 AND b.tool=?2",
+                params![job, tool],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(revision) = revision else {
+            return Ok(Admission::Unselected);
+        };
+        db.execute(
+            "UPDATE calls SET tool_revision=? WHERE id=?",
+            params![revision, id],
+        )?;
     }
     if tool == "agent.provision.v1" {
         if let Err(rejection) = crate::provision::reserve(db, id, job, input)? {
@@ -238,7 +268,7 @@ pub struct Work {
     pub input: serde_json::Value,
 }
 
-pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
+pub fn claim(db: &mut Connection, revisable: bool) -> Result<Option<Work>> {
     let tx = db.transaction()?;
     // Settle invalid work so it cannot block other jobs on the queue.
     tx.execute(
@@ -253,17 +283,18 @@ pub fn claim(db: &mut Connection) -> Result<Option<Work>> {
     )?;
     let entry: Option<(String, String, String, Option<String>,String)> = tx
         .query_row(
-            "SELECT c.id,t.definition,s.path,p.commit_id,c.input FROM calls c JOIN tools t ON t.id=c.tool
+            "SELECT c.id,t.definition,s.path,COALESCE(r.commit_id,p.commit_id),c.input FROM calls c JOIN tools t ON t.id=c.tool
+         LEFT JOIN tool_revisions r ON r.id=c.tool_revision
          JOIN jobs j ON j.id=c.job JOIN job_actions a ON a.job_type=j.job_type AND a.tool=c.tool
          LEFT JOIN job_source_commits p ON p.job=j.id AND p.role=a.role
          JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
-         WHERE c.state='queued' AND c.tool<>'release.activate.v1'
+         WHERE c.state='queued' AND c.tool<>'release.activate.v1' AND (c.tool_revision IS NOT NULL)=?2
            AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id)
            AND (?1=0 OR EXISTS (
              SELECT 1 FROM assignment_calls ac JOIN calls parent ON parent.id=ac.assignment
              WHERE ac.invocation=c.id AND parent.state='running'))
          ORDER BY c.rowid LIMIT 1",
-            [crate::rollout::paused(&tx)?],
+            [crate::rollout::paused(&tx)?,revisable],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
         )
         .optional()?;
@@ -365,16 +396,16 @@ mod tests {
             Admission::Accepted(_)
         ));
         admit(&db, "call2", CHECK, Some("second"), &Null)?;
-        let work = claim(&mut db)?.unwrap();
+        let work = claim(&mut db, false)?.unwrap();
         assert_eq!(work.source.to_str(), Some("original"));
         assert_eq!(work.tool.id, BUILD);
         assert_eq!(
-            claim(&mut db)?.unwrap().source.to_str(),
+            claim(&mut db, false)?.unwrap().source.to_str(),
             Some("replacement")
         );
         initialize(&mut db, "original")?;
         assert_eq!(receipt(&db, "call")?.unwrap().state, "interrupted");
-        assert!(claim(&mut db)?.is_none());
+        assert!(claim(&mut db, false)?.is_none());
         assert!(initialize(&mut db, "another source").is_err());
         Ok(())
     }
@@ -399,7 +430,10 @@ mod tests {
             admit(&db, "fresh", CHECK, Some("legacy:queued"), &Null)?,
             Admission::Forbidden
         ));
-        assert_eq!(claim(&mut db)?.unwrap().source.to_str(), Some("checkout"));
+        assert_eq!(
+            claim(&mut db, false)?.unwrap().source.to_str(),
+            Some("checkout")
+        );
         Ok(())
     }
     #[test]
@@ -427,12 +461,12 @@ mod tests {
             admit(&db, "accepted", CHECK, Some("job"), &Null)?,
             Admission::Accepted(_)
         ));
-        assert!(claim(&mut db)?.is_none());
+        assert!(claim(&mut db, false)?.is_none());
         assert_eq!(receipt(&db, "accepted")?.unwrap().state, "queued");
         initialize(&mut db, "checkout")?;
-        assert!(claim(&mut db)?.is_none());
+        assert!(claim(&mut db, false)?.is_none());
         db.execute("DELETE FROM rollout_gate", [])?;
-        assert_eq!(claim(&mut db)?.unwrap().id, "accepted");
+        assert_eq!(claim(&mut db, false)?.unwrap().id, "accepted");
         Ok(())
     }
 }

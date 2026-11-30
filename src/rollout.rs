@@ -91,6 +91,7 @@ pub fn run(
     db: Arc<Mutex<Connection>>,
     wake: mpsc::SyncSender<()>,
     provision: mpsc::SyncSender<()>,
+    revisions: mpsc::SyncSender<()>,
     state: PathBuf,
     root: Option<PathBuf>,
 ) -> Result<()> {
@@ -137,6 +138,8 @@ pub fn run(
                 )?;
                 let _ = wake.try_send(());
                 let _ = provision.try_send(());
+                let _ = revisions.try_send(());
+                let _ = revisions.try_send(());
                 started = None;
             } else if started.as_ref() != Some(&id) {
                 let prepared = root

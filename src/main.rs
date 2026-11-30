@@ -4,6 +4,7 @@ mod jobs;
 mod migration;
 mod provision;
 mod release;
+mod revisions;
 mod rollout;
 mod store;
 mod worker;
@@ -30,6 +31,7 @@ struct Hub {
     db: Arc<Mutex<Connection>>,
     wake: mpsc::SyncSender<()>,
     provision_wake: mpsc::SyncSender<()>,
+    revision_wake: mpsc::SyncSender<()>,
     authorization: Arc<str>,
 }
 
@@ -153,6 +155,25 @@ fn draining() -> HttpError {
     )
 }
 
+async fn tool_revision(
+    State(hub): State<Hub>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    revisions::lookup(&hub.db.lock().expect("database lock"), &id)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown tool revision".into()))
+}
+
+async fn tool_bindings(
+    State(hub): State<Hub>,
+    UrlPath(receiver): UrlPath<String>,
+) -> Result<Json<Vec<serde_json::Value>>, HttpError> {
+    revisions::bindings(&hub.db.lock().expect("database lock"), &receiver)
+        .map(Json)
+        .map_err(internal)
+}
+
 async fn submit(
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
@@ -172,6 +193,8 @@ async fn submit(
             let status = if matches!(receipt.state.as_str(), "queued" | "running" | "handoff") {
                 let wake = if call.tool == "agent.provision.v1" {
                     &hub.provision_wake
+                } else if receipt.implementation.is_some() {
+                    &hub.revision_wake
                 } else {
                     &hub.wake
                 };
@@ -199,6 +222,10 @@ async fn submit(
         Admission::Forbidden => Err((
             StatusCode::FORBIDDEN,
             "job does not permit tool and source operation".into(),
+        )),
+        Admission::Unselected => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no approved tool revision selected for this receiver".into(),
         )),
         Admission::UnknownTool => Err((StatusCode::NOT_FOUND, "unregistered tool".into())),
     }
@@ -258,13 +285,16 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     )?;
     let db = Arc::new(Mutex::new(connection));
     let (wake, receiver) = mpsc::sync_channel(1);
+    let (revision_wake, revision_rx) = mpsc::sync_channel(2);
     let (provision_wake, provision_rx) = mpsc::sync_channel(1);
     let rollout_db = db.clone();
     let rollout_wake = wake.clone();
     let rollout_provision = provision_wake.clone();
     let rollout_state = state.clone();
     let host_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from);
+    let rollout_revision = revision_wake.clone();
     let hub = Hub {
+        revision_wake,
         provision_wake,
         db: db.clone(),
         wake: wake.clone(),
@@ -273,6 +303,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     let app = Router::new()
         .route("/assignments/{id}", get(assignment))
         .route("/tools", get(tools))
+        .route("/tool-revisions/{id}", get(tool_revision))
+        .route("/tool-bindings/{receiver}", get(tool_bindings))
         .route("/registry", get(registry))
         .route("/releases/{id}", get(get_release))
         .route("/jobs/{id}", put(open_job).get(get_job))
@@ -291,8 +323,20 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             std::process::exit(1);
         }
     });
+    let revision_rx = Arc::new(Mutex::new(revision_rx));
+    for _ in 0..2 {
+        let db = db.clone();
+        let rx = revision_rx.clone();
+        let state = state.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = worker::run(db, rx, state, true) {
+                eprintln!("tool revision worker stopped: {err}");
+                std::process::exit(1);
+            }
+        });
+    }
     std::thread::spawn(move || {
-        if let Err(err) = worker::run(db, receiver, state) {
+        if let Err(err) = worker::run(db, Arc::new(Mutex::new(receiver)), state, false) {
             eprintln!("worker stopped: {err}");
             std::process::exit(1);
         }
@@ -302,6 +346,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             rollout_db,
             rollout_wake,
             rollout_provision,
+            rollout_revision,
             rollout_state,
             host_root,
         ) {

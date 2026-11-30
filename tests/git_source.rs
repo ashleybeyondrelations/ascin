@@ -47,3 +47,13 @@ fn host_launcher_recovers_both_selection_boundaries() {
         .expect("Python is required for the Linux host launcher test");
     assert!(status.success(), "host launcher integration test failed");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn tool_rollout_keeps_existing_implementation_pins() {
+    let status = Command::new("python3")
+        .args(["-B", "tests/tool_revisions.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("Python is required for the tool revision test");
+    assert!(status.success(), "tool revision integration test failed");
+}
