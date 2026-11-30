@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+root="${1:?usage: ascin-recover HOST_DIRECTORY}"
+exec /usr/bin/python3 "$root/launcher/host_launcher.py" "$root" recover

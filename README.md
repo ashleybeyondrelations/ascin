@@ -99,6 +99,24 @@ Open an `ascin.release.v2` job and invoke `migration.rehearse.v1` with `{"releas
 
 For an upgrade with a compatible rollback claim, the previous executable must complete a probe admitted by the target. Otherwise the previous executable must open the restored pre-write state and the target must recover the admitted probe after a simulated restart. The rehearsal uses disposable copies and records the current user ID. Production service identity and host cutover are part of the launcher work.
 
+## Stage a Linux host takeover
+
+The launcher runs under Python 3.11+ outside the coordinator and uses systemd's user manager and OpenSSL 3. Place `src/host_launcher.py` and `src/host_journal.py` in `launcher/` under a private host directory. Use the supplied `host/ascin-hub@.service` template with the instance from `systemd-escape --path --template=ascin-hub@.service "$host_dir"`. The host directory keeps its journal independent of any coordination database.
+
+| Host entry | Contents |
+|---|---|
+| `host.json` | Enrolled `host_id` and stable `hub_id`, absolute `repository`, service `unit` and loopback `port`. |
+| `approval.pub` and `service.token` | The enrolled Ed25519 public key and the private HTTP credential. The authority signs requests offline. |
+| `releases/<manifest-sha256>.json` | The export from `GET /releases/{id}` with matching smoke validation and any required rehearsal receipt. |
+| `artifacts/<sha256>` | The staged executable with execute permission. |
+| `datasets/<dataset-id>/` | A prepared `coordination.sqlite` and `dataset.json` recording `hub_id` and `dataset_id`. |
+
+A version-1 request specifies `action` (`activate` or `takeover`), `transaction_id`, `host_id`, `hub_id`, `expected_generation`, `release_id`, `manifest_sha256`, `release_evidence_sha256`, and `dataset_id`. Digest the compact UTF-8 JSON export with object keys sorted to obtain `release_evidence_sha256`. Initial enrollment uses `activate` with generation 0. Later activations match the previous release and rehearsal. For a separate staged dataset, include the SHA-256 of its consistent, closed SQLite file as `dataset_sha256`.
+
+Sign the exact request file with the enrolled authority's Ed25519 key using `openssl pkeyutl -sign -rawin -inkey KEY -in REQUEST -out SIGNATURE`. Invoke `python3 "$host_dir/launcher/host_launcher.py" "$host_dir" submit REQUEST SIGNATURE`. A process interruption leaves the same transaction available to `host/ascin-recover "$host_dir"`. A cross-host takeover keeps the selected release and surviving dataset. Its approval must name the former host as `fenced_host` and record the independently performed fencing in `fence_evidence`. The launcher checks local locks before committing ownership.
+
+This interface assumes an operator has quiesced the affected hub and staged a verified dataset. Coordination-driven drain, approval handoff, and receipt reconciliation are the next brief.
+
 ## Project tracking
 
 Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The [implementation briefs](IMPLEMENTATION-BRIEFS.md) compare the prototype with that design and define the release, migration, launcher and rollout acceptance work.

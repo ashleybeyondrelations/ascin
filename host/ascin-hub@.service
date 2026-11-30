@@ -1,0 +1,10 @@
+[Unit]
+Description=ascin coordination (%f)
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -B "%f/launcher/host_launcher.py" "%f" serve
+KillMode=control-group
+TimeoutStartSec=15s
+TimeoutStopSec=15s
+UMask=0077

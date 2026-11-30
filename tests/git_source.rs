@@ -37,3 +37,13 @@ fn published_release_records_exact_binary_validation() {
         .expect("Python is required for the release manifest test");
     assert!(status.success(), "release manifest integration test failed");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn host_launcher_recovers_both_selection_boundaries() {
+    let status = Command::new("python3")
+        .args(["-B", "tests/host_takeover.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("Python is required for the Linux host launcher test");
+    assert!(status.success(), "host launcher integration test failed");
+}
