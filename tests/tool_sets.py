@@ -164,6 +164,12 @@ def exercise(repo, state, stage, proposals=None):
         wait(api,"shorter","running")
         queued=submit(api,"queued",caller,PRODUCE,{"text":"queued"})
         assert queued["state"] == "queued" and queued["tool_set"] == "set-1"
+        for label in ("expired","cancelled"):
+            request={"tool":PRODUCE,"job":caller["id"],"input":{"text":label}}
+            if label=="expired":request["start_by_ms"]=1
+            rec=api("/invocations/"+label,request)
+            if label=="cancelled":rec=api("/invocations/cancelled/cancel",{})
+            assert rec["state"]==label and rec["tool_set"]=="set-1" and rec["implementation"]["revision"]=="producer-1"
         accept(api,"intend-primary-two",publisher,"set-2",1)
         accept(api,"intend-peer-two",peer,"set-2",1)
         confirm(api,"confirm-primary-two",publisher,"set-2",2)

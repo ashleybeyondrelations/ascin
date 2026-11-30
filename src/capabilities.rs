@@ -106,11 +106,20 @@ pub async fn require_check(
     Json(req): Json<Check>,
 ) -> std::result::Result<StatusCode, HttpError> {
     let db = hub.db.lock().expect("database lock");
-    if crate::rollout::paused(&db).map_err(internal)? {
+    register_check(&db, id, req)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) fn register_check(
+    db: &Connection,
+    id: String,
+    req: Check,
+) -> std::result::Result<(), HttpError> {
+    if crate::rollout::paused(db).map_err(internal)? {
         return Err(crate::draining());
     }
     let bad = |e: crate::store::Error| (StatusCode::BAD_REQUEST, e.to_string());
-    let tool = revisions::recipe(&db, &id).map_err(bad)?;
+    let tool = revisions::recipe(db, &id).map_err(bad)?;
     validate_input(&tool, &req.input).map_err(bad)?;
     tool.output_schema
         .ok_or((
@@ -126,7 +135,7 @@ pub async fn require_check(
             "check already enrolled for this contract".into(),
         ));
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 pub fn validate_input(tool: &Tool, input: &Value) -> Result<()> {
@@ -245,12 +254,22 @@ pub async fn expose(
     Path(role): Path<String>,
     Json(req): Json<Exposure>,
 ) -> std::result::Result<StatusCode, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    register_role(&tx, role, req)?;
+    tx.commit().map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) fn register_role(
+    tx: &Connection,
+    role: String,
+    req: Exposure,
+) -> std::result::Result<(), HttpError> {
     if !valid_name(&role) || req.purpose.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "invalid role ID or purpose".into()));
     }
-    let mut db = hub.db.lock().expect("database lock");
-    let tx = db.transaction().map_err(internal)?;
-    if crate::rollout::paused(&tx).map_err(internal)? {
+    if crate::rollout::paused(tx).map_err(internal)? {
         return Err(crate::draining());
     }
     let source:Option<String>=tx.query_row("SELECT b.source_set FROM receiver_bindings b JOIN tool_bindings t ON t.receiver=b.receiver WHERE b.job_type='ascin.consumer.v1' AND b.receiver=? AND t.tool=?",params![req.receiver,req.tool],|r|r.get(0)).optional().map_err(internal)?;
@@ -270,7 +289,7 @@ pub async fn expose(
                 )
                 .map_err(internal)?
         {
-            return Ok(StatusCode::NO_CONTENT);
+            return Ok(());
         }
         return Err((StatusCode::CONFLICT, "role ID is already bound".into()));
     }
@@ -299,6 +318,5 @@ pub async fn expose(
         params![role, req.tool],
     )
     .map_err(internal)?;
-    tx.commit().map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }

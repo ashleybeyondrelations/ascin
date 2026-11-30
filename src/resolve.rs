@@ -96,8 +96,20 @@ pub async fn cause(
         .optional()
         .map_err(internal)?;
     let source:Option<Value>=db.query_row("SELECT source_set,role,kind,receiver,tool FROM resolved_source_queries WHERE invocation=?",[&id],|r|Ok(json!({"source_set":r.get::<_,String>(0)?,"role":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"receiver":r.get::<_,String>(3)?,"tool":r.get::<_,String>(4)?}))).optional().map_err(internal)?;
+    let cycle: Option<String> = db
+        .query_row(
+            "SELECT evidence FROM poll_source_evidence WHERE invocation=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let cycle = cycle
+        .map(|v| serde_json::from_str::<Value>(&v))
+        .transpose()
+        .map_err(internal)?;
     Ok(Json(
-        json!({"invocation":rec,"source":source,"parent":parent,"trigger":trigger,"step":step,"worker":worker,"connector":crate::connectors::binding(&db,&id).map_err(internal)?.map(|v|v["revision"].clone())}),
+        json!({"source_binding":cycle,"invocation":rec,"source":source,"parent":parent,"trigger":trigger,"step":step,"worker":worker,"connector":crate::connectors::binding(&db,&id).map_err(internal)?.map(|v|v["revision"].clone())}),
     ))
 }
 pub async fn uses(

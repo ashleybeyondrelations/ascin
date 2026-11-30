@@ -47,8 +47,7 @@ pub fn retire(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         WHEN EXISTS(SELECT 1 FROM composition_members m LEFT JOIN retirement r ON r.publication=m.composition WHERE m.revision=?1 AND r.retired_by IS NULL) THEN 'retained tool set uses revision'
         WHEN EXISTS(SELECT 1 FROM tool_bindings WHERE revision=?1) OR EXISTS(
             SELECT 1 FROM tool_set_bindings WHERE intended=?1 OR confirmed=?1) THEN 'receiver still selects publication'
-        WHEN EXISTS(SELECT 1 FROM calls WHERE (tool_set=?1 OR tool_revision=?1 OR composition=?1) AND state NOT IN
-            ('succeeded','failed','interrupted')) THEN 'unsettled invocation pins publication'
+        WHEN EXISTS(SELECT 1 FROM calls WHERE (tool_set=?1 OR tool_revision=?1 OR composition=?1) AND NOT EXISTS(SELECT 1 FROM terminal_calls done WHERE done.id=calls.id)) THEN 'unsettled invocation pins publication'
         WHEN EXISTS(SELECT 1 FROM tool_sets s LEFT JOIN retirement r ON r.publication=s.id
             WHERE (s.producer=?1 OR s.consumer=?1) AND r.retired_by IS NULL) THEN 'retained tool set uses revision'
         WHEN EXISTS(SELECT 1 FROM retirement WHERE publication=?1 AND retain_until>unixepoch()) THEN 'rollback window is open'

@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -207,6 +207,74 @@ struct Query {
     path: Option<String>,
 }
 
+pub fn valid_poll(input: &serde_json::Value) -> bool {
+    serde_json::from_value::<Query>(input.clone())
+        .is_ok_and(|q| q.source_set.is_some() && q.role.is_some())
+}
+
+// Keep the schedule alive while its approved binding is unavailable. Each admitted
+// cycle owns one immutable selection, committed in the same transaction as the call.
+pub fn poll(
+    tx: &mut rusqlite::Transaction,
+    schedule: &str,
+    id: &str,
+    owner: &str,
+    job: &str,
+    mut input: serde_json::Value,
+) -> crate::store::Result<bool> {
+    use crate::store::{self, Admission};
+    let binding = input["source_set"]
+        .as_str()
+        .ok_or("missing poll binding")?
+        .to_owned();
+    let role = input["role"]
+        .as_str()
+        .ok_or("missing poll role")?
+        .to_owned();
+    let save = tx.savepoint()?;
+    let actor = crate::events::saved_actor(owner)?;
+    if !actor.action(&save, job, "source.query.v1", &input)?
+        || save.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?)",
+            [job],
+            |r| r.get(0),
+        )?
+    {
+        return Ok(false);
+    }
+    let selected=save.query_row("SELECT b.selected,b.generation FROM shared_sources b JOIN jobs j USING(receiver,job_type)
+        WHERE j.id=? AND b.source_set=? AND b.selected IS NOT NULL",params![job,binding],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
+    let Some((set, generation)) = selected else {
+        return Ok(true);
+    };
+    let git = save
+        .query_row(
+            "SELECT m.path,g.branch FROM source_members m JOIN git_sources g USING(source_set,role)
+        WHERE m.source_set=? AND m.role=? AND m.operation='read'",
+            params![set, role],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let commit = if let Some((path, branch)) = git {
+        let Ok(pin) = crate::git::retain(std::path::Path::new(&path), &branch) else {
+            return Ok(true);
+        };
+        Some(pin)
+    } else {
+        None
+    };
+    save.execute("INSERT INTO poll_source_pins(invocation,schedule,binding,generation,source_set,previous_set,role,commit_id)
+        VALUES(?1,?2,?3,?4,?5,(SELECT source_set FROM poll_source_pins WHERE schedule=?2 ORDER BY rowid DESC LIMIT 1),?6,?7)",params![id,schedule,binding,generation,set,role,commit])?;
+    input["source_set"] = set.into();
+    match store::admit_as(&save, &actor, id, "source.query.v1", Some(job), &input)? {
+        Admission::Accepted(_) => {
+            save.commit()?;
+            Ok(true)
+        }
+        Admission::Unselected | Admission::Forbidden | Admission::BadInput => Ok(true),
+        _ => Ok(false),
+    }
+}
 pub fn pin(
     db: &rusqlite::Connection,
     id: &str,
@@ -218,8 +286,10 @@ pub fn pin(
         return Ok(Some(Admission::BadInput));
     };
     let enrolled: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM job_shared_sources WHERE job=?1 AND (?2 IS NULL OR source_set=?2))",
-        params![job, q.source_set],
+        "SELECT EXISTS(SELECT 1 FROM job_shared_sources WHERE job=?1 AND (?2 IS NULL OR source_set=?2)
+         UNION ALL SELECT 1 FROM poll_source_pins p JOIN schedules s ON s.id=p.schedule
+         WHERE p.invocation=?3 AND s.job=?1 AND p.source_set=?2 AND p.role=?4)",
+        params![job, q.source_set,id,q.role],
         |r| r.get(0),
     )?;
     if !enrolled {
@@ -232,8 +302,9 @@ pub fn pin(
         return Ok(Some(Admission::BadInput));
     }
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM shared_git_pins WHERE job=? AND source_set=? AND role=?)",
-        params![job, q.source_set, q.role],
+        "SELECT EXISTS(SELECT 1 FROM shared_git_pins WHERE job=?1 AND source_set=?2 AND role=?3
+          UNION ALL SELECT 1 FROM poll_source_pins WHERE invocation=?4 AND commit_id IS NOT NULL)",
+        params![job, q.source_set, q.role, id],
         |r| r.get(0),
     )? {
         return Ok(None);
@@ -264,7 +335,14 @@ pub fn read_local(
         let rows=stmt.query_map(params![work.id,q.source_set],|r|Ok(serde_json::json!({"source_set":r.get::<_,String>(0)?,"role":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"receiver":r.get::<_,Option<String>>(3)?,"tool":r.get::<_,Option<String>>(4)?,"commit":r.get::<_,Option<String>>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         return crate::revisions::completed(&db, &work.id, &serde_json::json!(rows));
     }
-    let (path,commit):(String,String)=db.lock().expect("database lock").query_row("SELECT m.path,p.commit_id FROM calls c JOIN shared_git_pins p ON p.job=c.job JOIN source_members m USING(source_set,role) WHERE c.id=? AND p.source_set=? AND p.role=? AND m.operation='read'",params![work.id,q.source_set,q.role],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (path, commit): (String, String) = db.lock().expect("database lock").query_row(
+        "SELECT m.path,coalesce(cycle.commit_id,p.commit_id) FROM calls c
+        JOIN source_members m ON m.source_set=?2 AND m.role=?3 AND m.operation='read'
+        LEFT JOIN shared_git_pins p ON p.job=c.job AND p.source_set=m.source_set AND p.role=m.role
+        LEFT JOIN poll_source_pins cycle ON cycle.invocation=c.id WHERE c.id=?1",
+        params![work.id, q.source_set, q.role],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let value = crate::authoring::read(
         std::path::Path::new(&path),
         &commit,

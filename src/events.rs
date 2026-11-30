@@ -245,6 +245,8 @@ pub struct Schedule {
     tool: String,
     input: Value,
     period_ms: u32,
+    #[serde(default)]
+    follow_binding: bool,
 }
 pub async fn schedule(
     State(hub): State<Hub>,
@@ -263,8 +265,21 @@ pub async fn schedule(
     {
         return Err(forbidden());
     }
-    let n=db.execute("INSERT INTO schedules(id,job,owner,tool,input,period_ms,next_ms) VALUES(?1,?2,?3,?4,?5,?6,CAST(unixepoch('subsec')*1000 AS INTEGER)) ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE job=?2 AND owner=?3 AND tool=?4 AND input=?5 AND period_ms=?6",
-        params![id,job,actor.label(),s.tool,s.input.to_string(),s.period_ms]).map_err(internal)?;
+    if s.follow_binding
+        && (s.tool != "source.query.v1" || !crate::source_sets::valid_poll(&s.input))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "following a binding requires a named source query".into(),
+        ));
+    }
+    let n=db.execute("INSERT INTO schedules(id,job,owner,tool,input,period_ms,next_ms,follow_binding)
+        SELECT ?1,?2,?3,?4,?5,?6,CAST(unixepoch('subsec')*1000 AS INTEGER),?7
+        WHERE NOT ?7 OR EXISTS(SELECT 1 FROM jobs j JOIN shared_sources b USING(receiver,job_type)
+           JOIN job_shared_sources p ON p.job=j.id AND p.source_set=b.selected WHERE j.id=?2 AND b.source_set=json_extract(?5,'$.source_set'))
+           OR EXISTS(SELECT 1 FROM schedules WHERE id=?1)
+        ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE job=?2 AND owner=?3 AND tool=?4 AND input=?5 AND period_ms=?6 AND follow_binding=?7",
+        params![id,job,actor.label(),s.tool,s.input.to_string(),s.period_ms,s.follow_binding]).map_err(internal)?;
     if n == 0 {
         return Err(conflict());
     }
@@ -325,17 +340,16 @@ fn tick(db: &mut Connection) -> store::Result<bool> {
         tx.commit()?;
         return Ok(true);
     }
-    let due=tx.query_row("SELECT id,job,owner,tool,input,next_ms FROM schedules WHERE active=1 AND next_ms<=unixepoch('subsec')*1000 ORDER BY next_ms LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?))).optional()?;
-    if let Some((id, job, owner, tool, input, at)) = due {
+    let due=tx.query_row("SELECT id,job,owner,tool,input,next_ms,follow_binding FROM schedules WHERE active=1 AND next_ms<=unixepoch('subsec')*1000 ORDER BY next_ms LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,bool>(6)?))).optional()?;
+    if let Some((id, job, owner, tool, input, at, follow)) = due {
         let call = format!("poll-{:x}", Sha256::digest(serde_json::to_vec(&(&id, at))?));
-        let yes = enqueue(
-            &mut tx,
-            &call[..61],
-            &owner,
-            &job,
-            &tool,
-            serde_json::from_str(&input)?,
-        )?;
+        let input = serde_json::from_str(&input)?;
+        let call = &call[..61];
+        let yes = if follow {
+            crate::source_sets::poll(&mut tx, &id, call, &owner, &job, input)?
+        } else {
+            enqueue(&mut tx, call, &owner, &job, &tool, input)?
+        };
         tx.execute("UPDATE schedules SET next_ms=CAST(unixepoch('subsec')*1000 AS INTEGER)+period_ms,active=? WHERE id=?",params![yes,id])?;
         tx.commit()?;
         return Ok(true);

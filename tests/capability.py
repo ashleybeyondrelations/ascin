@@ -63,6 +63,9 @@ def exercise(root, managed, live_restore=False):
         author=participant(admin,"author","maintainer.v2")
         tester=participant(admin,"tester","tester.v1")
         stranger=participant(admin,"stranger","maintainer.v2")
+        for kind,role in (("tool-check","tester.v1"),("consumer-role","maintainer.v2")):
+            admin("/grant-managers/"+kind,{"participant":"stranger","role":role,"receiver":RECEIVER,
+                "tool":"registry.register.v1","registration_kind":kind})
         base=job(author,"change","ascin.development.v1")["source_commits"]["coordination-source"]
         job(stranger,"private","ascin.development.v1")
         reject(403,lambda:job(stranger,"change","ascin.development.v1"))
@@ -102,16 +105,46 @@ def exercise(root, managed, live_restore=False):
         digest=hashlib.sha256(text.encode()).hexdigest()
         artifact=invoke(tester,"sample","artifact.put.v1","check",{"content":text,"sha256":digest})["result"]
         args={"document":artifact}
-        admin("/tool-checks/"+TOOL,{"input":args,"expected":3})
-        check=invoke(tester,"verified","tool.check.v1","check",{"revision":revision})
+        registration="registry.register.v1"
+        check_input={"kind":"tool-check","id":TOOL,"definition":{"input":args,"expected":3}}
+        grant={"recipient":"tester","tool":registration,"job":"check","input":check_input,"single_use":True}
+        reject(403,lambda:stranger("/grants/too-broad",{**grant,"input":None}))
+        reject(403,lambda:stranger("/grants/wrong-kind",{**grant,"input":{**check_input,"kind":"worker"}}))
+        stranger("/grants/required-check",grant)
+        reject(403,lambda:tester("/invocations/substitution",{"job":"check","tool":registration,
+            "input":{**check_input,"definition":{"input":args,"expected":4}}}))
+        if managed:
+            steps=[[registration,check_input],["tool.check.v1",{"revision":revision}]]
+            invoke(tester,"tester-session","agent.provision.v1","check",{"role":"tester.v1","instructions":json.dumps(steps)})
+            registered,verified=tester("/assignments/tester-session")["calls"]
+            assert tester("/invocations/"+registered)["caller"]=="assignment:tester-session"
+            check=tester("/invocations/"+verified)
+        else:
+            invoke(tester,"register-check",registration,"check",check_input)
+            check=invoke(tester,"verified","tool.check.v1","check",{"revision":revision})
         assert check["result"]["verified"]==3
         job(admin,"owner","ascin.tool-release.v1")
         signed={"action":"tool.activate.v1","invocation":"select","receiver":RECEIVER,"tool":TOOL,"revision":revision,
                 "commit":tester("/invocations/"+revision)["result"]["commit"],"expected_generation":0}
         body=root/"approval";body.write_text(json.dumps(signed,separators=(",",":"),sort_keys=True))
         sig=subprocess.check_output(["openssl","pkeyutl","-sign","-rawin","-inkey",private,"-in",body]).hex()
+        change="managed-change" if managed else "change"
+        exposure={"kind":"consumer-role","id":"reader.v1","definition":{"purpose":"Count document lines.","receiver":RECEIVER,"tool":TOOL}}
+        scope={"recipient":"author","tool":registration,"job":change,"input":exposure}
+        reject(403,lambda:stranger("/grants/wrong-site",{**scope,"input":{**exposure,"definition":{**exposure["definition"],"receiver":"elsewhere"}}}))
+        stranger("/grants/expose",scope)
+        early=invoke(author,"too-early",registration,change,exposure,"failed")
+        assert "approved" in early["detail"]
         invoke(admin,"select","tool.activate.v1","owner",{"revision":revision,"expected_generation":0,"signature":sig})
-        admin("/consumer-roles/reader.v1",{"purpose":"Count document lines.","receiver":RECEIVER,"tool":TOOL})
+        if managed:
+            steps=[[registration,exposure],["tool.publish.v1",{"tool":TOOL,"candidate":candidate}]]
+            invoke(author,"exposure","agent.provision.v1",change,{"role":"maintainer.v2","instructions":json.dumps(steps)})
+            registered=author("/assignments/exposure")["calls"][0]
+            assert author("/invocations/"+registered)["caller"]=="assignment:exposure"
+        else:invoke(author,"exposure",registration,change,exposure)
+        job(admin,"fresh-consumer","use.reader.v1")
+        consumed=invoke(admin,"fresh-session","agent.provision.v1","fresh-consumer",{"role":"reader.v1","instructions":json.dumps([[TOOL,args]])})
+        assert admin("/invocations/"+consumed["result"]["invocation"])["result"]==3
         reader=participant(admin,"reader","reader.v1")
         assert reader("/tools")[0]["input_schema"]==schema
         job(reader,"read","use.reader.v1")

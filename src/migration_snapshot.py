@@ -63,6 +63,7 @@ _CATEGORIES = (
     ("transfer_pulls", "SELECT * FROM transfer_pulls ORDER BY link,id", ('link', 'id'), 25),
     ("transfer_exports", "SELECT * FROM transfer_exports ORDER BY link,id", ('link', 'id'), 25),
     ("source_queries", "SELECT * FROM source_queries ORDER BY invocation", ('invocation',), 25),
+    ("poll_source_pins","SELECT * FROM poll_source_pins ORDER BY invocation",("invocation",),26),
     ("shared_git_pins", "SELECT * FROM shared_git_pins ORDER BY job,source_set,role", ('job', 'source_set', 'role'), 25),
     ("job_shared_sources", "SELECT * FROM job_shared_sources ORDER BY job,source_set", ('job', 'source_set'), 25),
     ("shared_sources", "SELECT * FROM shared_sources ORDER BY receiver,job_type,source_set", ('receiver', 'job_type', 'source_set'), 25),
@@ -130,9 +131,11 @@ def backup_database(source: Path, destination: Path) -> None:
 
 def _git_pins(records, call_paths):
     pins = set()
-    for row in records["shared_git_pins"]:
-        pins.add((next(r["path"] for r in records["source_members"] if (r["source_set"],r["role"])==(row["source_set"],row["role"])),row["commit_id"]))
     roles = {(r["source_set"], r["role"]): r["path"] for r in records["source_members"]}
+    for category in ("shared_git_pins", "poll_source_pins"):
+        for row in records[category]:
+            if row["commit_id"] is not None:
+                pins.add((roles[row["source_set"],row["role"]],row["commit_id"]))
     jobs = {j["id"]: j["source_set"] for j in records["jobs"]}
     for row in records["job_source_commits"]:
         pins.add((roles[jobs[row["job"]], row["role"]], row["commit_id"]))

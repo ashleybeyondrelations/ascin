@@ -94,6 +94,91 @@ def terminal(api,ident):
     raise AssertionError(row)
 
 
+def check_binding_changes(admin, operator, register, job, members, repo, commit, state, inventory_cycle):
+    source = {"source_set":"shared.v1", "role":"docs", "path":"README.md"}
+    operator("PUT", "/jobs/shared-0/schedules/follow", {
+        "tool":"source.query.v1", "input":source, "period_ms":200, "follow_binding":True})
+
+    operator("PUT", "/jobs/shared-0/schedules/inventory-follow", {
+        "tool":"source.query.v1", "input":{"source_set":"shared.v1","role":"inventory"},
+        "period_ms":200, "follow_binding":True})
+
+    def sample(generation, previous=None, schedule="follow"):
+
+        for _ in range(150):
+            if schedule == "inventory-follow":
+                inventory_cycle()
+            for packet in operator("GET", "/jobs/shared-0/messages"):
+                body = packet["body"]
+                pin = body.get("source_binding", {})
+                if pin.get("schedule") == schedule and pin["generation"] == generation and pin["previous_set"] == previous:
+                    assert admin("/resolve/causes/"+body["invocation"])["source_binding"] == pin
+                    return body
+            time.sleep(.025)
+        raise AssertionError(("missing poll result", generation, previous))
+
+    first = sample(1)
+    assert first["result"]["content"] == "second"
+    # Save the receiver's outcome and acknowledge it only after replacement.
+    for _ in range(100):
+        inventory_cycle(defer=True)
+        with sqlite3.connect(state/"coordination.sqlite") as db:
+            held = db.execute("SELECT invocation FROM poll_source_pins JOIN calls ON id=invocation "
+                              "WHERE schedule='inventory-follow' AND state='remote-running'").fetchone()
+        if held:
+            break
+        time.sleep(.025)
+    assert held
+    subprocess.run(["git","-C",repo,"checkout","-qb","replacement"], check=True)
+    (repo/"README.md").write_text("third")
+    commit()
+    subprocess.run(["git","-C",repo,"checkout","-q","main"], check=True)
+    replacement = {**members, "docs":{**members["docs"], "branch":"refs/heads/replacement"}}
+    replacement["inventory"] = {**members["inventory"], "input":{"site":"other"}}
+    assert register("register-replacement","source-set","shared.v2",replacement)["state"] == "succeeded"
+
+    def change(ident, generation, **selection):
+        definition = {**job, "expected_generation":generation, **selection}
+        return register(ident,"source-binding-change","shared.v1",definition)
+
+    assert change("missing-selection",1)["state"] == "failed"
+    assert change("replace-binding",1,selected="shared.v2")["result"]["generation"] == 2
+    assert change("outdated-binding",1,selected=None)["state"] == "failed"
+    inventory_cycle()
+    assert admin("/invocations/"+held[0])["result"] == {"rows":[{"count":7}]}
+    assert admin("/resolve/causes/"+held[0])["source_binding"]["generation"] == 1
+    assert sample(2, "shared.v1", "inventory-follow")["result"] == {"rows":[]}
+    next_sample = sample(2, "shared.v1")
+    assert next_sample["result"]["content"] == "third"
+    assert next_sample["source_binding"]["source_set"] == "shared.v2"
+    assert next_sample["source_binding"]["commit"] != first["source_binding"]["commit"]
+
+    def read(job_id, ident, source_set):
+        return operator("PUT", "/invocations/"+ident, {
+            "job":job_id, "tool":"source.query.v1", "input":{**source, "source_set":source_set}})
+    assert operator("PUT","/jobs/after-replacement",job)["shared_source_sets"] == ["shared.v2"]
+    read("shared-0","historical-read","shared.v1")
+    assert terminal(admin,"historical-read")["result"]["content"] == "first"
+    denied(lambda:read("shared-0","out-of-scope-read","shared.v2"),403)
+    denied(lambda:read("after-replacement","superseded-read","shared.v1"),403)
+    read("after-replacement","replacement-read","shared.v2")
+    assert terminal(admin,"replacement-read")["result"]["content"] == "third"
+    withdrawn = change("withdraw-binding",2,selected=None)
+    assert withdrawn["result"]["generation"] == 3
+    assert change("withdraw-binding",2,selected=None) == withdrawn
+    assert not operator("PUT","/jobs/after-withdrawal",job).get("shared_source_sets")
+    assert register("blind-rebind","source-binding","shared.v1",job)["state"] == "failed"
+    with sqlite3.connect(f"file:{state}/coordination.sqlite?mode=ro", uri=True) as db:
+        def admitted():
+            return db.execute("SELECT count(*) FROM poll_source_pins WHERE schedule='follow'").fetchone()[0]
+        before = admitted()
+        time.sleep(.5)
+        assert admitted() == before
+    assert change("restore-binding",3,selected="shared.v1")["result"]["generation"] == 4
+    assert sample(4, "shared.v2")["result"]["content"] == "second"
+    operator("PUT", "/jobs/shared-0/cancel", {})
+
+
 def exercise(root):
     repo=root/"empty";repo.mkdir()
     state=root/"site";other=root/"operations"
@@ -198,6 +283,9 @@ def exercise(root):
             query_source(ident,"docs",ident+"-docs",path="README.md")
             assert terminal(admin,ident+"-docs")["result"]["content"]==["first","second"][n]
         denied(lambda:query_source("shared-0","absent","unknown-role"),403)
+        def inventory_cycle(**options):
+            monitor_connector.cycle(inventory_url,inventory_key,credentials,root/"inventory-receiver.db",**options)
+        check_binding_changes(admin,operator,register,job,members,repo,commit,state,inventory_cycle)
         assert register("queue-policy","queue-policy",custom,{"default_start_ms":250})["state"]=="succeeded"
         submitted=submit("contract-expiry",custom,{})
         timing=admin("/invocations/contract-expiry/timing")

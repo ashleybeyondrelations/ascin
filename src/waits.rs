@@ -247,10 +247,17 @@ pub(crate) fn advance(
     let active = row["state"] == "held" && row["lease_until_ms"].as_i64().unwrap() > now;
     let state = match action {
         "resume" if active || row["state"] == "resumed" => {
-            let receipt = store::receipt(&tx, dep)
+            if tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM terminal_calls WHERE id=?)",
+                    [dep],
+                    |r| r.get(0),
+                )
                 .map_err(internal)?
-                .ok_or_else(forbidden)?;
-            if terminal(&receipt.state) {
+            {
+                let receipt = store::receipt(tx, dep)
+                    .map_err(internal)?
+                    .ok_or_else(forbidden)?;
                 row["receipt"] = json!(receipt);
                 "resumed"
             } else {
@@ -288,17 +295,11 @@ pub(crate) fn advance(
     row["lease_until_ms"] = json!(lease);
     Ok(row)
 }
-fn terminal(state: &str) -> bool {
-    matches!(
-        state,
-        "succeeded" | "failed" | "interrupted" | "cancelled" | "expired"
-    )
-}
 pub fn tick(tx: &mut Transaction) -> store::Result<bool> {
     let now = time(tx)?;
     let row=tx.query_row("SELECT w.id,w.owner,w.job,w.dependency,w.policy FROM invocation_waits w JOIN calls c ON c.id=w.dependency
         WHERE (w.state='released' OR (w.state='held' AND w.lease_until_ms<=?)) AND
-        (json_extract(w.policy,'$.fallback') IS NULL OR c.state IN('succeeded','failed','interrupted','cancelled','expired')) ORDER BY w.rowid LIMIT 1",[now],
+        (json_extract(w.policy,'$.fallback') IS NULL OR EXISTS(SELECT 1 FROM terminal_calls done WHERE done.id=c.id)) ORDER BY w.rowid LIMIT 1",[now],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?;
     let Some((id, owner, job, dependency, raw)) = row else {
         return Ok(false);

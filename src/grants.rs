@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Authority {
+    registration_kind: Option<String>,
     input: Option<Value>,
     participant: String,
     role: String,
@@ -54,14 +55,21 @@ pub async fn manager(
     validate_id(&id)?;
     let db = hub.db.lock().expect("database lock");
     writable(&db)?;
-    if req.tool == "registry.register.v1" && req.input.is_none() {
+    if let Some(kind) = req.registration_kind.as_deref() {
+        if req.tool != "registry.register.v1"
+            || req.input.is_some()
+            || !matches!(kind, "tool-check" | "consumer-role")
+        {
+            return Err(forbidden());
+        }
+    } else if req.tool == "registry.register.v1" && req.input.is_none() {
         return Err(forbidden());
     }
-    let changed=db.execute("INSERT INTO grant_managers(id,participant,role,receiver,tool,input)
-        SELECT ?1,?2,?3,?4,?5,?6 FROM receiver_bindings b JOIN agent_roles r ON r.id=?3 AND r.job_type=b.job_type AND r.source_set=b.source_set
+    let changed=db.execute("INSERT INTO grant_managers(id,participant,role,receiver,tool,input,registration_kind)
+        SELECT ?1,?2,?3,?4,?5,?6,?7 FROM receiver_bindings b JOIN agent_roles r ON r.id=?3 AND r.job_type=b.job_type AND r.source_set=b.source_set
         JOIN job_actions a ON a.job_type=b.job_type AND a.tool=?5 JOIN participants p ON p.id=?2 WHERE b.receiver=?4
-        ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE participant=?2 AND role=?3 AND receiver=?4 AND tool=?5 AND input IS ?6 AND active=1",
-        params![id,req.participant,req.role,req.receiver,req.tool,req.input.map(|v|v.to_string())]).map_err(internal)?;
+        ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE participant=?2 AND role=?3 AND receiver=?4 AND tool=?5 AND input IS ?6 AND registration_kind IS ?7 AND active=1",
+        params![id,req.participant,req.role,req.receiver,req.tool,req.input.map(|v|v.to_string()),req.registration_kind]).map_err(internal)?;
     if changed == 0 {
         return Err((
             StatusCode::CONFLICT,
@@ -97,7 +105,9 @@ fn authority(
         Actor::Operator => Ok(None),
         Actor::Participant(id) if id != recipient => {
             let reference:Option<String>=db.query_row("SELECT m.id FROM grant_managers m JOIN participants p ON p.role=m.role AND p.receiver=m.receiver
-                WHERE m.participant=? AND m.active=1 AND p.id=? AND m.tool=? AND (m.input IS NULL OR m.input=?) ORDER BY m.id LIMIT 1",params![id,recipient,tool,input],|r|r.get(0)).optional().map_err(internal)?;
+                WHERE m.participant=? AND m.active=1 AND p.id=? AND m.tool=? AND (m.input IS NULL OR m.input=?4)
+                AND (m.registration_kind IS NULL OR (m.registration_kind=json_extract(?4,'$.kind')
+                 AND (m.registration_kind<>'consumer-role' OR json_extract(?4,'$.definition.receiver')=m.receiver))) ORDER BY m.id LIMIT 1",params![id,recipient,tool,input],|r|r.get(0)).optional().map_err(internal)?;
             reference.map(Some).ok_or_else(forbidden)
         }
         _ => Err(forbidden()),

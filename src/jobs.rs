@@ -267,8 +267,10 @@ pub fn catalog(db: &Connection) -> rusqlite::Result<Value> {
         "model":r.get::<_,String>(1)?,"effort":r.get::<_,String>(2)?}))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt=db.prepare("SELECT receiver,job_type,source_set,selected,generation FROM shared_sources ORDER BY receiver,job_type,source_set")?;
+    let shared=stmt.query_map([],|r|Ok(json!({"receiver":r.get::<_,String>(0)?,"job_type":r.get::<_,String>(1)?,"binding":r.get::<_,String>(2)?,"selected":r.get::<_,Option<String>>(3)?,"generation":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(
-        json!({"agent_profiles":profiles,"agent_roles":roles,"source_sets":source_sets,"job_types":job_types,"bindings":bindings}),
+        json!({"shared_bindings":shared,"agent_profiles":profiles,"agent_roles":roles,"source_sets":source_sets,"job_types":job_types,"bindings":bindings}),
     )
 }
 

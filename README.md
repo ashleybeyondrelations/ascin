@@ -166,7 +166,7 @@ Sign the compact sorted-key JSON object containing `action` (`toolset.activate.v
 
 The [example receiver](examples/receiver.py) also implements `receiver.interval.v1`. It stores the setting and pending outcome in a single local transaction. On reconnect it delivers the recorded outcome against the same invocation and attempt. The prototype listener stays on loopback.
 
-Call `probe.produce.v1` from an `ascin.pipeline.v1` job. The producer pins the receiver's confirmed set when admitted. Coordination records the consumer as a dependent invocation of that same set. The producer can release its worker slot while the consumer is queued. The final receipt includes the producer packet, consumer output and dependent invocation ID. Older manifests remain available for pinned work and rollback. The signed `release.retire-tool.v1` action retires an unused publication after active bindings, outstanding pins and the rollback window clear. The default rollback window is 24 hours. Retired manifests and invocation receipts remain readable.
+Call `probe.produce.v1` from an `ascin.pipeline.v1` job. The producer pins the receiver's confirmed set when admitted. Coordination records the consumer as a dependent invocation of that same set. The producer can release its worker slot while the consumer is queued. The final receipt includes the producer packet, consumer output and dependent invocation ID. Older manifests remain available for pinned work and rollback. The signed `release.retire-tool.v1` action retires an unused publication after active bindings, outstanding pins and the rollback window clear. The default rollback window is 24 hours. Cancelled and expired calls release their retirement holds. Retired manifests and invocation receipts remain readable.
 
 ## Roll out a named tool set
 
@@ -211,11 +211,21 @@ The Docker test kills the original container before the replacement takes owners
 
 ### Delegated registration and shared sources
 
-A maintenance job can call `registry.register.v1` with `kind`, `id` and `definition`. The worker, connector, connector-operation, chain and source-set kinds use the same registration checks as the operator endpoints. A connector definition contains its revision and binding. A connector-operation definition contains its receiver and contract. The grant for registration must name the exact input, including the worker credential digest or source definition. A grant manager for this action also needs an exact input. Provisioning makes the granted tool available to the managed assignment.
+A maintenance job can call `registry.register.v1` with `kind`, `id` and `definition`. The worker, connector, connector-operation, chain and source-set kinds use the same registration checks as the operator endpoints. A connector definition contains its revision and binding. A connector-operation definition contains its receiver and contract. Each registration grant names the exact input, including the worker credential digest or source definition where applicable. A manager can delegate that exact input. For unfamiliar tools, a manager can instead be enrolled with a `registration_kind` of `tool-check` or `consumer-role`, scoped to a recipient role and receiver. The manager then grants each concrete input separately. A Tester can register the required input and expected result, and a Maintainer can register a consumer role for a tool approved at its receiver. Managed assignments and direct participants use the same calls. Independent testing and signed activation still precede consumer use.
 
 Register a SourceSet with named Git, database or API members. A Git member specifies its repository, branch and operations. A database or API member specifies its `kind`, `receiver`, registered `tool` and fixed `input`. The receiver owns the SQL, endpoint credentials and execution. The example monitor connector accepts named HTTPS paths under `reads` and local read-only SQLite queries under `queries` in its credential configuration. For a standalone database, `health_query` reads the site identity from the database itself.
 
 To attach a set to future jobs, register a `source-binding` with the set ID and a definition containing `receiver` and `job_type`. Each new job reports its shared sets and pins their Git commits. Call `source.query.v1` with `{}` to discover those roles. Supply `source_set` and `role` to read one. Git also accepts a repository-relative `path`. Connector reads produce an ordinary invocation receipt. Resolve identifies the receiver operation and binding revision.
+
+To replace a binding, call `registry.register.v1` with the original binding ID and its current generation. The catalog's `shared_bindings` lists the selected set and generation for each receiver and JobType.
+
+```json
+{"kind":"source-binding-change","id":"shared.v1","definition":{"receiver":"site","job_type":"ascin.monitor.v1","expected_generation":1,"selected":"shared.v2"}}
+```
+
+Set `selected` to `null` to withdraw the binding. Replacing, withdrawing or restoring it advances the generation. A stale generation fails. Existing jobs retain their selected sets and Git pins.
+
+To follow changes, create a `source.query.v1` schedule with `follow_binding: true` and the original binding ID in `input.source_set`. Each admitted cycle pins the selected set and the Git commit or connector binding for that call. Its result packet and cause record include the binding generation, current set and previous admitted set in `source_binding`. Withdrawal pauses admissions until the binding is restored. Schedules use the job snapshot by default.
 
 ### Queue deadlines and held sessions
 
