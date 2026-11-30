@@ -87,9 +87,19 @@ pub async fn register(
     Path(id): Path<String>,
     Json(c): Json<Chain>,
 ) -> Result<StatusCode, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    register_in(&tx, id, c)?;
+    tx.commit().map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(crate) fn register_in(
+    db: &rusqlite::Connection,
+    id: String,
+    c: Chain,
+) -> Result<(), HttpError> {
     validate_id(&id)?;
-    let db = hub.db.lock().expect("database lock");
-    crate::bridges::writable(&db)?;
+    crate::bridges::writable(db)?;
     if c.steps.is_empty() || c.steps.len() > 64 {
         return Err(conflict("expected 1-64 steps"));
     }
@@ -102,7 +112,7 @@ pub async fn register(
         {
             return Err(conflict("invalid forward edge or source count"));
         }
-        binding(&db, s).map_err(conflict)?;
+        binding(db, s).map_err(conflict)?;
         for (alias, src) in &s.sources {
             validate_id(alias)?;
             if src.file.len() > 256
@@ -112,11 +122,11 @@ pub async fn register(
             {
                 return Err(conflict("invalid source path"));
             }
-            source(&db, &src.source_set, &src.role).map_err(conflict)?;
+            source(db, &src.source_set, &src.role).map_err(conflict)?;
         }
     }
     if db.execute("INSERT INTO chains VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE definition=?2",params![id,serde_json::to_string(&c).map_err(internal)?]).map_err(internal)?!=1{return Err(conflict("chain ID already defined"))}
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 pub async fn permit(
     State(hub): State<Hub>,

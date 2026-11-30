@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 24] = [
+const MIGRATIONS: [(&str, &str); 25] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -77,6 +77,7 @@ const MIGRATIONS: [(&str, &str); 24] = [
         "remote-compositions.v24",
         include_str!("remote_compositions.sql"),
     ),
+    ("registry-sources-custody.v25", include_str!("registry.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -136,6 +137,7 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
         tx.execute_batch(sql)?;
     }
     if recover {
+        tx.execute("UPDATE calls SET state='queued' WHERE state='running' AND id IN(SELECT assignment FROM recoverable_sessions)",[])?;
         tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
         crate::tool_sets::recover_waiting(&tx)?;
     }
@@ -372,6 +374,11 @@ pub(crate) fn admit_linked(
             "UPDATE calls SET tool_revision=?,composition=? WHERE id=?",
             params![revision, group, id],
         )?;
+    }
+    if tool == "source.query.v1" {
+        if let Some(rejection) = crate::source_sets::pin(db, id, job, input)? {
+            return Ok(rejection);
+        }
     }
     crate::workers::pin(db, id, job, tool)?;
     if let Some(rejection) = crate::connectors::pin(db, id, tool, job, input)? {

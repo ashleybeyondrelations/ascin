@@ -82,6 +82,18 @@ impl Actor {
         if !self.job(db, job)? {
             return Ok(false);
         }
+        if tool == "source.query.v1"
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_shared_sources WHERE job=?)",
+                [job],
+                |r| r.get(0),
+            )?
+        {
+            return match self{
+                Self::Assignment(id)=>db.query_row("SELECT EXISTS(SELECT 1 FROM assignments a,json_each(a.settings,'$.tools') t WHERE a.invocation=? AND json_extract(t.value,'$.id')='source.query.v1')",[id],|r|r.get(0)),
+                _=>Ok(true),
+            };
+        }
         match self {
             Self::Operator=>Ok(true),
             Self::Participant(id)=>db.query_row("SELECT EXISTS(SELECT 1 FROM participants p

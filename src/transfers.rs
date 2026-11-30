@@ -89,7 +89,7 @@ fn imported(
     reference: &str,
 ) -> rusqlite::Result<Option<(String, bool)>> {
     db.query_row("SELECT t.envelope,t.retained FROM incoming_transfers t JOIN bridges b ON b.id=t.link
-        WHERE b.job=? AND t.reference=? AND t.complete=1 AND (t.retained=1 OR json_extract(t.envelope,'$.expires')>unixepoch())",params![job,reference],|r|Ok((r.get(0)?,r.get(1)?))).optional()
+        WHERE b.job=? AND t.reference=? AND t.complete=1 AND NOT t.released AND (t.retained=1 OR json_extract(t.envelope,'$.expires')>unixepoch())",params![job,reference],|r|Ok((r.get(0)?,r.get(1)?))).optional()
 }
 pub fn readable(db: &Connection, job: &str, reference: &str, sha: &str) -> rusqlite::Result<bool> {
     Ok(imported(db, job, reference)?
@@ -103,7 +103,29 @@ pub async fn offer(
     Path((link, id)): Path<(String, String)>,
     Json(req): Json<Offer>,
 ) -> Result<Json<Value>, HttpError> {
+    publish(&hub, &actor, link, id, req, false)
+}
+pub async fn export(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path((link, id)): Path<(String, String)>,
+    Json(req): Json<Offer>,
+) -> Result<Json<Value>, HttpError> {
+    publish(&hub, &actor, link, id, req, true)
+}
+
+fn publish(
+    hub: &Hub,
+    actor: &Actor,
+    link: String,
+    id: String,
+    req: Offer,
+    export: bool,
+) -> Result<Json<Value>, HttpError> {
     validate_id(&id)?;
+    if !export && id.starts_with("pull-") {
+        return Err(conflict());
+    }
     let db = hub.db.lock().expect("database lock");
     bridges::writable(&db)?;
     let (job, peer, forward, delegate, ttl) = policy(&db, &link)?;
@@ -140,7 +162,18 @@ pub async fn offer(
     if end <= time || end > time + ttl {
         return Err(conflict());
     }
-    let (_, size) = digest(&hub.state, &sha)?;
+    let size = match db
+        .query_row(
+            "SELECT size FROM transfer_blobs WHERE sha256=?",
+            [&sha],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+    {
+        Some(size) => size,
+        None => digest(&hub.state, &sha)?.1,
+    };
     let env = Envelope {
         id: id.clone(),
         from: local,
@@ -152,7 +185,14 @@ pub async fn offer(
         terms: req.terms,
     };
     let raw = serde_json::to_string(&env).map_err(internal)?;
-    if db.execute("INSERT INTO outgoing_transfers(link,id,envelope) VALUES(?1,?2,?3) ON CONFLICT(link,id) DO UPDATE SET id=excluded.id WHERE envelope=?3",params![link,id,raw]).map_err(internal)?!=1{return Err(conflict())}
+    let sql = if export {
+        "INSERT INTO transfer_exports VALUES(?1,?2,?3) ON CONFLICT(link,id) DO UPDATE SET id=excluded.id WHERE envelope=?3"
+    } else {
+        "INSERT INTO outgoing_transfers(link,id,envelope) VALUES(?1,?2,?3) ON CONFLICT(link,id) DO UPDATE SET id=excluded.id WHERE envelope=?3"
+    };
+    if db.execute(sql, params![link, id, raw]).map_err(internal)? != 1 {
+        return Err(conflict());
+    }
     Ok(Json(serde_json::to_value(env).map_err(internal)?))
 }
 pub async fn outgoing(
@@ -215,12 +255,10 @@ pub async fn accept(
         if e.expires <= time || e.expires > time + ttl {
             return Err(conflict());
         }
-        let exists = hub.state.join("artifacts").join(&e.sha256).exists();
-        if exists && digest(&hub.state, &e.sha256)?.1 != e.size {
-            return Err(conflict());
-        }
-        db.execute("INSERT INTO incoming_transfers(link,id,reference,envelope,complete) VALUES(?,?,?,?,?) ON CONFLICT(link,id) DO UPDATE SET complete=excluded.complete",params![link,e.id,reference,raw,exists]).map_err(internal)?;
-        exists
+        // A digest identifies bytes. Only a completed upload proves this peer supplied them.
+        db.execute("INSERT INTO incoming_transfers(link,id,reference,envelope,cached,complete) VALUES(?,?,?,?,1,0) ON CONFLICT(link,id) DO NOTHING",
+            params![link,e.id,reference,raw]).map_err(internal)?;
+        false
     };
     Ok(Json(
         json!({"id":e.id,"hub":e.to,"reference":reference,"sha256":e.sha256,"size":e.size,"complete":complete}),
@@ -231,13 +269,19 @@ pub async fn content(
     Path((link, id)): Path<(String, String)>,
     h: HeaderMap,
 ) -> Result<Vec<u8>, HttpError> {
-    let raw: String = {
-        let db = hub.db.lock().expect("database lock");
-        bridges::auth(&db, &link, &h)?;
-        db.query_row("SELECT envelope FROM outgoing_transfers WHERE link=? AND id=? AND json_extract(envelope,'$.expires')>unixepoch()",params![link,id],|r|r.get(0)).optional().map_err(internal)?.ok_or_else(forbidden)?
-    };
+    let db = hub.db.lock().expect("database lock");
+    bridges::auth(&db, &link, &h)?;
+    let raw:String=db.query_row("SELECT envelope FROM outgoing_transfers WHERE link=? AND id=? AND json_extract(envelope,'$.expires')>unixepoch()",params![link,id],|r|r.get(0)).optional().map_err(internal)?.ok_or_else(forbidden)?;
     let env: Envelope = serde_json::from_str(&raw).map_err(internal)?;
-    let (mut file, size) = digest(&hub.state, &env.sha256)?;
+    let (mut file, size) = if cache_file(&hub.state, &env.sha256).is_file() {
+        let file = artifacts::verified(&cache_file(&hub.state, &env.sha256), &env.sha256)
+            .map_err(internal)?;
+        let size = file.metadata().map_err(internal)?.len();
+        (file, size)
+    } else {
+        digest(&hub.state, &env.sha256)?
+    };
+    drop(db);
     if size != env.size {
         return Err(conflict());
     }
@@ -254,22 +298,27 @@ pub async fn upload(
     let db = hub.db.lock().expect("database lock");
     bridges::auth(&db, &link, &h)?;
     bridges::writable(&db)?;
-    let raw:String=db.query_row("SELECT envelope FROM incoming_transfers WHERE link=? AND id=? AND json_extract(envelope,'$.expires')>unixepoch()",params![link,id],|r|r.get(0)).optional().map_err(internal)?.ok_or_else(forbidden)?;
+    let raw:String=db.query_row("SELECT envelope FROM incoming_transfers WHERE link=? AND id=? AND NOT released AND json_extract(envelope,'$.expires')>unixepoch()",params![link,id],|r|r.get(0)).optional().map_err(internal)?.ok_or_else(forbidden)?;
     let env: Envelope = serde_json::from_str(&raw).map_err(internal)?;
     if data.len() as u64 != env.size || format!("{:x}", Sha256::digest(&data)) != env.sha256 {
         return Err(conflict());
     }
+    db.execute(
+        "INSERT INTO transfer_blobs VALUES(?,?) ON CONFLICT DO NOTHING",
+        params![env.sha256, env.size],
+    )
+    .map_err(internal)?;
     crate::staging::install(
         &hub.state.join("artifacts"),
-        &env.sha256,
-        &id,
+        &format!("import-{}", env.sha256),
+        &format!("import-{id}"),
         &mut &data[..],
         &env.sha256,
         false,
     )
     .map_err(internal)?;
     db.execute(
-        "UPDATE incoming_transfers SET complete=1 WHERE link=? AND id=?",
+        "UPDATE incoming_transfers SET complete=1,cached=1 WHERE link=? AND id=?",
         params![link, id],
     )
     .map_err(internal)?;
@@ -285,7 +334,7 @@ pub async fn retain(
     if !actor.job(&db, &job).map_err(internal)? {
         return Err(forbidden());
     }
-    let n=db.execute("UPDATE incoming_transfers SET retained=1 WHERE reference=? AND complete AND json_extract(envelope,'$.terms.retain') AND (retained OR json_extract(envelope,'$.expires')>unixepoch()) AND link IN(SELECT id FROM bridges WHERE job=?)",params![reference,job]).map_err(internal)?;
+    let n=db.execute("UPDATE incoming_transfers SET retained=1 WHERE reference=? AND complete AND NOT released AND json_extract(envelope,'$.terms.retain') AND (retained OR json_extract(envelope,'$.expires')>unixepoch()) AND link IN(SELECT id FROM bridges WHERE job=?)",params![reference,job]).map_err(internal)?;
     if n != 1 {
         return Err(forbidden());
     }
@@ -302,4 +351,146 @@ pub async fn ack(
     bridges::writable(&db)?;
     if v["complete"]!=true || db.execute("UPDATE outgoing_transfers SET ack=?1 WHERE link=?2 AND id=?3 AND json_extract(envelope,'$.to')=?4 AND json_extract(envelope,'$.sha256')=?5 AND (ack IS NULL OR ack=?1)",params![v.to_string(),link,v["id"].as_str(),v["hub"].as_str(),v["sha256"].as_str()]).map_err(internal)?!=1{return Err(conflict())}
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn cache_file(state: &FsPath, sha: &str) -> std::path::PathBuf {
+    state.join("artifacts").join(format!("import-{sha}"))
+}
+
+pub fn collect(db: &Connection, state: &FsPath) -> crate::store::Result<()> {
+    let mut stmt=db.prepare("SELECT b.sha256 FROM transfer_blobs b WHERE NOT EXISTS (SELECT 1 FROM live_transfer_blobs live WHERE live.sha256=b.sha256) LIMIT 64")?;
+    let stale = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for sha in stale {
+        let path = cache_file(state, &sha);
+        match std::fs::remove_file(path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        File::open(state.join("artifacts"))?.sync_all()?;
+        db.execute("DELETE FROM transfer_blobs WHERE sha256=?", [sha])?;
+    }
+    Ok(())
+}
+pub async fn release(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path((job, reference)): Path<(String, String)>,
+) -> Result<StatusCode, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    bridges::writable(&tx)?;
+    if !actor.job(&tx,&job).map_err(internal)? || tx.execute("UPDATE incoming_transfers SET released=1,retained=0 WHERE reference=? AND complete AND link IN(SELECT id FROM bridges WHERE job=?)",params![reference,job]).map_err(internal)?!=1{return Err(forbidden())}
+    tx.commit().map_err(internal)?;
+    collect(&db, &hub.state).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    export: String,
+    expires: i64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pull {
+    id: String,
+    export: String,
+    expires: i64,
+}
+pub async fn request(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path((link, id)): Path<(String, String)>,
+    Json(req): Json<Request>,
+) -> Result<Json<Value>, HttpError> {
+    validate_id(&id)?;
+    validate_id(&req.export)?;
+    let db = hub.db.lock().expect("database lock");
+    bridges::writable(&db)?;
+    let (job, _, _, _, ttl) = policy(&db, &link)?;
+    if !actor.job(&db, &job).map_err(internal)? {
+        return Err(forbidden());
+    }
+    let id = format!(
+        "pull-{:x}",
+        Sha256::digest(serde_json::to_vec(&(&link, &id)).map_err(internal)?)
+    );
+    let id = &id[..61];
+    let existing: Option<(String, i64)> = db
+        .query_row(
+            "SELECT export,expires FROM transfer_pulls WHERE link=? AND id=?",
+            params![link, id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some(old) = existing {
+        if old != (req.export, req.expires) {
+            return Err(conflict());
+        }
+    } else {
+        let time = now(&db)?;
+        if req.expires <= time || req.expires > time + ttl {
+            return Err(conflict());
+        }
+        db.execute(
+            "INSERT INTO transfer_pulls VALUES(?,?,?,?)",
+            params![link, id, req.export, req.expires],
+        )
+        .map_err(internal)?;
+    }
+    Ok(Json(json!({"id":id})))
+}
+#[derive(Deserialize, Default)]
+pub struct Page {
+    #[serde(default)]
+    after: String,
+}
+pub async fn pending(
+    State(hub): State<Hub>,
+    Path(link): Path<String>,
+    axum::extract::Query(page): axum::extract::Query<Page>,
+    h: HeaderMap,
+) -> Result<Json<Vec<Value>>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    bridges::auth(&db, &link, &h)?;
+    let mut stmt=db.prepare("SELECT p.id,p.export,p.expires FROM transfer_pulls p WHERE p.link=? AND p.id>? AND p.expires>unixepoch() AND NOT EXISTS(SELECT 1 FROM incoming_transfers i WHERE i.link=p.link AND i.id=p.id AND i.complete) ORDER BY p.id LIMIT 64").map_err(internal)?;
+    let rows=stmt.query_map(params![link,page.after],|r|Ok(json!({"id":r.get::<_,String>(0)?,"export":r.get::<_,String>(1)?,"expires":r.get::<_,i64>(2)?}))).map_err(internal)?.collect::<rusqlite::Result<_>>().map_err(internal)?;
+    Ok(Json(rows))
+}
+pub async fn pull(
+    State(hub): State<Hub>,
+    Path(link): Path<String>,
+    h: HeaderMap,
+    Json(p): Json<Pull>,
+) -> Result<Json<Value>, HttpError> {
+    validate_id(&p.id)?;
+    if !p.id.starts_with("pull-") {
+        return Err(conflict());
+    }
+    let db = hub.db.lock().expect("database lock");
+    bridges::auth(&db, &link, &h)?;
+    bridges::writable(&db)?;
+    let raw: String = db
+        .query_row(
+            "SELECT envelope FROM transfer_exports WHERE link=? AND id=?",
+            params![link, p.export],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(forbidden)?;
+    let mut env: Envelope = serde_json::from_str(&raw).map_err(internal)?;
+    env.id = p.id.clone();
+    env.expires = env.expires.min(p.expires);
+    if env.expires <= now(&db)? {
+        return Err(conflict());
+    }
+    let raw = serde_json::to_string(&env).map_err(internal)?;
+    if db.execute("INSERT INTO outgoing_transfers(link,id,envelope) VALUES(?1,?2,?3) ON CONFLICT(link,id) DO UPDATE SET id=excluded.id WHERE envelope=?3",params![link,p.id,raw]).map_err(internal)?!=1{return Err(conflict())}
+    Ok(Json(json!({"id":p.id})))
 }

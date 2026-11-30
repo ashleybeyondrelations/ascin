@@ -42,7 +42,10 @@ pub fn reserve(
         let owner: Option<String> =
             db.query_row("SELECT owner FROM jobs WHERE id=?", [job], |r| r.get(0))?;
         if let Some(p) = owner {
-            let grants = crate::resolve::granted_tools(db, &p, job)?;
+            let mut grants = crate::resolve::granted_tools(db, &p, job)?;
+            if let Some(raw)=db.query_row("SELECT definition FROM tools WHERE id='source.query.v1' AND EXISTS(SELECT 1 FROM job_shared_sources WHERE job=?)",[job],|r|r.get::<_,String>(0)).optional()?{
+                grants.push(serde_json::from_str(&raw)?);
+            }
             if !grants.is_empty() {
                 let raw: String = db.query_row(
                     "SELECT settings FROM assignments WHERE invocation=?",
@@ -156,6 +159,7 @@ fn invoke(
     a: &Assignment,
     tool: &str,
     input: &Value,
+    call_id: Option<&str>,
 ) -> Result<Value> {
     if !a.settings["tools"]
         .as_array()
@@ -202,6 +206,15 @@ fn invoke(
             let owner = crate::events::saved_actor(&principal)?;
             crate::waits::attach(&tx, &owner, &target, &id, &id, &config.policy)
                 .map_err(|e| e.1)?;
+            if config.restore_session {
+                let call_id = call_id
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .ok_or("missing provider call ID")?;
+                tx.execute(
+                    "INSERT INTO provider_waits VALUES(?,?,?)",
+                    params![id, a.id, call_id],
+                )?;
+            }
             if config.yield_slot {
                 crate::waits::advance(&tx, &owner, &target, &id, "yield", None).map_err(|e| e.1)?;
             }
@@ -263,9 +276,19 @@ fn execute(
     let outcome = (|| -> Result<Value> {
         let mut output = child.stdin.take().ok_or("adapter stdin")?;
         let reader = BufReader::new(child.stdout.take().ok_or("adapter stdout")?);
+        let restore:bool=db.lock().expect("database lock").query_row("SELECT EXISTS(SELECT 1 FROM assignment_wait_options WHERE assignment=? AND json_extract(spec,'$.restore_session')=1)",[&a.id],|r|r.get(0))?;
+        let recovery:Option<Value>=db.lock().expect("database lock").query_row("SELECT session,call_id,invocation FROM recoverable_sessions WHERE assignment=?",[&a.id],|r|Ok(json!({"session":r.get::<_,String>(0)?,"call_id":r.get::<_,String>(1)?,"wait":r.get::<_,String>(2)?}))).optional()?;
+        let previous: Option<String> = db.lock().expect("database lock").query_row(
+            "SELECT session FROM assignments WHERE invocation=?",
+            [&a.id],
+            |r| r.get(0),
+        )?;
+        if previous.is_some() && recovery.is_none() {
+            return Err("provider recovery lease ended".into());
+        }
         send(
             &mut output,
-            &json!({"settings":a.settings,"instructions":a.instructions}),
+            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery}),
         )?;
         let mut started = false;
         let mut completed = None;
@@ -277,6 +300,9 @@ fn execute(
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or("missing session")?;
+                    if previous.as_deref().is_some_and(|id| id != session) {
+                        return Err("session differs from stored assignment".into());
+                    }
                     db.lock().expect("database lock").execute("UPDATE assignments SET session=?,reported_model=?,reported_effort=? WHERE invocation=?",
                         params![session,event["model"].as_str(),event["effort"].as_str(),a.id])?;
                     if event["model"] != a.settings["model"]
@@ -309,7 +335,15 @@ fn execute(
                         let tool = event["tool"].as_str().ok_or("missing tool")?;
                         (
                             tool.to_owned(),
-                            invoke(db, wake, revision_wake, a, tool, &event["input"]),
+                            invoke(
+                                db,
+                                wake,
+                                revision_wake,
+                                a,
+                                tool,
+                                &event["input"],
+                                event["call_id"].as_str(),
+                            ),
                         )
                     };
                     let reply = match work {

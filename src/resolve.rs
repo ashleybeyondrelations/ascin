@@ -26,8 +26,8 @@ pub async fn calls(
     Query(f): Query<Filter>,
 ) -> Result<Json<Vec<Value>>, HttpError> {
     let db = hub.db.lock().expect("database lock");
-    let mut stmt=db.prepare("SELECT c.rowid,c.id,c.tool,c.state,c.job,context.receiver,l.accepted_ms FROM calls c JOIN jobs j ON j.id=c.job JOIN call_context context ON context.id=c.id LEFT JOIN call_lifetimes l ON l.invocation=c.id
-        WHERE c.rowid>?1 AND (?2 IS NULL OR j.id=?2) AND (?3 IS NULL OR c.tool=?3) AND (?4 IS NULL OR context.receiver=?4) AND (?5 IS NULL OR c.state=?5)
+    let mut stmt=db.prepare("SELECT c.rowid,c.id,c.tool,c.state,c.job,coalesce(q.receiver,context.receiver),l.accepted_ms FROM calls c JOIN jobs j ON j.id=c.job JOIN call_context context ON context.id=c.id LEFT JOIN resolved_source_queries q ON q.invocation=c.id LEFT JOIN call_lifetimes l ON l.invocation=c.id
+        WHERE c.rowid>?1 AND (?2 IS NULL OR j.id=?2) AND (?3 IS NULL OR c.tool=?3) AND (?4 IS NULL OR coalesce(q.receiver,context.receiver)=?4) AND (?5 IS NULL OR c.state=?5)
         AND (?6 OR j.owner=?7 OR EXISTS(SELECT 1 FROM handoffs WHERE invocation=c.id AND recipient=?7))
         ORDER BY c.rowid LIMIT 100").map_err(internal)?;
     let owner = if let Actor::Participant(p) = &actor {
@@ -95,8 +95,9 @@ pub async fn cause(
         )
         .optional()
         .map_err(internal)?;
+    let source:Option<Value>=db.query_row("SELECT source_set,role,kind,receiver,tool FROM resolved_source_queries WHERE invocation=?",[&id],|r|Ok(json!({"source_set":r.get::<_,String>(0)?,"role":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"receiver":r.get::<_,String>(3)?,"tool":r.get::<_,String>(4)?}))).optional().map_err(internal)?;
     Ok(Json(
-        json!({"invocation":rec,"parent":parent,"trigger":trigger,"step":step,"worker":worker,"connector":crate::connectors::binding(&db,&id).map_err(internal)?.map(|v|v["revision"].clone())}),
+        json!({"invocation":rec,"source":source,"parent":parent,"trigger":trigger,"step":step,"worker":worker,"connector":crate::connectors::binding(&db,&id).map_err(internal)?.map(|v|v["revision"].clone())}),
     ))
 }
 pub async fn uses(

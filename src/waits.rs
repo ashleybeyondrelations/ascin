@@ -131,6 +131,8 @@ pub struct ChildWait {
     pub policy: Policy,
     #[serde(default)]
     pub yield_slot: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_session: bool,
 }
 
 pub fn configure(
@@ -156,7 +158,9 @@ pub fn configure(
             return Err(conflict("assignment wait options differ"));
         }
     } else if let Some(opt) = option {
-        if (opt.yield_slot && opt.policy.fallback.is_none()) || !opt.policy.valid() {
+        if (opt.yield_slot && (opt.restore_session || opt.policy.fallback.is_none()))
+            || !opt.policy.valid()
+        {
             return Err((StatusCode::BAD_REQUEST, "invalid child wait policy".into()));
         }
         let n=db.execute("INSERT INTO assignment_wait_options SELECT a.invocation,?2 FROM assignments a,json_each(a.settings,'$.tools') t WHERE a.invocation=?1 AND json_extract(t.value,'$.id')=?3",params![id,raw,opt.tool]).map_err(internal)?;

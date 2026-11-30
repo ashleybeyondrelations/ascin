@@ -8,6 +8,8 @@ pub struct Job {
     pub receiver: String,
     pub job_type: String,
     pub source_set: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_source_sets: Vec<String>,
     pub candidate: Option<String>,
     pub source_commits: std::collections::BTreeMap<String, String>,
 }
@@ -19,7 +21,13 @@ impl Job {
         let source_commits = pins
             .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let mut sets = db
+            .prepare("SELECT source_set FROM job_shared_sources WHERE job=? ORDER BY source_set")?;
+        let shared_source_sets = sets
+            .query_map([&id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
+            shared_source_sets,
             source_commits,
             candidate: row.get(start + 4)?,
             id,
@@ -186,6 +194,25 @@ pub fn open_in(
             return Ok(Opening::Unbound);
         }
     }
+    let mut shared=tx.prepare("SELECT g.source_set,g.role,m.path,g.branch FROM job_shared_sources j JOIN git_sources g USING(source_set) JOIN source_members m USING(source_set,role) WHERE j.job=? AND m.operation='read'")?;
+    for row in shared.query_map([id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })? {
+        let (set, role, path, branch) = row?;
+        let pin = match crate::git::retain(std::path::Path::new(&path), &branch) {
+            Ok(pin) => pin,
+            Err(e) => return Ok(Opening::SourceUnavailable(e.to_string())),
+        };
+        tx.execute(
+            "INSERT INTO shared_git_pins VALUES(?,?,?,?)",
+            params![id, set, role, pin],
+        )?;
+    }
     let job = lookup(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     Ok(Opening::Open(job))
 }
@@ -199,9 +226,11 @@ pub fn catalog(db: &Connection) -> rusqlite::Result<Value> {
     )?;
     for id in sets.query_map([], |r| r.get::<_, String>(0))? {
         let id = id?;
-        let sources = members.query_map([&id], |r| Ok(json!({
+        let mut sources = members.query_map([&id], |r| Ok(json!({
             "role": r.get::<_,String>(0)?, "path": r.get::<_,String>(1)?, "operation":r.get::<_,String>(2)?, "git_branch":r.get::<_,Option<String>>(3)?
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut ops=db.prepare("SELECT role,kind,receiver,tool FROM connector_sources WHERE source_set=? ORDER BY role")?;
+        for row in ops.query_map([&id],|r|Ok(json!({"role":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"receiver":r.get::<_,String>(2)?,"tool":r.get::<_,String>(3)?,"operation":"read"})))? {sources.push(row?)}
         source_sets.push(json!({"id":id,"sources":sources}));
     }
     let mut job_types = Vec::new();

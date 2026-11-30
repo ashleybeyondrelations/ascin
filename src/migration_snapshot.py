@@ -59,6 +59,16 @@ _CATEGORIES = (
     ("connector_receivers","SELECT * FROM connector_receivers ORDER BY receiver",("receiver",),16),
     ("connector_bindings","SELECT * FROM connector_bindings ORDER BY receiver,revision",("receiver","revision"),16),
     ("assignment_wait_options","SELECT * FROM assignment_wait_options ORDER BY assignment",("assignment",),22),
+    ("transfer_blobs", "SELECT * FROM transfer_blobs ORDER BY sha256", ('sha256',), 25),
+    ("transfer_pulls", "SELECT * FROM transfer_pulls ORDER BY link,id", ('link', 'id'), 25),
+    ("transfer_exports", "SELECT * FROM transfer_exports ORDER BY link,id", ('link', 'id'), 25),
+    ("source_queries", "SELECT * FROM source_queries ORDER BY invocation", ('invocation',), 25),
+    ("shared_git_pins", "SELECT * FROM shared_git_pins ORDER BY job,source_set,role", ('job', 'source_set', 'role'), 25),
+    ("job_shared_sources", "SELECT * FROM job_shared_sources ORDER BY job,source_set", ('job', 'source_set'), 25),
+    ("shared_sources", "SELECT * FROM shared_sources ORDER BY receiver,job_type,source_set", ('receiver', 'job_type', 'source_set'), 25),
+    ("connector_sources", "SELECT * FROM connector_sources ORDER BY source_set,role", ('source_set', 'role'), 25),
+    ("provider_waits","SELECT * FROM provider_waits ORDER BY invocation",("invocation",),25),
+    ("queue_defaults", "SELECT * FROM queue_defaults ORDER BY tool", ('tool',), 25),
     ("composition_intents", "SELECT * FROM composition_intents ORDER BY receiver,name", ("receiver","name"), 24),
     ("compositions", "SELECT * FROM compositions ORDER BY id", ('id',), 23),
     ("removed_bindings", "SELECT * FROM removed_bindings ORDER BY receiver,tool", ("receiver","tool"), 23),
@@ -120,6 +130,8 @@ def backup_database(source: Path, destination: Path) -> None:
 
 def _git_pins(records, call_paths):
     pins = set()
+    for row in records["shared_git_pins"]:
+        pins.add((next(r["path"] for r in records["source_members"] if (r["source_set"],r["role"])==(row["source_set"],row["role"])),row["commit_id"]))
     roles = {(r["source_set"], r["role"]): r["path"] for r in records["source_members"]}
     jobs = {j["id"]: j["source_set"] for j in records["jobs"]}
     for row in records["job_source_commits"]:
@@ -212,6 +224,13 @@ def snapshot_inventory(database: Path) -> dict:
                     dict(row) for row in connection.execute(query)
                 ]
 
+        imports=[]
+        if version>=25:
+            imports=[row[0] for row in connection.execute("SELECT sha256 FROM live_transfer_blobs ORDER BY sha256")]
+            missing=connection.execute("""SELECT reference FROM incoming_transfers WHERE complete AND cached AND NOT released
+                AND (retained OR json_extract(envelope,'$.expires')>unixepoch()) AND NOT EXISTS(
+                SELECT 1 FROM transfer_blobs WHERE sha256=json_extract(envelope,'$.sha256')) LIMIT 1""").fetchone()
+            if missing:raise ValueError(f"missing transfer content: {missing[0]}")
         call_paths = {}
         if version >= 3:
             paths = ("SELECT c.id,s.path FROM calls c JOIN call_sources s ON s.id=c.id" if version >= 19 else
@@ -223,7 +242,7 @@ def snapshot_inventory(database: Path) -> dict:
         for row in records["calls"]
         if row["artifact_sha256"] is not None
     }
-    artifacts.update(json.loads(row["envelope"])["sha256"] for row in records["incoming_transfers"] if row["complete"])
+    artifacts.update(json.loads(row["envelope"])["sha256"] for row in records["incoming_transfers"] if row["complete"] and not row.get("cached"))
     artifacts.update(row["digest"] for row in records["native_pins"])
     for row in records["calls"]:
         if row["state"] != "succeeded" or row.get("result") is None:
@@ -234,6 +253,7 @@ def snapshot_inventory(database: Path) -> dict:
     return {
         "schema_version": version,
         "records": records,
+        "transfer_sha256s":imports,
         "repository_pins": pins,
         "retained_git_commits": sorted({oid for _, oid in pins}),
         "artifact_sha256s": sorted(artifacts),

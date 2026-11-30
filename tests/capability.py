@@ -22,7 +22,8 @@ assert not Path('/home').exists() and not Path('/etc/passwd').exists()
 sources=request.get('sources') or {}
 print(json.dumps(len(request['artifacts']['document'].splitlines()) + sum(len(s.splitlines()) for s in sources.values())))
 """
-def exercise(root, managed):
+def exercise(root, managed, live_restore=False):
+    live_provider=os.environ.get("ASCIN_CODEX_BIN","codex")
     repo, state = root / "repo", root / "state"
     repo.mkdir()
     def git(*args):
@@ -164,12 +165,32 @@ def exercise(root, managed):
         pool={}
         for worker in ("east","west"):
             token=secrets.token_hex(32)
-            admin("/workers/"+worker,{"receiver":RECEIVER,"tool":TOOL,"slots":1,"token_sha256":hashlib.sha256(token.encode()).hexdigest()})
+            definition={"receiver":RECEIVER,"tool":TOOL,"slots":1,"token_sha256":hashlib.sha256(token.encode()).hexdigest()}
+            if worker=="east":
+                admin("/workers/"+worker,definition)
+            else:
+                change="managed-change" if managed else "change"
+                register={"kind":"worker","id":worker,"definition":definition}
+                grant={"recipient":"author","tool":"registry.register.v1","job":change,"input":register,"single_use":True}
+                manager_scope={"participant":"stranger","receiver":RECEIVER,"role":"maintainer.v2","tool":grant["tool"],"input":register}
+                admin("/grant-managers/placement",manager_scope)
+                reject(403,lambda:stranger("/grants/other-worker",{**grant,"input":{**register,"id":"north"}}))
+                reject(403,lambda:stranger("/grants/self",{**grant,"recipient":"stranger","job":"private"}))
+                stranger("/grants/west",grant)
+                reject(403,lambda:author("/invocations/extra-slot",{"job":change,"tool":grant["tool"],"input":{**register,"definition":{**definition,"slots":2}}}))
+                if managed:
+                    steps=[[grant["tool"],register],["tool.publish.v1",{"tool":TOOL,"candidate":candidate}]]
+                    invoke(author,"placement","agent.provision.v1",change,{"role":"maintainer.v2","instructions":json.dumps(steps)})
+                    child=author("/assignments/placement")["calls"][0]
+                    assert author("/invocations/"+child)["caller"]=="assignment:placement"
+                else:invoke(author,"placement",grant["tool"],change,register)
+                reject(403,lambda:author("/invocations/again",{"job":change,"tool":grant["tool"],"input":register}))
             base=admin.url+"/workers/"+worker
             request(base,token,"PUT","/presence",{"revisions":[revision]})
             pool[worker]=(base,token)
-        for ident in ("pool-one","pool-two"):
-            reader("/invocations/"+ident,{"job":"read","tool":TOOL,"input":args})
+        job(reader,"read-second","use.reader.v1")
+        for ident,job_id in [("pool-one","read"),("pool-two","read-second")]:
+            reader("/invocations/"+ident,{"job":job_id,"tool":TOOL,"input":args})
         with ThreadPoolExecutor(2) as ex:
             futures=[ex.submit(request,url,key,"PUT","/claims/first") for url,key in pool.values()]
             claims=[f.result() for f in futures]
@@ -179,6 +200,8 @@ def exercise(root, managed):
             assert request(url,key,"PUT","/claims/first")==c
             request(url,key,"PUT","/outcomes/first",{"result":3})
             request(url,key,"PUT","/outcomes/first",{"result":3})
+        timings=[reader("/invocations/"+ident+"/timing") for ident in ("pool-one","pool-two")]
+        assert max(t["started_ms"] for t in timings)<=min(t["ended_ms"] for t in timings)
         reader("/invocations/worker-code",{"job":"read","tool":TOOL,"input":args})
         url,key=pool["east"]
         python_worker.cycle(url,key,root/"slot",[revision])
@@ -193,11 +216,70 @@ def exercise(root, managed):
         python_worker.cycle(url,pool["east"][1],root/"slot",[revision])
         resumed=reader("/jobs/read/waits/"+child+"/resume",{"key":key})
         assert resumed["state"]=="resumed" and resumed["receipt"]["result"]==3
+        reader("/invocations/restore",{"job":"read","tool":"agent.provision.v1","child_wait":{**policy,"restore_session":True},
+               "input":{"role":"reader.v1","instructions":"disconnect:"+json.dumps([TOOL,args])}})
+        for _ in range(100):
+            children=reader("/assignments/restore")["calls"]
+            if children:break
+            time.sleep(.02)
+        child,=children
+        time.sleep(.4)
+        python_worker.cycle(url,pool["east"][1],root/"slot",[revision])
+        result=wait(reader,"restore")
+        assert result["state"]=="succeeded" and result["result"]["invocation"]==child,result
+        assert reader("/assignments/restore")["calls"]==[child]
+        assert reader("/jobs/read/waits/"+child)["state"]=="resumed"
+        restart_body={"job":"read","tool":"agent.provision.v1","child_wait":{**policy,"restore_session":True},
+               "input":{"role":"reader.v1","instructions":"disconnect:"+json.dumps([TOOL,args])}}
+        reader("/invocations/restart-session",restart_body)
+        for _ in range(150):
+            before=reader("/assignments/restart-session")
+            if before["calls"]:break
+            time.sleep(.02)
+        pending,=before["calls"]
+    previous=admin
+    with hub(repo,state) as admin:
+        previous.url=admin.url
+        worker=admin.url+"/workers/east"
+        python_worker.cycle(worker,pool["east"][1],root/"slot",[revision])
+        result=wait(reader,"restart-session")
+        assert result["state"]=="succeeded",result
+        after=reader("/assignments/restart-session")
+        assert after["session"]==before["session"] and after["calls"]==[pending] and result["result"]["invocation"]==pending
         print(("managed" if managed else "direct")+" author, independent check, signed selection and managed consumer passed",flush=True)
+
+    if live_restore:
+        os.environ["ASCIN_CODEX_BIN"]=live_provider
+        try:
+            with hub(repo,state) as api:
+                previous.url=api.url
+                body={**restart_body,"child_wait":{**restart_body["child_wait"],"policy":{**policy["policy"],"lease_ms":180000}},
+                      "input":{"role":"reader.v1","instructions":"Use document.lines.v1 exactly once with this input. Once its receipt arrives, report the count and finish. Input follows. "+json.dumps(args)}}
+                reader("/invocations/live-resume",body)
+                for _ in range(600):
+                    before=reader("/assignments/live-resume")
+                    if before["calls"]:break
+                    if before["state"]=="failed":raise AssertionError(before["detail"])
+                    time.sleep(.2)
+                pending,=before["calls"]
+            with hub(repo,state) as api:
+                previous.url=api.url
+                worker=api.url+"/workers/east"
+                python_worker.cycle(worker,pool["east"][1],root/"live-slot",[revision])
+                for _ in range(900):
+                    after=reader("/assignments/live-resume")
+                    if after["state"] not in ("queued","running"):break
+                    time.sleep(.2)
+                assert after["state"]=="succeeded" and after["session"]==before["session"],after
+                assert after["calls"]==[pending] and after["result"]["invocation"]==pending,after
+                print("Live provider resumed the same stored thread after hub restart and collected its original worker receipt.")
+        finally:
+            os.environ["ASCIN_CODEX_BIN"]=live_provider
 
 
 if __name__=="__main__":
     scratch=PROJECT/".ascin"/"scratch";scratch.mkdir(parents=True,exist_ok=True)
-    for managed in (False,True):
+    live="--live-reconnect" in sys.argv
+    for managed in ((True,) if live else (False,True)):
         with tempfile.TemporaryDirectory(dir=scratch,prefix="capability-") as tmp:
-            exercise(Path(tmp),managed)
+            exercise(Path(tmp),managed,live_restore=live)

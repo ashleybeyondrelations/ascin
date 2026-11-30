@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPSHandler, HTTPRedirectHandler, Request
 from receiver import request
+from sqlite_source import read as sqlite_read
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -23,6 +24,13 @@ def target(spec, credentials, method, path, payload=None):
     credential = credentials[spec["credential_ref"]]
     if site.scheme != "https" or site.netloc != credential["authority"]:
         raise ValueError("credential is not enrolled for this HTTPS authority")
+    if "health_query" in credential:
+        if method != "GET" or path != "/health":
+            raise ValueError("operation unavailable on this database receiver")
+        rows=sqlite_read(credential["health_query"],{})["rows"]
+        if len(rows)!=1 or not isinstance(rows[0].get("site_id"),str):
+            raise ValueError("database health query must identify its site")
+        return rows[0]
     trust = ssl.create_default_context(cafile=credential.get("ca"))
     client = build_opener(NoRedirect(), HTTPSHandler(context=trust))
     req = Request(endpoint + path, method=method, headers={
@@ -45,7 +53,7 @@ def check(base, token, credentials):
         try:
             result=target(row["spec"], credentials, "GET", "/health")
             evidence={"connected":True,"reported_site":result.get("site_id")}
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, sqlite3.Error):
             evidence={"connected":False,"reported_site":None}
         request(base,token,"PUT",f"/connectors/{row['revision']}/health",evidence)
 
@@ -72,9 +80,17 @@ def cycle(base, token, credentials, database, defer=False):
                     outcome={"error":"target identity changed"}
                 elif work["tool"]=="monitor.health.v1":
                     outcome=health
+                elif work["tool"]=="monitor.interval.v1" and "health_query" in credentials[spec["credential_ref"]]:
+                    outcome={"error":"no interval command enrolled for this database"}
                 elif work["tool"]=="monitor.interval.v1":
                     # The target commits the command ID and outcome with the setting in one transaction.
                     outcome=target(spec,credentials,"PUT","/commands/"+ident,{"attempt":attempt,"expected_site":expected,**work["input"]})
+                elif work["tool"] in credentials[spec["credential_ref"]].get("queries",{}):
+                    query=credentials[spec["credential_ref"]]["queries"][work["tool"]]
+                    try:
+                        outcome=sqlite_read(query,work["input"])
+                    except (sqlite3.Error, ValueError, TypeError):
+                        outcome={"error":"enrolled database query failed"}
                 else:
                     path=credentials[spec["credential_ref"]].get("reads",{}).get(work["tool"])
                     if not isinstance(path,str) or not path.startswith("/") or any(

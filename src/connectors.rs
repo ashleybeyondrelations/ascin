@@ -52,6 +52,18 @@ pub async fn register(
     Path((receiver, revision)): Path<(String, u32)>,
     Json(s): Json<Binding>,
 ) -> Result<StatusCode, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    register_in(&tx, receiver, revision, s)?;
+    tx.commit().map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(crate) fn register_in(
+    tx: &rusqlite::Connection,
+    receiver: String,
+    revision: u32,
+    s: Binding,
+) -> Result<(), HttpError> {
     validate_id(&receiver)?;
     let uri: Uri = s
         .endpoint
@@ -73,9 +85,7 @@ pub async fn register(
             "expected HTTPS endpoint, credential reference and valid site identity".into(),
         ));
     }
-    let mut db = hub.db.lock().expect("database lock");
-    let tx = db.transaction().map_err(internal)?;
-    writable(&tx)?;
+    writable(tx)?;
     tx.execute(
         "INSERT OR IGNORE INTO connector_receivers(receiver,display_name) VALUES(?1,?1)",
         [&receiver],
@@ -86,8 +96,7 @@ pub async fn register(
     if n == 0 {
         return Err(conflict());
     }
-    tx.commit().map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 pub async fn rename(
     State(hub): State<Hub>,
@@ -180,6 +189,18 @@ pub async fn operation(
     Path((receiver, id)): Path<(String, String)>,
     Json(spec): Json<Operation>,
 ) -> Result<StatusCode, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    operation_in(&tx, receiver, id, spec)?;
+    tx.commit().map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub fn operation_in(
+    tx: &Connection,
+    receiver: String,
+    id: String,
+    spec: Operation,
+) -> Result<(), HttpError> {
     let invalid = |message: String| (StatusCode::BAD_REQUEST, message);
     if !crate::capabilities::valid_name(&id)
         || spec.description.trim().is_empty()
@@ -207,9 +228,7 @@ pub async fn operation(
         output_schema: Some(spec.output_schema),
         artifact_field: None,
     };
-    let mut db = hub.db.lock().expect("database lock");
-    let tx = db.transaction().map_err(internal)?;
-    writable(&tx)?;
+    writable(tx)?;
     let definition = serde_json::to_string(&tool).map_err(internal)?;
     let changed=tx.execute("INSERT INTO tools VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE definition=?2",params![id,definition]).map_err(internal)?;
     if changed != 1 {
@@ -235,8 +254,7 @@ pub async fn operation(
         [id],
     )
     .map_err(internal)?;
-    tx.commit().map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 pub async fn resolve(

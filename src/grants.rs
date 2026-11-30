@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Authority {
+    input: Option<Value>,
     participant: String,
     role: String,
     receiver: String,
@@ -53,11 +54,14 @@ pub async fn manager(
     validate_id(&id)?;
     let db = hub.db.lock().expect("database lock");
     writable(&db)?;
-    let changed=db.execute("INSERT INTO grant_managers(id,participant,role,receiver,tool)
-        SELECT ?1,?2,?3,?4,?5 FROM receiver_bindings b JOIN agent_roles r ON r.id=?3 AND r.job_type=b.job_type AND r.source_set=b.source_set
+    if req.tool == "registry.register.v1" && req.input.is_none() {
+        return Err(forbidden());
+    }
+    let changed=db.execute("INSERT INTO grant_managers(id,participant,role,receiver,tool,input)
+        SELECT ?1,?2,?3,?4,?5,?6 FROM receiver_bindings b JOIN agent_roles r ON r.id=?3 AND r.job_type=b.job_type AND r.source_set=b.source_set
         JOIN job_actions a ON a.job_type=b.job_type AND a.tool=?5 JOIN participants p ON p.id=?2 WHERE b.receiver=?4
-        ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE participant=?2 AND role=?3 AND receiver=?4 AND tool=?5 AND active=1",
-        params![id,req.participant,req.role,req.receiver,req.tool]).map_err(internal)?;
+        ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE participant=?2 AND role=?3 AND receiver=?4 AND tool=?5 AND input IS ?6 AND active=1",
+        params![id,req.participant,req.role,req.receiver,req.tool,req.input.map(|v|v.to_string())]).map_err(internal)?;
     if changed == 0 {
         return Err((
             StatusCode::CONFLICT,
@@ -87,20 +91,24 @@ fn authority(
     actor: &Actor,
     recipient: &str,
     tool: &str,
+    input: Option<&str>,
 ) -> Result<Option<String>, HttpError> {
     match actor {
         Actor::Operator => Ok(None),
         Actor::Participant(id) if id != recipient => {
             let reference:Option<String>=db.query_row("SELECT m.id FROM grant_managers m JOIN participants p ON p.role=m.role AND p.receiver=m.receiver
-                WHERE m.participant=? AND m.active=1 AND p.id=? AND m.tool=? ORDER BY m.id LIMIT 1",params![id,recipient,tool],|r|r.get(0)).optional().map_err(internal)?;
+                WHERE m.participant=? AND m.active=1 AND p.id=? AND m.tool=? AND (m.input IS NULL OR m.input=?) ORDER BY m.id LIMIT 1",params![id,recipient,tool,input],|r|r.get(0)).optional().map_err(internal)?;
             reference.map(Some).ok_or_else(forbidden)
         }
         _ => Err(forbidden()),
     }
 }
 fn issue(db: &Connection, id: &str, actor: &Actor, s: &Spec) -> Result<(), HttpError> {
-    let manager = authority(db, actor, &s.recipient, &s.tool)?;
+    if s.tool == "registry.register.v1" && s.input.is_none() {
+        return Err(forbidden());
+    }
     let input = s.input.as_ref().map(Value::to_string);
+    let manager = authority(db, actor, &s.recipient, &s.tool, input.as_deref())?;
     let eligible:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM participants p JOIN agent_roles r ON r.id=p.role
         JOIN job_actions a ON a.job_type=r.job_type AND a.tool=?2 WHERE p.id=?1 AND
         (?3 IS NULL OR EXISTS(SELECT 1 FROM jobs j WHERE j.id=?3 AND j.owner=p.id AND j.job_type=r.job_type AND j.receiver=p.receiver)))",
@@ -136,14 +144,16 @@ pub async fn revoke(
 ) -> Result<StatusCode, HttpError> {
     let db = hub.db.lock().expect("database lock");
     writable(&db)?;
-    let (who, tool): (String, String) = db
-        .query_row("SELECT recipient,tool FROM grants WHERE id=?", [&id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let (who, tool, input): (String, String, Option<String>) = db
+        .query_row(
+            "SELECT recipient,tool,input FROM grants WHERE id=?",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()
         .map_err(internal)?
         .ok_or_else(forbidden)?;
-    authority(&db, &actor, &who, &tool)?;
+    authority(&db, &actor, &who, &tool, input.as_deref())?;
     db.execute(
         "UPDATE grants SET revoked_by=coalesce(revoked_by,?) WHERE id=?",
         params![actor.label(), id],
@@ -163,7 +173,17 @@ pub async fn list(
         let row = row.map_err(internal)?;
         let who = row["recipient"].as_str().unwrap();
         if matches!(&actor,Actor::Participant(id) if id==who)
-            || authority(&db, &actor, who, row["tool"].as_str().unwrap()).is_ok()
+            || authority(
+                &db,
+                &actor,
+                who,
+                row["tool"].as_str().unwrap(),
+                row.get("input")
+                    .filter(|v| !v.is_null())
+                    .map(Value::to_string)
+                    .as_deref(),
+            )
+            .is_ok()
         {
             visible.push(row)
         }
@@ -230,7 +250,13 @@ pub async fn decision(
         .map_err(internal)?
         .ok_or_else(forbidden)?;
     let s: Spec = serde_json::from_str(&raw).map_err(internal)?;
-    authority(&tx, &actor, &s.recipient, &s.tool)?;
+    authority(
+        &tx,
+        &actor,
+        &s.recipient,
+        &s.tool,
+        s.input.as_ref().map(Value::to_string).as_deref(),
+    )?;
     let decision = if d.approve { "approved" } else { "declined" };
     if tx.execute("UPDATE grant_requests SET decision=?1,decided_by=?2 WHERE id=?3 AND (decision IS NULL OR(decision=?1 AND decided_by=?2))",params![decision,actor.label(),id]).map_err(internal)?==0{return Err((StatusCode::CONFLICT,"decision already recorded".into()))}
     if d.approve {
@@ -256,7 +282,13 @@ pub async fn lookup(
         .ok_or_else(forbidden)?;
     let s: Spec = serde_json::from_str(&raw).map_err(internal)?;
     if !matches!(&actor,Actor::Participant(p) if p==&s.recipient) {
-        authority(&db, &actor, &s.recipient, &s.tool)?;
+        authority(
+            &db,
+            &actor,
+            &s.recipient,
+            &s.tool,
+            s.input.as_ref().map(Value::to_string).as_deref(),
+        )?;
     }
     Ok(Json(
         json!({"id":id,"spec":s,"decision":decision,"decided_by":by}),

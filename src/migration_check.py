@@ -119,6 +119,9 @@ def rehearse(request):
     require(pins == [tuple(pin) for pin in request["repository_pins"]], "verified repository pins differ")
     for checksum in before["artifact_sha256s"]:
         verified_artifact(artifacts, checksum)
+    for sha in before["transfer_sha256s"]:
+        require(len(sha)==64 and set(sha)<=set("0123456789abcdef") and
+                digest(artifacts/("import-"+sha))==sha,"imported artifact digest differs")
     new = stage_binary(artifacts, new_manifest, Path("candidate"))
     old = stage_binary(artifacts, old_manifest, Path("previous"))
     backup_database(original, migrated)

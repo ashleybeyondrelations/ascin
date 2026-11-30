@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -84,6 +85,15 @@ def denied(fn,code):
 def digest(s):return hashlib.sha256(s.encode()).hexdigest()
 
 
+def terminal(api,ident):
+    for _ in range(200):
+        row=api("/invocations/"+ident)
+        if row["state"] not in ("queued","running","remote-queued","remote-running"):
+            return row
+        time.sleep(.02)
+    raise AssertionError(row)
+
+
 def exercise(root):
     repo=root/"empty";repo.mkdir()
     state=root/"site";other=root/"operations"
@@ -132,6 +142,76 @@ def exercise(root):
         submit("sensors",custom,{})
         consume()
         assert receipt("sensors")["result"]=={"sensor_count":2}
+        # A single approved set is shared by two new jobs. The pre-existing job keeps its scope.
+        subprocess.run(["git","-C",repo,"init","-qb","main"],check=True)
+        (repo/"README.md").write_text("first")
+        subprocess.run(["git","-C",repo,"add","README.md"],check=True)
+        def commit():
+            subprocess.run(["git","-C",repo,"-c","user.name=test","-c","user.email=test@example.invalid","commit","-qam","source"],check=True)
+        commit()
+        admin("/jobs/config",{"receiver":"ascin.coordination","job_type":"ascin.development.v1"})
+        def register(ident,kind,name,definition):
+            submit={"tool":"registry.register.v1","job":"config","input":{"kind":kind,"id":name,"definition":definition}}
+            admin("/invocations/"+ident,submit)
+            return terminal(admin,ident)
+        dataset=root/"dataset.sqlite"
+        with sqlite3.connect(dataset) as db:
+            db.execute("CREATE TABLE inventory(site TEXT, count INTEGER)")
+            db.execute("INSERT INTO inventory VALUES('lab',7)")
+        query="inventory.lookup.v1"
+        inventory_key=secrets.token_hex(32)
+        inventory_url=admin.url+"/receivers/inventory"
+        admin("/connectors/inventory/1",{"endpoint":"https://inventory.invalid","credential_ref":"inventory","expected_site":"lab"})
+        admin("/receivers/inventory/credential",{"token_sha256":digest(inventory_key)})
+        credentials["inventory"]={"authority":"inventory.invalid","health_query":{"database":str(dataset),"query":"SELECT site AS site_id FROM inventory LIMIT 1"}}
+        monitor_connector.check(inventory_url,inventory_key,credentials)
+        admin("/connectors/inventory/1/select",{})
+        credentials["inventory"]["queries"]={query:{"database":str(dataset),"query":"SELECT count FROM inventory WHERE site=:site"}}
+        admin("/connectors/inventory/operations/"+query,{"description":"Read site inventory","input_schema":{"type":"object","properties":{"site":{"type":"string"}},"required":["site"]},"output_schema":{"type":"object"}})
+        members={"inventory":{"kind":"database","receiver":"inventory","tool":query,"input":{"site":"lab"}},
+                 "sensors":{"kind":"api","receiver":"site","tool":custom,"input":{}},
+                 "docs":{"repository":str(repo),"branch":"refs/heads/main","operations":["read"]}}
+        assert register("register-shared","source-set","shared.v1",members)["state"]=="succeeded"
+        denied(lambda:admin("/source-sets/shared.v1",{**members,"inventory":{**members["inventory"],"input":{"site":"other"}}}),409)
+        assert register("bind-shared","source-binding","shared.v1",job)["state"]=="succeeded"
+        def query_source(job_id,role,ident,**opts):
+            return operator("PUT","/invocations/"+ident,{"job":job_id,"tool":"source.query.v1","input":{"source_set":"shared.v1","role":role,**opts}})
+        denied(lambda:query_source("watch","inventory","old-scope"),403)
+        for n in range(2):
+            ident="shared-"+str(n)
+            assert operator("PUT","/jobs/"+ident,job)["shared_source_sets"]==["shared.v1"]
+            if not n:
+                operator("PUT","/invocations/list-sources",{"tool":"source.query.v1","job":ident,"input":{}})
+                listed=terminal(admin,"list-sources")["result"]
+                assert {x["role"]:x["kind"] for x in listed}=={"docs":"git","inventory":"database","sensors":"api"}
+                (repo/"README.md").write_text("second");commit()
+            for role,expected in [("inventory",{"rows":[{"count":7}]}),("sensors",{"sensor_count":2})]:
+                call=ident+"-"+role
+                query_source(ident,role,call)
+                if role=="inventory":
+                    assert request(url,service_token,"POST","/claim") is None
+                    monitor_connector.cycle(inventory_url,inventory_key,credentials,root/"inventory-receiver.db")
+                else:
+                    consume()
+                assert admin("/invocations/"+call)["result"]==expected
+                assert admin("/resolve/causes/"+call)["source"]["role"]==role
+            query_source(ident,"docs",ident+"-docs",path="README.md")
+            assert terminal(admin,ident+"-docs")["result"]["content"]==["first","second"][n]
+        denied(lambda:query_source("shared-0","absent","unknown-role"),403)
+        assert register("queue-policy","queue-policy",custom,{"default_start_ms":250})["state"]=="succeeded"
+        submitted=submit("contract-expiry",custom,{})
+        timing=admin("/invocations/contract-expiry/timing")
+        assert timing["start_by_ms"]==timing["accepted_ms"]+250
+        assert timing["requested_start_by_ms"] is None
+        time.sleep(.3);consume()
+        assert submit("contract-expiry",custom,{})["state"]=="expired"
+        later=int(time.time()*1000)+60_000
+        submit("requested-expiry",custom,{},start_by_ms=later)
+        timing=admin("/invocations/requested-expiry/timing")
+        assert timing["requested_start_by_ms"]==later and timing["start_by_ms"]<later
+        submit("requested-expiry",custom,{},start_by_ms=later)
+        denied(lambda:submit("requested-expiry",custom,{}),409)
+        consume()
         denied(lambda:submit("attempt",edit,{"seconds":1,"expected_revision":0}),403)
         for name in ["manager","backup"]:
             admin("/grant-managers/"+name,{"role":"monitor.v1","receiver":"site","tool":edit,"participant":name})
@@ -217,6 +297,36 @@ def exercise(root):
             assert result["result"]["content"]==content,result
             assert not bridge.transfer(a,b,outbound,inbound)
             denied(lambda:ops("/bridges/ops/offers/onward",{"reference":copied["reference"],"expires":int(time.time())+60,"terms":{}}),403)
+            expiry=int(time.time())+3
+            export={"reference":"bundle","expires":expiry,"terms":{"retain":True}}
+            admin("/bridges/site/exports/diagnostic",export)
+            attempt=lambda label,alias:ops("/bridges/ops/requests/"+label,{"export":alias,"expires":expiry})
+            unknown=attempt("unlisted","bundle")
+            denied(lambda:request(a,outbound,"PUT","/pull",{**unknown,"export":"bundle","expires":expiry}),403)
+            req=attempt("fetch","diagnostic")
+            assert attempt("fetch","diagnostic")==req
+            # A second envelope has to prove possession even with known bytes already in custody.
+            request(a,outbound,"PUT","/pull",{**req,"export":"diagnostic","expires":expiry})
+            envelope=request(a,outbound,"GET","/transfers")
+            assert request(b,inbound,"PUT","/transfers",envelope)["complete"] is False
+            second=bridge.transfer(a,b,outbound,inbound)
+            assert second["id"]==req["id"] and second["sha256"]==copied["sha256"]
+            assert not bridge.transfer(a,b,outbound,inbound)
+            ops("/invocations/second-read",{"job":"summary","tool":"artifact.read.v1","input":{**ref,"invocation":second["reference"]}})
+            assert terminal(ops,"second-read")["result"]["content"]==content
+            time.sleep(max(0,expiry-time.time())+.1)
+            ops("/invocations/expired-read",{"job":"summary","tool":"artifact.read.v1","input":{**ref,"invocation":second["reference"]}})
+            assert terminal(ops,"expired-read")["state"]=="failed"
+            ops("/invocations/retained-read",{"job":"summary","tool":"artifact.read.v1","input":ref})
+            assert terminal(ops,"retained-read")["result"]["content"]==content
+            cache=other/"artifacts"/("import-"+copied["sha256"])
+            assert cache.read_bytes()==content.encode()
+            assert ops.delete("/jobs/summary/retentions/"+copied["reference"])==204
+            assert not cache.exists() and (state/"artifacts"/copied["sha256"]).read_bytes()==content.encode()
+            denied(lambda:ops("/jobs/summary/retentions/"+copied["reference"],{}),403)
+            with sqlite3.connect(other/"coordination.sqlite") as db:
+                assert db.execute("SELECT count(*) FROM transfer_blobs").fetchone()==(0,)
+                assert db.execute("SELECT count(*) FROM incoming_transfers").fetchone()==(2,)
         typ={"schema":{"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"}},"additionalProperties":False},"writer_role":"monitor.v1"}
         admin("/kinds/Monitor/1",typ)
         denied(lambda:operator("PUT","/objects/test",{"kind":"Monitor","fields":{},"expected_revision":0}),400)

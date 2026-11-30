@@ -194,6 +194,7 @@ Run the repository suite with `cargo test --locked --offline` after preparing th
 
 | Test | How to run |
 |---|---|
+| Provider thread recovery across a hub restart | `python3 -B tests/capability.py target/debug/ascin --live-reconnect` with a signed-in Codex executable. The fixture holds a worker call, restarts the disposable hub, and checks the provider thread ID, child count and final receipt. |
 | Two managed self-maintenance cycles with an offline provider, real Cargo builds, signed activations and systemd takeover | `python3 -B tests/self_maintenance.py target/debug/ascin` with the enrolled offline Rust toolchain, bubblewrap and the systemd user manager |
 | Concurrent remote rollout and live self-maintenance acceptance | `python3 -B tests/self_maintenance.py target/debug/ascin --live --with-remote-rollout` after sourcing `.ascin/toolchain/env` and running `cargo build --locked --offline`. Requires a signed-in Codex executable on the host. Each test uses a separate disposable installation. |
 | External browser registration and grant decisions, plus direct administration with the browser portal offline | `python3 -B tests/portal.py target/debug/ascin` with Chromium and a matching WebDriver. Set `CHROMEDRIVER` and `CHROMIUM_BIN` for nonstandard installations. |
@@ -207,3 +208,23 @@ The live run gives the Maintainer the failing behavior and reads its proposed fi
 Participant builds use an offline Cargo worker with a private Linux namespace. Its check receipt names the isolated suite. The separate host suite exercises nested tool isolation on the enrolled Linux host. Running the full Cargo suite there includes both sets of tests.
 
 The Docker test kills the original container before the replacement takes ownership. It then restarts the replacement during a pending launcher trial. A separate Linux cold-boot trial is needed to verify recovery across a host reboot.
+
+### Delegated registration and shared sources
+
+A maintenance job can call `registry.register.v1` with `kind`, `id` and `definition`. The worker, connector, connector-operation, chain and source-set kinds use the same registration checks as the operator endpoints. A connector definition contains its revision and binding. A connector-operation definition contains its receiver and contract. The grant for registration must name the exact input, including the worker credential digest or source definition. A grant manager for this action also needs an exact input. Provisioning makes the granted tool available to the managed assignment.
+
+Register a SourceSet with named Git, database or API members. A Git member specifies its repository, branch and operations. A database or API member specifies its `kind`, `receiver`, registered `tool` and fixed `input`. The receiver owns the SQL, endpoint credentials and execution. The example monitor connector accepts named HTTPS paths under `reads` and local read-only SQLite queries under `queries` in its credential configuration. For a standalone database, `health_query` reads the site identity from the database itself.
+
+To attach a set to future jobs, register a `source-binding` with the set ID and a definition containing `receiver` and `job_type`. Each new job reports its shared sets and pins their Git commits. Call `source.query.v1` with `{}` to discover those roles. Supply `source_set` and `role` to read one. Git also accepts a repository-relative `path`. Connector reads produce an ordinary invocation receipt. Resolve identifies the receiver operation and binding revision.
+
+### Queue deadlines and held sessions
+
+Register a `queue-policy` with a tool ID and a positive `default_start_ms`. The duration begins at admission. An invocation can shorten it with an absolute `start_by_ms`. Its timing record exposes both the caller's request and the effective deadline. Retries use the original request.
+
+An assignment can set `restore_session: true` inside its `child_wait` options. The provisioning adapter opens a persistent provider thread. If the provider disconnects during the held call, or the hub restarts within the lease, the adapter resumes the recorded thread and collects the recorded child. Expiry and cancellation use the existing wait policy. The caller can choose `yield_slot` for a separate fallback flow.
+
+### Pulling and releasing artifacts
+
+The source job can publish an export with `PUT /bridges/{link}/exports/{name}`, supplying a reference, expiry and custody terms. The destination job requests that export with `PUT /bridges/{link}/requests/{id}` and a body containing `export` and `expires`. The bridge relay matches the source-side export, transfers the digest-checked bytes and acknowledges the durable destination receipt. Each side uses its own bridge credential.
+
+`DELETE /jobs/{job}/retentions/{reference}` releases the destination reference. Imported bytes have a separate digest-addressed file in the artifact directory. Cleanup removes it after the last active reference and forwarding commitment ends. Both hubs keep their transfer receipts. Files already present in the shared artifact store, including imports from before schema 25, keep their existing ownership.

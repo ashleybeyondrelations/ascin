@@ -23,7 +23,7 @@ struct Read {
     path: Option<String>,
 }
 
-fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
+pub(crate) fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
     let Read { path } = serde_json::from_value(input)?;
     let Some(path) = path else {
         let raw = git::text(tree, &["ls-tree", "-r", "--name-only", "-z", base])?;

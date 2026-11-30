@@ -106,7 +106,13 @@ pub fn read(db: &Connection, state: &Path, call: &str, reference: &Value) -> Res
     {
         return Err("invalid artifact reference".into());
     }
-    let mut file = File::open(state.join("artifacts").join(&r.sha256))?;
+    let cache = crate::transfers::cache_file(state, &r.sha256);
+    let path = if imported && cache.is_file() {
+        cache
+    } else {
+        state.join("artifacts").join(&r.sha256)
+    };
+    let mut file = File::open(path)?;
     if file.metadata()?.len() != r.size as u64 {
         return Err("artifact size mismatch".into());
     }

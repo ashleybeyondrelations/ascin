@@ -132,6 +132,9 @@ class Rollout(Launcher):
                 require(len(sha) == 64 and set(sha) <= set("0123456789abcdef"), "invalid artifact digest in dataset")
                 artifact = stage / "artifacts" / sha
                 require(checksum(artifact) == sha, "migration must preserve referenced artifact " + sha)
+            for sha in before["transfer_sha256s"]:
+                require(len(sha)==64 and set(sha)<=set("0123456789abcdef") and
+                        checksum(stage/"artifacts"/("import-"+sha))==sha,"imported artifact digest differs")
             database.unlink()
             for sidecar in stage.glob("rehearsal.sqlite-*"):
                 sidecar.unlink()

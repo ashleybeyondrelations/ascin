@@ -25,12 +25,24 @@ for line in sys.stdin:
         actions = {t["name"] for t in p["dynamicTools"]}
         scripted = actions not in ({"source_read_v1","source_apply_v1"},{"probe_echo_v1"})
         emit(id=msg["id"],result={"thread":{"id":session},"model":p["model"],"reasoningEffort":"medium"})
+    elif method == "thread/resume":
+        p=msg["params"]
+        assert p["threadId"]==session and p["sandbox"]=="read-only" and p["approvalPolicy"]=="never"
+        assert os.path.exists("persistent-session") and p["model"]=="gpt-6.1-sol"
+        emit(id=msg["id"],result={"thread":{"id":session},"model":p["model"],"reasoningEffort":"medium"})
+        scripted=False
     elif method == "turn/start":
         assert msg["params"]["effort"] == "medium"
         emit(id=msg["id"],result={"turn":{"id":turn}})
         scripted=scripted or msg["params"]["input"][0]["text"].startswith("[[")
         instruction=msg["params"]["input"][0]["text"]
+        if instruction.startswith("Continue from this completed tool call."):
+            assert json.loads(instruction.split("Its receipt follows. ",1)[1])["result"]==3
+            emit(method="turn/completed",params={"threadId":session,"turn":{"id":turn,"status":"completed"}})
+            continue
         if instruction.startswith("disconnect:"):
+            if not p["ephemeral"]:
+                with open("persistent-session","x") as marker:marker.write(session)
             import time
             name, arguments=json.loads(instruction.removeprefix("disconnect:"))
             call(100,name.replace(".","_"),arguments)

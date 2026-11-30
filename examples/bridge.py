@@ -2,7 +2,7 @@
 import argparse
 import os
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from receiver import request
 
@@ -20,7 +20,24 @@ def cycle(local,remote,source_token,peer_token):
 
 def transfer(local,remote,source_token,peer_token):
     offer=request(local,source_token,"GET","/transfers")
-    if offer is None:return False
+    if offer is None:
+        after=""
+        while offer is None:
+            try:
+                page=request(remote,peer_token,"GET","/requests?after="+after)
+            except HTTPError as error:
+                if error.code in (404,405):return False
+                raise
+            if not page:return False
+            for pending in page:
+                after=pending["id"]
+                try:
+                    request(local,source_token,"PUT","/pull",pending)
+                except HTTPError as error:
+                    if error.code in (403,409):continue
+                    raise
+                offer=request(local,source_token,"GET","/transfers")
+                if offer is not None:break
     receipt=request(remote,peer_token,"PUT","/transfers",offer)
     if not receipt["complete"]:
         path="/transfers/"+offer["id"]+"/content"

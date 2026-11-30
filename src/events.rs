@@ -294,6 +294,7 @@ fn tick(db: &mut Connection) -> store::Result<bool> {
     if crate::rollout::paused(&tx)? {
         return Ok(false);
     }
+    crate::lifetime::expire(&tx)?;
     if crate::waits::tick(&mut tx)? || crate::chains::tick(&mut tx)? {
         tx.commit()?;
         return Ok(true);
@@ -339,10 +340,19 @@ fn tick(db: &mut Connection) -> store::Result<bool> {
         tx.commit()?;
         return Ok(true);
     }
+    tx.commit()?;
     Ok(false)
 }
 pub fn run(hub: Hub) -> store::Result<()> {
+    let mut cleanup = std::time::Instant::now();
     loop {
+        if cleanup.elapsed() >= Duration::from_secs(5) {
+            let db = hub.db.lock().expect("database lock");
+            if !crate::rollout::paused(&db)? {
+                crate::transfers::collect(&db, &hub.state)?;
+            }
+            cleanup = std::time::Instant::now();
+        }
         if tick(&mut hub.db.lock().expect("database lock"))? {
             let _ = hub.wake.try_send(());
             let _ = hub.revision_wake.try_send(());

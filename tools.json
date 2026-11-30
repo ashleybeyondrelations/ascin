@@ -943,5 +943,54 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "registry.register.v1",
+    "description": "Register the exact approved worker, connector, chain, source set, source binding or queue policy.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "definition": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "definition"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "source.query.v1",
+    "description": "List this job’s shared source roles with an empty input, or read a source_set and role. Git accepts an optional path.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "source_set": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
   }
 ]

@@ -386,6 +386,8 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         "artifact.put.v1" => crate::artifacts::put(db, state, work),
         "tool.define.v1" => crate::capabilities::define(db, work),
         "tool.check.v1" => crate::capabilities::check(db, state, work),
+        "source.query.v1" => crate::source_sets::read_local(db, work),
+        "registry.register.v1" => crate::registry_tool::run(db, work),
         "job.open.v1" | "receipt.inspect.v1" => crate::contexts::run(db, work),
         "receipt.share.v1" => crate::capabilities::share(db, work),
         "tool.publish.v1" => publish(db, work),

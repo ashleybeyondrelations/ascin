@@ -20,6 +20,7 @@ use axum::Extension;
 use participants::Actor;
 mod capabilities;
 mod receiver;
+mod registry_tool;
 mod release;
 mod resolve;
 mod retirement;
@@ -473,6 +474,18 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         &mut connection,
         source.to_str().ok_or("source path requires UTF-8")?,
     )?;
+    // The exclusive dataset lock leaves no active upload from an earlier process.
+    for entry in fs::read_dir(state.join("artifacts"))? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".stage-import-")
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
     native_tool::enroll(&connection, &state)?;
     let db = Arc::new(Mutex::new(connection));
     let (wake, receiver) = mpsc::sync_channel(1);
@@ -570,8 +583,13 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/resolve/actions/{job}", get(resolve::actions))
         .route("/migration-previews/{id}", put(inventory::preview))
         .route("/migration-previews/{id}/apply", put(inventory::apply))
+        .route("/bridges/{link}/exports/{id}", put(transfers::export))
+        .route("/bridges/{link}/requests/{id}", put(transfers::request))
         .route("/bridges/{link}/offers/{id}", put(transfers::offer))
-        .route("/jobs/{job}/retentions/{reference}", put(transfers::retain))
+        .route(
+            "/jobs/{job}/retentions/{reference}",
+            put(transfers::retain).delete(transfers::release),
+        )
         .route("/jobs/{job}/chains/{id}", put(chains::start))
         .route("/chain-runs/{id}", get(chains::get))
         .route("/hub", get(bridges::local))
@@ -610,6 +628,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
                 .put(transfers::upload)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
+        .route("/bridges/{link}/requests", get(transfers::pending))
+        .route("/bridges/{link}/pull", put(transfers::pull))
         .route("/bridges/{link}/transfer-acks", put(transfers::ack))
         .route("/receivers/{receiver}/binding", get(receiver::binding))
         .route(

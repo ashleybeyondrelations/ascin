@@ -68,6 +68,17 @@ pub async fn enroll(
     Path(id): Path<String>,
     Json(w): Json<Worker>,
 ) -> Result<StatusCode, HttpError> {
+    let mut db = hub.db.lock().expect("database lock");
+    let tx = db.transaction().map_err(internal)?;
+    register_in(&tx, id, w)?;
+    tx.commit().map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(crate) fn register_in(
+    tx: &rusqlite::Connection,
+    id: String,
+    w: Worker,
+) -> Result<(), HttpError> {
     validate_id(&id)?;
     if w.slots == 0
         || w.slots > 128
@@ -82,10 +93,8 @@ pub async fn enroll(
             "invalid slots or credential".into(),
         ));
     }
-    let mut db = hub.db.lock().expect("database lock");
-    let tx = db.transaction().map_err(internal)?;
-    writable(&tx)?;
-    let tool = revisions::recipe(&tx, &w.tool).map_err(|_| conflict())?;
+    writable(tx)?;
+    let tool = revisions::recipe(tx, &w.tool).map_err(|_| conflict())?;
     if tool.output_schema.is_none()
         || !tx
             .query_row(
@@ -107,8 +116,7 @@ pub async fn enroll(
     if n == 0 {
         return Err(conflict());
     }
-    tx.commit().map_err(internal)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 pub async fn withdraw(
     State(hub): State<Hub>,

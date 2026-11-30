@@ -26,7 +26,7 @@ pub fn deadline(
     if prior {
         let saved: Option<i64> = db
             .query_row(
-                "SELECT deadline_ms FROM call_lifetimes WHERE invocation=?",
+                "SELECT requested_ms FROM call_lifetimes WHERE invocation=?",
                 [id],
                 |r| r.get(0),
             )
@@ -41,7 +41,7 @@ pub fn deadline(
         }
     } else if let Some(start) = start {
         db.execute(
-            "UPDATE call_lifetimes SET deadline_ms=? WHERE invocation=?",
+            "UPDATE call_lifetimes SET requested_ms=?1,deadline_ms=min(coalesce(deadline_ms,?1),?1) WHERE invocation=?2",
             params![start, id],
         )
         .map_err(internal)?;
@@ -129,5 +129,5 @@ pub async fn timing(
     if !actor.receipt(&db, &id).map_err(internal)? {
         return Err(forbidden());
     }
-    db.query_row("SELECT accepted_ms,deadline_ms,started_ms,ended_ms,cancel_requested FROM call_lifetimes WHERE invocation=?",[id],|r|Ok(Json(json!({"accepted_ms":r.get::<_,i64>(0)?,"start_by_ms":r.get::<_,Option<i64>>(1)?,"started_ms":r.get::<_,Option<i64>>(2)?,"ended_ms":r.get::<_,Option<i64>>(3)?,"cancel_requested":r.get::<_,bool>(4)?})))).optional().map_err(internal)?.ok_or_else(forbidden)
+    db.query_row("SELECT accepted_ms,deadline_ms,started_ms,ended_ms,cancel_requested,requested_ms FROM call_lifetimes WHERE invocation=?",[id],|r|Ok(Json(json!({"requested_start_by_ms":r.get::<_,Option<i64>>(5)?,"accepted_ms":r.get::<_,i64>(0)?,"start_by_ms":r.get::<_,Option<i64>>(1)?,"started_ms":r.get::<_,Option<i64>>(2)?,"ended_ms":r.get::<_,Option<i64>>(3)?,"cancel_requested":r.get::<_,bool>(4)?})))).optional().map_err(internal)?.ok_or_else(forbidden)
 }
