@@ -26,7 +26,7 @@ fn allowed(db: &Connection, actor: &Actor, job: &str, write: bool) -> Result<(),
     }
     Ok(())
 }
-fn saved_actor(name: &str) -> store::Result<Actor> {
+pub(crate) fn saved_actor(name: &str) -> store::Result<Actor> {
     if name == "operator" {
         return Ok(Actor::Operator);
     }
@@ -191,7 +191,7 @@ pub async fn subscribe(
     }
     Ok(StatusCode::NO_CONTENT)
 }
-fn exposed(db: &Connection, job: &str, tool: &str) -> rusqlite::Result<bool> {
+pub(crate) fn exposed(db: &Connection, job: &str, tool: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM job_tool_sources WHERE job=? AND tool=?)",
         params![job, tool],
@@ -271,7 +271,7 @@ pub async fn schedule(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn enqueue(
+pub(crate) fn enqueue(
     db: &mut rusqlite::Transaction,
     id: &str,
     owner: &str,
@@ -294,7 +294,7 @@ fn tick(db: &mut Connection) -> store::Result<bool> {
     if crate::rollout::paused(&tx)? {
         return Ok(false);
     }
-    if crate::chains::tick(&mut tx)? {
+    if crate::waits::tick(&mut tx)? || crate::chains::tick(&mut tx)? {
         tx.commit()?;
         return Ok(true);
     }

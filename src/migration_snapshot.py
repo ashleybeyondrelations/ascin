@@ -13,6 +13,8 @@ import sqlite3
 # Queries and identities are fixed; none comes from a database or caller.
 # The version is when a category first became part of the coordination schema.
 _CATEGORIES = (
+    ("source_members", "SELECT * FROM source_members ORDER BY source_set,role,operation", ("source_set","role","operation"), 1),
+    ("git_sources", "SELECT * FROM git_sources ORDER BY source_set,role", ("source_set","role"), 2),
     ("workspace", "SELECT * FROM workspace ORDER BY path", ("path",), 0),
     ("jobs", "SELECT * FROM jobs ORDER BY id", ("id",), 1),
     (
@@ -56,6 +58,13 @@ _CATEGORIES = (
     ("schedules","SELECT * FROM schedules ORDER BY id",("id",),15),
     ("connector_receivers","SELECT * FROM connector_receivers ORDER BY receiver",("receiver",),16),
     ("connector_bindings","SELECT * FROM connector_bindings ORDER BY receiver,revision",("receiver","revision"),16),
+    ("assignment_wait_options","SELECT * FROM assignment_wait_options ORDER BY assignment",("assignment",),22),
+    ("compositions", "SELECT * FROM compositions ORDER BY id", ('id',), 23),
+    ("removed_bindings", "SELECT * FROM removed_bindings ORDER BY receiver,tool", ("receiver","tool"), 23),
+    ("composition_members", "SELECT * FROM composition_members ORDER BY composition,tool", ('composition', 'tool'), 23),
+    ("composition_validations", "SELECT * FROM composition_validations ORDER BY invocation", ('invocation',), 23),
+    ("composition_bindings", "SELECT * FROM composition_bindings ORDER BY receiver,name", ('receiver', 'name'), 23),
+    ("invocation_waits","SELECT * FROM invocation_waits ORDER BY id",("id",),22),
     ("receiver_operations","SELECT * FROM receiver_operations ORDER BY receiver,tool",("receiver","tool"),21),
     ("connector_pins","SELECT * FROM connector_pins ORDER BY invocation",("invocation",),16),
     ("worker_pools","SELECT * FROM worker_pools ORDER BY receiver,tool",("receiver","tool"),17),
@@ -108,20 +117,64 @@ def backup_database(source: Path, destination: Path) -> None:
             raise
 
 
-def _release_references(value, commits: set, artifacts: set) -> None:
-    """Walk a successful publication result, collecting only known references."""
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key == "artifact_sha256" and isinstance(item, str):
-                artifacts.add(item)
-            elif key == "source" and isinstance(item, dict):
-                commit = item.get("commit")
-                if isinstance(commit, str):
-                    commits.add(commit)
-            _release_references(item, commits, artifacts)
-    elif isinstance(value, list):
-        for item in value:
-            _release_references(item, commits, artifacts)
+def _git_pins(records, call_paths):
+    pins = set()
+    roles = {(r["source_set"], r["role"]): r["path"] for r in records["source_members"]}
+    jobs = {j["id"]: j["source_set"] for j in records["jobs"]}
+    for row in records["job_source_commits"]:
+        pins.add((roles[jobs[row["job"]], row["role"]], row["commit_id"]))
+    for row in records["tool_revisions"]:
+        pins.add((row["repository"], row["commit_id"]))
+
+    def step(path, commit, sources):
+        if commit is not None:
+            pins.add((path, commit))
+        pins.update((s["repository"], s["commit"]) for s in sources.values())
+
+    for row in records["chain_runs"]:
+        for item in json.loads(row["bindings"]):
+            step(item["path"], item["commit"], item["sources"])
+    for row in records["step_bindings"]:
+        step(row["path"], row["commit_id"], json.loads(row["source_refs"]))
+
+    for call in records["calls"]:
+        if call["state"] != "succeeded" or not call.get("result"):
+            continue
+        if call["tool"] == "source.apply.v1":
+            result = json.loads(call["result"])
+            pins.update((call_paths[call["id"]], result[field]) for field in ("base", "commit"))
+        elif call["tool"] == "release.publish.v1":
+            source = json.loads(call["result"])["manifest"]["source"]
+            pins.add((source["repository"], source["commit"]))
+    return sorted(pins)
+
+
+def verify_git_pins(pins, registered):
+    """Check both the retained reference and its commit in the enrolled checkout."""
+    import os
+    import subprocess
+    for repo, oid in pins:
+        if repo not in registered:
+            raise ValueError(f"unregistered repository for retained Git pin {repo} {oid}")
+        if len(oid) not in (40, 64) or not set(oid) <= set("0123456789abcdef"):
+            raise ValueError(f"invalid Git pin {repo} {oid}")
+        ref = f"refs/ascin/pins/{oid}"
+        check = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                               capture_output=True, text=True, timeout=5,
+                               env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
+        if check.returncode or check.stdout.strip() != oid:
+            raise ValueError(f"missing or mismatched retained Git pin {repo} {oid}")
+
+
+def release_pins(snapshot_pins, releases):
+    return sorted(set(snapshot_pins) | {(source["repository"], source["commit"]) for source in releases})
+
+
+def preflight(request):
+    inventory = snapshot_inventory(Path(request["snapshot"]))
+    pins = release_pins(inventory["repository_pins"], request["releases"])
+    verify_git_pins(pins, set(request["registered"]))
+    return pins
 
 
 def snapshot_inventory(database: Path) -> dict:
@@ -158,7 +211,12 @@ def snapshot_inventory(database: Path) -> dict:
                     dict(row) for row in connection.execute(query)
                 ]
 
-    commits = {row["commit_id"] for group in ("job_source_commits", "tool_revisions") for row in records[group]}
+        call_paths = {}
+        if version >= 3:
+            paths = ("SELECT c.id,s.path FROM calls c JOIN call_sources s ON s.id=c.id" if version >= 19 else
+                     "SELECT c.id,s.path FROM calls c JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool")
+            call_paths = dict(connection.execute(paths + " WHERE c.tool='source.apply.v1' AND c.state='succeeded'"))
+    pins = _git_pins(records, call_paths)
     artifacts = {
         row["artifact_sha256"]
         for row in records["calls"]
@@ -169,22 +227,14 @@ def snapshot_inventory(database: Path) -> dict:
     for row in records["calls"]:
         if row["state"] != "succeeded" or row.get("result") is None:
             continue
-        if row["tool"] == "source.apply.v1":
-            # Candidates are retained Git objects, even without a later job pin.
-            result = json.loads(row["result"])
-            for field in ("base", "commit"):
-                commit = result.get(field)
-                if isinstance(commit, str):
-                    commits.add(commit)
-        elif row["tool"] == "release.publish.v1":
-            # Publication stores the executable digest inside its manifest,
-            # independently of the call's artifact_sha256 column.
-            _release_references(json.loads(row["result"]), commits, artifacts)
+        if row["tool"] == "release.publish.v1":
+            artifacts.add(json.loads(row["result"])["manifest"]["artifact_sha256"])
 
     return {
         "schema_version": version,
         "records": records,
-        "retained_git_commits": sorted(commits),
+        "repository_pins": pins,
+        "retained_git_commits": sorted({oid for _, oid in pins}),
         "artifact_sha256s": sorted(artifacts),
     }
 
@@ -230,7 +280,7 @@ def verify_continuity(before: dict, after: dict) -> None:
                         f"{key!r}, column {column}"
                     )
 
-    for field in ("retained_git_commits", "artifact_sha256s"):
+    for field in ("repository_pins", "retained_git_commits", "artifact_sha256s"):
         missing = set(before[field]) - set(after[field])
         if missing:
             raise ValueError(f"lost {field}: {sorted(missing)!r}")

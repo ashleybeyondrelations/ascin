@@ -18,6 +18,10 @@ def exchange(event, **fields):
     return json.loads(input())
 
 
+class Yielded(Exception):
+    pass
+
+
 def run(provider, request):
     messages = queue.Queue()
     deadline = time.monotonic() + 300
@@ -75,6 +79,14 @@ def run(provider, request):
         else:
             started=time.monotonic()
             result = exchange("call", tool=tool["id"], input=fields["arguments"] if tool.get("protocol") else None)
+            if result.get("yielded"):
+                raise Yielded()
+            interval = result.get("poll_ms", 100) / 1000
+            while "waiting" in result:
+                if provider.poll() is not None:
+                    raise RuntimeError("provider disconnected during a held wait")
+                time.sleep(interval)
+                result = exchange("collect", waiting=result["waiting"])
             deadline+=time.monotonic()-started
         write(provider.stdin, {"id": msg["id"], "result": {
             "success": result["state"] == "succeeded",
@@ -114,6 +126,8 @@ def main():
                           text=True, encoding="utf-8") as provider:
         try:
             run(provider, request)
+        except Yielded:
+            pass
         finally:
             provider.kill()
     write(sys.stdout, {"event": "done"})

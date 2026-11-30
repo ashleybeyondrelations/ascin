@@ -813,5 +813,110 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "toolset.publish.v2",
+    "description": "Register a named set of pinned tool revisions and their input dependencies.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "string"
+              },
+              "inputs": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "tool": {
+                      "type": "string"
+                    },
+                    "pointer": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "tool",
+                    "pointer"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "revision"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "name",
+        "members"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "toolset.validate.v2",
+    "description": "Run all pinned members with connected inputs and owner-enrolled checks.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "tool_set": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool_set"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "toolset.activate.v2",
+    "description": "Select a validated named tool set atomically on the receiver.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-set.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "tool_set": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_generation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "tool_set",
+        "expected_generation",
+        "signature"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

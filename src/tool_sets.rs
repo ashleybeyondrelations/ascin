@@ -109,7 +109,7 @@ pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
         )
         .optional()?;
     let Some((manifest, digest)) = record else {
-        return Ok(None);
+        return crate::compositions::lookup(db, id);
     };
     let mut stmt = db.prepare(
         "SELECT invocation FROM tool_set_validations WHERE tool_set=? ORDER BY invocation",
@@ -431,6 +431,6 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         "toolset.validate.v1" => validate(db, state, work),
         "toolset.activate.v1" => activate(db, state, work),
         "toolset.confirm.v1" => confirm(db, state, work),
-        _ => Err("unknown tool-set operation".into()),
+        _ => crate::compositions::run(db, state, work),
     }
 }

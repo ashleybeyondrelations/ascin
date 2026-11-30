@@ -102,6 +102,8 @@ Inspect `GET /assignments/{assignment-id}` for the pinned settings, provider ses
 
 Agent Provisioning uses the host’s authenticated Codex app-server and Python 3. Set `ASCIN_CODEX_BIN` on the host to select a compatible executable. Provider credentials stay with the runtime. The adapter uses its assignment pipe to request registered source tools. The hub supplies the job and admits each request through its ordinary tool and source checks. A separate worker runs source calls while the inference session waits.
 
+To collect a dependency after a disconnect, submit the invocation with a top-level `wait` containing `session_sha256` (SHA-256 of a private session key), `lease_ms`, and optionally `fallback` with a tool and input. For a managed assignment, submit `child_wait` alongside `input` with the child tool ID, wait policy under `policy`, and optional `yield_slot`. The wait ID is the child invocation ID. The authenticated holder can send `{"key":"<session key>"}` to `PUT /jobs/{job}/waits/{id}/resume` to renew a live wait or collect its result. Yield releases the wait to its fallback. On the wait’s `/cancel` endpoint, add `withCall` with the direct dependency ID to request cancellation of both. The response reports each decision. A closed or expired wait with no fallback leaves the receipt available for manual collection. Coordination records which path won. Provider session restoration belongs to the inference adapter. [Session acceptance](tests/session_waits.py)
+
 The registered check runs the provisioning regression with an offline provider. To exercise the signed-in runtime against a disposable one-file repository on Linux, run `python3 -B tests/provisioning.py target/debug/ascin --live` after building the hub.
 
 ## Publish and validate a Linux release candidate
@@ -114,7 +116,7 @@ The publication invocation ID is the release ID. `GET /releases/{id}` returns th
 
 Publish and validate the target and previous releases. Include the previous release ID in the target manifest. To exercise a historical snapshot, place a consistent SQLite backup at `.ascin/state/rehearsal-inputs/<snapshot-id>.sqlite` and provide the matching retained Git refs and archived artifacts. To rehearse the current database schema, omit the snapshot ID and coordination takes a WAL-aware backup of its database.
 
-Open an `ascin.release.v2` job and invoke `migration.rehearse.v1` with `{"release_id":"<target>","snapshot":"<snapshot-id>"}`. The tool boots no workers during migration. It compares historical rows, verifies retained refs and artifact digests, and lets only a synthetic source read run during the recovery probe. Results appear with the release at `GET /releases/{id}`.
+Open an `ascin.release.v2` job and invoke `migration.rehearse.v1` with `{"release_id":"<target>","snapshot":"<snapshot-id>"}`. The tool boots no workers during migration. It compares historical rows, checks each retained Git ref in its registered repository (including chain inputs), verifies artifact digests, and lets only a synthetic source read run during the recovery probe. Results appear with the release at `GET /releases/{id}`.
 
 For an upgrade with a compatible rollback claim, the previous executable must complete a probe admitted by the target. Otherwise the previous executable must open the restored pre-write state and the target must recover the admitted probe after a simulated restart. The rehearsal uses disposable copies and records the current user ID. Production service identity and host cutover are part of the launcher work.
 
@@ -165,6 +167,12 @@ Sign the compact sorted-key JSON object containing `action` (`toolset.activate.v
 The [example receiver](examples/receiver.py) also implements `receiver.interval.v1`. It stores the setting and pending outcome in a single local transaction. On reconnect it delivers the recorded outcome against the same invocation and attempt. The prototype listener stays on loopback.
 
 Call `probe.produce.v1` from an `ascin.pipeline.v1` job. The producer pins the receiver's confirmed set when admitted. Coordination records the consumer as a dependent invocation of that same set. The producer can release its worker slot while the consumer is queued. The final receipt includes the producer packet, consumer output and dependent invocation ID. Older manifests remain available for pinned work and rollback. The signed `release.retire-tool.v1` action retires an unused publication after active bindings, outstanding pins and the rollback window clear. The default rollback window is 24 hours. Retired manifests and invocation receipts remain readable.
+
+## Roll out a named tool set
+
+A Maintainer calls `toolset.publish.v2` with a name and an ordered list of published revisions from the job repository. Each member can map an earlier member's output to one of its declared input fields. For example, `{"revision":"normalize-r2","inputs":{"value":{"tool":"measure.v1","pointer":"/reading"}}}` connects the earlier reading to the normalizer. The publication receipt identifies this immutable group.
+
+After a receipt handoff, an independent Tester calls `toolset.validate.v2` with the publication ID under `tool_set`. Validation runs the pinned implementations with their connected inputs and the owner-enrolled expected outputs. A Deployer submits `toolset.activate.v2` with the same signed fields as v1, using the v2 action name. The local receiver selects the whole group in one transaction. Calls and chains retain the group they started with. Inspect its approved use through `GET /resolve/uses/{publication}`. The remote receiver's separate confirmation protocol currently supports the v1 producer/consumer pair. [Three-tool rollout acceptance](tests/compositions.py)
 
 ## Upgrade the Linux host launcher
 

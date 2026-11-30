@@ -166,6 +166,7 @@ fn invoke(
         return Err("tool outside assignment".into());
     }
     let id: String;
+    let mut waiting = None;
     {
         let mut connection = db.lock().expect("database lock");
         let tx = connection.transaction()?;
@@ -195,10 +196,26 @@ fn invoke(
             "INSERT INTO assignment_calls(invocation,assignment) VALUES (?,?)",
             params![id, a.id],
         )?;
+        let configured:Option<(String,String)>=tx.query_row("SELECT o.spec,c.caller FROM assignment_wait_options o JOIN calls c ON c.id=o.assignment WHERE o.assignment=?1 AND json_extract(o.spec,'$.tool')=?2",params![a.id,tool],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((raw, principal)) = configured {
+            let config: crate::waits::ChildWait = serde_json::from_str(&raw)?;
+            let owner = crate::events::saved_actor(&principal)?;
+            crate::waits::attach(&tx, &owner, &target, &id, &id, &config.policy)
+                .map_err(|e| e.1)?;
+            if config.yield_slot {
+                crate::waits::advance(&tx, &owner, &target, &id, "yield", None).map_err(|e| e.1)?;
+            }
+            waiting = Some(
+                json!({"waiting":id,"yielded":config.yield_slot,"poll_ms":(config.policy.lease_ms/4).clamp(20,200)}),
+            );
+        }
         tx.commit()?;
     }
     let _ = wake.try_send(());
     let _ = revision_wake.try_send(());
+    if let Some(wait) = waiting {
+        return Ok(wait);
+    }
     loop {
         let receipt = store::receipt(&db.lock().expect("database lock"), &id)?
             .ok_or("missing child receipt")?;
@@ -270,10 +287,36 @@ fn execute(
                     started = true;
                     send(&mut output, &json!({"ok":true}))?;
                 }
-                Some("call") if started => {
-                    let tool = event["tool"].as_str().ok_or("missing tool")?;
-                    let reply = match invoke(db, wake, revision_wake, a, tool, &event["input"]) {
+                Some("call" | "collect") if started => {
+                    let (tool, work) = if event["event"] == "collect" {
+                        let id = event["waiting"].as_str().ok_or("missing wait reference")?;
+                        let mut conn = db.lock().expect("database lock");
+                        let tx = conn.transaction()?;
+                        let (job,tool,principal):(String,String,String)=tx.query_row(
+                           "SELECT c.job,c.tool,w.owner FROM assignment_calls ac JOIN calls c ON c.id=ac.invocation JOIN invocation_waits w ON w.id=c.id WHERE ac.assignment=? AND ac.invocation=?",params![a.id,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                        let owner = crate::events::saved_actor(&principal)?;
+                        let data = crate::waits::advance(&tx, &owner, &job, id, "resume", None)
+                            .map_err(|e| e.1)?;
+                        tx.commit()?;
+                        (
+                            tool,
+                            Ok(data
+                                .get("receipt")
+                                .cloned()
+                                .unwrap_or_else(|| json!({"waiting":id}))),
+                        )
+                    } else {
+                        let tool = event["tool"].as_str().ok_or("missing tool")?;
+                        (
+                            tool.to_owned(),
+                            invoke(db, wake, revision_wake, a, tool, &event["input"]),
+                        )
+                    };
+                    let reply = match work {
                         Ok(receipt) => {
+                            if receipt["yielded"] == true {
+                                completed = Some(json!({"yielded":receipt["waiting"]}));
+                            }
                             if tool == a.completion_tool && receipt["state"] == "succeeded" {
                                 completed = Some(if tool == "source.apply.v1" {
                                     json!({"candidate":receipt["id"],"commit":receipt["result"]["commit"]})

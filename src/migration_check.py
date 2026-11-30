@@ -37,17 +37,6 @@ def stage_binary(artifacts, manifest, destination):
     return destination.resolve()
 
 
-def verify_pins(repository, commits):
-    for oid in commits:
-        require(len(oid) in (40, 64) and set(oid) <= set("0123456789abcdef"),
-                "invalid retained Git commit")
-        actual = subprocess.check_output(
-            ["git", "-C", repository, "rev-parse", "--verify", f"refs/ascin/pins/{oid}^{{commit}}"],
-            text=True, timeout=5,
-        ).strip()
-        require(actual == oid, "retained reference differs: " + oid)
-
-
 def migrate(binary, database, *options):
     return json.loads(subprocess.check_output(
         [binary, "rehearsal-store", database, *options], timeout=20, text=True,
@@ -66,6 +55,7 @@ def serve_probe(binary, repository, database, folder, *, continue_probe=False):
             ("migration-probe" if continue_probe else "",),
         )
         tables={row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if "invocation_waits" in tables: db.execute("UPDATE invocation_waits SET state='rehearsal-held' WHERE state IN ('held','released')")
         if "schedules" in tables: db.execute("UPDATE schedules SET active=0")
         if "deliveries" in tables: db.execute("UPDATE deliveries SET outcome='rehearsal-held' WHERE outcome IS NULL")
         if "chain_runs" in tables: db.execute("UPDATE chain_runs SET state='rehearsal-held' WHERE state IN ('ready','waiting')")
@@ -123,9 +113,10 @@ def rehearse(request):
     require(before["records"]["workspace"] == [{"path": str(repository)}],
             "snapshot workspace differs from release binding")
     require(from_schema == old_manifest["schema_version"], "snapshot schema differs from previous release")
-    git_pins = sorted(set(before["retained_git_commits"])
-                      | {old_manifest["source"]["commit"], new_manifest["source"]["commit"]})
-    verify_pins(repository, git_pins)
+    releases = [manifest["source"] for manifest in (old_manifest, new_manifest)]
+    require(all(source["repository"] == str(repository) for source in releases), "release repository differs")
+    pins = release_pins(before["repository_pins"], releases)
+    require(pins == [tuple(pin) for pin in request["repository_pins"]], "verified repository pins differ")
     for checksum in before["artifact_sha256s"]:
         verified_artifact(artifacts, checksum)
     new = stage_binary(artifacts, new_manifest, Path("candidate"))
@@ -173,7 +164,7 @@ def rehearse(request):
                      **recovered},
         "inventory": {"records": {key: len(value) for key, value in before["records"].items()},
                       "queued": sum(row["state"] == "queued" for row in before["records"]["calls"]),
-                      "retained_git_commits": git_pins, "artifact_sha256s": before["artifact_sha256s"],
+                      "repository_pins": pins, "retained_git_commits": sorted({oid for _, oid in pins}), "artifact_sha256s": before["artifact_sha256s"],
                       "rehearsal_uid": os.geteuid(),
                       "requires_separate_service_identity": True},
     }

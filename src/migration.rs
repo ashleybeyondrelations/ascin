@@ -117,14 +117,18 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
         Some(_) => return Err("invalid rehearsal snapshot ID".into()),
         None => state.join("coordination.sqlite"),
     };
-    let (target, previous) = {
+    let (target, previous, registered) = {
         let db = db.lock().expect("database lock");
         let target = validated(&db, &input.release_id, &work.source)?;
         let prior = target["manifest"]["previous_release"]
             .as_str()
             .ok_or("release has no previous release reference")?;
         let previous = validated(&db, prior, &work.source)?;
-        (target, previous)
+        let mut query=db.prepare("SELECT DISTINCT m.path FROM source_members m JOIN git_sources g USING(source_set,role) ORDER BY m.path")?;
+        let paths = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        (target, previous, paths)
     };
     let root = state.join("rehearsals");
     fs::create_dir_all(&root)?;
@@ -134,11 +138,45 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
                          "target":target,"previous":previous,"source_name":snapshot.file_name()});
     let result = (|| -> Result<Value> {
         let log = File::create(state.join("logs").join(format!("call-{}.log", work.id)))?;
+        let copy = dir.join("input.sqlite");
+        let readonly = Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        readonly.execute("VACUUM INTO ?", [copy.to_str().ok_or("snapshot path")?])?;
+        drop(readonly);
+        // Only this trusted verifier sees additional checkouts. Candidate executables receive the verified pairs.
+        let mut verifier = Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-c",
+                concat!(
+                    include_str!("migration_snapshot.py"),
+                    "\nimport sys; print(json.dumps(preflight(json.load(sys.stdin))))"
+                ),
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        serde_json::to_writer(
+            verifier.stdin.take().ok_or("missing verifier stdin")?,
+            &json!({"snapshot":copy,"registered":registered,
+                     "releases":[payload["target"]["manifest"]["source"],payload["previous"]["manifest"]["source"]]}),
+        )?;
+        let proof = verifier.wait_with_output()?;
+        if !proof.status.success() {
+            return Err(String::from_utf8_lossy(&proof.stderr)
+                .lines()
+                .last()
+                .unwrap_or("Git pin verification failed")
+                .to_owned()
+                .into());
+        }
+        payload["repository_pins"] = serde_json::from_slice(&proof.stdout)?;
+        payload["snapshot"] = json!(copy);
         let mut command = if work.participant {
-            let copy = dir.join("input.sqlite");
-            let readonly =
-                Connection::open_with_flags(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            readonly.execute("VACUUM INTO ?", [copy.to_str().ok_or("snapshot path")?])?;
             payload["snapshot"] = json!("/work/input.sqlite");
             payload["artifacts"] = json!("/artifacts");
             let mut cmd = Command::new("/usr/bin/bwrap");

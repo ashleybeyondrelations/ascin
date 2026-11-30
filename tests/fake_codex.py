@@ -29,8 +29,15 @@ for line in sys.stdin:
         assert msg["params"]["effort"] == "medium"
         emit(id=msg["id"],result={"turn":{"id":turn}})
         scripted=scripted or msg["params"]["input"][0]["text"].startswith("[[")
+        instruction=msg["params"]["input"][0]["text"]
+        if instruction.startswith("disconnect:"):
+            import time
+            name, arguments=json.loads(instruction.removeprefix("disconnect:"))
+            call(100,name.replace(".","_"),arguments)
+            time.sleep(.15)
+            break
         if scripted:
-            steps=json.loads(msg["params"]["input"][0]["text"])
+            steps=json.loads(instruction)
             receipts=[]
             name,args=steps[0]
             call(100,name.replace(".","_"),args)

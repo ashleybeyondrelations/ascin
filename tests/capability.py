@@ -183,6 +183,16 @@ def exercise(root, managed):
         url,key=pool["east"]
         python_worker.cycle(url,key,root/"slot",[revision])
         assert reader("/invocations/worker-code")["result"]==3
+        key=secrets.token_hex(32)
+        policy={"tool":TOOL,"policy":{"lease_ms":12000,"session_sha256":hashlib.sha256(key.encode()).hexdigest()}}
+        reader("/invocations/disconnect",{"job":"read","tool":"agent.provision.v1","child_wait":policy,
+               "input":{"role":"reader.v1","instructions":"disconnect:"+json.dumps([TOOL,args])}})
+        assert wait(reader,"disconnect")["state"]=="failed"
+        child,=reader("/assignments/disconnect")["calls"]
+        assert reader("/jobs/read/waits/"+child)["state"]=="held"
+        python_worker.cycle(url,pool["east"][1],root/"slot",[revision])
+        resumed=reader("/jobs/read/waits/"+child+"/resume",{"key":key})
+        assert resumed["state"]=="resumed" and resumed["receipt"]["result"]==3
         print(("managed" if managed else "direct")+" author, independent check, signed selection and managed consumer passed",flush=True)
 
 

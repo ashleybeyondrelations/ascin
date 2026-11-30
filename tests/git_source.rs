@@ -101,3 +101,23 @@ fn monitor_and_peer_hubs_reconcile() {
         .expect("monitor runtime")
         .success());
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn disconnected_sessions_resume_or_hand_off_once() {
+    assert!(Command::new("python3")
+        .args(["-B", "tests/session_waits.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("session wait runtime")
+        .success());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn enrolled_linux_host_validates_composed_tools() {
+    assert!(Command::new("python3")
+        .args(["-B", "tests/compositions.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("composition runtime")
+        .success());
+}

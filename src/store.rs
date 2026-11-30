@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 21] = [
+const MIGRATIONS: [(&str, &str); 23] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -71,6 +71,8 @@ const MIGRATIONS: [(&str, &str); 21] = [
         "remote-operations.v21",
         include_str!("remote_operations.sql"),
     ),
+    ("session-waits.v22", include_str!("waits.sql")),
+    ("compositions.v23", include_str!("compositions.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -148,7 +150,7 @@ pub fn list(db: &Connection) -> Result<Vec<Tool>> {
 
 pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
     db.query_row(
-        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id,c.tool_set,c.caller,(SELECT digest FROM native_pins WHERE invocation=c.id)
+        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id,coalesce(c.tool_set,c.composition),c.caller,(SELECT digest FROM native_pins WHERE invocation=c.id)
          FROM calls c LEFT JOIN jobs j ON j.id=c.job LEFT JOIN tool_revisions r ON r.id=c.tool_revision WHERE c.id=?",
         [id],
         |row| {
@@ -351,22 +353,20 @@ pub(crate) fn admit_linked(
         if !valid {
             return Ok(Admission::BadInput);
         }
-        let revision = db
-            .query_row(
-                "SELECT b.revision FROM tool_bindings b JOIN call_context j ON j.receiver=b.receiver
-             JOIN tool_revisions r ON r.id=b.revision
-             JOIN call_sources s ON s.id=j.id AND s.path=r.repository
-             WHERE j.id=?1 AND b.tool=?2",
-                params![id, tool],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(revision) = revision else {
+        let pinned_group:Option<String>=db.query_row("SELECT json_extract(r.bindings,'$['||s.step||'].composition') FROM step_bindings s JOIN chain_runs r ON r.id=s.run WHERE s.invocation=?",[id],|r|r.get(0)).optional()?.flatten();
+        let selection = if let Some(group) = pinned_group {
+            db.query_row("SELECT m.revision,m.composition FROM composition_members m JOIN tool_revisions r ON r.id=m.revision JOIN call_sources s ON s.path=r.repository WHERE s.id=? AND m.tool=? AND m.composition=?",
+                params![id,tool,group],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?
+        } else {
+            db.query_row("SELECT b.revision,b.composition FROM serving_revisions b JOIN call_context j ON j.receiver=b.receiver JOIN call_sources s ON s.id=j.id AND s.path=b.repository WHERE j.id=? AND b.tool=?",
+                params![id,tool],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+        };
+        let Some((revision, group)) = selection else {
             return Ok(Admission::Unselected);
         };
         db.execute(
-            "UPDATE calls SET tool_revision=? WHERE id=?",
-            params![revision, id],
+            "UPDATE calls SET tool_revision=?,composition=? WHERE id=?",
+            params![revision, group, id],
         )?;
     }
     crate::workers::pin(db, id, job, tool)?;

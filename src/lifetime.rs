@@ -57,7 +57,7 @@ pub struct Cancel {
     linked: bool,
 }
 
-fn cancel(db: &Connection, id: &str, linked: bool) -> rusqlite::Result<()> {
+pub(crate) fn cancel(db: &Connection, id: &str, linked: bool) -> rusqlite::Result<()> {
     db.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation=?1 OR (?2 AND invocation IN(
         SELECT child FROM tool_set_dependencies WHERE parent=?1 UNION SELECT invocation FROM assignment_calls WHERE assignment=?1))",params![id,linked])?;
     db.execute("UPDATE calls SET state='cancelled',detail='Cancelled before dispatch' WHERE state IN('queued','remote-queued') AND id IN(
@@ -114,6 +114,7 @@ pub async fn cancel_job(
         params![id, actor.label()],
     )
     .map_err(internal)?;
+    tx.execute("UPDATE invocation_waits SET state='cancelled' WHERE job=? AND state IN ('held','released')",[&id]).map_err(internal)?;
     tx.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation IN(SELECT id FROM calls WHERE job=?)",[&id]).map_err(internal)?;
     tx.execute("UPDATE calls SET state='cancelled',detail='Job cancelled before dispatch' WHERE job=? AND state IN('queued','remote-queued')",[&id]).map_err(internal)?;
     tx.commit().map_err(internal)?;

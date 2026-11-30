@@ -35,15 +35,19 @@ pub fn retire(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     let tx = db.transaction()?;
     available(&tx, id)?;
     let owned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM tool_revisions WHERE id=?1 AND repository=?2
-        UNION ALL SELECT 1 FROM tool_sets s JOIN tool_revisions r ON r.id=s.producer WHERE s.id=?1 AND r.repository=?2)",
+        UNION ALL SELECT 1 FROM tool_sets s JOIN tool_revisions r ON r.id=s.producer WHERE s.id=?1 AND r.repository=?2 UNION ALL SELECT 1 FROM composition_members m JOIN tool_revisions r ON r.id=m.revision WHERE m.composition=?1 AND r.repository=?2)",
         params![id,work.source.to_str()],|r|r.get(0))?;
     if !owned {
         return Err("unknown publication in this repository".into());
     }
     let hold:Option<String>=tx.query_row("SELECT CASE
+        WHEN EXISTS(SELECT 1 FROM chain_runs r,json_each(r.bindings) step
+            WHERE r.state IN ('ready','waiting') AND json_extract(step.value,'$.composition')=?1) THEN 'unsettled chain pins tool set'
+        WHEN EXISTS(SELECT 1 FROM composition_bindings WHERE composition=?1) THEN 'receiver selects tool set'
+        WHEN EXISTS(SELECT 1 FROM composition_members m LEFT JOIN retirement r ON r.publication=m.composition WHERE m.revision=?1 AND r.retired_by IS NULL) THEN 'retained tool set uses revision'
         WHEN EXISTS(SELECT 1 FROM tool_bindings WHERE revision=?1) OR EXISTS(
             SELECT 1 FROM tool_set_bindings WHERE intended=?1 OR confirmed=?1) THEN 'receiver still selects publication'
-        WHEN EXISTS(SELECT 1 FROM calls WHERE (tool_set=?1 OR tool_revision=?1) AND state NOT IN
+        WHEN EXISTS(SELECT 1 FROM calls WHERE (tool_set=?1 OR tool_revision=?1 OR composition=?1) AND state NOT IN
             ('succeeded','failed','interrupted')) THEN 'unsettled invocation pins publication'
         WHEN EXISTS(SELECT 1 FROM tool_sets s LEFT JOIN retirement r ON r.publication=s.id
             WHERE (s.producer=?1 OR s.consumer=?1) AND r.retired_by IS NULL) THEN 'retained tool set uses revision'

@@ -22,6 +22,7 @@ sys.path[:0] = [str(source / "src"), str(source / "examples")]
 from host_journal import durable_json, read_json
 from host_launcher import Launcher, Systemd, checksum, manifest_checksum
 from receiver import cycle
+from migration_snapshot import backup_database
 
 
 def build_fixtures(out):
@@ -81,6 +82,8 @@ def scenario(root, fixtures):
     subprocess.run(["git","-C",repo,"add","README.md"],check=True)
     subprocess.run(["git","-C",repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
                     "-c","commit.gpgsign=false","commit","-qm","fixture"],check=True)
+    mirror = root / "second-repository"
+    subprocess.run(["git", "clone", "--quiet", "--no-local", repo, mirror], check=True)
     for name in ("host_journal.py","host_launcher.py","rollout_host.py","release_check.py","migration_snapshot.py"):
         shutil.copy2(source/"src"/name,root/"launcher"/name)
     for path in ("src/host_journal.py","src/launcher_bundle.py","host/launcher_bootstrap.py"):
@@ -152,10 +155,31 @@ def scenario(root, fixtures):
                           stdout=subprocess.PIPE,text=True) as proc:
         try:
             assert proc.stdout.readline().strip()==address
+            historical = api("/jobs/historical", {"receiver":"ascin.coordination", "job_type":"ascin.maintenance.v2"})
+            historical_oid = historical["source_commits"]["coordination-source"]
+            archive_dir = base / "rehearsal-inputs"
+            archive_dir.mkdir(exist_ok=True)
+            backup_database(base / "coordination.sqlite", archive_dir / "older.sqlite")
+            subprocess.run(["git","-C",repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+                            "-c","commit.gpgsign=false","commit","--allow-empty","-qm","release source"],check=True)
+            subprocess.run(["git","-C",mirror,"pull","--quiet","--ff-only"],check=True)
+            oid = subprocess.check_output(["git","-C",repo,"rev-parse","HEAD"],text=True).strip()
+            retained_ref = f"refs/ascin/pins/{oid}"
+            assert historical_oid != oid
             api("/jobs/maintenance",{"receiver":"ascin.coordination","job_type":"ascin.maintenance.v2"})
             api("/jobs/deploy",{"receiver":"ascin.coordination","job_type":"ascin.deployment.v1"})
             api("/jobs/release",{"receiver":"ascin.coordination","job_type":"ascin.release.v3"})
             api("/jobs/tester",{"receiver":"ascin.coordination","job_type":"ascin.release.v3"})
+            api("/source-sets/two-checkouts", {
+                role: {"branch": "refs/heads/main", "operations": ["read"], "repository": str(path)}
+                for role, path in (("code", repo), ("mirror", mirror))})
+            api("/chains/read-pair", {"steps": [{"receiver": "ascin.coordination", "job_type": "ascin.maintenance.v2",
+                "tool": "source.read.v1", "input": {"path": "README.md"},
+                "sources": {role: {"source_set": "two-checkouts", "role": role, "file": "README.md"}
+                            for role in ("code", "mirror")}}]})
+            api("/jobs/maintenance/chains/read-pair", {"chain": "read-pair", "input": {}})
+            wait(lambda: api("/chain-runs/read-pair")["state"] == "succeeded")
+
         finally:
             proc.terminate();proc.wait(10)
     with closing(sqlite3.connect(base/"coordination.sqlite")) as db, db:
@@ -176,7 +200,22 @@ def scenario(root, fixtures):
                 finish("test-"+name)
                 if name!="alpha":
                     submit("rehearse-"+name,"migration.rehearse.v1","tester",{"release_id":name})
-                    finish("rehearse-"+name)
+                    evidence = finish("rehearse-"+name)["result"]["inventory"]["repository_pins"]
+                    assert [str(repo), oid] in evidence and [str(mirror), oid] in evidence, evidence
+                    if name == "beta":
+                        submit("historical-rehearsal", "migration.rehearse.v1", "tester",
+                               {"release_id": name, "snapshot": "older"})
+                        older = finish("historical-rehearsal")["result"]["inventory"]["repository_pins"]
+                        assert older == sorted([[str(repo), historical_oid], [str(repo), oid]]), older
+                        subprocess.run(["git", "-C", mirror, "update-ref", "-d", retained_ref, oid], check=True)
+                        try:
+                            submit("missing-pin", "migration.rehearse.v1", "tester", {"release_id": name})
+                            missing = finish("missing-pin", "failed")
+                            assert f"missing or mismatched retained Git pin {mirror} {oid}" in missing["detail"], missing
+                            assert subprocess.check_output(["git", "-C", repo, "rev-parse", retained_ref], text=True).strip() == oid
+                        finally:
+                            subprocess.run(["git", "-C", mirror, "update-ref", retained_ref, oid], check=True)
+
                 records[name]=api("/releases/"+name)
                 submit("stage-"+name,"release.stage.v1","deploy",{"publication":name})
                 assert finish("stage-"+name)["result"]["release_evidence_sha256"]==manifest_checksum(records[name])

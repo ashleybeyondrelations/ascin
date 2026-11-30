@@ -332,6 +332,7 @@ fn activate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     let signer = authorize(state, &work.id, &approval, &input.signature)?;
     let mut connection = db.lock().expect("database lock");
     let tx = connection.transaction()?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM composition_bindings b JOIN composition_members m USING(composition) WHERE b.receiver=? AND m.tool=?)",params![receiver,revision.tool],|r|r.get::<_,bool>(0))? {return Err("tool is selected through its tool set".into());}
     let current: Option<(String, i64)> = tx
         .query_row(
             "SELECT revision,generation FROM tool_bindings WHERE receiver=? AND tool=?",
@@ -339,7 +340,18 @@ fn activate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if current.as_ref().map_or(0, |(_, g)| *g) != input.expected_generation {
+    let current_generation = match &current {
+        Some((_, generation)) => *generation,
+        None => tx
+            .query_row(
+                "SELECT generation FROM removed_bindings WHERE receiver=? AND tool=?",
+                params![receiver, revision.tool],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0),
+    };
+    if current_generation != input.expected_generation {
         return Err("stale tool binding generation".into());
     }
     let validated: bool = tx.query_row(

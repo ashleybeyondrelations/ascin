@@ -2,6 +2,7 @@ mod artifacts;
 mod authoring;
 mod bridges;
 mod chains;
+mod compositions;
 mod connectors;
 mod contexts;
 mod events;
@@ -30,6 +31,7 @@ mod staging;
 mod store;
 mod tool_sets;
 mod transfers;
+mod waits;
 mod worker;
 mod workers;
 
@@ -127,6 +129,8 @@ async fn tools(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
+    wait: Option<waits::Policy>,
+    child_wait: Option<waits::ChildWait>,
     start_by_ms: Option<i64>,
     tool: String,
     job: Option<String>,
@@ -296,7 +300,7 @@ async fn submit(
     Json(call): Json<Call>,
 ) -> Result<(StatusCode, Json<Receipt>), HttpError> {
     validate_id(&id)?;
-    if ["dep-", "cb-", "step-", "poll-", "agent-"]
+    if ["dep-", "cb-", "step-", "poll-", "agent-", "wait-"]
         .iter()
         .any(|prefix| id.starts_with(prefix))
     {
@@ -320,6 +324,19 @@ async fn submit(
         .map_err(internal)?;
         if matches!(result, Admission::Accepted(_)) {
             lifetime::deadline(&tx, &id, call.start_by_ms, prior)?;
+            if call.child_wait.is_some() || (prior && call.tool == "agent.provision.v1") {
+                waits::configure(&tx, &id, call.child_wait.as_ref(), prior)?;
+            }
+            if let Some(policy) = &call.wait {
+                waits::attach(
+                    &tx,
+                    &actor,
+                    call.job.as_deref().unwrap_or(""),
+                    &id,
+                    &id,
+                    policy,
+                )?;
+            }
             if call.start_by_ms.is_some() {
                 result = Admission::Accepted(
                     store::receipt(&tx, &id)
@@ -516,6 +533,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             "/jobs/{job}/subscriptions/{id}",
             put(events::subscribe).delete(events::unsubscribe),
         )
+        .route("/jobs/{job}/waits/{id}", put(waits::join).get(waits::get))
+        .route("/jobs/{job}/waits/{id}/{action}", put(waits::act))
         .route("/jobs/{job}/schedules/{id}", put(events::schedule))
         .route("/resolve/invocations", get(resolve::calls))
         .route("/resolve/causes/{id}", get(resolve::cause))

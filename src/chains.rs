@@ -187,7 +187,12 @@ fn pin(db: &Connection, job: &str, s: &Step) -> store::Result<Value> {
         }
         sources.insert(alias,json!({"set":r.source_set,"role":r.role,"operation":"read","file":r.file,"commit":oid,"repository":path}));
     }
-    Ok(json!({"source_set":set,"path":path,"commit":oid,"sources":sources}))
+    let mut binding = json!({"source_set":set,"path":path,"commit":oid,"sources":sources});
+    if let Some(group)=db.query_row("SELECT composition FROM serving_revisions WHERE receiver=? AND tool=? AND repository=? AND composition IS NOT NULL",
+        params![s.receiver,s.tool,path],|row|row.get::<_,String>(0)).optional()? {
+        binding["composition"]=json!(group);
+    }
+    Ok(binding)
 }
 pub async fn start(
     State(hub): State<Hub>,

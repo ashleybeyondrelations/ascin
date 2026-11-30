@@ -111,9 +111,9 @@ pub async fn uses(
     } else {
         None
     };
-    let mut stmt=db.prepare("SELECT c.rowid,c.id,c.state FROM calls c JOIN jobs j ON j.id=c.job WHERE (tool_revision=?1 OR tool_set=?1) AND c.rowid>?2 AND (?3 OR j.owner=?4 OR EXISTS(SELECT 1 FROM handoffs WHERE invocation=c.id AND recipient=?4)) ORDER BY c.rowid LIMIT 100").map_err(internal)?;
+    let mut stmt=db.prepare("SELECT c.rowid,c.id,c.state FROM calls c JOIN jobs j ON j.id=c.job WHERE (tool_revision=?1 OR tool_set=?1 OR composition=?1) AND c.rowid>?2 AND (?3 OR j.owner=?4 OR EXISTS(SELECT 1 FROM handoffs WHERE invocation=c.id AND recipient=?4)) ORDER BY c.rowid LIMIT 100").map_err(internal)?;
     let pins=stmt.query_map(params![id,f.after.unwrap_or(0),matches!(actor,Actor::Operator),participant],|r|Ok(json!({"cursor":r.get::<_,i64>(0)?,"invocation":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
-    let mut stmt=db.prepare("SELECT receiver,tool,generation FROM tool_bindings b WHERE revision=?1 AND (?2 OR EXISTS(SELECT 1 FROM participants p JOIN agent_actions a ON a.role=p.role WHERE p.id=?3 AND p.receiver=b.receiver AND a.tool=b.tool)) ORDER BY receiver,tool LIMIT 100").map_err(internal)?;
+    let mut stmt=db.prepare("SELECT receiver,tool,generation FROM serving_revisions b JOIN tool_bindings t USING(receiver,tool,revision) WHERE (b.revision=?1 OR b.composition=?1) AND (?2 OR EXISTS(SELECT 1 FROM participants p JOIN agent_actions a ON a.role=p.role WHERE p.id=?3 AND p.receiver=b.receiver AND a.tool=b.tool)) ORDER BY receiver,tool LIMIT 100").map_err(internal)?;
     let bindings=stmt.query_map(params![id,matches!(actor,Actor::Operator),participant],|r|Ok(json!({"receiver":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?,"generation":r.get::<_,i64>(2)?}))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
     Ok(Json(
         json!({"revision":id,"configured":bindings,"invocations":pins}),
