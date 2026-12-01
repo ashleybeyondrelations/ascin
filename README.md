@@ -10,7 +10,7 @@ A small starting set of tools can bring the hub online. From there, each registe
 
 One test of this principle is to ask a managed agent to add a tool that ascin lacks. The test succeeds when a second managed agent discovers and uses the reviewed version through an ordinary execution chain. If someone has to carry the patch between spaces or wire up the registry entry by hand, that step identifies a development capability the hub still needs.
 
-The current target is Linux x86-64. Phase 3 first proves that Core runs a manual chain alone and a separate Ascin Flow process can recover an agent handoff. Flow's first live maintenance issue builds the Scoper’s optional “start here” excerpts for pinned sources. On its next issue, a different managed author uses those excerpts to build a session-usage connector. The running prototype's commands are documented below. [Architecture](DESIGN.md) · [Phase 3 work queue](IMPLEMENTATION-BRIEFS.md#delivery-order)
+The current target is Linux x86-64. Phase 3 first proves that Core runs a manual chain alone and a separate Ascin Flow process can recover an agent handoff. Flow's first live maintenance issue builds the Scoper’s optional “start here” excerpts for pinned sources. On its next issue, Flow uses those excerpts to give Ascin maintenance roles distinct threads in an Ascin Flows app project. The session-usage connector follows. The running prototype's commands are documented below. [Architecture](DESIGN.md) · [Phase 3 work queue](IMPLEMENTATION-BRIEFS.md#delivery-order)
 
 ## Coordination and its clients
 
