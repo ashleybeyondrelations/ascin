@@ -182,7 +182,15 @@ class Flow:
             parent=issue["parent"]
         else:
             receipt=self.core.call("PUT","/occurrences/"+ident,body)
+            if receipt["state"] == "allowance-paused":
+                with self.db:
+                    self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",
+                        (receipt["detail"] + "; continue assignment " + ident, issue["id"]))
+                return
             if receipt["state"] in ("queued","running"):
+                if issue["state"]=="waiting":
+                    with self.db:
+                        self.db.execute("UPDATE issues SET state='running', detail='' WHERE id=?", (issue["id"],))
                 return
             if not receipt["report"]:
                 self.block(issue,receipt.get("detail") or receipt["state"])

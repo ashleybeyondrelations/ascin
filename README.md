@@ -37,7 +37,12 @@ The Linux rehearsal provisions a disposable repository, approval identities, dep
 cargo test --locked --offline enrolled_linux_host_flow_rehearses_a_feature
 ```
 
-For the live excerpt assignment, provision a receiver, independent approval key holder and provider enforcing the authorized 24-hour allowance, 8 million tokens per job and 120 million tokens across the office per day. The scripted provider consumes no inference tokens. The rehearsal does not exercise a provider-side quota.
+### Assignment allowances
+
+A provider attempt gets ten minutes. Core tracks assignment wall time against 24 hours per logical issue, observed provider usage against 8 million tokens per issue, and observed usage on this hub against 120 million tokens per UTC day. Token reporting arrives asynchronously. A provider can report a total after crossing the threshold, and the hub sees only usage from providers that report it through the adapter. Fleet-wide or strict pre-spend quotas require a provider-side or shared enforcement point.
+
+An allowance pause keeps the assignment ID, provider thread and tool receipts. The issue owner or operator can authorize continuation with `PUT /assignments/{id}/continue/{request-id}`. Retrying the same request ID under the same identity replays the approval. Core grants a new attempt, adds another ten minutes if the logical issue has exhausted its time, or adds another 8 million tokens if it has exhausted its token allowance. The office limit reopens on the next UTC day. Flow waits on the same assignment and records no failed review for the pause. This continuation applies to assignments paused by the new adapter.
+
 
 
 The [monitor connector](examples/monitor_connector.py) runs HTTPS requests and keeps its credentials at the receiver. The [worker](examples/python_worker.py) executes a pinned Python revision. The [bridge](examples/bridge.py) transports approved messages and artifacts between hubs. Each can be deployed separately.
