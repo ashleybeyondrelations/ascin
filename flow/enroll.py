@@ -24,6 +24,38 @@ ROLES={
 }
 
 
+NATIVE_OPERATIONS = {
+    "deploy": {"publication": "object", "publication_receipt": "string"},
+    "observe": {"deployment_receipt": "string"},
+    "promote": {"publication": "object", "publication_receipt": "string", "accepted_artifact": "string",
+                "disposable_verification": "string", "disposable_acceptance": "string"},
+    "observe-production": {"deployment_receipt": "string"},
+}
+
+
+def enroll_native_delivery(url, keys, receiver):
+    """Bind Flow's delivery identity and the target jobs to an enrolled native receiver."""
+    admin = Client(url, os.environ["ASCIN_TOKEN"])
+    participant = "flow-native-delivery"
+    token = credential(keys, participant)
+    admin.call("PUT", "/participants/" + participant, {
+        "role": "monitor.v1", "receiver": receiver,
+        "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
+    delivery = Client(url, token)
+    for operation, fields in NATIVE_OPERATIONS.items():
+        admin.call("PUT", f"/connectors/{receiver}/operations/maintenance.{operation}.v1", {
+            "description": "Ascin maintenance " + operation,
+            "input_schema": {"type": "object", "properties": {k: {"type": v} for k,v in fields.items()},
+                             "required": list(fields), "additionalProperties": False},
+            "output_schema": {"type": "object"}})
+    for job, operation in (("flow-deployment", "observe"), ("flow-production-deployment", "observe-production")):
+        delivery.call("PUT", "/jobs/" + job, {"job_type": "ascin.monitor.v1", "receiver": receiver})
+        admin.call("PUT", "/grants/flow-native-" + operation, {
+            "recipient": participant, "job": job, "tool": "maintenance." + operation + ".v1"})
+    # Mutating operations use single-use grants bound to the exact invocation inputs.
+    return delivery
+
+
 def credential(directory,name):
     path=directory/name
     try:
@@ -69,9 +101,17 @@ def enroll(url,keys,route):
             "output_schema":{"type":"object"}})
     participant("flow-route","monitor.v1","flow")
     put("/dispatch-origins/flow-route/flow/flow.start.v1")
-    for role,(profile,tools) in ROLES.items():
-        node=next((v for v in route["steps"].values() if v.get("role")==role.lower()+".flow.v1"),{})
+    roles=dict(ROLES)
+    for name,existing in (("Production-Acceptor","Acceptor"),("Production-Deployer","Deployer")):
+        if any(v.get("role")==name.lower()+".flow.v1" for v in route["steps"].values()):
+            roles[name]=ROLES[existing]
+    baseline=json.loads((HERE/"maintenance.json").read_text())
+    for role,(profile,tools) in roles.items():
         ident=role.lower()+".flow.v1"
+        # The shared role definition is the stable baseline. Route instructions belong to each assignment.
+        node=next((v for v in baseline["steps"].values() if v.get("role")==ident),{})
+        if role not in ROLES:
+            node=next(v for v in route["steps"].values() if v.get("role")==ident)
         register({"kind":"scoped-role","id":ident,"definition":{"name":role,"purpose":node.get("instruction",role+" exception handling"),
             "handoff":"Record a case.report with your outcome and settled evidence receipt IDs.",
             "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
@@ -89,6 +129,10 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core")
     parser.add_argument("credentials",type=Path)
+    parser.add_argument("--definition",type=Path,default=HERE/"maintenance.json")
+    parser.add_argument("--native-receiver", help="enrolled receiver for the native maintenance operations")
     args=parser.parse_args()
     os.umask(0o077)
-    enroll(args.core,args.credentials,json.loads((HERE/"maintenance.json").read_text()))
+    enroll(args.core,args.credentials,json.loads(args.definition.read_text()))
+    if args.native_receiver:
+        enroll_native_delivery(args.core,args.credentials,args.native_receiver)

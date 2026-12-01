@@ -47,8 +47,9 @@ def perform(context):
         reviewed=next(r for r in reversed(evidence) if r["tool"]=="case.check.v1" and r["result"]["passed"])
         published=yield task("case.publish.v1",{"check":reviewed["id"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
-    elif stage=="Acceptor":
-        serving=json.loads(context["history"]["Verify"]["detail"])
+    elif stage in ("Acceptor","AcceptProduction"):
+        observed="Verify" if stage=="Acceptor" else "ObserveProduction"
+        serving=json.loads(context["history"][observed]["detail"])
         publication=next(r["result"] for r in evidence if r["tool"]=="case.publish.v1")
         assert serving["commit"]==publication["commit"] and serving["count"]==2
         yield report("passed","Observed count 2 on the published revision.")

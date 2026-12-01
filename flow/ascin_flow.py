@@ -221,15 +221,21 @@ class Flow:
 
 def resolve(value, history):
     if isinstance(value, dict):
-        if set(value)=={"export","field"}:
-            stage,tool=value["export"]
-            receipt=next((r for r in reversed(history[stage]["exports"]) if r["tool"]==tool),None)
-            if receipt is None:
-                raise ValueError(f"missing {tool} evidence from {stage}")
-            field=receipt
+        if set(value) in ({"export","field"},{"step","field"}):
+            if "export" in value:
+                stage,tool=value["export"]
+                receipt=next((r for r in reversed(history[stage]["exports"]) if r["tool"]==tool),None)
+                if receipt is None:
+                    raise ValueError(f"missing {tool} evidence from {stage}")
+            else:
+                receipt=history[value["step"]]
+                if receipt["report"]["outcome"]!="passed":
+                    raise ValueError(f"no passing evidence from {value['step']}")
             for key in value["field"].split("."):
-                field=field[key]
-            return field
+                receipt=receipt[key]
+            if receipt is None or receipt=="":
+                raise ValueError(f"empty evidence for {value['field']}")
+            return receipt
         return {k:resolve(v,history) for k,v in value.items()}
     if isinstance(value,list):
         return [resolve(v,history) for v in value]

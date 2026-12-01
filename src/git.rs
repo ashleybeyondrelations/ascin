@@ -38,7 +38,7 @@ pub(crate) fn run(directory: &Path, args: &[&str]) -> Result<String> {
     Ok(text(directory, args)?.trim_end().to_owned())
 }
 
-/// Publish the tested revision only while the registered integration branch still has its reviewed base.
+/// Publish only while the integration branch has the reviewed tree and its observed tip is stable.
 pub fn publish_checked(
     repo: &Path,
     branch: &str,
@@ -47,6 +47,20 @@ pub fn publish_checked(
     commit: &str,
 ) -> Result<()> {
     use std::io::Write;
+    let tip = run(
+        repo,
+        &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+    )?;
+    if tip != base {
+        let tip_tree = run(repo, &["rev-parse", "--verify", &format!("{tip}^{{tree}}")])?;
+        let base_tree = run(
+            repo,
+            &["rev-parse", "--verify", &format!("{base}^{{tree}}")],
+        )?;
+        if tip_tree != base_tree {
+            return Err("integration branch contents differ from the reviewed base".into());
+        }
+    }
     let mut child = command(repo)
         .args(["update-ref", "--stdin", "-z"])
         .stdin(Stdio::piped())
@@ -55,7 +69,7 @@ pub fn publish_checked(
     let mut input = child.stdin.take().ok_or("missing git transaction input")?;
     let sent = write!(
         input,
-        "verify {branch}\0{base}\0create {reference}\0{commit}\0"
+        "verify {branch}\0{tip}\0create {reference}\0{commit}\0"
     );
     drop(input);
     let result = child.wait_with_output()?;
