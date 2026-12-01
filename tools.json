@@ -1,5 +1,18 @@
 [
   {
+    "id": "coordination.preflight-build.v1",
+    "description": "Build and retain the release executable for the exact independently reviewed Rust candidate.",
+    "program": "@isolated-cargo",
+    "args": ["build", "--locked", "--release", "--bin", "ascin", "--message-format=json"],
+    "output_binary": "ascin"
+  },
+  {
+    "id": "coordination.compile.v1",
+    "description": "Compile the exact reviewed candidate in the isolated Rust worker.",
+    "program": "@isolated-cargo",
+    "args": ["check", "--locked", "--message-format=json"]
+  },
+  {
     "id": "coordination.check.v1",
     "description": "Test the coordination source workspace.",
     "program": "cargo",

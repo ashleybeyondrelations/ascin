@@ -15,6 +15,7 @@ from git_pin import HUB, PROJECT
 sys.path.insert(0,str(PROJECT/"flow"))
 from ascin_flow import Client
 from enroll import enroll, enroll_native_delivery
+from native_release import invoke
 
 
 def exercise(root):
@@ -24,6 +25,13 @@ def exercise(root):
         return subprocess.check_output(["git","-C",repo,*args],text=True).strip()
     git("init","-qb","main")
     (repo/"counter.py").write_text("def count():\n    return 1\n")
+    (repo/"src").mkdir()
+    (repo/"src/lib.rs").write_text("pub const MIGRATIONS: [u32; 1] = [1];\n")
+    (repo/"Cargo.toml").write_text('[package]\nname="preflight-fixture"\nversion="0.1.0"\nedition="2021"\n')
+    (repo/"src/main.rs").write_text('fn main() { println!("{}", preflight_fixture::MIGRATIONS.len()); }\n')
+    with (repo/"Cargo.toml").open("a") as manifest:
+        manifest.write('\n[[bin]]\nname = "ascin"\npath = "src/main.rs"\n')
+    (repo/"Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "preflight-fixture"\nversion = "0.1.0"\n')
     git("add",".")
     git("-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","baseline")
     base=git("rev-parse","HEAD")
@@ -72,14 +80,14 @@ def exercise(root):
         def launch():
             return subprocess.Popen([sys.executable,"-B",PROJECT/"flow/ascin_flow.py",url,"flow",root/"flow.sqlite",route],
                 env={**os.environ,"ASCIN_FLOW_TOKEN":(keys/"flow-route").read_text(),"ASCIN_RECEIVER_TOKEN":(keys/"flow-receiver").read_text(),
-                     "ASCIN_FLOW_DELIVERY_TOKEN":deployer.token})
+                     "ASCIN_FLOW_DELIVERY_TOKEN":deployer.token,"ASCIN_FLOW_COMPILER_TOKEN":member("flow-compile").token})
         flow=launch()
         owner.call("PUT","/invocations/feature-one",start)
         stopped=False
         outstanding=False
+        stale_granted=None
         continued=False
         deployed=None
-        production=None
         artifact=None
         state={}
         deadline=time.monotonic()+75
@@ -132,11 +140,23 @@ def exercise(root):
                 assert deployer.call("GET","/invocations/manual-observe")["result"]["online"]
                 flow=launch();stopped=True
             if stage=="Implementer" and not outstanding:
-                review=history[-1]["exports"][0]["id"]
-                admin.call("PUT","/grants/checked-publication",{"recipient":"flow-implementer","tool":"case.publish.v1",
-                           "input":{"check":review},"single_use":True})
-                outstanding=True
-            if stage in ("Deploy","Promote"):
+                failed, passed = [r for r in history if r["stage"]=="Compile"]
+                assert failed["report"]["outcome"]=="failed" and "E0308" in failed["report"]["detail"]
+                assert passed["report"]["outcome"]=="passed"
+                assert failed["observed"]["commit"] != passed["observed"]["commit"]
+                assert failed["observed"]["check"] != passed["observed"]["check"]
+                previous = {"check":passed["observed"]["check"],"preflight":failed["id"]}
+                if status=="waiting" and stale_granted is None:
+                    admin.call("PUT","/grants/stale-publication",{"recipient":"flow-implementer","tool":"case.publish.v1",
+                               "input":previous,"single_use":True})
+                    stale_granted=time.monotonic()
+                elif stale_granted is not None and time.monotonic()-stale_granted > .7:
+                    assert status=="waiting" and detail=="required exact grant pending", state
+                    assert not any(r["stage"]=="Implementer" for r in history)
+                    admin.call("PUT","/grants/checked-publication",{"recipient":"flow-implementer","tool":"case.publish.v1",
+                               "input":previous | {"preflight":passed["id"]},"single_use":True})
+                    outstanding=True
+            if stage=="Deploy":
                 with sqlite3.connect(root/"flow.sqlite") as db:
                     saved=db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue,position)).fetchone()
                 if saved:
@@ -147,51 +167,70 @@ def exercise(root):
             if attempt:
                 verb=attempt["tool"]
                 inputs=attempt["input"]
-                if verb in ("maintenance.deploy.v1","maintenance.promote.v1"):
+                if verb=="maintenance.deploy.v1":
                     record=inputs["publication"]
                     assert git("rev-parse",record["reference"])==record["commit"]
                     assert admin.call("GET","/invocations/"+inputs["publication_receipt"])["result"]==record
-                    payload=subprocess.check_output(["git","-C",repo,"show",record["commit"]+":counter.py"])
-                    checksum=hashlib.sha256(payload).hexdigest()
-                    if verb=="maintenance.deploy.v1":
-                        deployed,artifact=record["commit"],checksum
-                        path=root/"installed.py"
-                    else:
-                        assert inputs["accepted_artifact"]==artifact==checksum
-                        assert admin.call("GET","/invocations/"+inputs["disposable_verification"])["result"]["artifact_sha256"]==artifact
-                        assert admin.call("GET","/invocations/"+inputs["disposable_acceptance"])["result"]["outcome"]=="passed"
-                        production=record["commit"]
-                        path=root/"production.py"
-                    path.write_bytes(payload)
-                    assert path.read_text()=="def count():\n    return 2\n"
-                    result={"commit":record["commit"],"artifact_sha256":checksum}
+                    accepted_build=admin.call("GET","/invocations/"+record["build"])
+                    assert accepted_build["tool"]=="coordination.preflight-build.v1"
+                    timing=admin.call("GET","/invocations/"+record["build"]+"/timing")
+                    assert timing["accepted_ms"] <= timing["started_ms"] <= timing["ended_ms"], timing
+                    digest=accepted_build["artifact_sha256"]
+                    assert digest and digest==record["artifact_sha256"]
+                    payload=(root/"core/artifacts"/digest).read_bytes()
+                    assert hashlib.sha256(payload).hexdigest()==digest
+                    deployed,artifact=record["commit"],digest
+                    executable=root/"installed"
+                    executable.write_bytes(payload)
+                    executable.chmod(0o700)
+                    result={"commit":deployed,"artifact_sha256":artifact}
                 else:
-                    assert verb in ("maintenance.observe.v1","maintenance.observe-production.v1")
-                    commit=production if verb=="maintenance.observe-production.v1" else deployed
-                    path=root/("production.py" if verb=="maintenance.observe-production.v1" else "installed.py")
-                    assert admin.call("GET","/invocations/"+inputs["deployment_receipt"])["result"]["commit"]==commit
-                    observed=subprocess.check_output([sys.executable,"-ISB","-c","import runpy,sys;print(runpy.run_path(sys.argv[1])['count']())",path],text=True)
-                    result={"commit":commit,"artifact_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"count":int(observed)}
+                    assert verb=="maintenance.observe.v1",attempt
+                    path=root/"installed"
+                    assert admin.call("GET","/invocations/"+inputs["deployment_receipt"])["result"]["commit"]==deployed
+                    observed=subprocess.check_output([path],text=True).strip()
+                    result={"commit":deployed,"artifact_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"count":int(observed)}
                 target.call("PUT","/outcomes/"+attempt["id"],{"attempt":attempt["attempt"],"outcome":result})
-            if status=="accepted":break
+            if status=="eligible":
+                with sqlite3.connect(root/"flow.sqlite") as db:
+                    published=db.execute("SELECT 1 FROM published_eligibility WHERE issue=?",(issue,)).fetchone()
+                if published:
+                    break
             time.sleep(.06)
-        assert state[2]=="accepted" and stopped and outstanding and deployed==production and production and continued,state
-        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Implementer","Deploy","Verify","Acceptor","Promote","ObserveProduction","AcceptProduction"]
+        assert state[2]=="eligible" and stopped and outstanding and deployed and continued,state
+        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile","Implementer","Deploy","Verify","Acceptor"]
         assert len({r["id"] for r in history})==len(history)
+        publication = next(e["id"] for r in history if r["stage"]=="Implementer"
+                           for e in r["exports"] if e["tool"]=="case.publish.v1")
+        build = admin.call("GET","/invocations/"+publication)["result"]["build"]
+        admin.call("PUT","/jobs/prepare-release",{"candidate":publication,"receiver":"ascin.coordination",
+                  "job_type":"ascin.build-release.v1"})
+        checked=invoke(admin,"release-check","prepare-release","coordination.check.v1")
+        payload={"check":checked["id"],"build":build,"target":"linux-x86_64","schema_version":33}
+        alternate=invoke(admin,"alternate-build","prepare-release","coordination.build.v1")
+        try:
+            invoke(admin,"wrong-release","prepare-release","release.publish.v1",payload | {"build":alternate["id"]})
+        except RuntimeError as error:
+            assert "release build must match" in str(error), error
+        else:
+            raise AssertionError("a different build receipt authorized the release")
+        released=invoke(admin,"same-release","prepare-release","release.publish.v1",payload)["result"]["manifest"]
+        assert released["artifact_sha256"]==artifact and released["build"]==build
         status_call={"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}}
         response=owner.call("PUT","/invocations/final-status",status_call)
         for _ in range(100):
             if response["state"]=="succeeded":break
             time.sleep(.05);response=owner.call("GET","/invocations/final-status")
-        assert response["result"]["state"]=="accepted"
+        assert response["result"]["state"]=="eligible"
+        assert response["result"]["production_batches"]==[]
         sources=response["result"]["case_sources"]
         assert [item["decision"] for item in sources["owner_decisions"]]==[
             "The expected count is two.","Continue after two failed reviews."]
-        assert {entry["stage"] for entry in sources["evidence"] if entry["tool"]=="artifact.put.v1"}=={"Tester","Coder"}
+        assert {entry["stage"] for entry in sources["evidence"] if entry["tool"]=="artifact.put.v1"}=={"Tester","Coder","Repair"}
         security.call("DELETE","/grants/permit-start")
         reject(403,lambda:owner.call("PUT","/invocations/fresh",start))
         print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],
-              "published":deployed,"serving_count":2,"state":"accepted"}),flush=True)
+              "published":deployed,"serving_count":2,"state":"eligible"}),flush=True)
     finally:
         if flow:
             flow.terminate();flow.wait(10)

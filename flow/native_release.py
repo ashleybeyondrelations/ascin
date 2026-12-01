@@ -36,9 +36,11 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous):
     deployer.call("PUT", "/jobs/" + deploy_job, {"receiver": "ascin.coordination",
         "job_type": "ascin.deployment.v1"})
     checked = invoke(builder, run + "-check", build_job, "coordination.check.v1")
-    built = invoke(builder, run + "-build", build_job, "coordination.build.v1")
+    build = receipt["result"].get("build")
+    if build is None:
+        build = invoke(builder, run + "-build", build_job, "coordination.build.v1")["id"]
     release = invoke(builder, run, build_job, "release.publish.v1", {
-        "check": checked["id"], "build": built["id"], "target": "linux-x86_64",
+        "check": checked["id"], "build": build, "target": "linux-x86_64",
         "schema_version": schema, "previous_release": previous["release"],
         "compatible_from_schemas": [schema] if schema == previous["schema_version"] else []})
     for recipient in ("flow-native-tester", "flow-native-deployer"):

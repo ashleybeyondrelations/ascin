@@ -30,21 +30,37 @@
     "Reviewer": {
       "role": "reviewer.flow.v1",
       "worker": "flow-reviewer",
-      "instruction": "Use case.check to test the exact Coder patch and Tester regression. Inspect the proposed diff. Export the independent check receipt. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Use case.check to test the latest patch artifact from Coder or Implementer repair, whichever came last, with the original Tester regression. Review any repair in the context of the original Coder patch. Inspect the proposed diff. Export the independent check receipt. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "requires": [
         "case.check.v1"
       ],
+      "passed": "Compile",
+      "failed": "Coder"
+    },
+    "Compile": {
+      "compile": true,
+      "build_tool": "coordination.preflight-build.v1",
+      "check": {"export": ["Reviewer", "case.check.v1"], "field": "id"},
       "passed": "Implementer",
+      "failed": "Repair"
+    },
+    "Repair": {
+      "role": "repair.flow.v1",
+      "worker": "flow-repair",
+      "instruction": "You are the Implementer handling a compile failure. Read the Compile diagnostic in the handoff and the latest reviewed patch. Correct mechanical integration errors only. Save a complete replacement diff against the original pinned base, keep the original Tester regression, run case.check, and report passed with both receipts. For behavior, schema semantics or permissions changes, report failed with the diagnostic and route back to Coder. Report blocked for an unavailable prerequisite. Finish with case.report.v1.",
+      "requires": ["artifact.put.v1", "case.check.v1"],
+      "passed": "Reviewer",
       "failed": "Coder"
     },
     "Implementer": {
       "role": "implementer.flow.v1",
       "worker": "flow-implementer",
-      "instruction": "Publish through case.publish using the exact independently passing check. Report the publication receipt for Deployer. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Publish through case.publish with both the exact independently passing review and the passing Compile receipt from this handoff. Report the publication receipt for Deployer. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "required_grants": [
         {
           "tool": "case.publish.v1",
           "input": {
+            "preflight": {"step": "Compile", "field": "id"},
             "check": {
               "export": [
                 "Reviewer",
@@ -80,6 +96,9 @@
           "field": "id"
         }
       },
+      "match": {
+        "artifact_sha256": {"export": ["Implementer", "case.publish.v1"], "field": "result.artifact_sha256"}
+      },
       "passed": "Verify",
       "failed": "Deployer"
     },
@@ -114,7 +133,7 @@
       "worker": "flow-acceptor",
       "instruction": "Compare the observed serving identity and behavior in Verify with Implementer's publication and the issue criteria. Report passed, failed for a code defect, or blocked for an unavailable target. Preserve evidence for this exact revision. This is disposable acceptance. Require evidence from the running disposable Ascin API before passing. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "failed": "Coder",
-      "passed": "Promote"
+      "passed": "$production-eligible"
     },
     "Mediator": {
       "role": "mediator.flow.v1",
@@ -129,84 +148,10 @@
       "passed": "Verify",
       "failed": "Coder"
     },
-    "Promote": {
-      "instruction": "Promote the exact artifact accepted on the disposable target after verifying the expected production generation.",
-      "operation": "maintenance.promote.v1",
-      "job": "flow-production-deployment",
-      "input": {
-        "publication": {
-          "export": [
-            "Implementer",
-            "case.publish.v1"
-          ],
-          "field": "result"
-        },
-        "publication_receipt": {
-          "export": [
-            "Implementer",
-            "case.publish.v1"
-          ],
-          "field": "id"
-        },
-        "accepted_artifact": {
-          "step": "Verify",
-          "field": "observed.artifact_sha256"
-        },
-        "disposable_verification": {
-          "step": "Verify",
-          "field": "id"
-        },
-        "disposable_acceptance": {
-          "step": "Acceptor",
-          "field": "report_id"
-        }
-      },
-      "passed": "ObserveProduction",
-      "failed": "ProductionDeployer",
-      "match": {
-        "artifact_sha256": {
-          "step": "Verify",
-          "field": "observed.artifact_sha256"
-        }
-      }
-    },
-    "ObserveProduction": {
-      "instruction": "Read the running native production target and compare its release and artifact to disposable acceptance.",
-      "operation": "maintenance.observe-production.v1",
-      "job": "flow-production-deployment",
-      "input": {
-        "deployment_receipt": {
-          "step": "Promote",
-          "field": "id"
-        }
-      },
-      "passed": "AcceptProduction",
-      "failed": "ProductionDeployer",
-      "match": {
-        "commit": {
-          "export": [
-            "Implementer",
-            "case.publish.v1"
-          ],
-          "field": "result.commit"
-        },
-        "artifact_sha256": {
-          "step": "Verify",
-          "field": "observed.artifact_sha256"
-        }
-      }
-    },
     "AcceptProduction": {
       "role": "production-acceptor.flow.v1",
       "worker": "flow-production-acceptor",
-      "instruction": "Check the public API of the production Ascin instance after takeover. Require evidence from a fresh job on the installed revision. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
-      "failed": "ProductionDeployer"
-    },
-    "ProductionDeployer": {
-      "role": "production-deployer.flow.v1",
-      "worker": "flow-production-deployer",
-      "instruction": "Reconcile production rollout against the launcher journal. Report blocked if the approved artifact cannot be verified as serving. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
-      "passed": "ObserveProduction"
+      "instruction": "Check the running Ascin API on the production target for this issue. Compare the serving generation and artifact to the batch observation and require evidence from a fresh job on that revision. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job."
     }
   },
   "mediate": "Mediator"

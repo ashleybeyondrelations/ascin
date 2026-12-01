@@ -106,16 +106,25 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     };
     let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
     let outcome = value["report"]["outcome"].as_str();
-    let failures: i64 = db.query_row("SELECT count(*) FROM occurrences o JOIN calls r ON r.id=o.report
-        WHERE o.issue=?1 AND json_extract(r.result,'$.outcome')='failed'
-        AND o.rowid <= (SELECT rowid FROM occurrences WHERE id=?2)
-        AND o.rowid>coalesce((SELECT max(p.rowid) FROM continuations a JOIN occurrences p ON p.id=a.parent
-        WHERE p.issue=?1 AND p.rowid <= (SELECT rowid FROM occurrences WHERE id=?2)),0)",
-        params![value["issue"].as_str(),id],|r|r.get(0))?;
+    let (failures, compile_failed): (i64, bool) = db.query_row(
+        "WITH rework AS (
+            SELECT o.id,o.rowid,json_extract(r.result,'$.outcome')='failed' AS report_failed,
+                EXISTS(SELECT 1 FROM json_each(r.result,'$.evidence') e
+                    JOIN jobs j ON j.candidate=e.value AND j.job_type='ascin.preflight.v1'
+                    JOIN calls c ON c.job=j.id AND c.tool IN ('coordination.compile.v1','coordination.preflight-build.v1')
+                    WHERE c.caller='participant:'||j.owner AND c.state='succeeded' AND json_extract(c.result,'$.passed')=0) AS compile_failed
+            FROM occurrences o JOIN calls r ON r.id=o.report WHERE o.issue=?1
+            AND o.rowid <= (SELECT rowid FROM occurrences WHERE id=?2)
+        ) SELECT (SELECT count(*) FROM rework
+            WHERE (report_failed OR compile_failed) AND rowid>coalesce((
+                SELECT max(p.rowid) FROM continuations a JOIN rework p ON p.id=a.parent),0)),
+            coalesce((SELECT compile_failed FROM rework WHERE id=?2),0)",
+        params![value["issue"].as_str(), id], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     value["awaiting_owner"] = json!(
         value["continuation"].is_null()
             && (matches!(outcome, Some("clarification" | "blocked"))
-                || (outcome == Some("failed") && failures >= 2))
+                || ((outcome == Some("failed") || compile_failed) && failures >= 2))
     );
     Ok(Some(value))
 }
@@ -164,7 +173,7 @@ pub async fn resume(
         return Err(conflict("occurrence is not awaiting continuation"));
     }
     if db.execute("INSERT INTO continuations SELECT o.id,?2,?3 FROM occurrences o JOIN calls r ON r.id=o.report
-        JOIN calls a ON a.id=o.id WHERE o.id=?1 AND a.state='succeeded' AND json_extract(r.result,'$.outcome') IN ('failed','blocked','clarification')
+        JOIN calls a ON a.id=o.id WHERE o.id=?1 AND a.state='succeeded'
         AND NOT EXISTS(SELECT 1 FROM occurrences WHERE parent=o.id) ON CONFLICT DO NOTHING",params![id,actor.label(),answer]).map_err(internal)?==0
         && !db.query_row("SELECT EXISTS(SELECT 1 FROM continuations WHERE parent=? AND owner=? AND answer=?)",params![id,actor.label(),answer],|r|r.get::<_,bool>(0)).map_err(internal)? {
         return Err(conflict("occurrence is not awaiting continuation"))
@@ -241,6 +250,21 @@ pub async fn start(
         if parent["awaiting_owner"] == true {
             return Err(conflict("issue owner continuation required"));
         }
+    }
+    if req.role == "production-acceptor.flow.v1" {
+        let observation = crate::production_batch::acceptance_context(
+            &tx,
+            &id,
+            &req.issue,
+            &dispatcher,
+            &req.definition,
+            &req.instructions,
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO handoffs VALUES(?,?)",
+            params![observation, req.worker],
+        )
+        .map_err(internal)?;
     }
     let newjob = format!("work-{id}");
     crate::validate_id(&newjob)?;

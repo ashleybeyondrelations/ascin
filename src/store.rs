@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 30] = [
+const MIGRATIONS: [(&str, &str); 33] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -83,6 +83,15 @@ const MIGRATIONS: [(&str, &str); 30] = [
     ("job-sources.v28", include_str!("job_sources.sql")),
     ("occurrences.v29", include_str!("occurrences.sql")),
     ("allowances.v30", include_str!("allowances.sql")),
+    ("production-batch.v31", include_str!("production_batch.sql")),
+    (
+        "publication-preflight.v32",
+        include_str!("publication_preflight.sql"),
+    ),
+    (
+        "preflight-artifact.v33",
+        include_str!("preflight_artifact.sql"),
+    ),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -271,6 +280,33 @@ pub fn admit_as(
 }
 
 pub(crate) fn admit_linked(
+    db: &Connection,
+    id: &str,
+    tool: &str,
+    job: Option<&str>,
+    input: &serde_json::Value,
+    parent: Option<&str>,
+) -> Result<Admission> {
+    if crate::production_batch::reserved(tool)
+        || (tool == "maintenance.promote.v1" && receipt(db, id)?.is_none())
+    {
+        return Ok(Admission::Forbidden);
+    }
+    admit_in(db, id, tool, job, input, parent)
+}
+
+pub(crate) fn admit_batch_operation(
+    db: &Connection,
+    id: &str,
+    tool: &str,
+    job: &str,
+    input: &serde_json::Value,
+) -> Result<Admission> {
+    debug_assert!(crate::production_batch::reserved(tool));
+    admit_in(db, id, tool, Some(job), input, None)
+}
+
+fn admit_in(
     db: &Connection,
     id: &str,
     tool: &str,

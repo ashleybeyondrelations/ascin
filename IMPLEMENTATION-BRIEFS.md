@@ -29,14 +29,27 @@ On 2026-11-30 the standard suite passed again on this checkout (3 Rust tests and
 | [P3-05A](#p3-05a-group-flow-role-threads-in-the-app) | The first issue using read-first excerpts gives each Flow role a visible, role-named app thread in Ascin Flows | 05 |
 | [P3-06](#p3-06-use-excerpts-to-build-the-session-usage-connector) | Use the promoted reader to author a new connector | 05A |
 | [P3-07](#p3-07-pin-independent-checks-and-protect-promotion) | Named checks, candidate lineage and distinct rollback authority across receivers | 02, 03 |
-| [P3-08](#p3-08-bound-concurrency-and-resume-a-paused-issue) | Six active logical issues, shared builds, budgets and continuation under load | 03, 04, 06 |
+| [P3-07A](#p3-07a-deploy-explicit-production-batches) | Per-job disposable acceptance, then one explicitly triggered production deployment and acceptance run for an approved batch | 07 |
+| [P3-07B](#p3-07b-clean-scratch-after-each-job) | Reclaim disposable job storage at settlement or verified handoff before concurrent live jobs | 02, 04 |
+| [P3-07C](#p3-07c-reclaim-scratch-after-production-acceptance) | Reclaim batch scratch after production acceptance while retaining serving and rollback evidence | 07A, 07B |
+| [P3-08](#p3-08-bound-concurrency-and-resume-a-paused-issue) | Six active logical issues, shared builds, budgets and continuation under load | 03, 04, 06, 07A, 07B, 07C |
 | [P3-09](#p3-09-build-on-a-leased-cargo-worker) | Remote checked Cargo build with a verified artifact | 02, 07 |
 | [P3-10](#p3-10-verify-retention-drain-and-recovery) | Verified archive, safe local cleanup, drain and recovery | 01, 05, 07, 09 |
 | [P3-11](#p3-11-prove-live-installed-self-maintenance) | Two installed changes through Flow and a fresh job on the final revision | 05–10 |
 
 P3-01–04 establish one working route on one enrolled Linux receiver. Use disposable fixtures to rehearse the route. The first live authoring assignment opens only after that rehearsal passes. Full fleet capacity, remote builds and the general promotion suite can follow the first two live features. Bring forward any control required by the particular worker, grant or native switch being exercised. Submit later feature work through the same Flow route and record any manual prerequisite.
 
+**Next live brief.** Run the P3-07A single-case disposable checkpoint using the installed publication preflight. Stop after the Test Acceptor verifies the exact deployed artifact and the case becomes production-eligible. The scripted preflight already exercised a compile failure after a passing case check, mechanical repair, independent recheck and a delayed exact publication grant.
+
+**Assignment rule.** Schedule one checkpoint at a time. Give the role the desired behavior, one acceptance target and the evidence it needs. Save and hand off the first candidate that passes that checkpoint. The next checkpoint gets its own assignment and the accepted receipts. If a required tool or environment is unavailable, record the blocker and the work already saved. Keep the full brief as the acceptance contract for the sequence. Record time to first pass and handoff for live authoring checkpoints.
+
 ### P3-01 Prove standalone Coordination
+
+**Assignment checkpoints.**
+
+1. Register one read-only connector on standalone Core and call it directly. Hand off the registration, grant, pins and observed result.
+2. Call that same connector through one manual chain and verify revocation on both paths. Hand off the comparison receipts.
+3. Before the first native switch, verify launcher interpreter selection and populated-schema continuity on disposable. Hand off the migration and rollback receipts.
 
 **Standalone deliverable.** Install and start Core and its registered receiver without installing Flow or creating a Flow database. Through authenticated HTTP, register and call a read-only connector operation. Run the same operation as a step of a manually registered chain using the same receiver, source and grant. The existing `site.sensors.v1` test receiver provides a small starting case and an observed value. Retain the registration, source/receiver pins, invocation and result. A request outside that grant must fail through both paths. P3-04 repeats the read through Flow. P3-06 repeats all three paths for session usage. [Connector fixture](tests/command_bridge.py) · [Manual chains](src/chains.rs)
 
@@ -49,6 +62,13 @@ P3-01–04 establish one working route on one enrolled Linux receiver. Use dispo
 Migration rehearsal now inventories all schema-26 application tables, rejects an unclassified table, and checks the exact historical seed changes at versions 2 and 13. A new table requires a catalogue entry in the verifier used by the rehearsing hub and Launcher. The release fixture exercises each historical migration and detects a changed model, removed permission, missing role and changed tool definition. All 14 standard tests passed with a second Python installation first on PATH. The disposable systemd fixture passed native takeover, drain timeout, compatible rollback and recovery across schema 26 to 27. [Native fixture](tests/native_rollout.py) · [Release fixture](tests/release_manifest.py) · [Migration inventory](src/migration_snapshot.py)
 
 ### P3-02 Register the roles and worker used by the chain
+
+**Assignment checkpoints.**
+
+1. Enroll one versioned role and profile, then prove an assignment receives only its declared tools. Hand off admission, replay and denial receipts.
+2. Open two jobs with distinct scratch and share one retained regression between named roles. Hand off proof the recipient can still read it after scratch cleanup.
+3. Prove confinement on the first worker ownership mode used by the live route. Hand off cancellation and restart evidence before extending the check to other modes.
+4. Enroll the remaining role profiles and exercise independent check and exact publication authority. Stop after a fresh consumer uses the verified revision.
 
 **First implementation checkpoint.** Schema 27 accepts an exact `scoped-role` definition through `registry.register.v1`. It binds a named role, profile, completion action and action subset to an existing receiver, JobType and SourceSet. A changed definition requires a new ID. The disposable capability fixture registers three-action case roles through the public API, retains a regression artifact, shares it with named recipients and retrieves the same bytes from separate Coder and Reviewer jobs. Publication is outside both fixture roles. The full role catalog, worker confinement and Implementer publication handoff remain open. [Registration](src/registry_tool.rs) · [Handoff fixture](tests/capability.py)
 
@@ -74,6 +94,13 @@ Migration rehearsal now inventories all schema-26 application tables, rejects an
 
 ### P3-03 Record recoverable handoffs in Core
 
+**Assignment checkpoints.**
+
+1. Admit one occurrence and settle one report. Hand off identical replay, conflicting input and stale report receipts.
+2. Interrupt one dispatch before acknowledgment and recover the same occurrence and pins. Hand off one recorded outcome.
+3. Rework against a changed candidate and exercise the two-failure owner gate with preserved lineage. Hand off the continuation record.
+4. Exercise a disconnected operation separately. Stop with a verified resume, expiry or reconciled external effect.
+
 **Core contract.** A logical issue can span several separately owned, pinned Core jobs. A start names issue, definition digest, occurrence/attempt ID, expected position, stage and role, job, exact input version, criteria, delegated scope and role-specific instructions. Use a generic versioned artifact reference with its kind, identity and retrievable location. One Core transaction validates authority and pins, records the occurrence and reserves dispatch. Replaying the same request returns the same assignment. A worker reclaim keeps the same invocation and workflow occurrence. A deliberately new role attempt gets a new occurrence ID.
 
 **Return.** Echo issue, stage, occurrence and input version. Record output version separately, along with passed, failed or blocked outcome, defect category where relevant, evidence and role-specific details. Only the current assigned reporter can advance the issue. Retain stale or late results with their original version. Flow routes in-scope revisions back for independent testing under the issue’s existing grants. Core counts each distinct failed rework attempt once for that issue. On the second failure, Core pauses further rework and Flow returns the issue and its failure history to the owner. An explicit owner approval grants two more attempts on the same issue. The API schemas and route names in the review are proposals. [Assignment and return contracts](docs/archive/phase-3-review/ascin-flow-roles-and-handoffs.md#common-return-contract) · [Proposed wire examples](docs/archive/phase-3-review/ascin-phase-3-briefs-751b1d6.md#appendix-proposed-schemas)
@@ -81,6 +108,13 @@ Migration rehearsal now inventories all schema-26 application tables, rejects an
 **Acceptance.** From a direct client, exercise duplicate, conflicting, stale and cancelled starts and reports. Kill and resume between dispatch and acknowledgment. Show one assignment, one recorded outcome and the original pins. Rework on changed input opens a new Core job on the authorized candidate receipt, records its parent and preserves the original job and cumulative attempts. A plain rerun of the original manual chain still resolves its original pins. The prior failed call stays observable. Recheck authority before further dispatch. Resume a disconnected operation within its own timeout, pause for the user after expiry, and reconcile uncertain external effects by request ID before a retry. [Job pinning](src/jobs.rs) · [Receipt sharing](src/contexts.rs) · [Wait fixture](tests/session_waits.py)
 
 ### P3-04 Run the agent chain in a separate Flow process
+
+**Assignment checkpoints.**
+
+1. Run Flow as a separate receiver and reproduce the standalone read through it. Hand off equivalent authorization and result evidence.
+2. Exercise the direct fallback administrator path with Flow offline. Hand off scoped grant and revocation receipts.
+3. Run one fixture issue through the role chain. Stop at disposable acceptance with the case recorded.
+4. Repeat one handoff across a Flow restart and preserve the pending or settled occurrence. Hand off recovery and owner-gate evidence.
 
 **Deployable boundary.** Start Flow as its own process, registered as a scoped participant. Expose the maintenance pattern as a registered operation that a direct caller or manual chain can start. A retried start returns the same issue and receipt. The caller can follow that issue without holding a worker slot for the entire workflow. Keep the reusable definition and an issue-specific copy/digest in Flow’s SQLite store, with position, flags, waiting party, decisions and detours. It uses authenticated Core reads, transition requests and receipts for its entire lifecycle. Keep a durable case source for owner scope decisions and exported receipt references, including the test notes and submitted diffs. Carry owner decisions forward in downstream assignment context. Tool receipts remain subject to Core grants. Core holds authority, pins and consumed allowances. A changed definition applies to new issues. An in-flight migration requires an idle handoff, a position mapping, both digests and an authorized occurrence.
 
@@ -94,7 +128,7 @@ Migration rehearsal now inventories all schema-26 application tables, rejects an
 | Tester | Author and run the initial regression to establish a reproducible failing case and expected result on the serving revision before coding. Share the plan, inputs and observed evidence. |
 | Coder | Author the fix in an isolated workspace. Record the diff patch, pinned base and regression-run receipt in the case for Reviewer. Scope Coder’s writes to scratch and case evidence. |
 | Reviewer | Independently review the exact patch on its pinned base and run the checks available in the case workspace. Return findings to Coder or pass the reviewed patch and evidence to Implementer. Identify compiled or installed checks for disposable acceptance. |
-| Implementer | Use the seeded `sol-6.1-medium.v1` profile (Sol 6.1, medium effort). Integrate the reviewed patch and publish the approved source revision for Deployer. Return material conflict resolutions for review before publishing. |
+| Implementer | Use the seeded `sol-6.1-medium.v1` profile (Sol 6.1, medium effort). Integrate the reviewed patch and handle mechanical build corrections within delegated scope. Record any correction as a new candidate. Publish only after independent checks and exact publication authority cover that candidate. Route behavior changes or unresolved conflicts back to Coder. |
 | Deployer | For an approved target and exact published revision, Flow can call the registered operations to build or reuse the artifact, verify, deploy and confirm the serving identity. Advance to Acceptor from matching receipts. For a missing receipt, reconcile the existing request before retrying. Reserve Deployer for faults that require judgment. Use `luna-6-high.v1` for those exceptions, with the build and deployment receipts, target observations and approval scope. |
 | Acceptor | Use Terra 6.1 (`gpt-6.1-terra`) at high reasoning effort by default. Start with the issue criteria, applicable regressions and Deployer’s receipt identifying the target and serving revision. Exercise user-facing changes on that deployment and record the observed behavior. Test the deployed revision against this issue’s criteria and relevant regressions. Return passed, failed or blocked with evidence. Flow decides closure. |
 | Mediator (detour) | Use Astra 6.2 (`gpt-6.2-astra`) at medium reasoning effort. Start with the original request, prior scope decisions, the waiting role’s exact blocker, relevant evidence and effective grants. Record the reasoning for the decision. Resolve scope within delegated limits or request missing per-operation authority from the grant manager. An optional “use best judgment” setting applies within delegated limits. Preserve clarification as a flag on the waiting role, return the answer there, and record any explicit rescoping. |
@@ -107,6 +141,7 @@ Migration rehearsal now inventories all schema-26 application tables, rejects an
 | Tester → Coder | Run the chosen check on the baseline, capture expected and observed results and share the reproducible case. | Exact check, inputs, baseline and failing receipt. An unavailable environment produces a blocked result. |
 | Coder → Reviewer | Apply the authored change in the isolated workspace, derive the diff against the pinned base and record the patch in the case. | Base revision, patch digest, Tester’s regression and Coder’s run receipt. |
 | Reviewer → Implementer or Coder | Apply the case patch to its pinned base in a review workspace, run Tester’s regression and other available case checks, and bind the decision to the base and patch digest. For rework, attach the failed check and its evidence. | Reviewed base and patch digest, check receipts and passing decision or reproducible defect. |
+| Reviewed candidate → Build preflight | The Test Deployer requests a compiled check on the exact candidate in an isolated build-only job. On failure, return the diagnostic and candidate pin. Send a mechanical integration correction to Implementer and a behavior or design defect to Coder. An unavailable worker leaves a named prerequisite. | Candidate pin, patch digest, build-check receipt and failure classification when applicable. |
 | Implementer → Deployer | Verify the patch digest and current target base. If the target advanced, apply the exact reviewed patch cleanly and verify that approval covers the new base. Renew approval when it names the old base. Return any conflict resolution that edits the patch to Reviewer. Rerun the recorded checks on the integrated revision and publish that exact revision after they pass. | Reviewed patch digest, actual integration base, published commit ID, approval reference and check receipts for that commit. |
 | Deployer → Acceptor | Reuse a verified artifact when its build receipt matches the published commit, recipe revision, pinned inputs and target platform, and its bytes match the recorded digest. Otherwise the Test Deployer requests the compiled checks and build for the exact published commit. Deploy the artifact to disposable under target-specific approval and read back the serving identity. The Test Acceptor verifies the installed API before promotion. | Original build receipt, source revision, artifact digest, target, fresh deployment receipt and observed serving identity. |
 | Acceptor → Flow | Run acceptance checks against the observed deployment and record the Acceptor’s disposition alongside the evidence. If the target switches revisions, retain observations attributable to the original revision. Mark the attempt blocked if outstanding checks can no longer run against it. Test the replacement in a fresh attempt on the same issue with its own evidence. A blocked attempt leaves the rework allowance unchanged. | Issue criteria, tested target and revision, results, and passed, failed or blocked disposition. |
@@ -121,6 +156,13 @@ Routine Ascin scoping can proceed under its existing grants. Untestable material
 **Current rehearsal.** The standalone Flow receiver runs the maintenance pattern through Core. The Linux acceptance test exercises scope mediation, clarification, two failed reviews, owner continuation, process restart and independent target readback. Approval identities and provider responses are scripted in this run. The publication is an integration Git ref. A live target must implement deployment and observation and have an independent approver. [Executable](flow/ascin_flow.py) · [Rehearsal](tests/flow.py)
 
 ### P3-05 Have the Flow agents build start here excerpts
+
+**Assignment checkpoints.**
+
+1. Add optional hint storage at direct job open against a pinned source. Stop when replay and an unhinted legacy job pass.
+2. Add managed job open and the bounded excerpt reader as versioned contracts. Hand off passing case checks for exact ranges, expansion and out-of-scope files.
+3. Carry the saved hints through one Flow handoff. Hand off matching and narrower scope evidence, with separate checks for stored excerpt text.
+4. Build and deploy the reviewed candidate to disposable. Stop after a fresh job discovers, reads and expands a hint through the installed API. Record production acceptance separately under the applicable promotion route.
 
 **First live Flow issue.** Submit the outcome once to the rehearsed maintenance pattern. “When the Scoper opens a job, it can point the Reviewer to useful lines in the job’s pinned sources. The Reviewer can read them and expand within its existing access after the branch advances.” Flow provisions its agents and advances their handoffs. The first Scoper and Coder use existing pinned whole-file reads and source tools to build the feature. The issue supplies criteria and authorized sources. The agents discover the implementation and author the change and regression themselves.
 
@@ -138,6 +180,12 @@ Deliver the registered reader (proposed `source.excerpt.v1`) and the job-binding
 
 ### P3-05A Group Flow role threads in the app
 
+**Assignment checkpoints.**
+
+1. Give Scoper only the outcome brief below. Stop after it passes useful pinned hints to Tester and Coder and the receiving role demonstrates one hinted read.
+2. Use those hints to create one top-level role-named thread under Ascin Flows. Stop after the desktop shows its assignment and activity. Record read count and time through both the first passing patch and Coder handoff.
+3. Add role numbering and verify a second thread has a unique number. Stop after a pause or restart resumes the original thread with its existing title. Verify further roles and visibility separately.
+
 **Priority.** This is the next live brief after installed P3-05 acceptance. Give the following text to the Scoper as the entire feature brief.
 
 > Put the threads for Ascin maintenance work together in a project called Ascin Flows. Name each thread for the role doing the work and give each new thread the next number for that role, such as Coder 1 and Coder 2. Make it easy to tell which issue it belongs to from the assignment it received. I want each role to appear as its own thread in the app so I can open it and see what it was asked to do and what it has done. Keep that thread easy to find when the role pauses, resumes or hands work off. I should be able to follow the work while Flow is running it.
@@ -148,6 +196,12 @@ Deliver the registered reader (proposed `source.excerpt.v1`) and the job-binding
 
 ### P3-06 Use excerpts to build the session-usage connector
 
+**Assignment checkpoints.**
+
+1. Expose read-only usage for one authorized job and report unavailable totals. Stop after direct and manual-chain access agree and another job is denied.
+2. Capture reported usage for one fixture assignment and verify repeated, partial and final reports. Hand off the accounting receipts.
+3. Enroll the connector on the target and invoke it through Flow. Stop after a fresh job reads the authorized usage from the installed revision.
+
 **Assignment.** After P3-05A, submit the session-usage issue through the same Flow pattern. Give a different managed author a fresh job on the promoted revision, with P3-05 hints pointing to the adapter, assignment record and a relevant test. Ask for a read-only way to see usage for assignments in an authorized job. The author reads an excerpt, expands where needed, records the connector patch in the case and exercises Tester’s regression. Implementer publishes the reviewed source and the authorized registration binds its operation to the enrolled receiver. Have that receiver load and confirm the reviewed implementation using a registered deployment mechanism. A new operation row alone cannot change the receiver's executable. If the selected runtime lacks that mechanism, the managed author supplies the smallest reusable adapter through the maintenance path. Keep receiver credentials with the enrolled host. The Tester authors the initial regression and captures the failing baseline, the Reviewer validates the case patch independently and the Acceptor calls the deployed operation. Capture which feature revision the author's read used.
 
 **Contract.** Proposed operation `session.usage.v1` returns visible assignment identity, state, model/effort, timing and tool-call counts where available. Include the observation source and time. Start with unavailable token fields set to `null` and a reason. Then have the provider adapter capture usage for the matching session and assignment, distinguishing observed partial and final counts. Deduplicate repeated cumulative updates across reconnects. Where the provider has no trustworthy count, report that fact. Bind the connector's read to the caller's job or an explicit delegated scope. Use a scoped grant or opaque per-call reference on the receiver side.
@@ -156,15 +210,89 @@ Deliver the registered reader (proposed `source.excerpt.v1`) and the job-binding
 
 ### P3-07 Pin independent checks and protect promotion
 
+**Assignment checkpoints.**
+
+1. Require one independently owned check pinned to the exact candidate and target. Stop after an omitted or failed check prevents activation.
+2. Add a second named check and rehearse migration of both. Hand off the restored requirements and receipts.
+3. Exercise the forward generation guard and identical replay. Test separately authorized rollback against the last confirmed release, then hand off the selection and recovery evidence.
+
+**Publication preflight checkpoint.** Allow Implementer to prepare an integration candidate and receive build diagnostics before it has permission to publish. The Test Deployer requests a compiled check against the exact reviewed tree through a scoped build-only worker. Route a mechanical correction, such as updating a declared migration array length after adding an entry, to Implementer. Route changes to behavior, schema semantics or permissions to Coder. Preserve Tester’s original failing case and have the independent checker verify each replacement candidate. Request the exact publication grant only after the required checks settle successfully. When a grant is the only missing prerequisite, surface it to the authorized decision maker and keep the checked candidate ready.
+
+**Preflight acceptance.** Supply a candidate whose case tests pass but whose Rust build fails. Verify that the compiled failure produces a receipt before publication and reaches the responsible role. Correct it, verify that the previous check and grant cannot authorize the replacement, and publish only the newly checked candidate. Exercise a successful check followed by a delayed grant and verify that one approval dispatches publication without repeating authoring or the build. The Test Acceptor verifies installed behavior after deployment.
+
+**Build once before publication.** After independent review, Flow invokes the registered build tool for the exact candidate in a scoped worker. Retain the release artifact and its digest with the build receipt. Pass compile diagnostics through the existing repair and re-review route. Publish the case using the exact passing build and review receipts. For that case, deployment reuses the stored release bytes, still runs the independent release checks, and verifies the installed digest on disposable. A combined revision needs its own build, and production promotes exactly the combined bytes verified on disposable.
+
+**Java follows the same Flow.** Enroll a Java build recipe selected by job type and target, using the project's pinned JDK, build configuration and inputs. It should use the same build stage, invocation timing, deadlines, diagnostics and repair rules as Rust. Return the packaged artifact digest on success. Keep Java packaging and diagnostic parsing in the registered builder and keep target-specific verification in the deployment receiver. Select the normal deployment route from the job type and enrolled target. Use the Deployer role for exceptions that require judgment, such as an ambiguous target outcome or a recovery decision. Exercise a compile failure, an unavailable builder and a successful artifact handoff before enabling the Java route.
+
 **Owners.** The tool owner pins mandatory baseline suites independently of the candidate. Scoped managers can append named receiver-specific requirements. Independent validation runs under a named principal in a separately owned job and links the exact input, artifact, test revision and result. Require distinct, non-null author and validation owners. Freeze the owner suite independently of the candidate so editing its tests cannot remove a required check. Author-supplied regressions add evidence. Core verifies the applicable suite revisions, approval, source ancestry and expected serving generation at selection. Launcher or receiver confirms the installed digest.
 
 **Acceptance.** Two independently added checks survive migration and both apply. Exercise a failed required check, a candidate validated against an earlier serving head, a generation race, and an identical signed retry. Concurrent candidates can be published and checked while the old tool serves. A stale candidate needs a valid new integration and evidence before selection. Exercise the existing signed compatible rollback via `release.activate.v1`, add distinguishable rollback authority and audit the previous selection, target, signer and reason. Test the same independence at tool activation and host release promotion. [Checks](src/capabilities.rs) · [Tool selection](src/revisions.rs) · [Release fixture](tests/native_rollout.py)
 
+### P3-07A Deploy explicit production batches
+
+**Checkpoint 1. Prove the disposable handoff with one job.** Give the Scoper this limited brief.
+
+> Let one maintenance job reach disposable acceptance and then wait for an explicit production decision. Make the smallest change that keeps the current disposable deployment and testing behavior and prevents that job from starting production on its own. As soon as the Tester’s regression passes, save the patch and hand it to the Reviewer. The Test Deployer and Test Acceptor should take that exact candidate through disposable. End this assignment when the disposable result is recorded and the job is visibly waiting for a batch.
+
+Record the time and source reads through first pass and handoff. Use the existing route and case checks to demonstrate this checkpoint. Record any remaining batch functionality for the next issue.
+
+**Checkpoint 2. Record the explicit batch request.** In a fresh assignment, add authorized eligibility selection, immutable membership and expected generation, and queue behavior. Prove that a late job cannot enter an admitted batch, and that a stale generation requires a fresh trigger. Use isolated tests and hand off when that contract passes.
+
+**Checkpoint 3. Deploy and accept the combined batch.** In a fresh assignment, verify the combined artifact, deploy once, record per-job production results and cover restart and recovery. Use an isolated production receiver until this checkpoint passes.
+
+**Per-job route.** Each job publishes its reviewed change, builds it, deploys to disposable and gets an independent Test Acceptor result. A passing job becomes eligible for a production batch and releases its active authoring slot. Other issues can keep working and testing while approved changes accumulate. Record the approved commit, the disposable artifact digest and the acceptance receipt for each eligible job.
+
+**Explicit trigger.** An authorized caller chooses the jobs and starts a batch. Freeze membership, the expected production generation and the reviewed changes at admission. Later arrivals remain eligible for another batch. Combine changes on the expected production base and verify the combined build on disposable. Reuse an artifact when its digest already matches the verified combined candidate. Send conflicts or material adjustments back for review before promotion.
+
+**Production route.** Use one durable deployment and acceptance run per production receiver. A second explicit trigger waits while the receiver has an active production batch, including during recovery or rollback. The Production Deployer installs the verified combined artifact once. The Production Acceptor verifies its serving identity and runs the included jobs' checks together on that deployment. Record a separate acceptance result for each issue. Close each issue on its own passing result and route failed or blocked checks through the agreed recovery decision.
+
+**Acceptance.** Run two jobs through disposable acceptance. Verify neither starts production while the batch gate is idle. Explicitly start a batch and verify one build identity, one production deployment and one acceptance run with a result for each job. While it runs, make a third job eligible and submit a second batch. Verify the later job cannot alter the active batch and the second deployment waits. Restart across the production switch and confirm the original request and acceptance resume without a second installation. Exercise a conflict while composing the batch and a failed production acceptance. Retain the signed authorization and per-job evidence. Complete this checkpoint before concurrent live maintenance.
+
+### P3-07B Clean scratch after each job
+
+**Assignment checkpoints.**
+
+1. Reclaim one successful disposable job’s temporary build directory after retaining its patch and receipts. Stop when the next role can use the retained evidence.
+2. Extend cleanup to failure, cancellation and restart. Stop after a paused job, shared build and mounted path demonstrably survive.
+3. Exercise low-space admission and safe retry with the archive unavailable. Hand off the disk and recovery observations.
+
+**Priority.** Deliver this before concurrent live maintenance. Each job and test run owns its temporary checkout, build targets and working files. On success, failure or cancellation, register the retained receipts, artifacts and candidate pins required by the next role. Then remove that job's regenerable scratch. Resumable jobs keep only what they need to resume. Shared caches and rollback data require an explicit hold until their last user releases them.
+
+**Retention.** Keep receipts, checks, reports and published artifacts that the approved workflow or recovery procedure references. Use the private Ascin archive on the deliveries NAS for selected historical evidence. Copy and verify the retained files before removing the local originals. Keep service credentials and active datasets in their original private custody. If the archive is unavailable, keep the required evidence locally and continue cleaning regenerable scratch.
+
+**Acceptance.** Run successive jobs through success, failure and cancellation. Verify temporary checkouts and per-job build targets are reclaimed at settlement, downstream roles can still retrieve the evidence, and a paused job can resume from its retained state. Repeat cleanup after a restart and check that active jobs, shared builds, mounted paths and rollback artifacts remain usable. Record bytes reclaimed and available disk space. Set a free-space threshold to pause new space-intensive work before the host volume fills.
+
+### P3-07C Reclaim scratch after production acceptance
+
+**Assignment checkpoints.**
+
+1. Trigger cleanup for one accepted production deployment on a disposable rehearsal host. Stop when its scratch is reclaimed and both serving and rollback inputs remain readable.
+2. Verify selected NAS evidence and restart during cleanup. Stop after an identical trigger resumes with one receipt and another job’s scratch stays usable.
+3. Exercise blocked acceptance and rollback independently. Hand off retained recovery data and the cleanup disposition.
+
+**Trigger.** After the Production Acceptor closes the batch and records the installed identity and per-job results, enqueue one cleanup operation keyed to the deployment receipt. Flow schedules it and records the result. The deployed release stays accepted if cleanup needs to retry. Failed or blocked acceptance retains scratch required to investigate or roll back until recovery settles.
+
+**Cleanup.** Remove the completed batch's temporary build targets, checkouts and staging copies once their active holds are released. Retain the serving release and dataset, the previous confirmed recovery inputs, the reviewed source pins, the signed deployment and per-job acceptance receipts. For historical evidence selected for NAS retention, verify its digest after copying it to the private Ascin archive before releasing its local copy. If the archive is unavailable, keep that evidence locally and reclaim regenerable scratch independently.
+
+**Acceptance.** Complete a production batch with two issues and verify one cleanup receipt for the deployment. Confirm both job histories and the deployed release remain readable and that rollback still selects the retained release and dataset. Verify a concurrent job's scratch survives. Restart during cleanup, replay its trigger and confirm it picks up without deleting protected data or counting reclaimed bytes twice. Record reclaimed bytes and host free space.
+
 ### P3-08 Bound concurrency and resume a paused issue
+
+**Assignment checkpoints.**
+
+1. Pause one job for a time allowance. Verify owner-only Continue and Cancel, retained receipts and a terminal result on Cancel. Hand off the two outcomes.
+2. Repeat for a token allowance and exercise restart, writer conflict and competing decisions. Hand off persisted usage and the single accepted decision.
+3. Deliver one opted-in owner notice back to the originating app thread. Stop after the relay posts once and the human can answer through Core. Exercise offline delivery and acknowledgment replay separately.
+4. Run one overlapping pair, then verify the six-issue capacity limit, released slots and fair queueing in a separate load exercise. Hand off observed capacity and wait times.
+5. Exercise two failed reworks and version-specific acceptance on a shared build. Stop after one issue closes independently and the other waits for its authorized decision.
 
 **Owners.** Core admits up to six active logical issues. All Core jobs for one issue share one reservation. A pause for owner approval releases that reservation. When the owner approves continuation, Core reserves a free slot or queues the approved issue until one becomes available. A bounded provisioning pool serves independent assignments. Start with measured capacity. Keep fair service for ready routes, short work and polls during long builds. Flow decides how an issue responds to a recorded pause. The adapter supplies observed usage to the enforcement point. Record per-operation timeout, cancellation, retry and uncertain-outcome policy in the run profile. An assignment cannot extend its own allowance. A yielded wait stops consuming execution time. Measure the starting allowance before setting a production default.
 
 **Owner decision at the limit.** When an assignment reaches its time or token allowance, Flow pauses the affected issue and presents **Continue** and **Cancel** to its owner. Show the role, which allowance ran out, recorded usage and what continuation would grant. Keep the provider session reference, source pins, artifacts and tool receipts. Continue records the owner's approval and queues the same assignment for another attempt. If the hub's daily ceiling is exhausted, explain when capacity reopens and keep Cancel available. Cancel records the terminal decision for the logical issue, releases any reserved capacity and prevents new assignments or promotion. Preserve settled receipts and reconcile any external operation whose result is unknown.
+
+**Wake the originating thread.** When an authorized user starts an issue from an app thread, let the user opt in to owner-gate notices there. An app-side relay enrolls the host and thread identity, bound to the same user and issue. Flow records the destination and enqueues one durable notice when a gate opens for scope, allowance, rework or approval. Carry the gate ID, issue, role, reason and available decisions. The relay posts a follow-up into the existing thread so it can present the question. The follow-up carries no approval authority. The human response still goes through the authenticated Core gate. Reuse the event and receiver contracts for delivery while keeping thread access and credentials with the relay. Leave the gate pending when the thread is unavailable. Persist delivery acknowledgments, and reconcile an uncertain post before retrying when the app does not accept an idempotency key.
+
+**Thread wake checks.** Start a disposable issue from a known, opted-in thread and close the view. Confirm the gate causes one visible follow-up in that thread, including when Flow and the relay restart during delivery. Confirm a busy thread keeps the notice pending until it can be delivered. Reject an unbound or changed destination and a decision submitted without owner authority. Verify a pending or failed notice leaves the original gate reviewable through the ordinary Flow status operation. Confirm the app-side relay can actually post from the installed service before enabling event-driven delivery.
 
 **Gate tests.** Exercise Continue and Cancel after both a time pause and a token pause. Verify only the authorized owner or operator can decide, repeating a request is safe, and concurrent Continue and Cancel settle to a single durable decision. Restart Flow and Core around the decision. Verify continued work keeps its pins and receipts, a cancelled issue never dispatches a successor, and unaffected issues keep moving. Treat a provider writer conflict as a recoverable resume problem and preserve the approved decision and evidence.
 
@@ -172,9 +300,15 @@ Deliver the registered reader (proposed `source.excerpt.v1`) and the job-binding
 
 Observe overlapping assignments on capable workers and unique sessions. Enforce the chosen wall-clock and token allowances, surface incomplete accounting, and pause only the affected issue. Persist spent allowances, candidate and resume position. Release idle worker capacity during an approval wait. An authorized, idempotent continuation increases only that issue's allowance. Exercise a held external-call lease independently of a yielded wait. Record queue delay, poll lag, usage where reported and time spent waiting. [Reservation](src/provision.rs) · [Leases](src/waits.rs)
 
-**Workflow cases under load.** Two integrated issues can wait for one build. Associate its immutable source revision, artifact location and included issues. An Acceptor tests each issue on that exact deployment. A passing issue closes, a failed issue returns to the responsible role and a blocked issue waits. Preserve the test ID and the issue or requirement each regression protects, including failures affecting other issues. A changed artifact reruns the applicable tests. Exercise the first failed rework routing automatically and the second distinct failure pausing just that issue. Verify a third attempt is refused until the issue owner approves continuation. Replay that approval and confirm it adds exactly two attempts, once, to the cumulative record. Build waits, blocked environments, duplicate reports, new artifacts, agent changes and restarts consume no extra attempts and never reset the count.
+**Workflow cases under load.** Two disposable-accepted issues can wait for one explicitly triggered production batch under P3-07A. Associate its immutable source revision, artifact location and included issues. An Acceptor tests each issue on that exact deployment. A passing issue closes, a failed issue returns to the responsible role and a blocked issue waits. Preserve the test ID and the issue or requirement each regression protects, including failures affecting other issues. A changed artifact reruns the applicable tests. Exercise the first failed rework routing automatically and the second distinct failure pausing just that issue. Verify a third attempt is refused until the issue owner approves continuation. Replay that approval and confirm it adds exactly two attempts, once, to the cumulative record. Build waits, blocked environments, duplicate reports, new artifacts, agent changes and restarts consume no extra attempts and never reset the count.
 
 ### P3-09 Build on a leased Cargo worker
+
+**Assignment checkpoints.**
+
+1. Run one pinned Cargo recipe on one leased worker and retrieve the digest-verified artifact. Hand off source, recipe, target and binary receipts.
+2. Interrupt the worker before and after upload. Stop after the original invocation reconciles without duplicate publication.
+3. Test renewal, expiry, cancellation and stale reports separately. Hand off the lease and denial evidence.
 
 **Owners.** Core binds the eligible worker to the authorized invocation and attempt. The registered worker fetches the exact source from the registered repository, runs the pinned Cargo recipe in its isolated workspace and uploads the binary by digest. Stream and verify large outputs before publication. Repurpose the existing worker claim, renewal, deadline and report contracts for the native build/check route. Keep the local Linux builder usable.
 
@@ -182,11 +316,23 @@ Observe overlapping assignments on capable workers and unique sessions. Enforce 
 
 ### P3-10 Verify retention, drain and recovery
 
+**Assignment checkpoints.**
+
+1. Archive one release evidence package and read it back by digest. Stop after detecting a bad copy without releasing local data.
+2. Exercise interrupted publication, two repositories and active holds against archive cleanup. Hand off the retention receipts.
+3. Rehearse migration inventory and drain across held and yielded sessions. Stop with an attributable rollback or restore-based recovery record, then exercise the other mode separately.
+
 **Owners.** Registered archive and cleanup tools copy retained Git pins, candidate manifests, executables, recovery packages, test reports and approval/failure evidence to the chosen off-drive destination. Read back the copy, verify repository and commit or content digest, then record its location. Release the corresponding local data only after implementation and approval, verified retention and release of active holds. Worker storage syncs staged bytes and the directory entry before acknowledging a durable artifact.
 
 **Acceptance.** Interrupt publication and verify absent or intact content. Keep two repos with the same commit distinguishable. Exercise missing and corrupt copies, active consumers and retried cleanup. Extend P3-01's migration inventory to every new Phase 3 record, with each retained/rebuilt/ephemeral category and permitted transformation explained. Verify a missing authority row or source hint fails rehearsal. Drain once with a held session and once with a yielded slot. Recover the attributed failure and last known outcome after compatible rollback and after restore-based recovery from an incompatible upgrade. Keep a timestamped failure, affected operation and user-visible warning outside the replaceable dataset. Apply a safe, preauthorized rollback when the operation contract supports it. Otherwise preserve evidence and pause for a decision. [Migration snapshot](src/migration_snapshot.py) · [Launcher journal](src/host_journal.py) · [Native fixture](tests/native_rollout.py)
 
 ### P3-11 Prove live installed self-maintenance
+
+**Assignment checkpoints.**
+
+1. On disposable, submit one live change by outcome alone. Stop after the exact authorized candidate passes a signed takeover and a fresh job demonstrates the new behavior.
+2. Submit a second live issue that uses the installed capability from the first. Stop after the second takeover and a third fresh job verify the final revision.
+3. Verify the direct and portal paths under the same grants, including direct use while the portal is offline. Hand off the installed evidence and any manual intervention still required.
 
 **Gate.** Use a nominated disposable Linux x86-64 installation with a signed-in provider and an independent approval key holder. Record target, starting release/schema, provider/model/effort, allowance, expected effects and rollback path. Run the deterministic suites first, then submit the installed work through the same external Flow entry point used for P3-05 and P3-06. Extend the live self-maintenance fixture to give the author the behavior and acceptance conditions. Keep independent baseline expectations with the Tester. An operator may bootstrap and sign the reviewed release. Mark any manual patch, private transfer or per-feature registry wiring as a gap in self-maintenance.
 

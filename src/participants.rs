@@ -179,7 +179,23 @@ pub async fn handoff(
     else {
         return Err(forbidden());
     };
-    if !actor.job(&db, &job).map_err(internal)? {
+    let review_to_compiler = match &actor {
+        Actor::Participant(dispatcher) => db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM calls c JOIN assignment_calls ac ON ac.invocation=c.id
+              JOIN occurrences o ON o.id=ac.assignment
+              JOIN calls report ON report.id=o.report JOIN json_each(report.result,'$.evidence') e
+              JOIN participants p ON p.id=?3 AND p.role='compile.v1'
+              WHERE c.id=?1 AND o.dispatcher=?2 AND c.tool='case.check.v1' AND e.value=c.id
+                AND json_extract(c.result,'$.passed')=1 AND json_type(c.result,'$.commit')='text'
+                AND json_extract(report.result,'$.outcome')='passed')",
+                params![call, dispatcher, recipient],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(internal)?,
+        _ => false,
+    };
+    if !review_to_compiler && !actor.job(&db, &job).map_err(internal)? {
         return Err(forbidden());
     }
     let eligible:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM participants p JOIN agent_roles r ON r.id=p.role JOIN jobs j ON j.source_set=r.source_set AND j.receiver=p.receiver WHERE j.id=? AND p.id=?)",params![job,recipient],|r|r.get(0)).map_err(internal)?;

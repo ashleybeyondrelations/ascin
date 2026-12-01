@@ -171,8 +171,12 @@ def run(provider, request, recovery=None):
                input=[{"type": "text", "text": instructions}])["turn"]["id"]
     try:
         if title:
-            # The provider persists the first user message when the turn starts.
-            rpc(6, "thread/name/set", threadId=session, name=title)
+            try:
+                rpc(6, "thread/name/set", threadId=session, name=title)
+                title = None
+            except RuntimeError as error:
+                # The first message may not yet have flushed to the thread store.
+                print(str(error), file=sys.stderr, flush=True)
         while True:
             msg = next_message()
             fields = msg.get("params", {})
@@ -202,6 +206,12 @@ def run(provider, request, recovery=None):
         raise
     finally:
         if request.get("role_thread_number") is not None and provider.poll() is None:
+            if title:
+                deadline = time.monotonic() + 2
+                try:
+                    rpc(8, "thread/name/set", threadId=session, name=title)
+                except (AllowancePause, RuntimeError, BrokenPipeError) as error:
+                    print(str(error), file=sys.stderr, flush=True)
             deadline = time.monotonic() + 2
             try:
                 rpc(7, "thread/unsubscribe", threadId=session)

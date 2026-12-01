@@ -14,6 +14,12 @@ def packet(text):
     return task("artifact.put.v1",{"content":text,"sha256":hashlib.sha256(text.encode()).hexdigest()})
 
 
+def rust_patch(array_type):
+    return ("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n"
+            "-pub const MIGRATIONS: [u32; 1] = [1];\n"
+            f"+pub const MIGRATIONS: {array_type} = [1, 2];\n")
+
+
 def perform(context):
     stage=context["stage"]
     evidence=context["evidence"]
@@ -36,7 +42,10 @@ def perform(context):
         yield report("passed","The serving baseline fails the initial regression.",[test,baseline])
     elif stage=="Coder":
         revised=context.get("owner_decision")=="Continue after two failed reviews."
-        patch=yield packet("--- a/counter.py\n+++ b/counter.py\n@@ -1,2 +1,2 @@\n def count():\n-    return 1\n+    return "+("2" if revised else "3")+"\n")
+        diff = "--- a/counter.py\n+++ b/counter.py\n@@ -1,2 +1,2 @@\n def count():\n-    return 1\n+    return "+("2" if revised else "3")+"\n"
+        if revised:
+            diff += rust_patch("[u32; 1]")
+        patch = yield packet(diff)
         regression=next(r["result"] for r in evidence if r["tool"]=="artifact.put.v1")
         checked=yield task("case.check.v1",{"regression":regression,"patch":patch["result"]})
         yield report("passed","Proposed a patch against the original base.",[patch,checked])
@@ -46,11 +55,18 @@ def perform(context):
         artifacts=[r["result"] for r in evidence if r["tool"]=="artifact.put.v1"]
         checked=yield task("case.check.v1",{"regression":artifacts[0],"patch":artifacts[-1]})
         yield report("passed" if checked["result"]["passed"] else "failed","Independent regression checked.",[checked])
+    elif stage=="Repair":
+        assert "E0308" in context["compile_diagnostic"], context
+        regression=next(r["result"] for r in evidence if r["tool"]=="artifact.put.v1")
+        patch=yield packet("--- a/counter.py\n+++ b/counter.py\n@@ -1,2 +1,2 @@\n def count():\n-    return 1\n+    return 2\n" + rust_patch("[u32; 2]"))
+        checked=yield task("case.check.v1",{"regression":regression,"patch":patch["result"]})
+        assert checked["result"]["passed"], checked
+        yield report("passed","Corrected the migration array length.",[patch,checked])
     elif stage=="Implementer":
         assert [entry["decision"] for entry in context["case_owner_decisions"]]==[
             "The expected count is two.","Continue after two failed reviews."]
         reviewed=next(r for r in reversed(evidence) if r["tool"]=="case.check.v1" and r["result"]["passed"])
-        published=yield task("case.publish.v1",{"check":reviewed["id"]})
+        published=yield task("case.publish.v1",{"check":reviewed["id"],"preflight":context["compile_receipt"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
     elif stage in ("Acceptor","AcceptProduction"):
         observed="Verify" if stage=="Acceptor" else "ObserveProduction"
@@ -75,6 +91,7 @@ for line in sys.stdin:
     elif method in ("thread/start","thread/resume"):
         p=msg["params"]
         title=None
+        title_attempted=False
         creating=method=="thread/start"
         if creating:
             assert p["projectId"]=="ascin-flow-fixture" and not p["ephemeral"]
@@ -85,16 +102,23 @@ for line in sys.stdin:
                                 "model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
     elif method=="thread/name/set":
         assert creating and msg["params"]["threadId"]=="fixture"
-        title=msg["params"]["name"]
-        role={"AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer"}.get(context["stage"],context["stage"])
-        assert title.startswith(role+" "),title
-        number=int(title.removeprefix(role+" "))
-        counts_path=Path("../role-thread-numbers.json")
-        counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}
-        assert number==counts.get(role,0)+1,(role,number,counts)
-        counts[role]=number
-        counts_path.write_text(json.dumps(counts))
-        emit(id=msg["id"],result={})
+        retry=title_attempted
+        title_attempted=True
+        if context["stage"]=="Scoper" and not retry:
+            emit(id=msg["id"],error={"code":-32000,"message":"rollout is empty"})
+        else:
+            title=msg["params"]["name"]
+            role={"Repair":"Implementer","AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer"}.get(context["stage"],context["stage"])
+            assert title.startswith(role+" "),title
+            number=int(title.removeprefix(role+" "))
+            counts_path=Path("../role-thread-numbers.json")
+            counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}
+            assert number==counts.get(role,0)+1,(role,number,counts)
+            counts[role]=number
+            counts_path.write_text(json.dumps(counts))
+            emit(id=msg["id"],result={})
+            if retry:
+                continue
     elif method=="thread/unsubscribe":
         assert msg["params"]["threadId"]=="fixture"
         Path("fixture-thread-released").write_text("fixture")

@@ -114,11 +114,23 @@ pub fn open_in(
         );
     }
     // A handoff names a successful proposal receipt; callers cannot supply arbitrary Git IDs.
+    if request.job_type == "ascin.preflight.v1" && request.candidate.is_none() {
+        return Ok(Opening::Unbound);
+    }
     let candidate = if let Some(call) = &request.candidate {
         let found:Option<(String,String,String)> = tx.query_row(
             "SELECT parent.receiver,s.path,json_extract(c.result,'$.commit') FROM calls c
              JOIN jobs parent ON parent.id=c.job JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
-             WHERE c.id=? AND c.tool IN ('source.apply.v1','case.publish.v1') AND c.state='succeeded'",[call],
+             WHERE c.id=?1 AND c.state='succeeded' AND (
+                (?2<>'ascin.preflight.v1' AND c.tool IN ('source.apply.v1','case.publish.v1'))
+                OR (?2='ascin.preflight.v1' AND c.tool='case.check.v1' AND EXISTS (
+                    SELECT 1 FROM assignment_calls ac JOIN occurrences o ON o.id=ac.assignment
+                    JOIN calls report ON report.id=o.report JOIN json_each(report.result,'$.evidence') e
+                    WHERE ac.invocation=c.id AND e.value=c.id
+                    AND json_extract(report.result,'$.outcome')='passed'
+                    AND json_extract(c.result,'$.passed')=1
+                    AND json_type(c.result,'$.commit')='text'
+                )))",params![call,request.job_type],
              |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((receiver, path, oid)) = found else {
             return Ok(Opening::Unbound);

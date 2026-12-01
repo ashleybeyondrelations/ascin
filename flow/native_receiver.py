@@ -81,6 +81,8 @@ class NativeTargets:
         stage=read(directory/"stage.json")
         if stage["commit"]!=publication["commit"]:
             raise ValueError("prepared release does not match the reviewed commit")
+        if "artifact_sha256" in publication and stage["artifact_sha256"]!=publication["artifact_sha256"]:
+            raise ValueError("prepared release does not match the reviewed build artifact")
         if target=="production":
             verified=self.receipt(inputs["disposable_verification"],"maintenance.observe.v1")
             acceptance=self.record(inputs["disposable_acceptance"],"case.report.v1")
