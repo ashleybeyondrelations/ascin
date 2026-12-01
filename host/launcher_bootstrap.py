@@ -184,7 +184,7 @@ class Bootstrap:
         else:
             module=package/"host_launcher.py"
             args=[verb,*args]
-        os.execve("/usr/bin/python3", ["python3","-B",module,self.root,*args],env)
+        os.execve("/usr/bin/python3", ["/usr/bin/python3","-B",module,self.root,*args],env)
 
 
 def sync_directory(path):

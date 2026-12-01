@@ -8,6 +8,8 @@ The code reviewed is the `409ddd5` implementation in checkout `751b1d6` (schema 
 
 Existing tests cover delegated tool/check/consumer registration, selection while old calls retain pins, and SourceSet replacement for future jobs. Two installed self-maintenance takeovers were recorded with a scripted provider. Those tests establish mechanics. The separate Flow process, its restartable agent chain and the two live features authored through that chain are planned acceptance work. [Capability fixture](tests/capability.py) · [Installed fixture](tests/self_maintenance.py) · [Review reconciliation](IMPLEMENTATION-BRIEFS.md#disposition-of-the-external-briefs)
 
+The standalone Core read and revocation checkpoint has passed on a disposable Linux hub. The next brief enrolls the scoped roles and worker for the maintenance chain. [P3-01 results](IMPLEMENTATION-BRIEFS.md#p3-01-prove-standalone-coordination)
+
 ## Phase 3. Managed feature authoring and in-place self-maintenance
 
 | Checkpoint | Deliverable and evidence | Briefs |

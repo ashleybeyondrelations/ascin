@@ -215,7 +215,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
                 .args(["/work", "--chdir", "/work", "--", "/usr/bin/python3"]);
             cmd
         } else {
-            Command::new("python3")
+            Command::new("/usr/bin/python3")
         };
         let mut process = command
             .args([

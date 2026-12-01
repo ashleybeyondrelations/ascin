@@ -2,14 +2,65 @@
 from pathlib import Path
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError
 
 from git_pin import HUB, PROJECT, OPEN, hub
+
+
+sys.path.insert(0, str(PROJECT / "src"))
+from migration_snapshot import backup_database, snapshot_inventory, verify_continuity
+
+
+def check_inventory(root, database):
+    original = snapshot_inventory(database)
+    for table, statement in (
+        ("agent_profiles", "UPDATE agent_profiles SET model='different'"),
+        ("agent_actions", "DELETE FROM agent_actions WHERE role='tester.v1'"),
+        ("agent_roles", "DELETE FROM agent_roles WHERE id='tester.v1'"),
+        ("tools", "UPDATE tools SET definition='{}'"),
+        ("unclassified", "CREATE TABLE unclassified(id TEXT)"),
+    ):
+        damaged = root / (table + ".sqlite")
+        backup_database(database, damaged)
+        with sqlite3.connect(damaged) as db:
+            db.execute(statement)
+        try:
+            verify_continuity(original, snapshot_inventory(damaged))
+        except ValueError as error:
+            assert table in str(error), error
+        else:
+            raise AssertionError(f"undetected change in {table}")
+
+
+def check_seed_transitions(root, database):
+    historical = root / "historical.sqlite"
+    with sqlite3.connect(historical) as db, sqlite3.connect(database) as current:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("CREATE TABLE tools(id TEXT PRIMARY KEY, definition TEXT NOT NULL)")
+        db.executemany("INSERT INTO tools VALUES (?, ?)", current.execute("SELECT * FROM tools"))
+        db.execute("CREATE TABLE workspace(path TEXT NOT NULL)")
+        db.execute("INSERT INTO workspace VALUES (?)", (str(root),))
+        db.execute("CREATE TABLE calls(id TEXT PRIMARY KEY, tool TEXT REFERENCES tools(id), "
+                   "state TEXT NOT NULL, detail TEXT, artifact_sha256 TEXT)")
+        # Apply the project's migration scripts and compare each populated historical schema.
+        scripts = {}
+        for path in (PROJECT / "src").glob("*.sql"):
+            sql = path.read_text()
+            version = re.search(r"PRAGMA user_version=(\d+)", sql)
+            if version:
+                scripts[int(version[1])] = sql
+        for version in range(1, len(scripts) + 1):
+            db.commit()
+            before = snapshot_inventory(historical)
+            db.executescript(scripts[version])
+            verify_continuity(before, snapshot_inventory(historical))
 
 
 def invoke(api, invocation, job, tool, data, state="succeeded"):
@@ -43,6 +94,8 @@ def exercise(root):
         api("/jobs/tester", release_job)
         commit("different pin")
         api("/jobs/mismatch", release_job)
+    check_inventory(root, state / "coordination.sqlite")
+    check_seed_transitions(root, state / "coordination.sqlite")
     # Seed known receipts in this disposable fixture. Use the actual test hub as the archived binary.
     with HUB.open("rb") as binary:
         digest = hashlib.file_digest(binary, "sha256").hexdigest()

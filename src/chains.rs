@@ -345,13 +345,33 @@ pub fn tick(tx: &mut rusqlite::Transaction) -> store::Result<bool> {
                 pin["sources"].to_string()
             ],
         )?;
-        if !matches!(
-            store::admit_linked(&save, call, &step.tool, Some(&job), &mapped, None)?,
-            Admission::Accepted(_)
-        ) {
+        // A connector acts on a remote receiver. Its normal job and operation
+        // authorization applies in addition to permission to run this chain.
+        let connector: bool = save.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tools WHERE id=? AND json_extract(definition,'$.protocol') IN ('receiver-json.v1','https-monitor.v1'))",
+            [&step.tool],
+            |row| row.get(0),
+        )?;
+        let admission = if connector {
+            let actor = events::saved_actor(&owner)?;
+            let same_context: bool = save.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND receiver=? AND job_type=?)",
+                params![job, step.receiver, step.job_type],
+                |row| row.get(0),
+            )?;
+            if !matches!(actor, Actor::Operator) && !same_context {
+                return Err("connector step outside authorized job context".into());
+            }
+            store::admit_as(&save, &actor, call, &step.tool, Some(&job), &mapped)?
+        } else {
+            let admission =
+                store::admit_linked(&save, call, &step.tool, Some(&job), &mapped, None)?;
+            save.execute("UPDATE calls SET caller=? WHERE id=?", params![owner, call])?;
+            admission
+        };
+        if !matches!(admission, Admission::Accepted(_)) {
             return Err("step admission declined".into());
         }
-        save.execute("UPDATE calls SET caller=? WHERE id=?", params![owner, call])?;
         save.execute(
             "UPDATE chain_runs SET state='waiting',current_call=? WHERE id=?",
             params![call, id],

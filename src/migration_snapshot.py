@@ -13,6 +13,15 @@ import sqlite3
 # Queries and identities are fixed; none comes from a database or caller.
 # The version is when a category first became part of the coordination schema.
 _CATEGORIES = (
+    ("tools", "SELECT * FROM tools ORDER BY id", ('id',), 0),
+    ("job_types", "SELECT * FROM job_types ORDER BY id", ('id',), 1),
+    ("source_sets", "SELECT * FROM source_sets ORDER BY id", ('id',), 1),
+    ("job_actions", "SELECT * FROM job_actions ORDER BY job_type,tool", ('job_type', 'tool'), 1),
+    ("receiver_bindings", "SELECT * FROM receiver_bindings ORDER BY receiver,job_type", ('receiver', 'job_type'), 1),
+    ("agent_actions", "SELECT * FROM agent_actions ORDER BY role,tool", ('role', 'tool'), 4),
+    ("agent_profiles", "SELECT * FROM agent_profiles ORDER BY id", ('id',), 4),
+    ("agent_roles", "SELECT * FROM agent_roles ORDER BY id", ('id',), 4),
+    ("rollout_gate", "SELECT * FROM rollout_gate ORDER BY singleton", ('singleton',), 7),
     ("source_members", "SELECT * FROM source_members ORDER BY source_set,role,operation", ("source_set","role","operation"), 1),
     ("git_sources", "SELECT * FROM git_sources ORDER BY source_set,role", ("source_set","role"), 2),
     ("workspace", "SELECT * FROM workspace ORDER BY path", ("path",), 0),
@@ -211,9 +220,12 @@ def snapshot_inventory(database: Path) -> dict:
         tables = {
             row[0]
             for row in connection.execute(
-                "SELECT name FROM sqlite_schema WHERE type='table'"
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
             )
         }
+        unknown = tables - {name for name, *_ in _CATEGORIES}
+        if unknown:
+            raise ValueError(f"unclassified migration tables: {sorted(unknown)}")
         records = {}
         for category, query, identity, introduced in _CATEGORIES:
             if category not in tables:
@@ -273,18 +285,41 @@ def _index(rows: list, identity: tuple, category: str) -> dict:
     return indexed
 
 
+# Exact historical seed transitions from git_sources.sql and capabilities.sql.
+_SEED_UPDATES = {
+    ("receiver_bindings", ("ascin.coordination", "ascin.maintenance.v1")):
+        (2, "source_set", "ascin.build-sources.v1", "ascin.build-sources.v2"),
+    ("role_completion", ("tester.v1",)):
+        (13, "tool", "coordination.check.v1", "tool.check.v1"),
+    ("agent_roles", ("tester.v1",)):
+        (13, "handoff", "Return a successful check receipt for the pinned candidate.",
+         "Return independent evidence from the enrolled check for the candidate revision."),
+}
+_RETIRED_TESTER_ACTIONS = {("tester.v1", "coordination.check.v1"), ("tester.v1", "tool.validate.v1")}
+
+
 def verify_continuity(before: dict, after: dict) -> None:
     """Raise ValueError if any historical record or reference was lost/changed.
 
     Schema versions may differ and new rows/columns are allowed. Every column
-    recorded before migration must still exist and match exactly, including
+    recorded before migration must survive the declared seed transitions, including
     NULLs, queued inputs, result text and running invocation state. Columns
     introduced by an additive migration have no historical value to compare.
     """
+    start, end = before["schema_version"], after["schema_version"]
     for category, query, identity, introduced in _CATEGORIES:
         old_rows = _index(before["records"][category], identity, category)
         new_rows = _index(after["records"][category], identity, category)
         for key, old in old_rows.items():
+            if category == "agent_actions" and start < 13 <= end and key in _RETIRED_TESTER_ACTIONS:
+                if key in new_rows:
+                    raise ValueError(f"retired tester action still present: {key!r}")
+                continue
+            update = _SEED_UPDATES.get((category, key))
+            if update:
+                version, column, previous, replacement = update
+                if start < version <= end and old.get(column) == previous:
+                    old = {**old, column: replacement}
             if key not in new_rows:
                 raise ValueError(f"missing historical record in {category}: {key!r}")
             new = new_rows[key]

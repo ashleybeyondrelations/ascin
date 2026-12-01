@@ -42,6 +42,13 @@ def build_fixtures(out):
     text = store.read_text()
     match = re.search(r"const MIGRATIONS: \[.+; (\d+)\] = \[", text)
     schema = int(match[1])
+    # Enroll the future table in both the rehearsal binary and the installed launcher.
+    inventory = fixture / "src/migration_snapshot.py"
+    marker = "_CATEGORIES = (\n"
+    catalogue = inventory.read_text()
+    assert catalogue.count(marker) == 1
+    inventory.write_text(catalogue.replace(marker, marker +
+        f'    ("fixture_epoch", "SELECT * FROM fixture_epoch ORDER BY id", ("id",), {schema + 1}),\n'))
     before = build("first")
     authoring = fixture / "src/authoring.rs"
     text = authoring.read_text()
@@ -52,11 +59,11 @@ def build_fixtures(out):
     text = store.read_text()
     marker = "];\n\npub fn migration_names"
     assert text.count(marker) == 1
-    migration = f'    ("fixture.v{schema + 1}", "CREATE TABLE fixture_epoch(id INTEGER); PRAGMA user_version={schema + 1};"),\n'
+    migration = f'    ("fixture.v{schema + 1}", "CREATE TABLE fixture_epoch(id INTEGER PRIMARY KEY); PRAGMA user_version={schema + 1};"),\n'
     store.write_text(text[:match.start(1)] + str(schema + 1)
                      + text[match.end(1):].replace(marker, migration + marker))
     incompatible = build("incompatible")
-    return before, compatible, incompatible, schema
+    return before, compatible, incompatible, schema, inventory
 
 
 def wait(predicate, seconds=30):
@@ -72,7 +79,7 @@ def wait(predicate, seconds=30):
     raise AssertionError("timed out waiting for fixture condition")
 
 def scenario(root, fixtures):
-    binary, compatible, incompatible, schema = fixtures
+    binary, compatible, incompatible, schema, inventory = fixtures
     repo, base = root/"repository", root/"datasets/current"
     repo.mkdir(parents=True)
     for directory in (base/"artifacts", root/"artifacts", root/"releases", root/"approvals", root/"launcher", root/"bootstrap", root/"bin"):
@@ -85,7 +92,7 @@ def scenario(root, fixtures):
     mirror = root / "second-repository"
     subprocess.run(["git", "clone", "--quiet", "--no-local", repo, mirror], check=True)
     for name in ("host_journal.py","host_launcher.py","rollout_host.py","release_check.py","migration_snapshot.py"):
-        shutil.copy2(source/"src"/name,root/"launcher"/name)
+        shutil.copy2(inventory if name == "migration_snapshot.py" else source/"src"/name,root/"launcher"/name)
     for path in ("src/host_journal.py","src/launcher_bundle.py","host/launcher_bootstrap.py"):
         shutil.copy2(source/path,root/"bootstrap")
     # Faults are injected only into the disposable installed launcher package.

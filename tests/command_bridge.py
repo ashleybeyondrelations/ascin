@@ -94,6 +94,18 @@ def terminal(api,ident):
     raise AssertionError(row)
 
 
+def sensor_chain(operator, run, consume):
+    operator("PUT", "/jobs/watch/chains/" + run, {"chain": "read-sensors", "input": {}})
+    for _ in range(200):
+        result = operator("GET", "/chain-runs/" + run)
+        if result["state"] not in ("ready", "waiting"):
+            return result
+        if result["current_call"]:
+            consume()
+        time.sleep(.02)
+    raise AssertionError(result)
+
+
 def check_binding_changes(admin, operator, register, job, members, repo, commit, state, inventory_cycle):
     source = {"source_set":"shared.v1", "role":"docs", "path":"README.md"}
     operator("PUT", "/jobs/shared-0/schedules/follow", {
@@ -227,6 +239,17 @@ def exercise(root):
         submit("sensors",custom,{})
         consume()
         assert receipt("sensors")["result"]=={"sensor_count":2}
+        admin("/chains/read-sensors", {"steps": [{**job, "tool": custom, "input": {}}]})
+        admin("/chains/read-sensors/participants/site-operator", {})
+        chained = sensor_chain(operator, "sensor-chain", consume)
+        direct = operator("GET", "/resolve/causes/sensors")
+        assert chained["state"] == "succeeded" and chained["outcome"] == direct["invocation"]["result"]
+        steps = [row["id"] for row in operator("GET", "/resolve/invocations?job=watch") if row["id"].startswith("step-")]
+        assert len(steps) == 1
+        cause = operator("GET", "/resolve/causes/" + steps[0])
+        assert cause["connector"] == direct["connector"] == descriptor["serving"]
+        assert cause["step"]["receiver"] == "site" and cause["step"]["run"] == chained["id"]
+        assert cause["step"]["source_set"] == direct["invocation"]["job"]["source_set"]
         # A single approved set is shared by two new jobs. The pre-existing job keeps its scope.
         subprocess.run(["git","-C",repo,"init","-qb","main"],check=True)
         (repo/"README.md").write_text("first")
@@ -299,6 +322,16 @@ def exercise(root):
         assert timing["requested_start_by_ms"]==later and timing["start_by_ms"]<later
         submit("requested-expiry",custom,{},start_by_ms=later)
         denied(lambda:submit("requested-expiry",custom,{}),409)
+        admin.delete("/grants/sensors")
+        denied(lambda:submit("revoked-sensor",custom,{}),403)
+        revoked = sensor_chain(operator, "revoked-sensor-chain", consume)
+        assert revoked["state"] == "failed" and revoked["outcome"] == {"error": "step admission declined"}
+        assert revoked["current_call"] is None
+        print(json.dumps({"operation": custom, "registration": definition, "grant": "sensors",
+                          "direct": direct["invocation"]["id"], "run": chained["id"], "step": steps[0],
+                          "receiver": cause["step"]["receiver"], "connector": cause["connector"],
+                          "source_set": cause["step"]["source_set"], "result": chained["outcome"],
+                          "revoked_direct_status": 403, "revoked_chain_state": "failed"}), flush=True)
         consume()
         denied(lambda:submit("attempt",edit,{"seconds":1,"expected_revision":0}),403)
         for name in ["manager","backup"]:

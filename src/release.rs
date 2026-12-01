@@ -267,7 +267,7 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> 
             .args(["/candidate", "--", "/usr/bin/python3"]);
             cmd
         } else {
-            Command::new("python3")
+            Command::new("/usr/bin/python3")
         };
         let output = command
             .args(["-I", "-c", include_str!("release_check.py")])
