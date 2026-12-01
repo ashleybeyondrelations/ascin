@@ -79,7 +79,6 @@ def exercise(root):
         outstanding=False
         continued=False
         deployed=None
-        production=None
         artifact=None
         state={}
         deadline=time.monotonic()+75
@@ -136,7 +135,7 @@ def exercise(root):
                 admin.call("PUT","/grants/checked-publication",{"recipient":"flow-implementer","tool":"case.publish.v1",
                            "input":{"check":review},"single_use":True})
                 outstanding=True
-            if stage in ("Deploy","Promote"):
+            if stage=="Deploy":
                 with sqlite3.connect(root/"flow.sqlite") as db:
                     saved=db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue,position)).fetchone()
                 if saved:
@@ -147,43 +146,37 @@ def exercise(root):
             if attempt:
                 verb=attempt["tool"]
                 inputs=attempt["input"]
-                if verb in ("maintenance.deploy.v1","maintenance.promote.v1"):
+                if verb=="maintenance.deploy.v1":
                     record=inputs["publication"]
                     assert git("rev-parse",record["reference"])==record["commit"]
                     assert admin.call("GET","/invocations/"+inputs["publication_receipt"])["result"]==record
                     payload=subprocess.check_output(["git","-C",repo,"show",record["commit"]+":counter.py"])
-                    checksum=hashlib.sha256(payload).hexdigest()
-                    if verb=="maintenance.deploy.v1":
-                        deployed,artifact=record["commit"],checksum
-                        path=root/"installed.py"
-                    else:
-                        assert inputs["accepted_artifact"]==artifact==checksum
-                        assert admin.call("GET","/invocations/"+inputs["disposable_verification"])["result"]["artifact_sha256"]==artifact
-                        assert admin.call("GET","/invocations/"+inputs["disposable_acceptance"])["result"]["outcome"]=="passed"
-                        production=record["commit"]
-                        path=root/"production.py"
-                    path.write_bytes(payload)
-                    assert path.read_text()=="def count():\n    return 2\n"
-                    result={"commit":record["commit"],"artifact_sha256":checksum}
+                    deployed,artifact=record["commit"],hashlib.sha256(payload).hexdigest()
+                    (root/"installed.py").write_bytes(payload)
+                    result={"commit":deployed,"artifact_sha256":artifact}
                 else:
-                    assert verb in ("maintenance.observe.v1","maintenance.observe-production.v1")
-                    commit=production if verb=="maintenance.observe-production.v1" else deployed
-                    path=root/("production.py" if verb=="maintenance.observe-production.v1" else "installed.py")
-                    assert admin.call("GET","/invocations/"+inputs["deployment_receipt"])["result"]["commit"]==commit
+                    assert verb=="maintenance.observe.v1",attempt
+                    path=root/"installed.py"
+                    assert admin.call("GET","/invocations/"+inputs["deployment_receipt"])["result"]["commit"]==deployed
                     observed=subprocess.check_output([sys.executable,"-ISB","-c","import runpy,sys;print(runpy.run_path(sys.argv[1])['count']())",path],text=True)
-                    result={"commit":commit,"artifact_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"count":int(observed)}
+                    result={"commit":deployed,"artifact_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"count":int(observed)}
                 target.call("PUT","/outcomes/"+attempt["id"],{"attempt":attempt["attempt"],"outcome":result})
-            if status=="accepted":break
+            if status=="eligible":
+                with sqlite3.connect(root/"flow.sqlite") as db:
+                    published=db.execute("SELECT 1 FROM published_eligibility WHERE issue=?",(issue,)).fetchone()
+                if published:
+                    break
             time.sleep(.06)
-        assert state[2]=="accepted" and stopped and outstanding and deployed==production and production and continued,state
-        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Implementer","Deploy","Verify","Acceptor","Promote","ObserveProduction","AcceptProduction"]
+        assert state[2]=="eligible" and stopped and outstanding and deployed and continued,state
+        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Implementer","Deploy","Verify","Acceptor"]
         assert len({r["id"] for r in history})==len(history)
         status_call={"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}}
         response=owner.call("PUT","/invocations/final-status",status_call)
         for _ in range(100):
             if response["state"]=="succeeded":break
             time.sleep(.05);response=owner.call("GET","/invocations/final-status")
-        assert response["result"]["state"]=="accepted"
+        assert response["result"]["state"]=="eligible"
+        assert response["result"]["production_batches"]==[]
         sources=response["result"]["case_sources"]
         assert [item["decision"] for item in sources["owner_decisions"]]==[
             "The expected count is two.","Continue after two failed reviews."]
@@ -191,7 +184,7 @@ def exercise(root):
         security.call("DELETE","/grants/permit-start")
         reject(403,lambda:owner.call("PUT","/invocations/fresh",start))
         print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],
-              "published":deployed,"serving_count":2,"state":"accepted"}),flush=True)
+              "published":deployed,"serving_count":2,"state":"eligible"}),flush=True)
     finally:
         if flow:
             flow.terminate();flow.wait(10)

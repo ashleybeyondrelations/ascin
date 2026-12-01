@@ -27,32 +27,52 @@ ROLES={
 NATIVE_OPERATIONS = {
     "deploy": {"publication": "object", "publication_receipt": "string"},
     "observe": {"deployment_receipt": "string"},
-    "promote": {"publication": "object", "publication_receipt": "string", "accepted_artifact": "string",
-                "disposable_verification": "string", "disposable_acceptance": "string"},
-    "observe-production": {"deployment_receipt": "string"},
+}
+DISPOSABLE_BATCH_OPERATIONS = {
+    "batch-prepare": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
+    "batch-verify": {"batch": "string", "source": "string", "deployment": "string",
+                     "artifact_sha256": "string", "membership_sha256": "string", "members": "array"},
+}
+PRODUCTION_BATCH_OPERATIONS = {
+    "batch-generation": {"batch": "string", "phase": "string"},
+    "batch-promote": {"batch": "string", "source": "string", "expected_generation": "integer",
+                      "previous": "object", "artifact_sha256": "string", "disposable_verification": "string"},
+    "batch-recover": {"batch": "string", "previous": "object", "promotion": "string", "artifact_sha256": "string"},
 }
 
 
-def enroll_native_delivery(url, keys, receiver):
-    """Bind Flow's delivery identity and the target jobs to an enrolled native receiver."""
+def enroll_native_delivery(url, keys, receiver, production_receiver=None):
+    """Enroll disposable delivery and, when requested, a separate production batch target."""
+    if production_receiver and production_receiver == receiver:
+        raise ValueError("Disposable and production receivers must be separate")
     admin = Client(url, os.environ["ASCIN_TOKEN"])
-    participant = "flow-native-delivery"
-    token = credential(keys, participant)
-    admin.call("PUT", "/participants/" + participant, {
-        "role": "monitor.v1", "receiver": receiver,
-        "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
-    delivery = Client(url, token)
-    for operation, fields in NATIVE_OPERATIONS.items():
-        admin.call("PUT", f"/connectors/{receiver}/operations/maintenance.{operation}.v1", {
-            "description": "Ascin maintenance " + operation,
-            "input_schema": {"type": "object", "properties": {k: {"type": v} for k,v in fields.items()},
-                             "required": list(fields), "additionalProperties": False},
-            "output_schema": {"type": "object"}})
-    for job, operation in (("flow-deployment", "observe"), ("flow-production-deployment", "observe-production")):
-        delivery.call("PUT", "/jobs/" + job, {"job_type": "ascin.monitor.v1", "receiver": receiver})
-        admin.call("PUT", "/grants/flow-native-" + operation, {
-            "recipient": participant, "job": job, "tool": "maintenance." + operation + ".v1"})
-    # Mutating operations use single-use grants bound to the exact invocation inputs.
+
+    def delivery_target(name, target, job, operations):
+        token = credential(keys, name)
+        admin.call("PUT", "/participants/" + name, {
+            "role": "monitor.v1", "receiver": target,
+            "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
+        for operation, fields in operations.items():
+            properties = {key: {"type": kind} for key, kind in fields.items()}
+            if "members" in properties:
+                properties["members"]["items"] = {"type": "object"}
+            admin.call("PUT", f"/connectors/{target}/operations/maintenance.{operation}.v1", {
+                "description": "Ascin maintenance " + operation,
+                "input_schema": {"type": "object", "properties": properties,
+                                 "required": list(fields), "additionalProperties": False},
+                "output_schema": {"type": "object"}})
+        client = Client(url, token)
+        client.call("PUT", "/jobs/" + job, {"job_type": "ascin.monitor.v1", "receiver": target})
+        return client
+
+    delivery = delivery_target("flow-native-delivery", receiver, "flow-deployment",
+                               NATIVE_OPERATIONS | DISPOSABLE_BATCH_OPERATIONS)
+    admin.call("PUT", "/grants/flow-native-observe", {
+        "recipient": "flow-native-delivery", "job": "flow-deployment", "tool": "maintenance.observe.v1"})
+    # Individual disposable deploy still needs a single-use exact grant.
+    if production_receiver:
+        delivery_target("flow-native-production", production_receiver, "flow-production-batch-deployment",
+                        PRODUCTION_BATCH_OPERATIONS)
     return delivery
 
 
@@ -131,8 +151,11 @@ if __name__=="__main__":
     parser.add_argument("credentials",type=Path)
     parser.add_argument("--definition",type=Path,default=HERE/"maintenance.json")
     parser.add_argument("--native-receiver", help="enrolled receiver for the native maintenance operations")
+    parser.add_argument("--production-receiver", help="separately enrolled batch production receiver")
     args=parser.parse_args()
+    if args.production_receiver and not args.native_receiver:
+        parser.error("--production-receiver requires --native-receiver")
     os.umask(0o077)
     enroll(args.core,args.credentials,json.loads(args.definition.read_text()))
     if args.native_receiver:
-        enroll_native_delivery(args.core,args.credentials,args.native_receiver)
+        enroll_native_delivery(args.core,args.credentials,args.native_receiver,args.production_receiver)

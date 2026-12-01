@@ -54,6 +54,8 @@ def open_store(path):
         CREATE TABLE IF NOT EXISTS steps(issue TEXT,position INTEGER,stage TEXT,input TEXT,result TEXT,
             PRIMARY KEY(issue,position));
         CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS published_eligibility(
+            issue TEXT PRIMARY KEY REFERENCES issues(id));
         CREATE TABLE IF NOT EXISTS case_decisions(
             issue TEXT NOT NULL REFERENCES issues(id), parent TEXT NOT NULL,
             position INTEGER NOT NULL, decision TEXT NOT NULL, PRIMARY KEY(issue,parent));
@@ -87,8 +89,13 @@ class Flow:
                         for step in steps if step["receipt"]
                         for entry in step["receipt"].get("exports",[])],
         }
-        return {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
+        status = {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
             "steps":steps,"case_sources":case_sources}
+        if issue["state"] == "eligible" and self.eligibility_published(issue["id"]):
+            status["production_batches"] = self.delivery.call("GET", "/production-eligibility/" + issue["id"])
+            if status["production_batches"] and status["production_batches"][-1]["stage"] == "accepted":
+                status.update(stage="AcceptProduction", state="accepted")
+        return status
 
     def receive(self):
         work = self.receiver.call("POST","/claim")
@@ -125,14 +132,66 @@ class Flow:
             if not binding["revoked"] and binding["spec"]["expected_site"] == "ascin-flow":
                 self.receiver.call("PUT",f"/connectors/{binding['revision']}/health",{"connected":True,"reported_site":"ascin-flow"})
 
+    def eligibility_published(self, issue):
+        return self.db.execute("SELECT 1 FROM published_eligibility WHERE issue=?", (issue,)).fetchone()
+
+    def publish_eligibility(self, issue):
+        history = {row["stage"]: json.loads(row["result"]) for row in self.db.execute(
+            "SELECT stage,result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position", (issue["id"],))}
+        receipts = {
+            "publication": resolve({"export":["Implementer","case.publish.v1"],"field":"id"}, history),
+            "deployment": history["Deploy"]["id"],
+            "verification": history["Verify"]["id"],
+            "acceptance": history["Acceptor"]["report_id"],
+        }
+        self.delivery.call("PUT", "/production-eligibility/" + issue["id"], receipts)
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO published_eligibility VALUES(?)", (issue["id"],))
+
+    def advance_production(self):
+        batch = self.delivery.call("PUT", "/production-batch-queue")
+        if not batch or batch["stage"] != "accepting":
+            return
+        for member in batch["members"]:
+            if member["issue"] in batch["proof"].get("acceptances", {}):
+                continue
+            issue = self.db.execute("SELECT * FROM issues WHERE id=?", (member["issue"],)).fetchone()
+            if not issue:
+                continue
+            spec = json.loads(issue["definition"])
+            node = spec["steps"]["AcceptProduction"]
+            production = batch["proof"]["production"]
+            context = {"issue":issue["id"], "request":issue["request"], "stage":"AcceptProduction",
+                       "instruction":node["instruction"], "production":production,
+                       "disposable_acceptance":member["disposable_acceptance"]}
+            body = {"issue":issue["id"], "definition":member["definition"], "parent":member["production_parent"],
+                    "role":node["role"], "worker":node["worker"], "instructions":encode(context),
+                    "evidence":[], "required_grants":[]}
+            try:
+                self.core.call("PUT", "/occurrences/" + member["production_occurrence"], body)
+            except HTTPError as error:
+                if error.code == 409 and error.read(512).decode(errors="replace") == "issue owner continuation required":
+                    continue
+                raise
+
     def tick(self):
-        issue=self.db.execute("SELECT * FROM issues WHERE state IN ('running','waiting') ORDER BY touched,rowid LIMIT 1").fetchone()
+        if self.definition["steps"].get("Acceptor", {}).get("passed") == "$production-eligible":
+            try:
+                self.advance_production()
+            except (HTTPError, URLError, TimeoutError, ConnectionError) as error:
+                print(f"Production batch progress paused: {error}", file=sys.stderr, flush=True)
+        issue=self.db.execute("""SELECT * FROM issues i WHERE state IN ('running','waiting')
+            OR (state='eligible' AND NOT EXISTS(SELECT 1 FROM published_eligibility e WHERE e.issue=i.id))
+            ORDER BY touched,rowid LIMIT 1""").fetchone()
         if not issue:
             return
         with self.db:
             self.db.execute("UPDATE issues SET touched=(SELECT max(touched)+1 FROM issues) WHERE id=?",(issue["id"],))
         try:
-            self.advance(issue)
+            if issue["state"] == "eligible":
+                self.publish_eligibility(issue)
+            else:
+                self.advance(issue)
         except (KeyError, ValueError) as error:
             self.block(issue,str(error))
         except HTTPError as error:
@@ -143,6 +202,8 @@ class Flow:
                 state = "waiting"
             else:
                 state = "blocked"
+            if issue["state"] == "eligible" and state == "waiting":
+                state = "eligible"
             with self.db:
                 self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?",(state,reason,issue["id"]))
 
@@ -150,6 +211,15 @@ class Flow:
         spec=json.loads(issue["definition"])
         stage=issue["stage"]
         node=spec["steps"][stage]
+        if node.get("operation") == "maintenance.promote.v1":
+            saved = self.db.execute("SELECT 1 FROM steps WHERE issue=? AND position=?",
+                                    (issue["id"], issue["position"])).fetchone()
+            if saved:
+                self.block(issue, "legacy promotion may have dispatched; reconcile its original receipt")
+            else:
+                with self.db:
+                    self.db.execute("UPDATE issues SET state='eligible',stage='Acceptor' WHERE id=?", (issue["id"],))
+            return
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
         history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
         saved=self.db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue["id"],issue["position"])).fetchone()
@@ -237,7 +307,12 @@ class Flow:
             successor=spec.get("mediate")
         if successor=="$waiting":
             successor=next(r["stage"] for r in reversed(history) if r["report"]["outcome"]=="mediate")
-        state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
+        if successor == "$production-eligible" or (
+                successor and spec["steps"][successor].get("operation") == "maintenance.promote.v1"):
+            successor = None
+            state = "eligible"
+        else:
+            state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
         with self.db:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",(encode(result),issue["id"],issue["position"]))
             self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",

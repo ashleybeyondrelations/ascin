@@ -16,6 +16,8 @@ _CATEGORIES = (
     ("assignment_usage", "SELECT * FROM assignment_usage ORDER BY assignment", ("assignment",), 30),
     ("office_usage", "SELECT * FROM office_usage ORDER BY day", ("day",), 30),
     ("allowance_extensions", "SELECT * FROM allowance_extensions ORDER BY assignment,request", ("assignment","request"), 30),
+    ("production_eligibility", "SELECT * FROM production_eligibility ORDER BY issue", ("issue",), 31),
+    ("production_batches", "SELECT * FROM production_batches ORDER BY id", ("id",), 31),
     ("dispatch_origins", "SELECT * FROM dispatch_origins ORDER BY dispatcher,receiver,tool", ("dispatcher","receiver","tool"), 29),
     ("dispatch_grants", "SELECT * FROM dispatch_grants ORDER BY dispatcher,worker", ("dispatcher","worker"), 29),
     ("occurrences", "SELECT * FROM occurrences ORDER BY id", ("id",), 29),

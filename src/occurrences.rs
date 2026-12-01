@@ -242,6 +242,13 @@ pub async fn start(
             return Err(conflict("issue owner continuation required"));
         }
     }
+    if req.role == "production-acceptor.flow.v1" {
+        let observation = crate::production_batch::acceptance_context(
+            &tx, &id, &req.issue, &dispatcher, &req.definition, &req.instructions,
+        )?;
+        tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![observation, req.worker])
+            .map_err(internal)?;
+    }
     let newjob = format!("work-{id}");
     crate::validate_id(&newjob)?;
     if jobs::lookup(&tx, &newjob).map_err(internal)?.is_some() {

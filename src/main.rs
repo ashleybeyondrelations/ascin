@@ -19,6 +19,7 @@ mod objects;
 mod occurrences;
 mod participants;
 mod provision;
+mod production_batch;
 use axum::Extension;
 use participants::Actor;
 mod capabilities;
@@ -321,6 +322,7 @@ async fn submit(
     validate_id(&id)?;
     if [
         "dep-",
+        "batch-op-",
         "cb-",
         "step-",
         "poll-",
@@ -609,6 +611,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/jobs/{job}/chains/{id}", put(chains::start))
         .route("/chain-runs/{id}", get(chains::get))
         .route("/hub", get(bridges::local))
+        .route("/production-eligibility/{issue}", put(production_batch::eligible).get(production_batch::issue_batches))
+        .route("/production-batch-queue", put(production_batch::advance))
+        .route("/production-batches/{id}", put(production_batch::admit).get(production_batch::get))
+        .route("/production-batches/{id}/recovery/{request}", put(production_batch::retry_recovery))
         .route("/registry", get(registry))
         .route("/tools", get(tools))
         .route("/assignments/{id}", get(assignment))
