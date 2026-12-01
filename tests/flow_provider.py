@@ -3,6 +3,7 @@
 import hashlib
 from pathlib import Path
 import json
+import os
 import sys
 
 
@@ -80,12 +81,14 @@ def emit(**v):
     print(json.dumps(v),flush=True)
 
 
+configured_project = os.environ.get("ASCIN_CODEX_PROJECT_ID", "").strip()
 for line in sys.stdin:
     msg=json.loads(line)
     method=msg.get("method")
     if method=="initialize":
         emit(id=msg["id"],result={})
     elif method=="project/create":
+        assert not configured_project, "an existing project must be reused"
         assert msg["params"]=={"idempotencyKey":"ascin-flows-project-v1","name":"Ascin Flows","roots":[]}
         emit(id=msg["id"],result={"project":{"id":"ascin-flow-fixture"}})
     elif method in ("thread/start","thread/resume"):
@@ -94,11 +97,11 @@ for line in sys.stdin:
         title_attempted=False
         creating=method=="thread/start"
         if creating:
-            assert p["projectId"]=="ascin-flow-fixture" and not p["ephemeral"]
+            assert p["projectId"]==(configured_project or "ascin-flow-fixture") and not p["ephemeral"]
         else:
             assert p["threadId"]=="fixture" and "projectId" not in p
             assert Path("fixture-thread-released").read_text()=="fixture"
-        emit(id=msg["id"],result={"thread":{"id":"fixture","projectId":"ascin-flow-fixture"},
+        emit(id=msg["id"],result={"thread":{"id":"fixture","projectId":configured_project or "ascin-flow-fixture"},
                                 "model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
     elif method=="thread/name/set":
         assert creating and msg["params"]["threadId"]=="fixture"

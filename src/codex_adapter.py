@@ -140,16 +140,18 @@ def run(provider, request, recovery=None):
         # Presentation is separate from the isolated working directory and tool authority.
         number = request.get("role_thread_number")
         if number is not None:
-            project = rpc(5, "project/create", idempotencyKey="ascin-flows-project-v1",
-                          name="Ascin Flows", roots=[])["project"]
-            options["projectId"] = project["id"]
+            project_id = os.environ.get("ASCIN_CODEX_PROJECT_ID", "").strip()
+            if not project_id:
+                project_id = rpc(5, "project/create", idempotencyKey="ascin-flows-project-v1",
+                                 name="Ascin Flows", roots=[])["project"]["id"]
+            options["projectId"] = project_id
         thread = rpc(2, "thread/start", ephemeral=False, dynamicTools=dynamic,
                      environments=[], selectedCapabilityRoots=[], allowProviderModelFallback=False, **options)
         session = thread["thread"]["id"]
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
         if number is not None:
-            if thread["thread"].get("projectId") != project["id"] or thread["thread"].get("parentThreadId"):
-                raise RuntimeError("provider started the thread outside the Ascin Flows project")
+            if thread["thread"].get("projectId") != project_id or thread["thread"].get("parentThreadId"):
+                raise RuntimeError("provider started the thread outside the requested Ascin project")
             title = f"{settings['name']} {number}"
     else:
         thread = rpc(2, "thread/resume", threadId=recovery.session, **options)
