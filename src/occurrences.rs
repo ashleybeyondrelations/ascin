@@ -84,6 +84,7 @@ struct Start {
     definition: String,
     worker: String,
     role: String,
+    brief_revision: Option<String>,
     instructions: String,
     #[serde(default)]
     evidence: Vec<String>,
@@ -103,7 +104,7 @@ const MEDIATOR_ROLE: &str = "mediator.flow.v1";
 fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     let row:Option<(String, bool)>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
         'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
-        'role',json_extract(o.request,'$.role'),
+        'role',json_extract(o.request,'$.role'),'brief_revision',coalesce(json_extract(o.request,'$.brief_revision'),json_extract(o.request,'$.role')),
         'origin_job',(SELECT job FROM calls WHERE id=o.issue),'continuation',(SELECT answer FROM continuations WHERE parent=o.id),
         'exports',json((SELECT json_group_array(json_object('id',e.id,'tool',e.tool,'result',json(e.result))) FROM calls e
         JOIN json_each(r.result,'$.evidence') ref ON e.id=ref.value WHERE c.state='succeeded')),
@@ -368,6 +369,9 @@ pub async fn start(
         store::Admission::Accepted(_)
     ) {
         return Err(forbidden());
+    }
+    if let Some(brief) = &req.brief_revision {
+        crate::role_briefs::pin(&tx, &id, &req.role, brief)?;
     }
     tx.execute(
         "INSERT INTO occurrences VALUES(?,?,?,?,?,?,?,NULL)",

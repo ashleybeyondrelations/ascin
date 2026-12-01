@@ -3,12 +3,14 @@
   "steps": {
     "Scoper": {
       "role": "scoper.flow.v1",
+      "brief_revision": "latest",
       "worker": "flow-scoper",
       "instruction": "Read the pinned source, scope the requested change and report testable acceptance criteria. Use clarification when owner input is needed. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job. Choose reasonable bounds for this rehearsal unless the request gives limits. Ask for owner clarification only if essential.",
       "passed": "Tester"
     },
     "Tester": {
       "role": "tester.flow.v1",
+      "brief_revision": "latest",
       "worker": "flow-tester",
       "instruction": "Author the initial Python regression as an artifact. It runs in /source against the pinned checkout. Run case.check on the baseline. Report passed only when the regression reproduces the missing behavior. Export the regression artifact and the observed failing check. Follow the brief and recorded case addenda. Use mediate when the question is which stage can run a check under existing authority. Use clarification when the owner must clarify the requested behavior. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "requires": [
@@ -19,6 +21,7 @@
     },
     "Coder": {
       "role": "coder.flow.v1",
+      "brief_revision": "latest",
       "worker": "flow-coder",
       "instruction": "Read the source and the independent regression. Write a unified diff patch as a case artifact, run the regression with the patch, and report the patch and check receipts for independent review. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "requires": [
@@ -29,6 +32,7 @@
     },
     "Reviewer": {
       "role": "reviewer.flow.v1",
+      "brief_revision": "latest",
       "worker": "flow-reviewer",
       "instruction": "Use case.check to test the latest patch artifact from Coder or Implementer repair, whichever came last, with the original Tester regression. Review any repair in the context of the original Coder patch. Inspect the proposed diff. Export the independent check receipt. Follow the brief and recorded case addenda. Use mediate when a check needs to be defined or assigned to an authorized stage. Use clarification when the owner must clarify the requested behavior. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "requires": [

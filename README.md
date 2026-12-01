@@ -31,6 +31,12 @@ python3 flow/ascin_flow.py "$CORE_URL" flow "$FLOW_STATE" flow/maintenance.json
 
 Enrollment reads `ASCIN_TOKEN`. Flow reads `ASCIN_FLOW_TOKEN`, `ASCIN_RECEIVER_TOKEN` and optionally `ASCIN_FLOW_DELIVERY_TOKEN`. Use a protected local state directory. The feature caller needs a job on the Flow receiver and a grant for `flow.start.v1`. Invoke it with a `request` string. Use the returned issue ID with `flow.status.v1` from the same job. An owner answers a clarification or approves further rework with a JSON string at `PUT /occurrences/{id}/continue`. The independent approver grants publication for the exact passing check and deployment for the exact publication. A target implements `maintenance.deploy.v1` and `maintenance.observe.v1` and returns the serving commit on observation.
 
+#### Following the latest role brief
+
+A Flow stage can set `"brief_revision": "latest"` alongside its enrolled `role` and `worker`. At case open, Flow reads `GET /resolve/role-briefs` once as its dispatcher and pins the highest compatible numbered revision for each opted-in worker. The native maintenance route definition opts in Scoper, Tester, Coder and Reviewer. Omit the field to use the enrolled role's exact instructions, or specify a compatible revision such as `coder.flow.v2` to pin it explicitly.
+
+To publish new instructions, register a `scoped-role` in the same family with a higher `.vN` suffix through `registry.register.v1`. Change its purpose or handoff text and preserve its worker contract, including the profile, receiver, JobType, SourceSet, completion action and set of tools. New cases pick it up without restarting Flow. Provisioning records the concrete brief revision and instructions on each assignment. Rework and resume use the case's original pin, subject to the worker's current dispatch grant. Read `role_briefs` in `flow.status.v1` to see the selections for a case. [Initial maintenance briefs](examples/maintenance-role-briefs.json)
+
 #### Originating-thread scope notices
 
 The disposable callback uses the Codex app-server control socket shared with the app client. Run the relay on that app host under the authenticated ChatGPT account. Pin the account email, its Core participant ID, and the exact Codex thread ID in the relay configuration. Keep the socket access, signing key, Core receiver token, and relay state on the app host. Generate an EC P-256 signing key with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256` and export the public key with `openssl pkey -pubout`.

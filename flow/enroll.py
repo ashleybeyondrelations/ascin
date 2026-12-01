@@ -179,16 +179,22 @@ def enroll(url,keys,route, *, thread_relay_digest=None):
         if any(v.get("role")==name.lower()+".flow.v1" for v in route["steps"].values()):
             roles[name]=ROLES[existing]
     baseline=json.loads((HERE/"maintenance.json").read_text())
+    briefs=json.loads((HERE.parent/"examples/maintenance-role-briefs.json").read_text())
     for role,(profile,tools) in roles.items():
         ident=role.lower()+".flow.v1"
         # The shared role definition is the stable baseline. Route instructions belong to each assignment.
         node=next((v for v in baseline["steps"].values() if v.get("role")==ident),{})
         if role not in ROLES:
             node=next(v for v in route["steps"].values() if v.get("role")==ident)
-        register({"kind":"scoped-role","id":ident,"definition":{"name":role,"purpose":node.get("instruction",role+" exception handling"),
+        definition={"name":role,"purpose":node.get("instruction",role+" exception handling"),
             "handoff":"Record a case.report with your outcome and settled evidence receipt IDs.",
             "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
-            "profile":profile,"completion":"case.report.v1","actions":list(dict.fromkeys([*tools,"receipt.inspect.v1","case.report.v1"]))}})
+            "profile":profile,"completion":"case.report.v1","actions":list(dict.fromkeys([*tools,"receipt.inspect.v1","case.report.v1"]))}
+        register({"kind":"scoped-role","id":ident,"definition":definition})
+        for brief in briefs:
+            if brief["role"] == ident:
+                revised = {**definition, "handoff": definition["handoff"] + " " + brief["append_handoff"]}
+                register({"kind":"scoped-role", "id":brief["revision"], "definition":revised})
         name="flow-"+role.lower()
         participant(name,ident,RECEIVER)
         put("/dispatch-grants/flow-route/"+name)

@@ -107,6 +107,20 @@ class Flow:
         return [dict(row) for row in self.db.execute(
             "SELECT parent,decision FROM case_decisions WHERE issue=? ORDER BY position,parent",(issue,))]
 
+    def pin_definition(self):
+        steps = self.definition["steps"]
+        latest = {stage: node for stage, node in steps.items() if node.get("brief_revision") == "latest"}
+        if not latest:
+            return self.definition
+        available = self.core.call("GET", "/resolve/role-briefs")
+        pinned = dict(steps)
+        for stage, node in latest.items():
+            binding = available.get(node.get("worker"))
+            if not binding or binding["role"] != node.get("role"):
+                raise ValueError(f"{stage} has no authorized role brief for its configured worker")
+            pinned[stage] = {**node, "brief_revision": binding["brief_revision"]}
+        return {**self.definition, "steps": pinned}
+
     def describe(self, issue):
         steps = [{"position":r["position"], "stage":r["stage"], "receipt":json.loads(r["result"]) if r["result"] else None}
                  for r in self.db.execute("SELECT * FROM steps WHERE issue=? ORDER BY position", (issue["id"],))]
@@ -117,12 +131,15 @@ class Flow:
                         for step in steps if step["receipt"]
                         for entry in step["receipt"].get("exports",[])],
         }
-        addenda = mediator_addenda(json.loads(issue["definition"]),
+        definition = json.loads(issue["definition"])
+        addenda = mediator_addenda(definition,
                                   [step["receipt"] for step in steps if step["receipt"]])
         if addenda:
             case_sources["mediator_addenda"] = addenda
         status = {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
             "steps":steps,"case_sources":case_sources}
+        status["role_briefs"] = {stage: node.get("brief_revision", node["role"])
+                                for stage, node in definition["steps"].items() if "role" in node}
         if issue["id"] == SCRATCH_CLEANUP_ISSUE:
             for step in reversed(steps):
                 receipt = step["receipt"]
@@ -163,11 +180,15 @@ class Flow:
             if (not owner or origin.get("caller") != "participant:" + owner
                     or (binding["owner"], binding["job"], binding["issue"]) != (owner, work["job"], ident)):
                 return {"error":"thread enrollment does not match the authenticated case owner and start"}
-        definition_digest = digest(self.definition)
+        try:
+            definition = self.pin_definition()
+        except ValueError as error:
+            return {"error": str(error)}
+        definition_digest = digest(definition)
         self.db.execute(
             "INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail) "
             "VALUES(?,?,?,?,?,?,0,'running','')",
-            (ident, work["job"], text, encode(self.definition), definition_digest, self.definition["first"]))
+            (ident, work["job"], text, encode(definition), definition_digest, definition["first"]))
         if enrollment is not None:
             self.db.execute("INSERT INTO originating_threads VALUES(?,?)", (ident, encode(enrollment)))
         return {"issue":ident,"definition":definition_digest}
@@ -259,6 +280,8 @@ class Flow:
             body = {"issue":issue["id"], "definition":member["definition"], "parent":member["production_parent"],
                     "role":node["role"], "worker":node["worker"], "instructions":encode(context),
                     "evidence":[], "required_grants":[]}
+            if "brief_revision" in node:
+                body["brief_revision"] = node["brief_revision"]
             try:
                 self.core.call("PUT", "/occurrences/" + member["production_occurrence"], body)
             except HTTPError as error:
@@ -414,6 +437,8 @@ class Flow:
                 body={"issue":issue["id"],"definition":issue["digest"],"parent":issue["parent"],
                       "role":node["role"],"worker":node["worker"],"instructions":encode(context),
                       "evidence":list(evidence),"required_grants":grants}
+                if "brief_revision" in node:
+                    body["brief_revision"] = node["brief_revision"]
                 if mediate_blocked:
                     body["mediate_blocked"] = True
             with self.db:

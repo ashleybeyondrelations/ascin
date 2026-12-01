@@ -16,6 +16,7 @@ sys.path.insert(0,str(PROJECT/"flow"))
 from ascin_flow import Client
 from enroll import enroll, enroll_native_delivery, enroll_disposable_approver
 from native_release import invoke
+from role_briefs import check_new_case
 import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
 
@@ -232,6 +233,8 @@ def exercise(root, automatic=False):
                 owner.call("PUT",path,"Continue after two failed reviews.")
             if stage=="Reviewer" and not stopped:
                 flow.kill();flow.wait(5)
+                check_new_case(root, route, admin, owner, flow_client,
+                               Client(url+"/receivers/flow",member("flow-receiver").token))
                 # Rebuild case decisions from the original admitted handoff after upgrading older state.
                 with sqlite3.connect(root/"flow.sqlite") as db:
                     db.execute("DROP TABLE case_decisions")
@@ -358,6 +361,11 @@ def exercise(root, automatic=False):
             if response["state"]=="succeeded":break
             time.sleep(.05);response=owner.call("GET","/invocations/final-status")
         assert response["result"]["state"]=="eligible"
+        assert response["result"]["role_briefs"]["Reviewer"]=="reviewer.flow.v2"
+        for step in (step for step in history if step["stage"] == "Reviewer"):
+            settings=admin.call("GET","/assignments/"+step["id"])["settings"]
+            assert settings["id"]=="reviewer.flow.v1" and settings["brief_revision"]=="reviewer.flow.v2"
+            assert "Include the verified data intent" in settings["handoff"]
         assert response["result"]["production_batches"]==[]
         sources=response["result"]["case_sources"]
         assert sources["mediator_addenda"]==[

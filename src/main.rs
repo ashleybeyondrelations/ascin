@@ -28,6 +28,7 @@ mod registry_tool;
 mod release;
 mod resolve;
 mod retirement;
+mod role_briefs;
 mod revisions;
 mod rollout;
 mod schema;
@@ -603,6 +604,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/resolve/uses/{id}", get(resolve::uses))
         .route("/resolve/receivers/{receiver}", get(connectors::resolve))
         .route("/resolve/actions/{job}", get(resolve::actions))
+        .route("/resolve/role-briefs", get(role_briefs::resolve))
         .route("/migration-previews/{id}", put(inventory::preview))
         .route("/migration-previews/{id}/apply", put(inventory::apply))
         .route("/bridges/{link}/exports/{id}", put(transfers::export))

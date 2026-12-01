@@ -1,0 +1,22 @@
+[
+  {
+    "role": "scoper.flow.v1",
+    "revision": "scoper.flow.v2",
+    "append_handoff": "If the feature changes the meaning or representation of existing records, identify the affected records, the intended result and what must be preserved in your handoff."
+  },
+  {
+    "role": "tester.flow.v1",
+    "revision": "tester.flow.v2",
+    "append_handoff": "For a migration of existing records, cover a before-and-after example and the values or relationships the brief says to preserve."
+  },
+  {
+    "role": "coder.flow.v1",
+    "revision": "coder.flow.v2",
+    "append_handoff": "If the patch migrates existing records, describe the mapping and what it preserves in your handoff, including any migration first discovered during implementation. Flag any difference from the scoped intent."
+  },
+  {
+    "role": "reviewer.flow.v1",
+    "revision": "reviewer.flow.v2",
+    "append_handoff": "For a migration, compare the proposed mapping and preservation rules with the scoped intent and regression. Include the verified data intent and supporting receipt in your review handoff."
+  }
+]
