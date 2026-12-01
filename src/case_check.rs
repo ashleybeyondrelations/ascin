@@ -3,7 +3,7 @@ use crate::{
     artifacts, git, revisions,
     store::{Result, Work},
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -112,6 +112,7 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     #[serde(deny_unknown_fields)]
     struct Publication {
         check: String,
+        preflight: Option<String>,
     }
     let req: Publication = serde_json::from_value(work.input.clone())?;
     let mut conn = db.lock().unwrap();
@@ -141,6 +142,35 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     let base = work.commit.as_deref().ok_or("missing publication base")?;
     if checked["base"] != base {
         return Err("publication base changed; repeat review".into());
+    }
+    // Legacy cases can finish on their pinned route. A reviewed candidate already
+    // submitted for preflight cannot publish without that candidate's passing receipt.
+    let preflight_required = tx
+        .query_row(
+            "SELECT 1 FROM jobs WHERE candidate=? AND job_type='ascin.preflight.v1' LIMIT 1",
+            [&req.check],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if req.preflight.is_some() || preflight_required {
+        let passed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM calls c JOIN jobs j ON j.id=c.job
+              JOIN participants p ON p.id=j.owner AND p.role='compile.v1'
+              JOIN assignment_calls ac ON ac.invocation=?1 JOIN occurrences review ON review.id=ac.assignment
+              JOIN assignment_calls pc ON pc.invocation=?4 JOIN occurrences publisher ON publisher.id=pc.assignment
+              WHERE c.id=?2 AND j.candidate=?1 AND j.job_type='ascin.preflight.v1'
+                AND c.caller='participant:'||j.owner AND j.owner NOT IN (review.worker,publisher.worker)
+                AND c.tool='coordination.compile.v1' AND c.state='succeeded'
+                AND json_extract(c.result,'$.passed')=1 AND json_extract(c.result,'$.commit')=?3)",
+            params![req.check,req.preflight,commit,work.id], |r| r.get(0)
+        )?;
+        if !passed {
+            return Err(
+                "publication requires the passing compile receipt for the exact reviewed candidate"
+                    .into(),
+            );
+        }
     }
     git::check_pin(&work.source, commit)?;
     let reference = format!("refs/ascin/integrated/{issue}/{}", work.id);

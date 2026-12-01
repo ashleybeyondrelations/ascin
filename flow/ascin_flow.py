@@ -71,8 +71,9 @@ def open_store(path):
 
 
 class Flow:
-    def __init__(self, db, core, receiver, definition, delivery):
+    def __init__(self, db, core, receiver, definition, delivery, compiler=None):
         self.delivery = delivery
+        self.compiler = compiler
         self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
 
     def case_decisions(self, issue):
@@ -223,20 +224,27 @@ class Flow:
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
         history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
         saved=self.db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue["id"],issue["position"])).fetchone()
+        if node.get("compile"):
+            self.compile_candidate(issue, node, ident, history)
+            return
         if saved:
             body=json.loads(saved[0])
         else:
             # Keep only the most recent report for each stage in the prompt. Full history stays in SQLite.
-            latest={r["stage"]:r for r in history}
+            latest = {r["stage"]: r for r in history}
+            latest = {r["stage"]: r for r in history if latest[r["stage"]] is r}
             evidence={e["id"]:e for r in latest.values() for e in r.get("exports",[])}
             context={"issue":issue["id"],"request":issue["request"],"stage":stage,"instruction":node["instruction"],
                      "history":{k:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"]} for k,r in latest.items()},
                      "evidence":[e.copy() for e in evidence.values()]}
+            if stage in ("Repair", "Implementer") and "Compile" in latest:
+                context["compile_receipt"] = latest["Compile"]["id"]
+                context["compile_diagnostic"] = latest["Compile"]["report"]["detail"]
             if issue["parent"]:
                 predecessor=self.core.call("GET","/occurrences/"+issue["parent"])
                 if predecessor["awaiting_owner"]:
                     with self.db:
-                        self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",("owner decision required: "+predecessor["report"]["detail"],issue["id"]))
+                        self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",("owner decision required: "+context.get("compile_diagnostic", predecessor["report"]["detail"]),issue["id"]))
                     return
                 if predecessor["continuation"]:
                     decision=predecessor["continuation"]
@@ -318,6 +326,37 @@ class Flow:
             self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
                 (successor or stage,state,result["report"]["detail"],parent,issue["id"],issue["position"]))
 
+    def compile_candidate(self, issue, node, ident, history):
+        if self.compiler is None:
+            self.block(issue, "preflight compiler credential is unavailable")
+            return
+        review = resolve(node["check"], {r["stage"]:r for r in history})
+        body = {"job": "compile-" + ident, "tool": "coordination.compile.v1"}
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO steps VALUES(?,?,?,?,NULL)",
+                            (issue["id"], issue["position"], issue["stage"], encode(body | {"check":review})))
+        # Opening and invoking are idempotent on the saved issue position.
+        self.core.call("PUT", "/handoffs/" + review + "/flow-compile", {})
+        job = self.compiler.call("PUT", "/jobs/" + body["job"], {
+            "candidate":review, "job_type":"ascin.preflight.v1", "receiver":"ascin.coordination"})
+        receipt = self.compiler.call("PUT", "/invocations/" + ident, body)
+        if receipt["state"] in ("queued","running"):
+            return
+        result = receipt.get("result") or {}
+        if receipt["state"] != "succeeded" or result.get("commit") != job["source_commits"]["coordination-source"]:
+            self.block(issue, "preflight worker unavailable (" + ident + "): " + (receipt.get("detail") or receipt["state"]))
+            return
+        passed = result["passed"]
+        outcome = "passed" if passed else "failed"
+        detail = result["diagnostic"] or "Exact reviewed candidate compiled."
+        evidence = {"id":ident, "stage":issue["stage"], "exports":[], "observed":result | {"check":review},
+                    "report":{"outcome":outcome, "detail":detail}}
+        with self.db:
+            self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
+                            (encode(evidence), issue["id"], issue["position"]))
+            self.db.execute("UPDATE issues SET stage=?,position=position+1,state='running',detail=? WHERE id=? AND position=?",
+                            (node[outcome], detail, issue["id"], issue["position"]))
+
     def block(self,issue,reason):
         with self.db:
             self.db.execute("UPDATE issues SET state='blocked', detail=? WHERE id=?",(reason,issue["id"]))
@@ -361,7 +400,10 @@ def main():
     import fcntl
     with open(str(args.state)+".lock","a") as lock, closing(open_store(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        flow=Flow(db,core,receiver,definition,Client(args.core,os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"])))
+        compiler_token = os.environ.get("ASCIN_FLOW_COMPILER_TOKEN")
+        compiler = Client(args.core, compiler_token) if compiler_token else None
+        delivery = Client(args.core, os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"]))
+        flow = Flow(db, core, receiver, definition, delivery, compiler)
         health_at=0
         while True:
             try:

@@ -86,6 +86,30 @@ def credential(directory,name):
     return path.read_text().strip()
 
 
+def enroll_preflight(admin, keys):
+    roles = ("flow-compile", "compile.v1"), ("flow-repair", "repair.flow.v1")
+    repair = {"kind":"scoped-role", "id":"repair.flow.v1", "definition":{
+        "name":"Implementer", "purpose":"Prepare a mechanical integration correction.",
+        "handoff":"Report the replacement patch and independent regression result.",
+        "job_type":"ascin.case.v1", "source_set":"ascin.build-sources.v3", "receiver":RECEIVER,
+        "profile":"sol-6.1-medium.v1", "completion":"case.report.v1",
+        "actions":["source.read.v1","artifact.read.v1","artifact.put.v1","case.check.v1",
+                   "receipt.inspect.v1","case.report.v1"]}}
+    path = "/invocations/enroll-publication-preflight-repair"
+    receipt = admin.call("PUT",path,{"job":"flow-registration","tool":"registry.register.v1","input":repair})
+    until = time.monotonic()+30
+    while receipt["state"] in ("queued","running") and time.monotonic()<until:
+        time.sleep(.25)
+        receipt = admin.call("GET",path)
+    if receipt["state"] != "succeeded":
+        raise ValueError("preflight repair enrollment failed: " + str(receipt["detail"]))
+    for name, role in roles:
+        token = credential(keys, name)
+        admin.call("PUT", "/participants/" + name, {"role":role,"receiver":RECEIVER,
+                   "token_sha256":hashlib.sha256(token.encode()).hexdigest()})
+    admin.call("PUT", "/dispatch-grants/flow-route/flow-repair")
+
+
 def enroll(url,keys,route):
     admin=Client(url,os.environ["ASCIN_TOKEN"])
     keys.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -139,6 +163,8 @@ def enroll(url,keys,route):
         name="flow-"+role.lower()
         participant(name,ident,RECEIVER)
         put("/dispatch-grants/flow-route/"+name)
+    if any(node.get("compile") for node in route["steps"].values()):
+        enroll_preflight(admin, keys)
     # Fallback security administration remains separate from both routing and signing.
     participant("flow-security-admin","monitor.v1","flow")
     for name,tool,role in (("flow-start","flow.start.v1","monitor.v1"),("flow-status","flow.status.v1","monitor.v1")):

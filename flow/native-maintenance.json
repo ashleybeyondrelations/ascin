@@ -30,21 +30,36 @@
     "Reviewer": {
       "role": "reviewer.flow.v1",
       "worker": "flow-reviewer",
-      "instruction": "Use case.check to test the exact Coder patch and Tester regression. Inspect the proposed diff. Export the independent check receipt. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Use case.check to test the latest patch artifact from Coder or Implementer repair, whichever came last, with the original Tester regression. Review any repair in the context of the original Coder patch. Inspect the proposed diff. Export the independent check receipt. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "requires": [
         "case.check.v1"
       ],
+      "passed": "Compile",
+      "failed": "Coder"
+    },
+    "Compile": {
+      "compile": true,
+      "check": {"export": ["Reviewer", "case.check.v1"], "field": "id"},
       "passed": "Implementer",
+      "failed": "Repair"
+    },
+    "Repair": {
+      "role": "repair.flow.v1",
+      "worker": "flow-repair",
+      "instruction": "You are the Implementer handling a compile failure. Read the Compile diagnostic in the handoff and the latest reviewed patch. Correct mechanical integration errors only. Save a complete replacement diff against the original pinned base, keep the original Tester regression, run case.check, and report passed with both receipts. For behavior, schema semantics or permissions changes, report failed with the diagnostic and route back to Coder. Report blocked for an unavailable prerequisite. Finish with case.report.v1.",
+      "requires": ["artifact.put.v1", "case.check.v1"],
+      "passed": "Reviewer",
       "failed": "Coder"
     },
     "Implementer": {
       "role": "implementer.flow.v1",
       "worker": "flow-implementer",
-      "instruction": "Publish through case.publish using the exact independently passing check. Report the publication receipt for Deployer. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Publish through case.publish with both the exact independently passing review and the passing Compile receipt from this handoff. Report the publication receipt for Deployer. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "required_grants": [
         {
           "tool": "case.publish.v1",
           "input": {
+            "preflight": {"step": "Compile", "field": "id"},
             "check": {
               "export": [
                 "Reviewer",

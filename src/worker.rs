@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
@@ -32,7 +32,8 @@ fn execute(
     id: &str,
     tool: Tool,
     target: PathBuf,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, Option<Value>)> {
+    let compile = tool.id == "coordination.compile.v1";
     let log = File::create(state.join("logs").join(format!("call-{id}.log")))?;
     let mut command = if tool.program == "@isolated-cargo" {
         let mut cmd = Command::new("/usr/bin/python3");
@@ -41,15 +42,46 @@ fn execute(
     } else {
         Command::new(tool.program)
     };
-    let status = command
+    command
         .args(tool.args)
         .current_dir(source)
         .env("CARGO_TARGET_DIR", &target)
         .env_remove("ASCIN_TOKEN")
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .status()?;
+        .stderr(log.try_clone()?);
+    if compile {
+        let mut child = command.stdout(Stdio::piped()).spawn()?;
+        let mut diagnostic = String::new();
+        let mut log = log;
+        let stdout = child.stdout.take().ok_or("missing compile output")?;
+        for line in BufReader::new(stdout).lines() {
+            use std::io::Write;
+            let line = line?;
+            writeln!(log, "{line}")?;
+            if diagnostic.is_empty() {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let error = &message["message"];
+                if message["reason"] == "compiler-message" && error["level"] == "error" {
+                    if let Some(rendered) = error["rendered"].as_str() {
+                        diagnostic = rendered.chars().take(1600).collect();
+                    }
+                }
+            }
+        }
+        let status = child.wait()?;
+        if !status.success() && diagnostic.is_empty() {
+            return Err(format!("compile worker failed; see logs/call-{id}.log").into());
+        }
+        return Ok((
+            None,
+            Some(serde_json::json!({
+                "passed": status.success(), "diagnostic": diagnostic
+            })),
+        ));
+    }
+    let status = command.stdout(log).status()?;
     if !status.success() {
         return Err(format!("process returned {status}; see logs/call-{id}.log").into());
     }
@@ -64,9 +96,12 @@ fn execute(
             {
                 return Err("build output outside target or not a regular file".into());
             }
-            Ok(Some(archive(&resolved, &state.join("artifacts"), id)?))
+            Ok((
+                Some(archive(&resolved, &state.join("artifacts"), id)?),
+                None,
+            ))
         }
-        None => Ok(None),
+        None => Ok((None, None)),
     }
 }
 
@@ -287,14 +322,23 @@ pub(crate) fn execute_worktree(
                     None => {
                         let isolated_check =
                             tool.id == "coordination.check.v1" && tool.program == "@isolated-cargo";
-                        let digest = execute(state_dir, path, id, tool, target.join(&oid))?;
+                        let build_target = if tool.id == "coordination.compile.v1" {
+                            path.join("target")
+                        } else {
+                            target.join(&oid)
+                        };
+                        let (digest, mut result) =
+                            execute(state_dir, path, id, tool, build_target)?;
+                        if let Some(result) = result.as_mut() {
+                            result["commit"] = oid.as_str().into();
+                        }
                         let evidence = isolated_check.then(|| serde_json::json!({"suite":"isolated-build","separate_host_suite":"enrolled_linux_host_"}));
-                        Ok((digest, evidence))
+                        Ok((digest, evidence.or(result)))
                     }
                 }
             })
         }
         None if tool.protocol.is_some() => Err("source tool requires a pinned job".into()),
-        None => execute(state_dir, &source, id, tool, target).map(|digest| (digest, None)),
+        None => execute(state_dir, &source, id, tool, target),
     }
 }

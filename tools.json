@@ -1,5 +1,11 @@
 [
   {
+    "id": "coordination.compile.v1",
+    "description": "Compile the exact reviewed candidate in the isolated Rust worker.",
+    "program": "@isolated-cargo",
+    "args": ["check", "--locked", "--message-format=json"]
+  },
+  {
     "id": "coordination.check.v1",
     "description": "Test the coordination source workspace.",
     "program": "cargo",
