@@ -93,8 +93,12 @@ class Flow:
         status = {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
             "steps":steps,"case_sources":case_sources}
         if issue["state"] == "eligible" and self.eligibility_published(issue["id"]):
-            status["production_batches"] = self.delivery.call("GET", "/production-eligibility/" + issue["id"])
-            if status["production_batches"] and status["production_batches"][-1]["stage"] == "accepted":
+            batches = self.delivery.call("GET", "/production-eligibility/" + issue["id"])
+            if isinstance(batches, dict):
+                status["production_waiting"] = batches["waiting"]
+                batches = batches["batches"]
+            status["production_batches"] = batches
+            if batches and batches[-1]["stage"] == "accepted":
                 status.update(stage="AcceptProduction", state="accepted")
         return status
 

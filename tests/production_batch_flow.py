@@ -20,11 +20,14 @@ class IsolatedBatchCore:
         self.acceptances = {}
         self.eligible = {}
         self.requests = []
+        self.issue_status = []
 
     def call(self, method, path, body=None):
         self.requests.append((method, path))
         if (method, path) == ("PUT", "/production-batch-queue"):
             return copy.deepcopy(self.batch)
+        if method == "GET" and path.startswith("/production-eligibility/"):
+            return copy.deepcopy(self.issue_status)
         if method == "PUT" and path.startswith("/production-eligibility/"):
             ident = path.rsplit("/", 1)[1]
             self.eligible[ident] = copy.deepcopy(body)
@@ -39,6 +42,36 @@ class IsolatedBatchCore:
 
 
 class TestBatchFlow(unittest.TestCase):
+    def test_describe_adds_waiting_details_to_the_eligible_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            db = open_store(Path(root) / "flow.sqlite")
+            try:
+                receiver = IsolatedBatchCore()
+                flow = Flow(db, receiver, None, ROUTE, receiver)
+                issue = {"id":"alpha", "digest":digest(ROUTE), "stage":"Acceptor",
+                         "state":"running", "detail":"", "position":4}
+                self.assertNotIn("production_waiting", flow.describe(issue))
+                self.assertEqual(receiver.requests, [])
+
+                db.execute("INSERT INTO published_eligibility VALUES (?)", ("alpha",))
+                issue["state"] = "eligible"
+                self.assertEqual(flow.describe(issue)["production_batches"], [])
+                waiting = {"message":"Waiting for an explicit production batch",
+                           "disposable_acceptance":"alpha-disposable"}
+                receiver.issue_status = {"batches":[], "waiting":waiting}
+                status = flow.describe(issue)
+                self.assertEqual(status["state"], "eligible")
+                self.assertEqual(status["production_batches"], [])
+                self.assertEqual(status["production_waiting"], waiting)
+
+                receiver.issue_status = [{"id":"first", "stage":"accepted"}]
+                status = flow.describe(issue)
+                self.assertEqual(status["state"], "accepted")
+                self.assertEqual(status["production_batches"], receiver.issue_status)
+                self.assertNotIn("production_waiting", status)
+            finally:
+                db.close()
+
     def test_late_job_and_restart_preserve_per_issue_batch_handoff(self):
         network_attempts = []
         original = socket.socket.connect, socket.create_connection, socket.socket.connect_ex

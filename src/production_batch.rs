@@ -255,7 +255,7 @@ pub async fn issue_batches(
     State(hub): State<Hub>,
     Extension(actor): Extension<Actor>,
     Path(issue): Path<String>,
-) -> Result<Json<Vec<Value>>, HttpError> {
+) -> Result<Json<Value>, HttpError> {
     let db = hub.db.lock().unwrap();
     flow(&db, &actor)?;
     let mut query = db.prepare(
@@ -271,7 +271,23 @@ pub async fn issue_batches(
             "acceptance":batch["proof"]["acceptances"][issue.as_str()],
         }))
     }).collect::<Result<Vec<_>, HttpError>>()?;
-    Ok(Json(batches))
+    if batches.is_empty() {
+        let acceptance = db.query_row(
+            "SELECT json_extract(member,'$.disposable_acceptance')
+             FROM production_eligibility WHERE issue=?",
+            [&issue], |row| row.get::<_, Option<String>>(0),
+        ).optional().map_err(internal)?.flatten();
+        if let Some(receipt) = acceptance {
+            return Ok(Json(json!({
+                "batches": batches,
+                "waiting": {
+                    "message": "Waiting for an explicit production batch",
+                    "disposable_acceptance": receipt,
+                },
+            })));
+        }
+    }
+    Ok(Json(Value::Array(batches)))
 }
 
 fn operation_id(batch: &str, stage: &str, suffix: &str) -> String {
