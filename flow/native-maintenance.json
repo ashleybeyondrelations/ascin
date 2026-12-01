@@ -39,6 +39,7 @@
     },
     "Compile": {
       "compile": true,
+      "build_tool": "coordination.preflight-build.v1",
       "check": {"export": ["Reviewer", "case.check.v1"], "field": "id"},
       "passed": "Implementer",
       "failed": "Repair"
@@ -94,6 +95,9 @@
           ],
           "field": "id"
         }
+      },
+      "match": {
+        "artifact_sha256": {"export": ["Implementer", "case.publish.v1"], "field": "result.artifact_sha256"}
       },
       "passed": "Verify",
       "failed": "Deployer"

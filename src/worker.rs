@@ -26,6 +26,13 @@ fn archive(binary: &Path, directory: &Path, id: &str) -> Result<String> {
     Ok(digest)
 }
 
+fn is_preflight(tool: &str) -> bool {
+    matches!(
+        tool,
+        "coordination.compile.v1" | "coordination.preflight-build.v1"
+    )
+}
+
 fn execute(
     state: &Path,
     source: &Path,
@@ -33,7 +40,7 @@ fn execute(
     tool: Tool,
     target: PathBuf,
 ) -> Result<(Option<String>, Option<Value>)> {
-    let compile = tool.id == "coordination.compile.v1";
+    let preflight = is_preflight(&tool.id);
     let log = File::create(state.join("logs").join(format!("call-{id}.log")))?;
     let mut command = if tool.program == "@isolated-cargo" {
         let mut cmd = Command::new("/usr/bin/python3");
@@ -49,7 +56,7 @@ fn execute(
         .env_remove("ASCIN_TOKEN")
         .stdin(Stdio::null())
         .stderr(log.try_clone()?);
-    if compile {
+    let result = if preflight {
         let mut child = command.stdout(Stdio::piped()).spawn()?;
         let mut diagnostic = String::new();
         let mut log = log;
@@ -74,17 +81,18 @@ fn execute(
         if !status.success() && diagnostic.is_empty() {
             return Err(format!("compile worker failed; see logs/call-{id}.log").into());
         }
-        return Ok((
-            None,
-            Some(serde_json::json!({
-                "passed": status.success(), "diagnostic": diagnostic
-            })),
-        ));
-    }
-    let status = command.stdout(log).status()?;
-    if !status.success() {
-        return Err(format!("process returned {status}; see logs/call-{id}.log").into());
-    }
+        let result = serde_json::json!({"passed": status.success(), "diagnostic": diagnostic});
+        if !status.success() {
+            return Ok((None, Some(result)));
+        }
+        Some(result)
+    } else {
+        let status = command.stdout(log).status()?;
+        if !status.success() {
+            return Err(format!("process returned {status}; see logs/call-{id}.log").into());
+        }
+        None
+    };
     match tool.output_binary {
         Some(name) => {
             let binary = target
@@ -98,10 +106,10 @@ fn execute(
             }
             Ok((
                 Some(archive(&resolved, &state.join("artifacts"), id)?),
-                None,
+                result,
             ))
         }
-        None => Ok((None, None)),
+        None => Ok((None, result)),
     }
 }
 
@@ -322,7 +330,7 @@ pub(crate) fn execute_worktree(
                     None => {
                         let isolated_check =
                             tool.id == "coordination.check.v1" && tool.program == "@isolated-cargo";
-                        let build_target = if tool.id == "coordination.compile.v1" {
+                        let build_target = if is_preflight(&tool.id) {
                             path.join("target")
                         } else {
                             target.join(&oid)

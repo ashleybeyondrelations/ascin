@@ -15,6 +15,7 @@ from git_pin import HUB, PROJECT
 sys.path.insert(0,str(PROJECT/"flow"))
 from ascin_flow import Client
 from enroll import enroll, enroll_native_delivery
+from native_release import invoke
 
 
 def exercise(root):
@@ -27,6 +28,9 @@ def exercise(root):
     (repo/"src").mkdir()
     (repo/"src/lib.rs").write_text("pub const MIGRATIONS: [u32; 1] = [1];\n")
     (repo/"Cargo.toml").write_text('[package]\nname="preflight-fixture"\nversion="0.1.0"\nedition="2021"\n')
+    (repo/"src/main.rs").write_text('fn main() { println!("{}", preflight_fixture::MIGRATIONS.len()); }\n')
+    with (repo/"Cargo.toml").open("a") as manifest:
+        manifest.write('\n[[bin]]\nname = "ascin"\npath = "src/main.rs"\n')
     (repo/"Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "preflight-fixture"\nversion = "0.1.0"\n')
     git("add",".")
     git("-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","baseline")
@@ -167,15 +171,24 @@ def exercise(root):
                     record=inputs["publication"]
                     assert git("rev-parse",record["reference"])==record["commit"]
                     assert admin.call("GET","/invocations/"+inputs["publication_receipt"])["result"]==record
-                    payload=subprocess.check_output(["git","-C",repo,"show",record["commit"]+":counter.py"])
-                    deployed,artifact=record["commit"],hashlib.sha256(payload).hexdigest()
-                    (root/"installed.py").write_bytes(payload)
+                    accepted_build=admin.call("GET","/invocations/"+record["build"])
+                    assert accepted_build["tool"]=="coordination.preflight-build.v1"
+                    timing=admin.call("GET","/invocations/"+record["build"]+"/timing")
+                    assert timing["accepted_ms"] <= timing["started_ms"] <= timing["ended_ms"], timing
+                    digest=accepted_build["artifact_sha256"]
+                    assert digest and digest==record["artifact_sha256"]
+                    payload=(root/"core/artifacts"/digest).read_bytes()
+                    assert hashlib.sha256(payload).hexdigest()==digest
+                    deployed,artifact=record["commit"],digest
+                    executable=root/"installed"
+                    executable.write_bytes(payload)
+                    executable.chmod(0o700)
                     result={"commit":deployed,"artifact_sha256":artifact}
                 else:
                     assert verb=="maintenance.observe.v1",attempt
-                    path=root/"installed.py"
+                    path=root/"installed"
                     assert admin.call("GET","/invocations/"+inputs["deployment_receipt"])["result"]["commit"]==deployed
-                    observed=subprocess.check_output([sys.executable,"-ISB","-c","import runpy,sys;print(runpy.run_path(sys.argv[1])['count']())",path],text=True)
+                    observed=subprocess.check_output([path],text=True).strip()
                     result={"commit":deployed,"artifact_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"count":int(observed)}
                 target.call("PUT","/outcomes/"+attempt["id"],{"attempt":attempt["attempt"],"outcome":result})
             if status=="eligible":
@@ -187,6 +200,22 @@ def exercise(root):
         assert state[2]=="eligible" and stopped and outstanding and deployed and continued,state
         assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile","Implementer","Deploy","Verify","Acceptor"]
         assert len({r["id"] for r in history})==len(history)
+        publication = next(e["id"] for r in history if r["stage"]=="Implementer"
+                           for e in r["exports"] if e["tool"]=="case.publish.v1")
+        build = admin.call("GET","/invocations/"+publication)["result"]["build"]
+        admin.call("PUT","/jobs/prepare-release",{"candidate":publication,"receiver":"ascin.coordination",
+                  "job_type":"ascin.build-release.v1"})
+        checked=invoke(admin,"release-check","prepare-release","coordination.check.v1")
+        payload={"check":checked["id"],"build":build,"target":"linux-x86_64","schema_version":33}
+        alternate=invoke(admin,"alternate-build","prepare-release","coordination.build.v1")
+        try:
+            invoke(admin,"wrong-release","prepare-release","release.publish.v1",payload | {"build":alternate["id"]})
+        except RuntimeError as error:
+            assert "release build must match" in str(error), error
+        else:
+            raise AssertionError("a different build receipt authorized the release")
+        released=invoke(admin,"same-release","prepare-release","release.publish.v1",payload)["result"]["manifest"]
+        assert released["artifact_sha256"]==artifact and released["build"]==build
         status_call={"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}}
         response=owner.call("PUT","/invocations/final-status",status_call)
         for _ in range(100):

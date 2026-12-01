@@ -331,7 +331,8 @@ class Flow:
             self.block(issue, "preflight compiler credential is unavailable")
             return
         review = resolve(node["check"], {r["stage"]:r for r in history})
-        body = {"job": "compile-" + ident, "tool": "coordination.compile.v1"}
+        build_tool = node.get("build_tool", "coordination.compile.v1")
+        body = {"job": "compile-" + ident, "tool": build_tool}
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO steps VALUES(?,?,?,?,NULL)",
                             (issue["id"], issue["position"], issue["stage"], encode(body | {"check":review})))
@@ -347,9 +348,13 @@ class Flow:
             self.block(issue, "preflight worker unavailable (" + ident + "): " + (receipt.get("detail") or receipt["state"]))
             return
         passed = result["passed"]
+        artifact = receipt.get("artifact_sha256")
+        if passed and node.get("build_tool") and not artifact:
+            self.block(issue, "passing build did not retain a deployable artifact")
+            return
         outcome = "passed" if passed else "failed"
         detail = result["diagnostic"] or "Exact reviewed candidate compiled."
-        evidence = {"id":ident, "stage":issue["stage"], "exports":[], "observed":result | {"check":review},
+        evidence = {"id":ident, "stage":issue["stage"], "exports":[], "observed":result | {"check":review, "artifact_sha256":artifact},
                     "report":{"outcome":outcome, "detail":detail}}
         with self.db:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",

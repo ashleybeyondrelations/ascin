@@ -122,6 +122,8 @@ pub async fn eligible(
         || !hex(&verification["artifact_sha256"], &[64])
         || publication["commit"] != deployment["commit"] || deployment["commit"] != verification["commit"]
         || deployment["artifact_sha256"] != verification["artifact_sha256"]
+        || (!publication["artifact_sha256"].is_null()
+            && publication["artifact_sha256"] != verification["artifact_sha256"])
     {
         return Err(conflict("disposable receipts do not verify the reviewed publication"));
     }

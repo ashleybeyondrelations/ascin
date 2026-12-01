@@ -163,31 +163,46 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
         .commit
         .as_deref()
         .ok_or("publication requires a Git pin")?;
-    let digest = {
-        let db = db.lock().expect("database lock");
-        evidence(
-            &db,
-            &request.check,
-            "coordination.check.v1",
-            &work.source,
-            commit,
-        )?;
-        let digest = evidence(
-            &db,
-            &request.build,
-            "coordination.build.v1",
-            &work.source,
-            commit,
-        )?
-        .ok_or("build receipt has no executable digest")?;
-        if let Some(previous) = &request.previous_release {
-            let record = manifest(&db, previous)?.ok_or("previous release is unknown")?;
-            if record["manifest"]["target"] != TARGET {
-                return Err("previous release target differs".into());
+    let digest =
+        {
+            let db = db.lock().expect("database lock");
+            evidence(
+                &db,
+                &request.check,
+                "coordination.check.v1",
+                &work.source,
+                commit,
+            )?;
+            // An artifact-bearing case publication selects its build receipt. Legacy
+            // publications and operator-built releases continue using the release builder.
+            let case_build: Option<(String, String)> = db.query_row(
+            "SELECT json_extract(p.result,'$.build'),json_extract(p.result,'$.artifact_sha256')
+             FROM calls c JOIN jobs j ON j.id=c.job JOIN calls p ON p.id=j.candidate
+             WHERE c.id=? AND p.tool='case.publish.v1' AND p.state='succeeded'
+             AND json_type(p.result,'$.build')='text'",
+            [&work.id], |r| Ok((r.get(0)?,r.get(1)?))
+        ).optional()?;
+            let tool = if let Some((build, _)) = &case_build {
+                if &request.build != build {
+                    return Err("release build must match the build in the case publication".into());
+                }
+                "coordination.preflight-build.v1"
+            } else {
+                "coordination.build.v1"
+            };
+            let digest = evidence(&db, &request.build, tool, &work.source, commit)?
+                .ok_or("build receipt has no executable digest")?;
+            if case_build.is_some_and(|(_, expected)| expected != digest) {
+                return Err("release artifact differs from the case publication".into());
             }
-        }
-        digest
-    };
+            if let Some(previous) = &request.previous_release {
+                let record = manifest(&db, previous)?.ok_or("previous release is unknown")?;
+                if record["manifest"]["target"] != TARGET {
+                    return Err("previous release target differs".into());
+                }
+            }
+            digest
+        };
     verify(&artifact(state, &digest)?, &digest)?;
     let mut body = serde_json::to_value(request)?;
     body["version"] = json!(1);

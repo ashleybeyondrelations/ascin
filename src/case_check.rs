@@ -153,23 +153,27 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         )
         .optional()?
         .is_some();
+    let mut publication =
+        json!({"commit":commit,"base":base,"check":req.check,"tree":checked["tree"]});
     if req.preflight.is_some() || preflight_required {
-        let passed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM calls c JOIN jobs j ON j.id=c.job
+        let passed: Option<(String, Option<String>)> = tx.query_row(
+            "SELECT c.tool,c.artifact_sha256 FROM calls c JOIN jobs j ON j.id=c.job
               JOIN participants p ON p.id=j.owner AND p.role='compile.v1'
               JOIN assignment_calls ac ON ac.invocation=?1 JOIN occurrences review ON review.id=ac.assignment
               JOIN assignment_calls pc ON pc.invocation=?4 JOIN occurrences publisher ON publisher.id=pc.assignment
               WHERE c.id=?2 AND j.candidate=?1 AND j.job_type='ascin.preflight.v1'
                 AND c.caller='participant:'||j.owner AND j.owner NOT IN (review.worker,publisher.worker)
-                AND c.tool='coordination.compile.v1' AND c.state='succeeded'
-                AND json_extract(c.result,'$.passed')=1 AND json_extract(c.result,'$.commit')=?3)",
-            params![req.check,req.preflight,commit,work.id], |r| r.get(0)
+                AND c.tool IN ('coordination.compile.v1','coordination.preflight-build.v1') AND c.state='succeeded'
+                AND json_extract(c.result,'$.passed')=1 AND json_extract(c.result,'$.commit')=?3",
+            params![req.check,req.preflight,commit,work.id], |r| Ok((r.get(0)?,r.get(1)?))
+        ).optional()?;
+        let (tool, artifact) = passed.ok_or(
+            "publication requires the passing compile receipt for the exact reviewed candidate",
         )?;
-        if !passed {
-            return Err(
-                "publication requires the passing compile receipt for the exact reviewed candidate"
-                    .into(),
-            );
+        if tool == "coordination.preflight-build.v1" {
+            let digest = artifact.ok_or("preflight build did not retain a release artifact")?;
+            publication["build"] = json!(req.preflight);
+            publication["artifact_sha256"] = json!(digest);
         }
     }
     git::check_pin(&work.source, commit)?;
@@ -185,11 +189,8 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
             AND a.tool=c.tool AND a.role=g.role WHERE c.id=?", [&work.id], |r|r.get(0))?;
         git::publish_checked(&work.source, &branch, base, &reference, commit)?;
     }
-    revisions::completed(
-        &tx,
-        &work.id,
-        &json!({"commit":commit,"base":base,"reference":reference,"check":req.check,"tree":checked["tree"]}),
-    )?;
+    publication["reference"] = json!(reference);
+    revisions::completed(&tx, &work.id, &publication)?;
     tx.commit()?;
     Ok(())
 }

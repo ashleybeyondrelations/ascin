@@ -111,7 +111,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
             SELECT o.id,o.rowid,json_extract(r.result,'$.outcome')='failed' AS report_failed,
                 EXISTS(SELECT 1 FROM json_each(r.result,'$.evidence') e
                     JOIN jobs j ON j.candidate=e.value AND j.job_type='ascin.preflight.v1'
-                    JOIN calls c ON c.job=j.id AND c.tool='coordination.compile.v1'
+                    JOIN calls c ON c.job=j.id AND c.tool IN ('coordination.compile.v1','coordination.preflight-build.v1')
                     WHERE c.caller='participant:'||j.owner AND c.state='succeeded' AND json_extract(c.result,'$.passed')=0) AS compile_failed
             FROM occurrences o JOIN calls r ON r.id=o.report WHERE o.issue=?1
             AND o.rowid <= (SELECT rowid FROM occurrences WHERE id=?2)
