@@ -1,0 +1,117 @@
+{
+  "first": "Scoper",
+  "steps": {
+    "Scoper": {
+      "role": "scoper.flow.v1",
+      "worker": "flow-scoper",
+      "instruction": "Read the pinned source, scope the requested change and report testable acceptance criteria. Use clarification when owner input is needed.",
+      "passed": "Tester"
+    },
+    "Tester": {
+      "role": "tester.flow.v1",
+      "worker": "flow-tester",
+      "instruction": "Author the initial Python regression as an artifact. It runs in /source against the pinned checkout. Run case.check on the baseline. Report passed only when the regression reproduces the missing behavior. Export the regression artifact and the observed failing check.",
+      "requires": [
+        "artifact.put.v1",
+        "case.check.v1"
+      ],
+      "passed": "Coder"
+    },
+    "Coder": {
+      "role": "coder.flow.v1",
+      "worker": "flow-coder",
+      "instruction": "Read the source and the independent regression. Write a unified diff patch as a case artifact, run the regression with the patch, and report the patch and check receipts for independent review.",
+      "requires": [
+        "artifact.put.v1",
+        "case.check.v1"
+      ],
+      "passed": "Reviewer"
+    },
+    "Reviewer": {
+      "role": "reviewer.flow.v1",
+      "worker": "flow-reviewer",
+      "instruction": "Use case.check to test the exact Coder patch and Tester regression. Inspect the proposed diff. Export the independent check receipt. Return failed with evidence for rework if required.",
+      "requires": [
+        "case.check.v1"
+      ],
+      "passed": "Implementer",
+      "failed": "Coder"
+    },
+    "Implementer": {
+      "role": "implementer.flow.v1",
+      "worker": "flow-implementer",
+      "instruction": "Publish through case.publish using the exact independently passing check. Report the publication receipt for Deployer.",
+      "required_grants": [
+        {
+          "tool": "case.publish.v1",
+          "input": {
+            "check": {
+              "export": [
+                "Reviewer",
+                "case.check.v1"
+              ],
+              "field": "id"
+            }
+          }
+        }
+      ],
+      "requires": [
+        "case.publish.v1"
+      ],
+      "passed": "Deploy"
+    },
+    "Deploy": {
+      "instruction": "Deliver the approved publication to the enrolled target and return its serving identity.",
+      "operation": "maintenance.deploy.v1",
+      "job": "flow-deployment",
+      "input": {
+        "publication": {
+          "export": [
+            "Implementer",
+            "case.publish.v1"
+          ],
+          "field": "result"
+        }
+      },
+      "passed": "Verify",
+      "failed": "Deployer"
+    },
+    "Verify": {
+      "instruction": "Read the serving target independently.",
+      "operation": "maintenance.observe.v1",
+      "job": "flow-deployment",
+      "input": {},
+      "passed": "Acceptor",
+      "failed": "Deployer",
+      "match": {
+        "commit": {
+          "export": [
+            "Implementer",
+            "case.publish.v1"
+          ],
+          "field": "result.commit"
+        }
+      }
+    },
+    "Acceptor": {
+      "role": "acceptor.flow.v1",
+      "worker": "flow-acceptor",
+      "instruction": "Compare the observed serving identity and behavior in Verify with Implementer's publication and the issue criteria. Report passed, failed for a code defect, or blocked for an unavailable target. Preserve evidence for this exact revision.",
+      "failed": "Coder"
+    },
+    "Mediator": {
+      "role": "mediator.flow.v1",
+      "worker": "flow-mediator",
+      "instruction": "Review the waiting role’s scope question and evidence. Report passed with a decision within delegated scope, or clarification for the owner. A recommendation never changes a Core grant.",
+      "passed": "$waiting"
+    },
+    "Deployer": {
+      "role": "deployer.flow.v1",
+      "worker": "flow-deployer",
+      "instruction": "Inspect the settled deployment or observation failure. Reconcile the original operation at the target. Request owner clarification for uncertain effects. Report passed to observe the target again, or failed to send a defect back for rework.",
+      "passed": "Verify",
+      "failed": "Coder"
+    }
+  },
+  "mediate": "Mediator"
+}

@@ -139,22 +139,22 @@ pub async fn claim(
         return Err(crate::draining());
     }
     crate::lifetime::expire(&tx).map_err(internal)?;
-    let work: Option<(String, String, String)> = tx
+    let work: Option<(String, String, String,String)> = tx
         .query_row(
-            "SELECT c.id,coalesce(s.tool,c.tool),coalesce(s.input,c.input) FROM calls c JOIN call_context j ON j.id=c.id LEFT JOIN resolved_source_queries s ON s.invocation=c.id
+            "SELECT c.id,coalesce(s.tool,c.tool),coalesce(s.input,c.input),c.job FROM calls c JOIN call_context j ON j.id=c.id LEFT JOIN resolved_source_queries s ON s.invocation=c.id
         WHERE coalesce(s.receiver,j.receiver)=? AND NOT EXISTS(SELECT 1 FROM pool_calls pc WHERE pc.invocation=c.id) AND c.state IN ('remote-running','remote-queued') AND NOT EXISTS(SELECT 1 FROM connector_pins p JOIN connector_bindings b USING(receiver,revision) WHERE p.invocation=c.id AND (b.revoked OR NOT b.connected OR coalesce(b.checked_until,0)<=unixepoch() OR b.confirmation IS NULL))
         ORDER BY c.state='remote-running' DESC,c.rowid LIMIT 1",
             [&receiver],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(internal)?;
-    let Some((id, tool, input)) = work else {
+    let Some((id, tool, input, job)) = work else {
         tx.commit().map_err(internal)?;
         return Ok(Json(Value::Null));
     };
     let input: Value = serde_json::from_str(&input).map_err(internal)?;
-    let mut payload = json!({"id":id,"tool":tool,"input":input});
+    let mut payload = json!({"id":id,"job":job,"tool":tool,"input":input});
     if let Some(binding) = crate::connectors::binding(&tx, &id).map_err(internal)? {
         payload["binding"] = binding;
     }

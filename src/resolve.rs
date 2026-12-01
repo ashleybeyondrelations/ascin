@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 #[derive(Deserialize, Default)]
 pub struct Filter {
     job: Option<String>,
+    job_source_set: Option<String>,
     tool: Option<String>,
     receiver: Option<String>,
     state: Option<String>,
@@ -26,8 +27,13 @@ pub async fn calls(
     Query(f): Query<Filter>,
 ) -> Result<Json<Vec<Value>>, HttpError> {
     let db = hub.db.lock().expect("database lock");
-    let mut stmt=db.prepare("SELECT c.rowid,c.id,c.tool,c.state,c.job,coalesce(q.receiver,context.receiver),l.accepted_ms FROM calls c JOIN jobs j ON j.id=c.job JOIN call_context context ON context.id=c.id LEFT JOIN resolved_source_queries q ON q.invocation=c.id LEFT JOIN call_lifetimes l ON l.invocation=c.id
-        WHERE c.rowid>?1 AND (?2 IS NULL OR j.id=?2) AND (?3 IS NULL OR c.tool=?3) AND (?4 IS NULL OR coalesce(q.receiver,context.receiver)=?4) AND (?5 IS NULL OR c.state=?5)
+    let set_job = f
+        .job_source_set
+        .as_deref()
+        .map(|set| set.strip_prefix("job:").ok_or_else(forbidden))
+        .transpose()?;
+    let mut stmt=db.prepare("SELECT c.rowid,c.id,c.tool,c.state,c.job,coalesce(q.receiver,context.receiver),l.accepted_ms,c.artifact_sha256 FROM calls c JOIN jobs j ON j.id=c.job JOIN call_context context ON context.id=c.id LEFT JOIN resolved_source_queries q ON q.invocation=c.id LEFT JOIN call_lifetimes l ON l.invocation=c.id
+        WHERE c.rowid>?1 AND (?8 IS NULL OR c.job=?8) AND (?2 IS NULL OR j.id=?2) AND (?3 IS NULL OR c.tool=?3) AND (?4 IS NULL OR coalesce(q.receiver,context.receiver)=?4) AND (?5 IS NULL OR c.state=?5)
         AND (?6 OR j.owner=?7 OR EXISTS(SELECT 1 FROM handoffs WHERE invocation=c.id AND recipient=?7))
         ORDER BY c.rowid LIMIT 100").map_err(internal)?;
     let owner = if let Actor::Participant(p) = &actor {
@@ -35,7 +41,7 @@ pub async fn calls(
     } else {
         None
     };
-    let rows=stmt.query_map(params![f.after.unwrap_or(0),f.job,f.tool,f.receiver,f.state, matches!(actor,Actor::Operator),owner],|r|Ok(json!({"cursor":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"tool":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"job":r.get::<_,String>(4)?,"receiver":r.get::<_,String>(5)?,"accepted_ms":r.get::<_,Option<i64>>(6)?}))).map_err(internal)?;
+    let rows=stmt.query_map(params![f.after.unwrap_or(0),f.job,f.tool,f.receiver,f.state, matches!(actor,Actor::Operator),owner,set_job],|r|Ok(json!({"cursor":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"tool":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"job":r.get::<_,String>(4)?,"receiver":r.get::<_,String>(5)?,"accepted_ms":r.get::<_,Option<i64>>(6)?,"artifact_sha256":r.get::<_,Option<String>>(7)?}))).map_err(internal)?;
     let mut out = Vec::new();
     for v in rows {
         let v = v.map_err(internal)?;

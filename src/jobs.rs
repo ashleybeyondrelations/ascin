@@ -8,6 +8,7 @@ pub struct Job {
     pub receiver: String,
     pub job_type: String,
     pub source_set: String,
+    pub job_source_set: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shared_source_sets: Vec<String>,
     pub candidate: Option<String>,
@@ -27,6 +28,7 @@ impl Job {
             .query_map([&id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
+            job_source_set: format!("job:{id}"),
             shared_source_sets,
             source_commits,
             candidate: row.get(start + 4)?,
@@ -116,7 +118,7 @@ pub fn open_in(
         let found:Option<(String,String,String)> = tx.query_row(
             "SELECT parent.receiver,s.path,json_extract(c.result,'$.commit') FROM calls c
              JOIN jobs parent ON parent.id=c.job JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
-             WHERE c.id=? AND c.tool='source.apply.v1' AND c.state='succeeded'",[call],
+             WHERE c.id=? AND c.tool IN ('source.apply.v1','case.publish.v1') AND c.state='succeeded'",[call],
              |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((receiver, path, oid)) = found else {
             return Ok(Opening::Unbound);
@@ -220,7 +222,8 @@ pub fn open_in(
 // The local prototype serves one trusted principal, which can inspect its bootstrap catalog.
 pub fn catalog(db: &Connection) -> rusqlite::Result<Value> {
     let mut source_sets = Vec::new();
-    let mut sets = db.prepare("SELECT id FROM source_sets ORDER BY id")?;
+    let mut sets =
+        db.prepare("SELECT id FROM source_sets WHERE id NOT GLOB 'job:*' ORDER BY id")?;
     let mut members = db.prepare(
         "SELECT m.role,m.path,m.operation,g.branch FROM source_members m LEFT JOIN git_sources g USING(source_set,role) WHERE m.source_set=? ORDER BY m.role,m.operation",
     )?;

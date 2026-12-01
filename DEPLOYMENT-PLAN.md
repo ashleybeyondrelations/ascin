@@ -2,6 +2,12 @@
 
 First deliver standalone Core Coordination and a separately deployable Ascin Flow State (Flow) that can recover an agent handoff through Core’s public interface. Then use that agent chain to build the excerpt feature on the running Linux hub and put it to work on the next issue. The [design](DESIGN.md#core-coordination-and-ascin-flow) defines ownership and the [implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) give the execution order.
 
+## Production target
+
+The designated production copy is the native Ascin installation on `brs-ubuntu`, with its persistent dataset in the checkout’s `.ascin/state/`. Preserve the job history when commissioning the service. Flow deploys a release to a disposable Linux receiver first. After acceptance there, Deployer has standing authority to promote the same artifact digest to this native target. Acceptor verifies the serving revision and exercises the feature on production before closing the issue.
+
+At designation the hub was offline. An offline rehearsal on a WAL-aware copy migrated schema 4 to 29, passed SQLite integrity checking and retained all 8 jobs and 17 successful calls. Production startup, launcher enrollment and serving-revision verification remain commissioning steps.
+
 ## Starting evidence
 
 The code reviewed is the `409ddd5` implementation in checkout `751b1d6` (schema 26). The standard suite passed again on this checkout on 2026-11-30 (three Rust tests and eleven integrations). The earlier project-host runs separately exercised browser/API, remote rollout, migration and native Linux takeover. The external review reported a launcher regression under an alternate interpreter on PATH. A locally successful run and the separately reproduced failure both matter for the next native takeover. [Historical results](docs/archive/implementation-briefs-751b1d6.md#acceptance-coverage-after-the-linux-implementation) · [Architecture evaluation](docs/archive/ascin-architecture-evaluation-409ddd5.md)

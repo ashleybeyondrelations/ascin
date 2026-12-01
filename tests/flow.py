@@ -1,0 +1,170 @@
+"""Rehearse a managed feature via separate Core, Flow and a disposable deployment receiver."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+
+from git_pin import HUB, PROJECT
+sys.path.insert(0,str(PROJECT/"flow"))
+from ascin_flow import Client
+from enroll import enroll
+
+
+def exercise(root):
+    repo=root/"source"
+    repo.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git","-C",repo,*args],text=True).strip()
+    git("init","-qb","main")
+    (repo/"counter.py").write_text("def count():\n    return 1\n")
+    git("add",".")
+    git("-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","baseline")
+    token=secrets.token_hex(32)
+    core=subprocess.Popen([HUB,repo,root/"core"],stdout=subprocess.PIPE,text=True,env={**os.environ,"ASCIN_PORT":"0",
+        "ASCIN_TOKEN":token,"ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py")})
+    flow=None
+    try:
+        url=core.stdout.readline().strip()
+        admin=Client(url,token)
+        keys=root/"keys"
+        route=PROJECT/"flow/maintenance.json"
+        os.environ["ASCIN_TOKEN"]=token
+        enroll(url,keys,json.loads(route.read_text()))
+        del os.environ["ASCIN_TOKEN"]
+        def member(name):
+            return Client(url,(keys/name).read_text())
+        flow_client=member("flow-route")
+        security=member("flow-security-admin")
+        owner_key=secrets.token_hex(32)
+        admin.call("PUT","/participants/owner",{"receiver":"flow","role":"monitor.v1","token_sha256":hashlib.sha256(owner_key.encode()).hexdigest()})
+        owner=Client(url,owner_key)
+        owner.call("PUT","/jobs/feature",{"job_type":"ascin.monitor.v1","receiver":"flow"})
+        start={"job":"feature","tool":"flow.start.v1","input":{"request":"Return a count of two."}}
+        def reject(code,fn):
+            try:fn()
+            except HTTPError as error:assert error.code==code,error.read()
+            else:raise AssertionError("expected rejection")
+        reject(403,lambda:owner.call("PUT","/invocations/feature-one",start))
+        for verb in ("start","status"):
+            security.call("PUT","/grants/permit-"+verb,{"recipient":"owner","job":"feature","tool":"flow."+verb+".v1"})
+        # An independently enrolled deployment target exercised through normal Core calls.
+        admin.call("PUT","/connectors/target/1",{"endpoint":"https://target.invalid","credential_ref":"target","expected_site":"test"})
+        secret=secrets.token_hex(32)
+        admin.call("PUT","/receivers/target/credential",{"token_sha256":hashlib.sha256(secret.encode()).hexdigest()})
+        target=Client(url+"/receivers/target",secret)
+        target.call("PUT","/connectors/1/health",{"connected":True,"reported_site":"test"})
+        admin.call("PUT","/connectors/target/1/select",{})
+        for verb in ("deploy","observe"):
+            fields={"publication":{"type":"object"}} if verb=="deploy" else {}
+            tool="maintenance."+verb+".v1"
+            admin.call("PUT","/connectors/target/operations/"+tool,{"description":verb,"input_schema":{"type":"object",
+                "properties":fields,"required":list(fields),"additionalProperties":False},"output_schema":{"type":"object"}})
+        # Separate receiver identity and job, with only target-specific operation grants.
+        deployer_key=secrets.token_hex(32)
+        admin.call("PUT","/participants/target-client",{"receiver":"target","role":"monitor.v1","token_sha256":hashlib.sha256(deployer_key.encode()).hexdigest()})
+        deployer=Client(url,deployer_key)
+        deployer.call("PUT","/jobs/flow-deployment",{"receiver":"target","job_type":"ascin.monitor.v1"})
+        admin.call("PUT","/grants/target-observe",{"recipient":"target-client","tool":"maintenance.observe.v1","job":"flow-deployment"})
+
+        def launch():
+            return subprocess.Popen([sys.executable,"-B",PROJECT/"flow/ascin_flow.py",url,"flow",root/"flow.sqlite",route],
+                env={**os.environ,"ASCIN_FLOW_TOKEN":(keys/"flow-route").read_text(),"ASCIN_RECEIVER_TOKEN":(keys/"flow-receiver").read_text(),
+                     "ASCIN_FLOW_DELIVERY_TOKEN":deployer_key})
+        flow=launch()
+        owner.call("PUT","/invocations/feature-one",start)
+        stopped=False
+        outstanding=False
+        deployed=None
+        state={}
+        deadline=time.monotonic()+75
+        while time.monotonic()<deadline:
+            assert flow.poll() is None,flow.returncode
+            if not (root/"flow.sqlite").exists():
+                time.sleep(.05);continue
+            with sqlite3.connect(root/"flow.sqlite") as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='steps'").fetchone():
+                    time.sleep(.05)
+                    continue
+                rows=db.execute("SELECT id,stage,state,detail,position FROM issues").fetchall()
+                history=[json.loads(r[0]) for r in db.execute("SELECT result FROM steps WHERE result IS NOT NULL ORDER BY position")]
+            if not rows:
+                time.sleep(.05);continue
+            issue,stage,status,detail,position=rows[0]
+            state=rows[0]
+            if status=="blocked":raise AssertionError(state)
+            if history and history[-1]["report"]["outcome"]=="clarification":
+                owner.call("PUT","/occurrences/"+history[-1]["id"]+"/continue","The expected count is two.")
+            failures=[r for r in history if r["report"]["outcome"]=="failed"]
+            if len(failures)==2 and status=="waiting" and stage=="Coder":
+                path="/occurrences/"+failures[-1]["id"]+"/continue"
+                reject(403,lambda:flow_client.call("PUT",path,"Continue after two failed reviews."))
+                owner.call("PUT",path,"Continue after two failed reviews.")
+            if stage=="Reviewer" and not stopped:
+                flow.kill();flow.wait(5)
+                assert owner.call("PUT","/invocations/feature-one",start)["state"]=="succeeded"
+                # Core remains independently usable while Flow is down.
+                owner.call("PUT","/jobs/manual",{"receiver":"flow","job_type":"ascin.monitor.v1"})
+                manual={"tool":"maintenance.observe.v1","job":"flow-deployment","input":{}}
+                direct=deployer.call("PUT","/invocations/manual-observe",manual)
+                claim=target.call("POST","/claim")
+                assert claim["id"]==direct["id"]
+                target.call("PUT","/outcomes/manual-observe",{"attempt":claim["attempt"],"outcome":{"online":True}})
+                assert deployer.call("GET","/invocations/manual-observe")["result"]["online"]
+                flow=launch();stopped=True
+            if stage=="Implementer" and not outstanding:
+                review=history[-1]["exports"][0]["id"]
+                admin.call("PUT","/grants/checked-publication",{"recipient":"flow-implementer","tool":"case.publish.v1",
+                           "input":{"check":review},"single_use":True})
+                outstanding=True
+            if stage=="Deploy" and not deployed:
+                publication=history[-1]["exports"][0]["result"]
+                admin.call("PUT","/grants/deliver-checked",{"recipient":"target-client","tool":"maintenance.deploy.v1",
+                    "job":"flow-deployment","input":{"publication":publication},"single_use":True})
+            attempt=target.call("POST","/claim")
+            if attempt:
+                if attempt["tool"]=="maintenance.deploy.v1":
+                    record=attempt["input"]["publication"]
+                    assert git("rev-parse",record["reference"])==record["commit"]
+                    # Copy the exact tracked bytes; the post-deployment observation executes only the known fixture.
+                    deployed=record["commit"]
+                    path=root/"installed.py"
+                    path.write_bytes(subprocess.check_output(["git","-C",repo,"show",deployed+":counter.py"]))
+                    assert path.read_text()=="def count():\n    return 2\n"
+                    result={"commit":deployed,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+                else:
+                    assert attempt["tool"]=="maintenance.observe.v1" and deployed
+                    observed=subprocess.check_output([sys.executable,"-ISB","-c","import runpy,sys;print(runpy.run_path(sys.argv[1])['count']())",root/"installed.py"],text=True)
+                    result={"commit":deployed,"count":int(observed)}
+                target.call("PUT","/outcomes/"+attempt["id"],{"attempt":attempt["attempt"],"outcome":result})
+            if status=="accepted":break
+            time.sleep(.06)
+        assert state[2]=="accepted" and stopped and outstanding and deployed,state
+        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Implementer","Deploy","Verify","Acceptor"]
+        assert len({r["id"] for r in history})==len(history)
+        status_call={"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}}
+        response=owner.call("PUT","/invocations/final-status",status_call)
+        for _ in range(100):
+            if response["state"]=="succeeded":break
+            time.sleep(.05);response=owner.call("GET","/invocations/final-status")
+        assert response["result"]["state"]=="accepted"
+        security.call("DELETE","/grants/permit-start")
+        reject(403,lambda:owner.call("PUT","/invocations/fresh",start))
+        print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],
+              "published":deployed,"serving_count":2,"state":"accepted"}),flush=True)
+    finally:
+        if flow:
+            flow.terminate();flow.wait(10)
+        core.terminate();core.wait(10)
+
+
+if __name__=="__main__":
+    (PROJECT/".ascin/scratch").mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=PROJECT/".ascin/scratch",prefix="flow-") as temp:
+        exercise(Path(temp))

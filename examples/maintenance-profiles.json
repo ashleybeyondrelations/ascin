@@ -1,0 +1,7 @@
+[
+  {"kind":"agent-profile","id":"luna-6-high.v1","definition":{"model":"gpt-6-luna","effort":"high"}},
+  {"kind":"agent-profile","id":"sol-6.1-medium.v1","definition":{"model":"gpt-6.1-sol","effort":"medium"}},
+  {"kind":"agent-profile","id":"sol-6.2-high.v1","definition":{"model":"gpt-6.2-sol","effort":"high"}},
+  {"kind":"agent-profile","id":"terra-6.1-high.v1","definition":{"model":"gpt-6.1-terra","effort":"high"}},
+  {"kind":"agent-profile","id":"astra-6.2-medium.v1","definition":{"model":"gpt-6.2-astra","effort":"medium"}}
+]

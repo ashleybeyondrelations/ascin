@@ -21,18 +21,19 @@ for line in sys.stdin:
         emit(id=msg["id"], result={})
     elif method == "thread/start":
         p = msg["params"]
-        assert p["model"] == "gpt-6.1-sol" and p["config"]["model_reasoning_effort"] == "medium"
+        effort = p["config"]["model_reasoning_effort"]
         actions = {t["name"] for t in p["dynamicTools"]}
         scripted = actions not in ({"source_read_v1","source_apply_v1"},{"probe_echo_v1"})
-        emit(id=msg["id"],result={"thread":{"id":session},"model":p["model"],"reasoningEffort":"medium"})
+        emit(id=msg["id"],result={"thread":{"id":session},"model":p["model"],"reasoningEffort":effort})
     elif method == "thread/resume":
         p=msg["params"]
         assert p["threadId"]==session and p["sandbox"]=="read-only" and p["approvalPolicy"]=="never"
+        effort = p["config"]["model_reasoning_effort"]
         assert os.path.exists("persistent-session") and p["model"]=="gpt-6.1-sol"
         emit(id=msg["id"],result={"thread":{"id":session},"model":p["model"],"reasoningEffort":"medium"})
         scripted=False
     elif method == "turn/start":
-        assert msg["params"]["effort"] == "medium"
+        assert (msg["params"]["model"], msg["params"]["effort"]) == (p["model"], effort)
         emit(id=msg["id"],result={"turn":{"id":turn}})
         scripted=scripted or msg["params"]["input"][0]["text"].startswith("[[")
         instruction=msg["params"]["input"][0]["text"]

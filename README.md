@@ -16,7 +16,29 @@ The current target is Linux x86-64. Phase 3 first proves that Core runs a manual
 
 Coordination owns the registry, grant decisions, job history, invocation pins and dispatch. Direct clients use its authenticated HTTP API. The optional [operator page](examples/portal.html) is a static client for object registration and grant decisions. To use it, serve the file at `/portal` on a web server that proxies API paths on the same origin to the loopback hub. Use HTTPS for remote access. The page needs a participant token and has no separate database, build step or server process. The hub starts and serves API requests independently.
 
-The design places issue workflow policy in Ascin Flow State (Flow), a planned, separately deployed client. Core serves shared tools, APIs and manual chains on its own. Flow will use the public API to assign agent steps, track rework and determine per-issue acceptance. Registered workers perform the work, and Launcher owns installed service selection and recovery. [Core and Flow ownership](DESIGN.md#core-coordination-and-ascin-flow)
+The design places issue workflow policy in Ascin Flow State (Flow), a separately runnable client. Core serves shared tools, APIs and manual chains on its own. Flow uses the public API to assign agent steps, track rework and determine per-issue acceptance. Registered workers perform the work, and Launcher owns installed service selection and recovery. [Core and Flow ownership](DESIGN.md#core-coordination-and-ascin-flow)
+
+### Running Flow
+
+[Flow](flow/ascin_flow.py) is a Python 3 executable with its own SQLite database. The [maintenance definition](flow/maintenance.json) and specialist routing live with that executable. Core handles authenticated occurrence admission, grants, source pins and receipts. Core keeps serving direct clients when Flow stops.
+
+On a disposable Linux hub, run the [enrollment utility](flow/enroll.py) with an operator credential, the Core URL and an operator-controlled credential directory. Supply only the router and receiver tokens to the service. A deployment job can use a separate delivery token scoped to the enrolled target. The fallback security administrator manages the Flow start and status grants. Enroll any additional grant-management authority explicitly.
+
+```sh
+python3 flow/enroll.py "$CORE_URL" "$CREDENTIAL_DIR"
+python3 flow/ascin_flow.py "$CORE_URL" flow "$FLOW_STATE" flow/maintenance.json
+```
+
+Enrollment reads `ASCIN_TOKEN`. Flow reads `ASCIN_FLOW_TOKEN`, `ASCIN_RECEIVER_TOKEN` and optionally `ASCIN_FLOW_DELIVERY_TOKEN`. Use a protected local state directory. The feature caller needs a job on the Flow receiver and a grant for `flow.start.v1`. Invoke it with a `request` string. Use the returned issue ID with `flow.status.v1` from the same job. An owner answers a clarification or approves further rework with a JSON string at `PUT /occurrences/{id}/continue`. The independent approver grants publication for the exact passing check and deployment for the exact publication. A target implements `maintenance.deploy.v1` and `maintenance.observe.v1` and returns the serving commit on observation.
+
+The Linux rehearsal provisions a disposable repository, approval identities, deployment target and scripted provider. It covers independent regression authoring, two rejected patches, owner-authorized continuation, Flow restart, publication, deployment and readback.
+
+```sh
+cargo test --locked --offline enrolled_linux_host_flow_rehearses_a_feature
+```
+
+For the live excerpt assignment, provision a receiver, independent approval key holder and provider enforcing the authorized 24-hour allowance, 8 million tokens per job and 120 million tokens across the office per day. The scripted provider consumes no inference tokens. The rehearsal does not exercise a provider-side quota.
+
 
 The [monitor connector](examples/monitor_connector.py) runs HTTPS requests and keeps its credentials at the receiver. The [worker](examples/python_worker.py) executes a pinned Python revision. The [bridge](examples/bridge.py) transports approved messages and artifacts between hubs. Each can be deployed separately.
 
@@ -219,6 +241,10 @@ Participant builds use an offline Cargo worker with a private Linux namespace. I
 The Docker test kills the original container before the replacement takes ownership. It then restarts the replacement during a pending launcher trial. A separate Linux cold-boot trial is needed to verify recovery across a host reboot.
 
 ### Delegated registration and shared sources
+
+Opening a job returns its `job_source_set` alongside its pinned primary and shared inputs. A case role can receive `scratch.write.v1` (name and text content), `scratch.read.v1` (name) and `scratch.clear.v1` (empty input). Each operation uses its admitted job. Clearing scratch removes the current names. Invocation history, including write inputs, follows ordinary receipt retention. Query `GET /resolve/invocations?job_source_set=job:example` for authorized result references and artifact digests. The existing receipt sharing and artifact read operations apply to these references.
+
+Register a model and reasoning effort with `registry.register.v1` using kind `agent-profile`. Submit each entry in the [maintenance profiles](examples/maintenance-profiles.json) as the input to its own invocation on an authorized job. A scoped role references the profile ID. Identical registration replays safely. A changed model or effort requires a fresh profile ID. Admission snapshots both values for the assignment, and session startup checks the provider’s reported selection. Scoper and deployment exceptions share the `luna-6-high.v1` profile.
 
 A maintenance job can call `registry.register.v1` with `kind`, `id` and `definition`. The worker, connector, connector-operation, chain and source-set kinds use the same registration checks as the operator endpoints. A connector definition contains its revision and binding. A connector-operation definition contains its receiver and contract. Each registration grant names the exact input, including the worker credential digest or source definition where applicable. A manager can delegate that exact input. For unfamiliar tools, a manager can instead be enrolled with a `registration_kind` of `tool-check` or `consumer-role`, scoped to a recipient role and receiver. The manager then grants each concrete input separately. A Tester can register the required input and expected result, and a Maintainer can register a consumer role for a tool approved at its receiver. Managed assignments and direct participants use the same calls. Independent testing and signed activation still precede consumer use.
 

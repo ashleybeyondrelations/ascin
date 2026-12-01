@@ -35,7 +35,7 @@ pub fn reserve(
         SELECT ?1,s.settings,g.tool FROM role_settings s JOIN agent_roles r USING(id)
         JOIN role_completion g ON g.role=r.id
         JOIN jobs j ON j.job_type=r.job_type AND j.source_set=r.source_set
-        WHERE s.id=?2 AND j.id=?3",
+        WHERE s.id=?2 AND j.id=?3 AND NOT EXISTS(SELECT 1 FROM scoped_roles sr WHERE sr.role=r.id AND json_extract(sr.definition,'$.receiver')<>j.receiver)",
         params![id, request.role, job],
     )?;
     if count == 1 {

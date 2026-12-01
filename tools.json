@@ -992,5 +992,131 @@
       },
       "additionalProperties": false
     }
+  },
+  {
+    "id": "scratch.write.v1",
+    "description": "Store a named text entry in the current job’s scratch space.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "scratch.read.v1",
+    "description": "Read a named text entry from the current job’s scratch space.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "scratch.clear.v1",
+    "description": "Clear the current job’s scratch entries and retain its durable receipts and artifacts.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "case.report.v1",
+    "description": "Return the outcome and authorized receipt references for this assignment.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "outcome",
+        "detail",
+        "evidence"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "case.check.v1",
+    "description": "Run the referenced baseline regression against a pinned source tree and optional case patch.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "regression": {
+          "type": "object"
+        },
+        "patch": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "regression"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "case.publish.v1",
+    "description": "Publish the exact checked source tree to a retained integration reference under an exact approval.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "check"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

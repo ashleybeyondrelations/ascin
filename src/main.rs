@@ -1,6 +1,7 @@
 mod artifacts;
 mod authoring;
 mod bridges;
+mod case_check;
 mod chains;
 mod compositions;
 mod connectors;
@@ -14,6 +15,7 @@ mod lifetime;
 mod migration;
 mod native_tool;
 mod objects;
+mod occurrences;
 mod participants;
 mod provision;
 use axum::Extension;
@@ -544,6 +546,14 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             "/chains/{chain}/participants/{participant}",
             put(chains::permit).delete(chains::revoke),
         )
+        .route(
+            "/dispatch-origins/{dispatcher}/{receiver}/{tool}",
+            put(occurrences::origin).delete(occurrences::remove_origin),
+        )
+        .route(
+            "/dispatch-grants/{dispatcher}/{worker}",
+            put(occurrences::permit).delete(occurrences::revoke),
+        )
         .route("/participants/{id}", put(participants::enroll))
         .route("/tool-revisions/{id}", get(tool_revision))
         .route("/tool-bindings/{receiver}", get(tool_bindings))
@@ -566,6 +576,11 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/kinds", get(objects::kinds))
         .route("/objects", get(objects::list))
         .route("/objects/{id}", get(objects::get).put(objects::put))
+        .route(
+            "/occurrences/{id}",
+            put(occurrences::start).get(occurrences::get),
+        )
+        .route("/occurrences/{id}/continue", put(occurrences::resume))
         .route("/jobs/{job}/messages/{id}", put(events::send))
         .route("/jobs/{job}/messages", get(events::history))
         .route("/jobs/{job}/latest/{topic}", get(events::latest))

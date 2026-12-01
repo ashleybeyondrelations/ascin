@@ -57,10 +57,16 @@ def check_seed_transitions(root, database):
             if version:
                 scripts[int(version[1])] = sql
         for version in range(1, len(scripts) + 1):
+            if version == 28:
+                db.execute("INSERT INTO jobs(id,receiver,job_type,source_set) SELECT 'preexisting',receiver,"
+                           "job_type,source_set FROM receiver_bindings WHERE job_type='ascin.case.v1'")
             db.commit()
             before = snapshot_inventory(historical)
             db.executescript(scripts[version])
             verify_continuity(before, snapshot_inventory(historical))
+            if version == 28:
+                assert db.execute("SELECT s.id FROM source_sets s JOIN job_source_sets j ON j.source_set=s.id "
+                                  "WHERE j.job='preexisting'").fetchall() == [("job:preexisting",)]
 
 
 def invoke(api, invocation, job, tool, data, state="succeeded"):

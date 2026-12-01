@@ -1,0 +1,383 @@
+//! Guarded dispatch and evidence custody. The external client owns route policy.
+use crate::{
+    internal,
+    jobs::{self, OpenJob, Opening},
+    participants::{forbidden, Actor},
+    store, HttpError, Hub,
+};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Mutex;
+fn conflict(msg: &str) -> HttpError {
+    (StatusCode::CONFLICT, msg.into())
+}
+fn writable(db: &Connection) -> Result<(), HttpError> {
+    if crate::rollout::paused(db).map_err(internal)? {
+        Err(crate::draining())
+    } else {
+        Ok(())
+    }
+}
+
+pub async fn origin(
+    State(h): State<Hub>,
+    Path((p, r, t)): Path<(String, String, String)>,
+) -> Result<StatusCode, HttpError> {
+    let db = h.db.lock().unwrap();
+    writable(&db)?;
+    db.execute(
+        "INSERT INTO dispatch_origins VALUES(?,?,?) ON CONFLICT DO NOTHING",
+        params![p, r, t],
+    )
+    .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn remove_origin(
+    State(h): State<Hub>,
+    Path((p, r, t)): Path<(String, String, String)>,
+) -> Result<StatusCode, HttpError> {
+    let db = h.db.lock().unwrap();
+    writable(&db)?;
+    db.execute(
+        "DELETE FROM dispatch_origins WHERE dispatcher=? AND receiver=? AND tool=?",
+        params![p, r, t],
+    )
+    .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn permit(
+    State(h): State<Hub>,
+    Path((p, w)): Path<(String, String)>,
+) -> Result<StatusCode, HttpError> {
+    let db = h.db.lock().unwrap();
+    writable(&db)?;
+    db.execute("INSERT INTO dispatch_grants VALUES(?,?,1) ON CONFLICT(dispatcher,worker) DO UPDATE SET active=1",params![p,w]).map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn revoke(
+    State(h): State<Hub>,
+    Path((p, w)): Path<(String, String)>,
+) -> Result<StatusCode, HttpError> {
+    let db = h.db.lock().unwrap();
+    writable(&db)?;
+    db.execute(
+        "UPDATE dispatch_grants SET active=0 WHERE dispatcher=? AND worker=?",
+        params![p, w],
+    )
+    .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    issue: String,
+    parent: Option<String>,
+    definition: String,
+    worker: String,
+    role: String,
+    instructions: String,
+    #[serde(default)]
+    evidence: Vec<String>,
+    #[serde(default)]
+    required_grants: Vec<RequiredGrant>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequiredGrant {
+    tool: String,
+    input: Value,
+}
+fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
+    let row:Option<String>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
+        'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
+        'origin_job',(SELECT job FROM calls WHERE id=o.issue),'continuation',(SELECT answer FROM continuations WHERE parent=o.id),
+        'exports',json((SELECT json_group_array(json_object('id',e.id,'tool',e.tool,'result',json(e.result))) FROM calls e
+        JOIN json_each(r.result,'$.evidence') ref ON e.id=ref.value WHERE c.state='succeeded')),
+        'report',CASE WHEN c.state='succeeded' THEN json(r.result) END)
+        FROM occurrences o JOIN calls c ON c.id=o.id LEFT JOIN calls r ON r.id=o.report WHERE o.id=?",[id],|r|r.get(0)).optional()?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
+    let outcome = value["report"]["outcome"].as_str();
+    let failures: i64 = db.query_row("SELECT count(*) FROM occurrences o JOIN calls r ON r.id=o.report
+        WHERE o.issue=?1 AND json_extract(r.result,'$.outcome')='failed'
+        AND o.rowid <= (SELECT rowid FROM occurrences WHERE id=?2)
+        AND o.rowid>coalesce((SELECT max(p.rowid) FROM continuations a JOIN occurrences p ON p.id=a.parent
+        WHERE p.issue=?1 AND p.rowid <= (SELECT rowid FROM occurrences WHERE id=?2)),0)",
+        params![value["issue"].as_str(),id],|r|r.get(0))?;
+    value["awaiting_owner"] = json!(
+        value["continuation"].is_null()
+            && (matches!(outcome, Some("clarification" | "blocked"))
+                || (outcome == Some("failed") && failures >= 2))
+    );
+    Ok(Some(value))
+}
+pub async fn get(
+    State(h): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let db = h.db.lock().unwrap();
+    let v = status(&db, &id).map_err(internal)?.ok_or_else(forbidden)?;
+    if !matches!(actor, Actor::Operator)
+        && !matches!(actor,Actor::Participant(ref p) if v["dispatcher"]==*p || v["worker"]==*p)
+        && !actor
+            .job(&db, v["origin_job"].as_str().unwrap())
+            .map_err(internal)?
+    {
+        return Err(forbidden());
+    }
+    Ok(Json(v))
+}
+pub async fn resume(
+    State(h): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    Json(answer): Json<String>,
+) -> Result<StatusCode, HttpError> {
+    let db = h.db.lock().unwrap();
+    writable(&db)?;
+    if answer.trim().is_empty() || answer.len() > 4096 {
+        return Err(conflict("expected a bounded owner decision"));
+    }
+    let job: String = db
+        .query_row(
+            "SELECT c.job FROM occurrences o JOIN calls c ON c.id=o.issue WHERE o.id=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(forbidden)?;
+    if !actor.job(&db, &job).map_err(internal)? {
+        return Err(forbidden());
+    }
+    let current = status(&db, &id).map_err(internal)?.ok_or_else(forbidden)?;
+    if current["awaiting_owner"] != true && current["continuation"].is_null() {
+        return Err(conflict("occurrence is not awaiting continuation"));
+    }
+    if db.execute("INSERT INTO continuations SELECT o.id,?2,?3 FROM occurrences o JOIN calls r ON r.id=o.report
+        JOIN calls a ON a.id=o.id WHERE o.id=?1 AND a.state='succeeded' AND json_extract(r.result,'$.outcome') IN ('failed','blocked','clarification')
+        AND NOT EXISTS(SELECT 1 FROM occurrences WHERE parent=o.id) ON CONFLICT DO NOTHING",params![id,actor.label(),answer]).map_err(internal)?==0
+        && !db.query_row("SELECT EXISTS(SELECT 1 FROM continuations WHERE parent=? AND owner=? AND answer=?)",params![id,actor.label(),answer],|r|r.get::<_,bool>(0)).map_err(internal)? {
+        return Err(conflict("occurrence is not awaiting continuation"))
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn start(
+    State(h): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    Json(raw): Json<Value>,
+) -> Result<Json<Value>, HttpError> {
+    crate::validate_id(&id)?;
+    let Actor::Participant(dispatcher) = actor else {
+        return Err(forbidden());
+    };
+    let req: Start =
+        serde_json::from_value(raw.clone()).map_err(|_| conflict("invalid occurrence"))?;
+    if req.definition.len() != 64
+        || !req.definition.bytes().all(|c| c.is_ascii_hexdigit())
+        || req.evidence.len() > 64
+    {
+        return Err(conflict("invalid definition digest or evidence list"));
+    }
+    let mut db = h.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    if let Some(prior) = status(&tx, &id).map_err(internal)? {
+        if prior["dispatcher"] != dispatcher {
+            return Err(forbidden());
+        }
+        let original: String = tx
+            .query_row("SELECT request FROM occurrences WHERE id=?", [&id], |r| {
+                r.get(0)
+            })
+            .map_err(internal)?;
+        return if original == raw.to_string() {
+            Ok(Json(prior))
+        } else {
+            Err(conflict("occurrence ID already has a different request"))
+        };
+    }
+    writable(&tx)?;
+    let origin:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM calls c JOIN call_context j ON j.id=c.id
+        JOIN dispatch_origins d ON d.receiver=j.receiver AND d.tool=c.tool WHERE c.id=?1 AND c.state='succeeded' AND d.dispatcher=?2
+        AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job))",params![req.issue,dispatcher],|r|r.get(0)).map_err(internal)?;
+    if !origin {
+        return Err(forbidden());
+    }
+    let scope:Option<(String,String)>=tx.query_row("SELECT p.receiver,r.job_type FROM dispatch_grants g JOIN participants p ON p.id=g.worker
+        JOIN agent_roles r ON r.id=p.role JOIN role_completion rc ON rc.role=r.id
+        WHERE g.dispatcher=? AND g.worker=? AND g.active AND r.id=? AND rc.tool='case.report.v1'",
+        params![dispatcher,req.worker,req.role],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)?;
+    let (receiver, job_type) = scope.ok_or_else(forbidden)?;
+    let last: Option<String> = tx
+        .query_row(
+            "SELECT id FROM occurrences WHERE issue=? ORDER BY rowid DESC LIMIT 1",
+            [&req.issue],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if last != req.parent {
+        return Err(conflict("stale predecessor"));
+    }
+    if let Some(prev) = &last {
+        let parent = status(&tx, prev).map_err(internal)?.unwrap();
+        if parent["definition"] != req.definition
+            || parent["dispatcher"] != dispatcher
+            || parent["state"] != "succeeded"
+            || parent["report"].is_null()
+        {
+            return Err(conflict("predecessor has no matching settled report"));
+        }
+        if parent["awaiting_owner"] == true {
+            return Err(conflict("issue owner continuation required"));
+        }
+    }
+    let newjob = format!("work-{id}");
+    crate::validate_id(&newjob)?;
+    if jobs::lookup(&tx, &newjob).map_err(internal)?.is_some() {
+        return Err(conflict("occurrence job already exists"));
+    }
+    let Opening::Open(job) = jobs::open_in(
+        &tx,
+        &newjob,
+        &OpenJob {
+            receiver,
+            job_type,
+            candidate: None,
+        },
+        Some(&req.worker),
+    )
+    .map_err(internal)?
+    else {
+        return Err(conflict("worker source bindings unavailable"));
+    };
+    if let Some(prev) = &last {
+        let previous_job: String = tx
+            .query_row("SELECT job FROM calls WHERE id=?", [prev], |r| r.get(0))
+            .map_err(internal)?;
+        let previous = jobs::lookup(&tx, &previous_job).map_err(internal)?.unwrap();
+        if previous.source_commits != job.source_commits
+            || previous.source_set != job.source_set
+            || previous.receiver != job.receiver
+        {
+            return Err(conflict("source selection changed; rescoping required"));
+        }
+    }
+    for reference in &req.evidence {
+        let eligible: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls report ON report.id=o.report
+            JOIN json_each(report.result,'$.evidence') e JOIN calls a ON a.id=o.id
+            WHERE o.issue=? AND a.state='succeeded' AND e.value=?)",
+                params![req.issue, reference],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if !eligible {
+            return Err(forbidden());
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO handoffs VALUES(?,?)",
+            params![reference, req.worker],
+        )
+        .map_err(internal)?;
+    }
+    let worker = Actor::Participant(req.worker.clone());
+    for grant in &req.required_grants {
+        if crate::grants::eligible(&tx, &worker, &newjob, &grant.tool, &grant.input, &id)
+            .map_err(internal)?
+            .is_none()
+        {
+            return Err(conflict("required exact grant pending"));
+        }
+    }
+    let input = json!({"role":req.role,"instructions":req.instructions});
+    if !matches!(
+        store::admit_as(
+            &tx,
+            &worker,
+            &id,
+            "agent.provision.v1",
+            Some(&newjob),
+            &input
+        )
+        .map_err(internal)?,
+        store::Admission::Accepted(_)
+    ) {
+        return Err(forbidden());
+    }
+    tx.execute(
+        "INSERT INTO occurrences VALUES(?,?,?,?,?,?,?,NULL)",
+        params![
+            id,
+            req.issue,
+            req.parent,
+            req.definition,
+            dispatcher,
+            req.worker,
+            raw.to_string()
+        ],
+    )
+    .map_err(internal)?;
+    let response = status(&tx, &id).map_err(internal)?.unwrap();
+    tx.commit().map_err(internal)?;
+    let _ = h.provision_wake.try_send(());
+    Ok(Json(response))
+}
+pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Report {
+        outcome: String,
+        detail: String,
+        evidence: Vec<String>,
+    }
+    let body: Report = serde_json::from_value(work.input.clone())?;
+    if !matches!(
+        body.outcome.as_str(),
+        "passed" | "failed" | "blocked" | "clarification" | "mediate"
+    ) || body.detail.trim().is_empty()
+        || body.detail.len() > 8192
+        || body.evidence.len() > 64
+    {
+        return Err("invalid report".into());
+    }
+    let mut db = db.lock().unwrap();
+    let tx = db.transaction()?;
+    let (assignment,job):(String,String)=tx.query_row("SELECT a.assignment,c.job FROM assignment_calls a JOIN calls c ON c.id=a.invocation JOIN occurrences o ON o.id=a.assignment WHERE a.invocation=?",[&work.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    for id in &body.evidence {
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM calls c WHERE c.id=? AND c.job=? AND c.state='succeeded')",
+            params![id, job],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("evidence must be a settled receipt from this job".into());
+        }
+    }
+    if tx.execute(
+        "UPDATE occurrences SET report=? WHERE id=? AND report IS NULL",
+        params![work.id, assignment],
+    )? != 1
+    {
+        return Err("assignment already reported".into());
+    }
+    for id in &body.evidence {
+        tx.execute(
+            "INSERT OR IGNORE INTO handoffs SELECT ?1,dispatcher FROM occurrences WHERE id=?2",
+            params![id, assignment],
+        )?;
+    }
+    crate::revisions::completed(&tx, &work.id, &work.input)?;
+    tx.commit()?;
+    Ok(())
+}

@@ -114,7 +114,7 @@ fn authority(
     }
 }
 fn issue(db: &Connection, id: &str, actor: &Actor, s: &Spec) -> Result<(), HttpError> {
-    if s.tool == "registry.register.v1" && s.input.is_none() {
+    if matches!(s.tool.as_str(), "registry.register.v1" | "case.publish.v1") && s.input.is_none() {
         return Err(forbidden());
     }
     let input = s.input.as_ref().map(Value::to_string);

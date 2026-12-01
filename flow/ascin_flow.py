@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Run an enrolled Flow receiver against the public Coordination API."""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+class Client:
+    def __init__(self, url, token):
+        address = urlsplit(url)
+        if address.scheme != "https" and not (address.scheme == "http" and address.hostname in ("localhost", "127.0.0.1", "::1")):
+            raise ValueError("Core requires HTTPS or a loopback address")
+        self.url = url.rstrip("/")
+        self.token = token
+        self.http = build_opener(NoRedirect())
+
+    def call(self, method, path, body=None):
+        request = Request(self.url+path, method=method, headers={"Authorization":"Bearer "+self.token,
+                          "Content-Type":"application/json"}, data=None if body is None else encode(body).encode())
+        with self.http.open(request, timeout=10) as reply:
+            return json.load(reply) if reply.status != 204 else None
+
+
+def open_store(path):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS issues(id TEXT PRIMARY KEY,job TEXT NOT NULL,request TEXT NOT NULL,
+            definition TEXT NOT NULL,digest TEXT NOT NULL,stage TEXT NOT NULL,position INTEGER NOT NULL,
+            state TEXT NOT NULL,detail TEXT NOT NULL,parent TEXT,touched INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS steps(issue TEXT,position INTEGER,stage TEXT,input TEXT,result TEXT,
+            PRIMARY KEY(issue,position));
+        CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL);
+    """)
+    return db
+
+
+class Flow:
+    def __init__(self, db, core, receiver, definition, delivery):
+        self.delivery = delivery
+        self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
+
+    def describe(self, issue):
+        steps = [{"position":r["position"], "stage":r["stage"], "receipt":json.loads(r["result"]) if r["result"] else None}
+                 for r in self.db.execute("SELECT * FROM steps WHERE issue=? ORDER BY position", (issue["id"],))]
+        return {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {"steps":steps}
+
+    def receive(self):
+        work = self.receiver.call("POST","/claim")
+        if not work:
+            return
+        with self.db:
+            saved = self.db.execute("SELECT * FROM replies WHERE id=?",(work["id"],)).fetchone()
+            if saved:
+                if saved["attempt"] != work["attempt"]:
+                    raise ValueError("receiver attempt changed")
+                outcome = json.loads(saved["outcome"])
+            else:
+                if work["tool"] == "flow.start.v1":
+                    ident = work["id"]
+                    text = work["input"]["request"]
+                    if not text.strip() or len(text.encode()) > 4096:
+                        outcome = {"error":"expected a feature request within 4096 bytes"}
+                    else:
+                        self.db.execute("INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail) VALUES(?,?,?,?,?,?,0,'running','')",
+                            (ident,work["job"],text,encode(self.definition),digest(self.definition),self.definition["first"]))
+                        outcome = {"issue":ident,"definition":digest(self.definition)}
+                elif work["tool"] == "flow.status.v1":
+                    issue = self.db.execute("SELECT * FROM issues WHERE id=? AND job=?",(work["input"]["issue"],work["job"])).fetchone()
+                    outcome = self.describe(issue) if issue else {"error":"issue outside caller job"}
+                elif work["tool"] == "monitor.health.v1":
+                    outcome = {"site_id":"ascin-flow"}
+                else:
+                    outcome = {"error":"operation outside enrolled Flow contract"}
+                self.db.execute("INSERT INTO replies VALUES(?,?,?)",(work["id"],work["attempt"],encode(outcome)))
+        self.receiver.call("PUT","/outcomes/"+work["id"],{"attempt":work["attempt"],"outcome":outcome})
+
+    def health(self):
+        for binding in self.receiver.call("GET","/connectors"):
+            if not binding["revoked"] and binding["spec"]["expected_site"] == "ascin-flow":
+                self.receiver.call("PUT",f"/connectors/{binding['revision']}/health",{"connected":True,"reported_site":"ascin-flow"})
+
+    def tick(self):
+        issue=self.db.execute("SELECT * FROM issues WHERE state IN ('running','waiting') ORDER BY touched,rowid LIMIT 1").fetchone()
+        if not issue:
+            return
+        with self.db:
+            self.db.execute("UPDATE issues SET touched=(SELECT max(touched)+1 FROM issues) WHERE id=?",(issue["id"],))
+        try:
+            self.advance(issue)
+        except (KeyError, ValueError) as error:
+            self.block(issue,str(error))
+        except HTTPError as error:
+            reason = error.read(512).decode(errors="replace")
+            if error.code >= 500:
+                raise
+            if error.code == 403 or (error.code == 409 and reason in ("issue owner continuation required","required exact grant pending")):
+                state = "waiting"
+            else:
+                state = "blocked"
+            with self.db:
+                self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?",(state,reason,issue["id"]))
+
+    def advance(self, issue):
+        spec=json.loads(issue["definition"])
+        stage=issue["stage"]
+        node=spec["steps"][stage]
+        ident="occ-"+digest([issue["id"],issue["position"]])[:36]
+        history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
+        saved=self.db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue["id"],issue["position"])).fetchone()
+        if saved:
+            body=json.loads(saved[0])
+        else:
+            # Keep only the most recent report for each stage in the prompt. Full history stays in SQLite.
+            latest={r["stage"]:r for r in history}
+            evidence={e["id"]:e for r in latest.values() for e in r.get("exports",[])}
+            context={"issue":issue["id"],"request":issue["request"],"stage":stage,"instruction":node["instruction"],
+                     "history":{k:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"]} for k,r in latest.items()},
+                     "evidence":[e.copy() for e in evidence.values()]}
+            if issue["parent"]:
+                predecessor=self.core.call("GET","/occurrences/"+issue["parent"])
+                if predecessor["awaiting_owner"]:
+                    with self.db:
+                        self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",("owner decision required: "+predecessor["report"]["detail"],issue["id"]))
+                    return
+                if predecessor["continuation"]:
+                    context["owner_decision"]=predecessor["continuation"]
+            # Keep receipts accessible by ID when their contents exceed the provider prompt.
+            if "operation" not in node:
+                for item in context["evidence"]:
+                    if item["tool"] in ("source.read.v1","artifact.read.v1") or len(encode(item.get("result")))>1200:
+                        item.pop("result",None)
+                if len(encode(context))>16000:
+                    context["evidence"]=[{"id":e["id"],"tool":e["tool"]} for e in evidence.values()]
+                    for prior in context["history"].values():
+                        prior["detail"]=prior["detail"][:400]
+                if len(encode(context))>16000:
+                    raise ValueError("handoff exceeds assignment context limit")
+            if "operation" in node:
+                # Inputs are resolved only from exported receipts of this issue.
+                body={"job":node["job"],"tool":node["operation"],"input":resolve(node["input"],latest)}
+            else:
+                grants=resolve(node.get("required_grants",[]),latest)
+                body={"issue":issue["id"],"definition":issue["digest"],"parent":issue["parent"],
+                      "role":node["role"],"worker":node["worker"],"instructions":encode(context),
+                      "evidence":list(evidence),"required_grants":grants}
+            with self.db:
+                self.db.execute("INSERT INTO steps VALUES(?,?,?,?,NULL)",(issue["id"],issue["position"],stage,encode(body)))
+        if "operation" in node:
+            receipt=self.delivery.call("PUT","/invocations/"+ident,body)
+            if receipt["state"] in ("queued","running","remote-queued","remote-running","waiting","handoff"):
+                return
+            observed=receipt.get("result") or {}
+            expected=resolve(node.get("match",{}),{r["stage"]:r for r in history})
+            passed=receipt["state"]=="succeeded" and all(isinstance(observed,dict) and observed.get(k)==v for k,v in expected.items())
+            detail=encode(observed) if passed else encode({"receipt":ident,"state":receipt["state"],"observed":observed,"expected":expected,"detail":receipt.get("detail")})
+            result={"id":ident,"stage":stage,"exports":[],"observed":observed,
+                    "report":{"outcome":"passed" if passed else "failed","detail":detail}}
+            parent=issue["parent"]
+        else:
+            receipt=self.core.call("PUT","/occurrences/"+ident,body)
+            if receipt["state"] in ("queued","running"):
+                return
+            if not receipt["report"]:
+                self.block(issue,receipt.get("detail") or receipt["state"])
+                return
+            result={**receipt,"stage":stage}
+            parent=ident
+        outcome=result["report"]["outcome"]
+        if outcome == "passed":
+            present={e["tool"] for e in result.get("exports",[])}
+            if not set(node.get("requires",[])).issubset(present):
+                self.block(issue,"required evidence missing from "+stage)
+                return
+        successor = stage if outcome in ("clarification","blocked") else node.get(outcome)
+        if outcome=="mediate" and stage!=spec.get("mediate"):
+            successor=spec.get("mediate")
+        if successor=="$waiting":
+            successor=next(r["stage"] for r in reversed(history) if r["report"]["outcome"]=="mediate")
+        state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
+        with self.db:
+            self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",(encode(result),issue["id"],issue["position"]))
+            self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
+                (successor or stage,state,result["report"]["detail"],parent,issue["id"],issue["position"]))
+
+    def block(self,issue,reason):
+        with self.db:
+            self.db.execute("UPDATE issues SET state='blocked', detail=? WHERE id=?",(reason,issue["id"]))
+
+
+def resolve(value, history):
+    if isinstance(value, dict):
+        if set(value)=={"export","field"}:
+            stage,tool=value["export"]
+            receipt=next((r for r in reversed(history[stage]["exports"]) if r["tool"]==tool),None)
+            if receipt is None:
+                raise ValueError(f"missing {tool} evidence from {stage}")
+            field=receipt
+            for key in value["field"].split("."):
+                field=field[key]
+            return field
+        return {k:resolve(v,history) for k,v in value.items()}
+    if isinstance(value,list):
+        return [resolve(v,history) for v in value]
+    return value
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("core")
+    parser.add_argument("receiver")
+    parser.add_argument("state",type=Path)
+    parser.add_argument("definition",type=Path)
+    parser.add_argument("--once",action="store_true")
+    args=parser.parse_args()
+    os.umask(0o077)
+    core=Client(args.core,os.environ["ASCIN_FLOW_TOKEN"])
+    receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
+    definition=json.loads(args.definition.read_text())
+    import fcntl
+    with open(str(args.state)+".lock","a") as lock, closing(open_store(args.state)) as db:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        flow=Flow(db,core,receiver,definition,Client(args.core,os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"])))
+        health_at=0
+        while True:
+            try:
+                if time.monotonic()>=health_at:
+                    flow.health()
+                    health_at=time.monotonic()+25
+                flow.receive()
+                flow.tick()
+            except (URLError, TimeoutError, ConnectionError) as e:
+                if args.once: raise
+                print(f"Core communication: {e}",file=sys.stderr,flush=True)
+            if args.once:break
+            time.sleep(.2)
+
+
+if __name__=="__main__":
+    main()

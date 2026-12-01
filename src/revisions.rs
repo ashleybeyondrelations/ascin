@@ -154,7 +154,7 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         .query_row(
             "SELECT json_extract(c.result,'$.commit') FROM calls c
          JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
-         WHERE c.id=?1 AND c.tool='source.apply.v1' AND c.state='succeeded' AND s.path=?2",
+         WHERE c.id=?1 AND c.tool IN ('source.apply.v1','case.publish.v1') AND c.state='succeeded' AND s.path=?2",
             params![input.candidate, work.source.to_str()],
             |r| r.get(0),
         )
@@ -382,6 +382,11 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     match work.tool.id.as_str() {
         "release.stage.v1" => crate::staging::stage(db, state, work),
         "release.deliver.v1" => crate::staging::deliver(db, state, work),
+        "scratch.write.v1" | "scratch.read.v1" | "scratch.clear.v1" => {
+            crate::contexts::scratch(db, work)
+        }
+        "case.report.v1" => crate::occurrences::report(db, work),
+        "case.check.v1" | "case.publish.v1" => crate::case_check::run(db, state, work),
         "artifact.read.v1" => crate::artifacts::get(db, state, work),
         "artifact.put.v1" => crate::artifacts::put(db, state, work),
         "tool.define.v1" => crate::capabilities::define(db, work),

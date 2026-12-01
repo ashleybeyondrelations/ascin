@@ -146,6 +146,7 @@ pub async fn enroll(
     let changed=db.execute("INSERT INTO participants(id,token_sha256,role,receiver)
         SELECT ?1,?2,r.id,b.receiver FROM agent_roles r JOIN receiver_bindings b
         ON b.job_type=r.job_type AND b.source_set=r.source_set WHERE r.id=?3 AND b.receiver=?4
+        AND NOT EXISTS(SELECT 1 FROM scoped_roles sr WHERE sr.role=r.id AND json_extract(sr.definition,'$.receiver')<>b.receiver)
         AND NOT EXISTS(SELECT 1 FROM participants WHERE token_sha256=?2 AND id<>?1)
         ON CONFLICT(id) DO UPDATE SET token_sha256=excluded.token_sha256 WHERE participants.role=excluded.role AND participants.receiver=excluded.receiver",
         params![id,digest,req.role,req.receiver]).map_err(internal)?;

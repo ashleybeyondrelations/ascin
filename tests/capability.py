@@ -82,6 +82,7 @@ def exercise(root, managed, live_restore=False):
             receipt=invoke(author,"author-session","agent.provision.v1","change",{"role":"maintainer.v2","instructions":json.dumps(steps)})
             children=author("/assignments/author-session")["calls"]
             candidate,revision=children[2],children[4]
+            assert author("/jobs/managed-change")["job_source_set"] == "job:managed-change"
             assert author("/jobs/managed-change")["source_commits"]["coordination-source"]==base
             assert author("/invocations/"+candidate)["job"]["id"]=="managed-change"
             for child in children: assert author("/invocations/"+child)["caller"]=="assignment:author-session"
@@ -113,16 +114,112 @@ def exercise(root, managed, live_restore=False):
         stranger("/grants/required-check",grant)
         reject(403,lambda:tester("/invocations/substitution",{"job":"check","tool":registration,
             "input":{**check_input,"definition":{"input":args,"expected":4}}}))
+        profiles = json.loads((PROJECT/"examples/maintenance-profiles.json").read_text())
+        mediator_profile = next(p for p in profiles if p["id"] == "astra-6.2-medium.v1")
+        for profile in profiles:
+            if profile != mediator_profile:
+                invoke(admin, "profile-"+profile["id"].replace(".", "-"), registration, "check", profile)
+        admin("/grants/register-profile", {**grant, "input": mediator_profile})
+        conflict = {**mediator_profile, "definition": {**mediator_profile["definition"], "effort": "high"}}
+        reject(403, lambda: tester("/invocations/ungranted-profile",
+                                   {"job":"check","tool":registration,"input":conflict}))
+        # A scoped role registration uses the same exact-definition grant as a tool check.
+        def case_role(name, actions, completion, handoff):
+            return {"kind": "scoped-role", "id": name.lower()+"-case.v1", "definition": {
+                "name": name, "purpose": handoff, "handoff": handoff,
+                "receiver": RECEIVER, "job_type": "ascin.case.v1", "source_set": "ascin.build-sources.v3",
+                "profile": "sol-6.1-medium.v1", "actions": actions, "completion": completion}}
+        tester_role = case_role("Tester", ["source.read.v1", "artifact.put.v1", "receipt.share.v1",
+                                           "scratch.read.v1", "scratch.write.v1", "scratch.clear.v1"],
+                                "receipt.share.v1", "Share the initial regression.")
+        admin("/grants/register-tester", {**grant, "input": tester_role})
         if managed:
-            steps=[[registration,check_input],["tool.check.v1",{"revision":revision}]]
+            steps=[[registration,check_input],[registration,mediator_profile],[registration,tester_role],["tool.check.v1",{"revision":revision}]]
             invoke(tester,"tester-session","agent.provision.v1","check",{"role":"tester.v1","instructions":json.dumps(steps)})
-            registered,verified=tester("/assignments/tester-session")["calls"]
+            registered,profile_call,role_call,verified=tester("/assignments/tester-session")["calls"]
             assert tester("/invocations/"+registered)["caller"]=="assignment:tester-session"
+            assert tester("/invocations/"+profile_call)["caller"]=="assignment:tester-session"
+            assert tester("/invocations/"+role_call)["caller"]=="assignment:tester-session"
             check=tester("/invocations/"+verified)
         else:
             invoke(tester,"register-check",registration,"check",check_input)
+            invoke(tester,"register-profile",registration,"check",mediator_profile)
+            invoke(tester,"register-case-tester",registration,"check",tester_role)
             check=invoke(tester,"verified","tool.check.v1","check",{"revision":revision})
         assert check["result"]["verified"]==3
+        invoke(admin, "profile-replay", registration, "check", mediator_profile)
+        invoke(admin, "profile-conflict", registration, "check", conflict, "failed")
+        invoke(admin, "replay-role", registration, "check", tester_role)
+        changed = {**tester_role, "definition": {**tester_role["definition"], "handoff": "Changed"}}
+        invoke(admin, "conflicting-role", registration, "check", changed, "failed")
+        # A rejected registration rolls back its role and actions. The same ID remains usable.
+        for change in ({"actions": ["receipt.share.v1", "tool.publish.v1"]},
+                       {"source_set": "ascin.build-sources.v1"}):
+            invalid = {**tester_role, "id": "limited.v1", "definition": {**tester_role["definition"], **change}}
+            invoke(admin, "invalid-"+next(iter(change)).replace("_","-"), registration, "check", invalid, "failed")
+        invoke(admin, "register-limited", registration, "check", {**tester_role, "id": "limited.v1"})
+        readers = []
+        for name in ("Coder", "Reviewer"):
+            role = case_role(name, ["source.read.v1", "artifact.read.v1", "artifact.put.v1"],
+                             "artifact.read.v1", "Read the regression for the assigned case.")
+            role["definition"]["profile"] = {"Coder":"sol-6.2-high.v1", "Reviewer":"terra-6.1-high.v1"}[name]
+            ident = name.lower()
+            invoke(admin, "register-"+ident, registration, "check", role)
+            api = participant(admin, ident, role["id"])
+            job(api, ident+"-job", "ascin.case.v1")
+            readers.append((ident, api))
+        origin = participant(admin, "baseline-author", tester_role["id"])
+        baseline = job(origin, "baseline", "ascin.case.v1")
+        sibling = job(origin, "sibling", "ascin.case.v1")
+        assert baseline == job(origin, "baseline", "ascin.case.v1")
+        assert baseline["source_set"] == sibling["source_set"]
+        assert baseline["job_source_set"] != sibling["job_source_set"]
+        for item in (baseline, sibling):
+            invoke(origin, "draft-"+item["id"], "scratch.write.v1", item["id"],
+                   {"name":"draft", "content":item["id"]})
+        reject(403, lambda: readers[0][1]("/invocations/sibling-write",
+               {"tool":"scratch.write.v1", "job":"sibling", "input":{"name":"draft","content":"another"}}))
+        regression = "import sys\nassert sys.stdin.read().strip() == 'expected'\n"
+        ref = invoke(origin, "regression", "artifact.put.v1", "baseline",
+                     {"content": regression, "sha256": hashlib.sha256(regression.encode()).hexdigest()})["result"]
+        cleared = invoke(origin, "discard-drafts", "scratch.clear.v1", "baseline", {})
+        assert cleared["result"] == {"source_set":baseline["job_source_set"], "cleared":1}
+        invoke(origin, "after-clear", "scratch.read.v1", "baseline", {"name":"draft"}, "failed")
+        assert invoke(origin, "other-draft", "scratch.read.v1", "sibling",
+                      {"name":"draft"})["result"]["content"] == "sibling"
+        query = "/resolve/invocations?job_source_set="+baseline["job_source_set"]+"&tool=artifact.put.v1"
+        row, = origin(query)
+        assert row["id"] == ref["invocation"] and row["artifact_sha256"] == ref["sha256"]
+        for ident, api in readers:
+            assert api(query) == []
+            invoke(api, "private-"+ident, "artifact.read.v1", ident+"-job", ref, "failed")
+            handoff = {"invocation": "regression", "recipient": ident}
+            if managed:
+                invoke(origin, "share-session-"+ident, "agent.provision.v1", "baseline",
+                       {"role": tester_role["id"], "instructions": json.dumps([["receipt.share.v1", handoff]])})
+            else:
+                invoke(origin, "share-regression-"+ident, "receipt.share.v1", "baseline", handoff)
+            if managed:
+                run = "read-session-"+ident
+                invoke(api, run, "agent.provision.v1", ident+"-job",
+                       {"role": ident+"-case.v1", "instructions": json.dumps([["artifact.read.v1", ref]])})
+                assignment = api("/assignments/"+run)
+                expected_model = {"coder":"gpt-6.2-sol", "reviewer":"gpt-6.1-terra"}[ident]
+                assert assignment["settings"]["model"] == assignment["reported_model"] == expected_model
+                assert assignment["settings"]["effort"] == assignment["reported_effort"] == "high"
+                call, = assignment["calls"]
+                read = api("/invocations/"+call)
+            else:
+                read = invoke(api, "read-"+ident, "artifact.read.v1", ident+"-job", ref)
+            assert api(query) == [row]
+            assert read["result"] == {"reference": ref, "content": regression}
+            # Execute only the exact fixture program asserted above, using controlled inputs.
+            for sample, expected_code in (("before", 1), ("expected", 0)):
+                result = subprocess.run([sys.executable, "-I", "-c", read["result"]["content"]],
+                                        input=sample, text=True, capture_output=True, timeout=5)
+                assert result.returncode == expected_code, result
+            reject(403, lambda: api("/invocations/publish-"+ident,
+                   {"job": ident+"-job", "tool":"tool.publish.v1", "input":{}}))
         job(admin,"owner","ascin.tool-release.v1")
         signed={"action":"tool.activate.v1","invocation":"select","receiver":RECEIVER,"tool":TOOL,"revision":revision,
                 "commit":tester("/invocations/"+revision)["result"]["commit"],"expected_generation":0}

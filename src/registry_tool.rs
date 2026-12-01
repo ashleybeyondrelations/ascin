@@ -38,6 +38,90 @@ struct SourceBinding {
     job_type: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentProfile {
+    model: String,
+    effort: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedRole {
+    name: String,
+    purpose: String,
+    handoff: String,
+    receiver: String,
+    job_type: String,
+    source_set: String,
+    profile: String,
+    actions: Vec<String>,
+    completion: String,
+}
+
+fn register_scoped_role(tx: &Connection, id: &str, definition: Value) -> Result<()> {
+    let encoded = definition.to_string();
+    let role: ScopedRole = serde_json::from_value(definition)?;
+    if !crate::capabilities::valid_name(id)
+        || role.name.trim().is_empty()
+        || role.purpose.trim().is_empty()
+        || role.handoff.trim().is_empty()
+        || !role.actions.contains(&role.completion)
+    {
+        return Err("invalid scoped role or completion action".into());
+    }
+    if let Some(previous) = tx
+        .query_row(
+            "SELECT definition FROM scoped_roles WHERE role=?",
+            [id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return if previous == encoded {
+            Ok(())
+        } else {
+            Err("role revision already registered".into())
+        };
+    }
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM receiver_bindings WHERE receiver=? AND job_type=? AND source_set=?)",
+        params![role.receiver, role.job_type, role.source_set], |row| row.get(0))?;
+    if !bound {
+        return Err("source set outside receiver job binding".into());
+    }
+    tx.execute(
+        "INSERT INTO agent_roles VALUES(?,?,?,?,?,?,?)",
+        params![
+            id,
+            role.name,
+            role.purpose,
+            role.handoff,
+            role.job_type,
+            role.source_set,
+            role.profile
+        ],
+    )?;
+    for action in &role.actions {
+        if matches!(
+            action.as_str(),
+            "agent.provision.v1" | "registry.register.v1" | "case.publish.v1"
+        ) {
+            return Err("provisioning and registration require separate admission".into());
+        }
+        if tx.execute("INSERT INTO agent_actions SELECT ?1,tool FROM job_actions WHERE job_type=?2 AND tool=?3",
+                      params![id,role.job_type,action])? != 1 {
+            return Err("action outside registered job contract".into());
+        }
+    }
+    tx.execute(
+        "INSERT INTO role_completion VALUES(?,?)",
+        params![id, role.completion],
+    )?;
+    tx.execute("INSERT INTO scoped_roles VALUES(?,?)", params![id, encoded])?;
+    Ok(())
+}
+
 pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     let Registration {
         kind,
@@ -46,7 +130,7 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     } = serde_json::from_value(work.input.clone())?;
     if matches!(
         kind.as_str(),
-        "source-binding" | "source-binding-change" | "queue-policy"
+        "source-binding" | "source-binding-change" | "queue-policy" | "agent-profile"
     ) && !crate::capabilities::valid_name(&id)
     {
         return Err("invalid registered ID".into());
@@ -71,6 +155,22 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
             id.clone(),
             serde_json::from_value(definition)?,
         ))?,
+        "agent-profile" => {
+            let profile: AgentProfile = serde_json::from_value(definition)?;
+            if [&profile.model, &profile.effort]
+                .iter()
+                .any(|s| s.is_empty() || s.chars().any(char::is_whitespace))
+            {
+                return Err("model and effort must be nonempty provider identifiers".into());
+            }
+            let matched = tx.execute("INSERT INTO agent_profiles(id,model,effort) VALUES(?1,?2,?3)
+                ON CONFLICT(id) DO UPDATE SET id=excluded.id WHERE model=excluded.model AND effort=excluded.effort",
+                params![id, profile.model, profile.effort])?;
+            if matched == 0 {
+                return Err("profile revision already registered with different settings".into());
+            }
+        }
+        "scoped-role" => register_scoped_role(&tx, &id, definition)?,
         "consumer-role" => registered(crate::capabilities::register_role(
             &tx,
             id.clone(),

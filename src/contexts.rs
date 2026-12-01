@@ -82,3 +82,62 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+/// Resolve scratch from the admitted invocation. Callers supply only an entry name.
+pub fn scratch(db: &Mutex<Connection>, work: &Work) -> Result<()> {
+    let mut db = db.lock().expect("database lock");
+    let tx = db.transaction()?;
+    let set: String = tx.query_row(
+        "SELECT s.source_set FROM calls c JOIN job_source_sets s ON s.job=c.job WHERE c.id=?",
+        [&work.id],
+        |row| row.get(0),
+    )?;
+    let input = work.input.as_object().ok_or("expected scratch input")?;
+    let result = if work.tool.id == "scratch.clear.v1" {
+        if !input.is_empty() {
+            return Err("clear takes no arguments".into());
+        }
+        let count = tx.execute("DELETE FROM job_scratch WHERE source_set=?", [&set])?;
+        json!({"source_set":set,"cleared":count})
+    } else {
+        let name = input
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("missing scratch name")?;
+        if name.is_empty() || name.len() > 128 {
+            return Err("invalid scratch name".into());
+        }
+        if work.tool.id == "scratch.write.v1" {
+            let content = input
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or("expected text content")?;
+            if input.len() != 2 || content.len() > 512 * 1024 {
+                return Err("invalid scratch write".into());
+            }
+            tx.execute(
+                "INSERT INTO job_scratch VALUES(?,?,?) ON CONFLICT(source_set,name)
+                DO UPDATE SET invocation=excluded.invocation",
+                params![set, name, work.id],
+            )?;
+            json!({"source_set":set,"name":name})
+        } else {
+            if input.len() != 1 {
+                return Err("read takes only an entry name".into());
+            }
+            let content: String = tx
+                .query_row(
+                    "SELECT json_extract(c.input,'$.content') FROM job_scratch s
+                JOIN calls c ON c.id=s.invocation WHERE s.source_set=? AND s.name=?",
+                    params![set, name],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or("scratch entry unavailable")?;
+            json!({"source_set":set,"name":name,"content":content})
+        }
+    };
+    revisions::completed(&tx, &work.id, &result)?;
+    tx.commit()?;
+    Ok(())
+}

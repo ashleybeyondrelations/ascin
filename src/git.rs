@@ -4,6 +4,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub(crate) fn text(directory: &Path, args: &[&str]) -> Result<String> {
+    let output = command(directory).args(args).output()?;
+    if !output.status.success() {
+        return Err(format!("git: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn command(directory: &Path) -> Command {
     let mut command = Command::new("git");
     // A caller that started ascin from a Git hook or worktree must not redirect this operation.
     for name in [
@@ -17,22 +25,49 @@ pub(crate) fn text(directory: &Path, args: &[&str]) -> Result<String> {
     ] {
         command.env_remove(name);
     }
-    let output = command
+    command
         .current_dir(directory)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("ASCIN_TOKEN")
-        .stdin(Stdio::null())
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!("git: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
-    }
-    Ok(String::from_utf8(output.stdout)?)
+        .stdin(Stdio::null());
+    command
 }
 
 pub(crate) fn run(directory: &Path, args: &[&str]) -> Result<String> {
     Ok(text(directory, args)?.trim_end().to_owned())
+}
+
+/// Publish the tested revision only while the registered integration branch still has its reviewed base.
+pub fn publish_checked(
+    repo: &Path,
+    branch: &str,
+    base: &str,
+    reference: &str,
+    commit: &str,
+) -> Result<()> {
+    use std::io::Write;
+    let mut child = command(repo)
+        .args(["update-ref", "--stdin", "-z"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or("missing git transaction input")?;
+    let sent = write!(
+        input,
+        "verify {branch}\0{base}\0create {reference}\0{commit}\0"
+    );
+    drop(input);
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
+        return Err(format!(
+            "checked publication failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )
+        .into());
+    }
+    sent?;
+    Ok(())
 }
 
 pub fn check_pin(repo: &Path, oid: &str) -> Result<()> {

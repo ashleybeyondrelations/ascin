@@ -13,6 +13,12 @@ import sqlite3
 # Queries and identities are fixed; none comes from a database or caller.
 # The version is when a category first became part of the coordination schema.
 _CATEGORIES = (
+    ("dispatch_origins", "SELECT * FROM dispatch_origins ORDER BY dispatcher,receiver,tool", ("dispatcher","receiver","tool"), 29),
+    ("dispatch_grants", "SELECT * FROM dispatch_grants ORDER BY dispatcher,worker", ("dispatcher","worker"), 29),
+    ("occurrences", "SELECT * FROM occurrences ORDER BY id", ("id",), 29),
+    ("continuations", "SELECT * FROM continuations ORDER BY parent", ("parent",), 29),
+    ("job_scratch", "SELECT * FROM job_scratch ORDER BY source_set,name", ("source_set","name"), 28),
+    ("scoped_roles", "SELECT * FROM scoped_roles ORDER BY role", ("role",), 27),
     ("tools", "SELECT * FROM tools ORDER BY id", ('id',), 0),
     ("job_types", "SELECT * FROM job_types ORDER BY id", ('id',), 1),
     ("source_sets", "SELECT * FROM source_sets ORDER BY id", ('id',), 1),
@@ -165,9 +171,9 @@ def _git_pins(records, call_paths):
     for call in records["calls"]:
         if call["state"] != "succeeded" or not call.get("result"):
             continue
-        if call["tool"] == "source.apply.v1":
+        if call["tool"] in ("source.apply.v1","case.check.v1","case.publish.v1"):
             result = json.loads(call["result"])
-            pins.update((call_paths[call["id"]], result[field]) for field in ("base", "commit"))
+            pins.update((call_paths[call["id"]], result[field]) for field in ("base", "commit") if result.get(field))
         elif call["tool"] == "release.publish.v1":
             source = json.loads(call["result"])["manifest"]["source"]
             pins.add((source["repository"], source["commit"]))
@@ -250,7 +256,7 @@ def snapshot_inventory(database: Path) -> dict:
         if version >= 3:
             paths = ("SELECT c.id,s.path FROM calls c JOIN call_sources s ON s.id=c.id" if version >= 19 else
                      "SELECT c.id,s.path FROM calls c JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool")
-            call_paths = dict(connection.execute(paths + " WHERE c.tool='source.apply.v1' AND c.state='succeeded'"))
+            call_paths = dict(connection.execute(paths + " WHERE c.tool IN ('source.apply.v1','case.check.v1','case.publish.v1') AND c.state='succeeded'"))
     pins = _git_pins(records, call_paths)
     artifacts = {
         row["artifact_sha256"]
