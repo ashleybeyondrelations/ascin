@@ -128,6 +128,7 @@ def run(provider, request, recovery=None):
                    developerInstructions=settings["purpose"] + " " + settings["handoff"] +
                    " Use only the tools supplied with this assignment.")
     instructions = request["instructions"]
+    title = None
     if request.get("continuation"):
         thread = rpc(2, "thread/resume", threadId=request["continuation"], **options)
         session = thread["thread"]["id"]
@@ -136,10 +137,20 @@ def run(provider, request, recovery=None):
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
         instructions = "Continue the interrupted assignment using your existing work and receipts. Original assignment follows.\n" + instructions
     elif recovery is None:
+        # Presentation is separate from the isolated working directory and tool authority.
+        number = request.get("role_thread_number")
+        if number is not None:
+            project = rpc(5, "project/create", idempotencyKey="ascin-flows-project-v1",
+                          name="Ascin Flows", roots=[])["project"]
+            options["projectId"] = project["id"]
         thread = rpc(2, "thread/start", ephemeral=False, dynamicTools=dynamic,
                      environments=[], selectedCapabilityRoots=[], allowProviderModelFallback=False, **options)
         session = thread["thread"]["id"]
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
+        if number is not None:
+            if thread["thread"].get("projectId") != project["id"] or thread["thread"].get("parentThreadId"):
+                raise RuntimeError("provider started the thread outside the Ascin Flows project")
+            title = f"{settings['name']} {number}"
     else:
         thread = rpc(2, "thread/resume", threadId=recovery.session, **options)
         session = thread["thread"]["id"]
@@ -159,6 +170,9 @@ def run(provider, request, recovery=None):
     turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"],
                input=[{"type": "text", "text": instructions}])["turn"]["id"]
     try:
+        if title:
+            # The provider persists the first user message when the turn starts.
+            rpc(6, "thread/name/set", threadId=session, name=title)
         while True:
             msg = next_message()
             fields = msg.get("params", {})
@@ -186,6 +200,13 @@ def run(provider, request, recovery=None):
         except (AllowancePause, RuntimeError, BrokenPipeError):
             pass
         raise
+    finally:
+        if request.get("role_thread_number") is not None and provider.poll() is None:
+            deadline = time.monotonic() + 2
+            try:
+                rpc(7, "thread/unsubscribe", threadId=session)
+            except (AllowancePause, RuntimeError, BrokenPipeError):
+                pass
 
 
 def main():
@@ -210,7 +231,15 @@ def main():
             except Yielded:
                 pass
             finally:
-                provider.kill()
+                # EOF lets the provider flush its session and relinquish its writer lease.
+                try:
+                    provider.stdin.close()
+                except BrokenPipeError:
+                    pass
+                try:
+                    provider.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    provider.kill()
         break
     write(sys.stdout, {"event": "done"})
 

@@ -54,6 +54,16 @@ def open_store(path):
         CREATE TABLE IF NOT EXISTS steps(issue TEXT,position INTEGER,stage TEXT,input TEXT,result TEXT,
             PRIMARY KEY(issue,position));
         CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS case_decisions(
+            issue TEXT NOT NULL REFERENCES issues(id), parent TEXT NOT NULL,
+            position INTEGER NOT NULL, decision TEXT NOT NULL, PRIMARY KEY(issue,parent));
+        -- Older Flow versions recorded a Core-approved decision only in its first handoff.
+        INSERT OR IGNORE INTO case_decisions
+            SELECT issue,json_extract(input,'$.parent'),position,
+                   json_extract(json_extract(input,'$.instructions'),'$.owner_decision')
+            FROM steps
+            WHERE json_type(input,'$.parent')='text'
+              AND json_type(json_extract(input,'$.instructions'),'$.owner_decision')='text';
     """)
     return db
 
@@ -63,10 +73,22 @@ class Flow:
         self.delivery = delivery
         self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
 
+    def case_decisions(self, issue):
+        return [dict(row) for row in self.db.execute(
+            "SELECT parent,decision FROM case_decisions WHERE issue=? ORDER BY position,parent",(issue,))]
+
     def describe(self, issue):
         steps = [{"position":r["position"], "stage":r["stage"], "receipt":json.loads(r["result"]) if r["result"] else None}
                  for r in self.db.execute("SELECT * FROM steps WHERE issue=? ORDER BY position", (issue["id"],))]
-        return {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {"steps":steps}
+        case_sources={
+            "owner_decisions":self.case_decisions(issue["id"]),
+            "evidence":[{"stage":step["stage"],"occurrence":step["receipt"]["id"],
+                         "id":entry["id"],"tool":entry["tool"]}
+                        for step in steps if step["receipt"]
+                        for entry in step["receipt"].get("exports",[])],
+        }
+        return {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
+            "steps":steps,"case_sources":case_sources}
 
     def receive(self):
         work = self.receiver.call("POST","/claim")
@@ -147,7 +169,14 @@ class Flow:
                         self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",("owner decision required: "+predecessor["report"]["detail"],issue["id"]))
                     return
                 if predecessor["continuation"]:
-                    context["owner_decision"]=predecessor["continuation"]
+                    decision=predecessor["continuation"]
+                    with self.db:
+                        self.db.execute("INSERT OR IGNORE INTO case_decisions VALUES(?,?,?,?)",
+                                        (issue["id"],issue["parent"],issue["position"],decision))
+                    context["owner_decision"]=decision
+            decisions=self.case_decisions(issue["id"])
+            if decisions:
+                context["case_owner_decisions"]=decisions
             # Keep receipts accessible by ID when their contents exceed the provider prompt.
             if "operation" not in node:
                 for item in context["evidence"]:
