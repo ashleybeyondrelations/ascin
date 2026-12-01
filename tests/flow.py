@@ -81,6 +81,7 @@ def exercise(root):
         owner.call("PUT","/invocations/feature-one",start)
         stopped=False
         outstanding=False
+        continued=False
         deployed=None
         state={}
         deadline=time.monotonic()+75
@@ -101,6 +102,17 @@ def exercise(root):
             if status=="blocked":raise AssertionError(state)
             if history and history[-1]["report"]["outcome"]=="clarification":
                 owner.call("PUT","/occurrences/"+history[-1]["id"]+"/continue","The expected count is two.")
+            if status=="waiting" and detail.startswith("job token allowance exhausted") and not continued:
+                assignment=detail.rsplit(" ",1)[-1]
+                before=admin.call("GET","/assignments/"+assignment)
+                assert before["state"]=="allowance-paused" and len(before["calls"])==1,before
+                path=f"/assignments/{assignment}/continue/test-extension"
+                reject(403,lambda:flow_client.call("PUT",path))
+                owner.call("PUT",path)
+                owner.call("PUT",path)
+                usage=admin.call("GET","/assignments/"+assignment)["allowance"]
+                assert usage["assignment_tokens"]==8_000_000 and usage["job_tokens_left"]==8_000_000,usage
+                continued=True
             failures=[r for r in history if r["report"]["outcome"]=="failed"]
             if len(failures)==2 and status=="waiting" and stage=="Coder":
                 path="/occurrences/"+failures[-1]["id"]+"/continue"
@@ -145,7 +157,7 @@ def exercise(root):
                 target.call("PUT","/outcomes/"+attempt["id"],{"attempt":attempt["attempt"],"outcome":result})
             if status=="accepted":break
             time.sleep(.06)
-        assert state[2]=="accepted" and stopped and outstanding and deployed,state
+        assert state[2]=="accepted" and stopped and outstanding and deployed and continued,state
         assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Implementer","Deploy","Verify","Acceptor"]
         assert len({r["id"] for r in history})==len(history)
         status_call={"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}}

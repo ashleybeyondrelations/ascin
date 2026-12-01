@@ -88,9 +88,12 @@ pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
             |r| r.get(0),
         )
         .optional()?;
-    raw.map(|s| serde_json::from_str(&s))
-        .transpose()
-        .map_err(Into::into)
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut assignment: Value = serde_json::from_str(&raw)?;
+    assignment["allowance"] = crate::allowances::limits(db, id)?;
+    Ok(Some(assignment))
 }
 
 pub fn adapter() -> Result<()> {
@@ -256,6 +259,16 @@ fn execute(
     a: &Assignment,
     state: &Path,
 ) -> Result<Value> {
+    let limits = crate::allowances::limits(&db.lock().unwrap(), &a.id)?;
+    for (key, reason) in [
+        ("seconds", "job time allowance exhausted"),
+        ("job_tokens_left", "job token allowance exhausted"),
+        ("office_tokens_left", "office token allowance exhausted"),
+    ] {
+        if limits[key] == 0 {
+            return Ok(json!({"allowance_paused":reason}));
+        }
+    }
     let cwd = state.join("sessions").join(&a.id);
     fs::create_dir_all(&cwd)?;
     let program = if a.tool.program == "@ascin" {
@@ -283,12 +296,25 @@ fn execute(
             [&a.id],
             |r| r.get(0),
         )?;
-        if previous.is_some() && recovery.is_none() {
+        let continuation = previous
+            .as_ref()
+            .filter(|_| recovery.is_none())
+            .filter(|_| {
+                db.lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM allowance_extensions WHERE assignment=?)",
+                        [&a.id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+            });
+        if previous.is_some() && recovery.is_none() && continuation.is_none() {
             return Err("provider recovery lease ended".into());
         }
         send(
             &mut output,
-            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery}),
+            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,"continuation":continuation,"limits":limits}),
         )?;
         let mut started = false;
         let mut completed = None;
@@ -364,6 +390,31 @@ fn execute(
                     };
                     send(&mut output, &reply)?;
                 }
+                Some("usage") if started => {
+                    let tokens = event["tokens"]
+                        .as_i64()
+                        .filter(|n| *n >= 0)
+                        .ok_or("invalid provider usage")?;
+                    let mut conn = db.lock().unwrap();
+                    let tx = conn.transaction()?;
+                    crate::allowances::account(&tx, &a.id, Some(tokens), 0)?;
+                    let left = crate::allowances::limits(&tx, &a.id)?;
+                    tx.commit()?;
+                    let pause = if left["office_tokens_left"] == 0 {
+                        Some("office token allowance exhausted")
+                    } else if left["job_tokens_left"] == 0 {
+                        Some("job token allowance exhausted")
+                    } else {
+                        None
+                    };
+                    send(&mut output, &json!({"pause":pause}))?;
+                }
+                Some("allowance_pause") => {
+                    let reason = event["detail"]
+                        .as_str()
+                        .ok_or("expected allowance reason")?;
+                    return Ok(completed.unwrap_or_else(|| json!({"allowance_paused":reason})));
+                }
                 Some("done") if started => {
                     return completed.ok_or_else(|| {
                         format!(
@@ -405,14 +456,24 @@ pub fn run(
     loop {
         let next = claim(&mut db.lock().expect("database lock"))?;
         if let Some(a) = next {
+            let started = std::time::Instant::now();
             let (status, reply, detail) = match execute(&db, &wake, &revision_wake, &a, &state) {
+                Ok(v) if v["allowance_paused"].is_string() => (
+                    "allowance-paused",
+                    None,
+                    v["allowance_paused"].as_str().map(str::to_owned),
+                ),
                 Ok(v) => ("succeeded", Some(v.to_string()), None),
                 Err(e) => ("failed", None, Some(e.to_string())),
             };
-            db.lock().expect("database lock").execute(
+            let mut conn = db.lock().unwrap();
+            let tx = conn.transaction()?;
+            crate::allowances::account(&tx, &a.id, None, started.elapsed().as_secs() as i64)?;
+            tx.execute(
                 "UPDATE calls SET state=?,result=?,detail=? WHERE id=?",
                 params![status, reply, detail, a.id],
             )?;
+            tx.commit()?;
         } else if rx.recv().is_err() {
             return Ok(());
         }

@@ -63,17 +63,28 @@ for line in sys.stdin:
     method=msg.get("method")
     if method=="initialize":
         emit(id=msg["id"],result={})
-    elif method=="thread/start":
+    elif method in ("thread/start","thread/resume"):
         p=msg["params"]
         emit(id=msg["id"],result={"thread":{"id":"fixture"},"model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
+    elif method=="turn/interrupt":
+        emit(id=msg["id"],result={})
+        emit(method="turn/completed",params={"threadId":"fixture","turn":{"id":"turn","status":"interrupted"}})
     elif method=="turn/start":
         emit(id=msg["id"],result={"turn":{"id":"turn"}})
-        program=perform(json.loads(msg["params"]["input"][0]["text"]))
+        context=msg["params"]["input"][0]["text"]
+        resumed=context.startswith("Continue the interrupted assignment")
+        context=json.loads(context.split("\n",1)[-1] if resumed else context)
+        program=perform(context)
+        pause_after_artifact=not resumed and context["stage"]=="Tester"
         step=next(program)
         count=100
     elif "result" in msg and msg.get("id",0)>=100:
         receipt=json.loads(msg["result"]["contentItems"][0]["text"])
         assert receipt["state"]=="succeeded",receipt
+        if pause_after_artifact and count==100:
+            for _ in range(2):
+                emit(method="thread/tokenUsage/updated",params={"threadId":"fixture","tokenUsage":{"total":{"totalTokens":8000000}}})
+            continue
         try:
             step=program.send(receipt)
             count+=1

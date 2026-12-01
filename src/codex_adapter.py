@@ -18,6 +18,10 @@ def exchange(event, **fields):
     return json.loads(input())
 
 
+class AllowancePause(Exception):
+    pass
+
+
 class Yielded(Exception):
     pass
 
@@ -29,7 +33,7 @@ class Reconnect(Exception):
 
 def run(provider, request, recovery=None):
     messages = queue.Queue()
-    deadline = time.monotonic() + 300
+    deadline = time.monotonic() + request.get("limits", {}).get("seconds", 600)
 
     def receive():
         try:
@@ -49,11 +53,11 @@ def run(provider, request, recovery=None):
     def next_message():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("provider deadline expired")
+            raise AllowancePause("provider time allowance exhausted")
         try:
             msg = messages.get(timeout=remaining)
         except queue.Empty:
-            raise TimeoutError("provider deadline expired") from None
+            raise AllowancePause("provider time allowance exhausted") from None
         if msg is None:
             raise RuntimeError("provider disconnected")
         return msg
@@ -72,6 +76,12 @@ def run(provider, request, recovery=None):
         nonlocal deadline
         method = msg.get("method")
         fields = msg.get("params", {})
+        if method == "thread/tokenUsage/updated" and session is not None and fields.get("threadId") == session:
+            total = fields["tokenUsage"]["total"]["totalTokens"]
+            pause = exchange("usage", tokens=total).get("pause")
+            if pause:
+                raise AllowancePause(pause)
+            return
         if method == "model/rerouted":
             raise RuntimeError("provider rerouted the requested model")
         if "id" not in msg or not method:
@@ -118,8 +128,15 @@ def run(provider, request, recovery=None):
                    developerInstructions=settings["purpose"] + " " + settings["handoff"] +
                    " Use only the tools supplied with this assignment.")
     instructions = request["instructions"]
-    if recovery is None:
-        thread = rpc(2, "thread/start", ephemeral=not request["restore_session"], dynamicTools=dynamic,
+    if request.get("continuation"):
+        thread = rpc(2, "thread/resume", threadId=request["continuation"], **options)
+        session = thread["thread"]["id"]
+        if session != request["continuation"]:
+            raise RuntimeError("allowance continuation selected a different provider thread")
+        exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
+        instructions = "Continue the interrupted assignment using your existing work and receipts. Original assignment follows.\n" + instructions
+    elif recovery is None:
+        thread = rpc(2, "thread/start", ephemeral=False, dynamicTools=dynamic,
                      environments=[], selectedCapabilityRoots=[], allowProviderModelFallback=False, **options)
         session = thread["thread"]["id"]
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
@@ -141,15 +158,34 @@ def run(provider, request, recovery=None):
                         json.dumps(restored_receipt))
     turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"],
                input=[{"type": "text", "text": instructions}])["turn"]["id"]
-    while True:
-        msg = next_message()
-        fields = msg.get("params", {})
-        if msg.get("method") == "turn/completed" and fields.get("threadId") == session and fields["turn"]["id"] == turn:
-            if fields["turn"]["status"] != "completed":
-                error = fields["turn"].get("error") or {}
-                raise RuntimeError(error.get("message") or "inference turn did not complete")
-            return
-        handle(msg)
+    try:
+        while True:
+            msg = next_message()
+            fields = msg.get("params", {})
+            if msg.get("method") == "turn/completed" and fields.get("threadId") == session and fields["turn"]["id"] == turn:
+                if fields["turn"]["status"] != "completed":
+                    error = fields["turn"].get("error") or {}
+                    raise RuntimeError(error.get("message") or "inference turn did not complete")
+                return
+            handle(msg)
+
+    except AllowancePause:
+        deadline = time.monotonic() + 2
+        try:
+            write(provider.stdin, {"id": 4, "method": "turn/interrupt",
+                                   "params": {"threadId": session, "turnId": turn}})
+            while True:
+                msg = next_message()
+                fields = msg.get("params", {})
+                if fields.get("threadId") != session:
+                    continue
+                if msg.get("method") == "thread/tokenUsage/updated":
+                    exchange("usage", tokens=fields["tokenUsage"]["total"]["totalTokens"])
+                elif msg.get("method") == "turn/completed" and fields["turn"]["id"] == turn:
+                    break
+        except (AllowancePause, RuntimeError, BrokenPipeError):
+            pass
+        raise
 
 
 def main():
@@ -168,6 +204,9 @@ def main():
             except Reconnect as dropped:
                 recovery = dropped
                 continue
+            except AllowancePause as pause:
+                write(sys.stdout, {"event": "allowance_pause", "detail": str(pause)})
+                return
             except Yielded:
                 pass
             finally:

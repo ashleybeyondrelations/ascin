@@ -1,3 +1,4 @@
+mod allowances;
 mod artifacts;
 mod authoring;
 mod bridges;
@@ -611,6 +612,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/registry", get(registry))
         .route("/tools", get(tools))
         .route("/assignments/{id}", get(assignment))
+        .route(
+            "/assignments/{id}/continue/{request}",
+            put(allowances::resume),
+        )
         .route("/handoffs/{call}/{recipient}", put(participants::handoff))
         .route("/invocations/{id}/timing", get(lifetime::timing))
         .route("/invocations/{id}/cancel", put(lifetime::cancel_call))
