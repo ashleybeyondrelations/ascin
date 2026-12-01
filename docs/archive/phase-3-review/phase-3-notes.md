@@ -1,6 +1,6 @@
 # Phase 3 review notes
 
-These are implementation recommendations for the plan review. The source documents distinguish agreed decisions from earlier proposals and historical test reports. The phase sequence remains in the [deployment plan](../../DEPLOYMENT-PLAN.md).
+These are implementation recommendations for the plan review. The source documents distinguish agreed decisions from earlier proposals and historical test reports. The phase sequence remains in the [deployment plan](../../../DEPLOYMENT-PLAN.md).
 
 ## Proposed first slice
 

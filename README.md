@@ -10,13 +10,13 @@ A small starting set of tools can bring the hub online. From there, each registe
 
 One test of this principle is to ask a managed agent to add a tool that ascin lacks. The test succeeds when a second managed agent discovers and uses the reviewed version through an ordinary execution chain. If someone has to carry the patch between spaces or wire up the registry entry by hand, that step identifies a development capability the hub still needs.
 
-The [initial design](DESIGN.md) describes jobs, packets, remote HTTP registration, and the Linux x86-64 deployment target and later Windows support.
+The current target is Linux x86-64. The next managed assignment will add the Scoper’s optional “start here” excerpts to a job’s pinned sources. A second managed author will use that feature to build a session-usage connector. The running prototype's commands are documented below. [Architecture](DESIGN.md) · [Phase 3 work queue](IMPLEMENTATION-BRIEFS.md#delivery-order)
 
 ## Coordination and its clients
 
 Coordination owns the registry, grant decisions, job history, invocation pins and dispatch. Direct clients use its authenticated HTTP API. The optional [operator page](examples/portal.html) is a static client for object registration and grant decisions. To use it, serve the file at `/portal` on a web server that proxies API paths on the same origin to the loopback hub. Use HTTPS for remote access. The page needs a participant token and has no separate database, build step or server process. The hub starts and serves API requests independently.
 
-The design places issue workflow policy in Ascin Flow, an optional client of Core Coordination. Core can serve shared tools, APIs and manually maintained chains on its own. Flow uses those interfaces to assign agent steps and route their outcomes. [Core and Flow ownership](DESIGN.md#core-coordination-and-ascin-flow)
+The design places issue workflow policy in Ascin Flow State (Flow), a planned, separately deployed client. Core serves shared tools, APIs and manual chains on its own. Flow will use the public API to assign agent steps, track rework and determine per-issue acceptance. Registered workers perform the work, and Launcher owns installed service selection and recovery. [Core and Flow ownership](DESIGN.md#core-coordination-and-ascin-flow)
 
 The [monitor connector](examples/monitor_connector.py) runs HTTPS requests and keeps its credentials at the receiver. The [worker](examples/python_worker.py) executes a pinned Python revision. The [bridge](examples/bridge.py) transports approved messages and artifacts between hubs. Each can be deployed separately.
 
@@ -188,7 +188,14 @@ A takeover already in progress keeps its pinned launcher. After it finishes, run
 
 ## Project tracking
 
-Keep design decisions and proposed acceptance cases in [DESIGN.md](DESIGN.md). The [implementation briefs](IMPLEMENTATION-BRIEFS.md) compare the prototype with that design and define the release, migration, launcher and rollout acceptance work.
+Use the active documents below when opening an assignment.
+
+| Document | What to use it for |
+| --- | --- |
+| [Implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) | The ordered Phase 3 assignments, dependencies, acceptance evidence and disposition of all eleven incoming review briefs. |
+| [Deployment plan](DEPLOYMENT-PLAN.md) | The Linux self-maintenance gate, Phase 4 provenance and access, and Phase 5 transition from Agent Workflows. |
+| [Architecture](DESIGN.md#core-coordination-and-ascin-flow) | Ownership of Core, Flow, registered tools and Launcher, and the contracts that cross those boundaries. |
+| [Archived reviews and earlier briefs](docs/archive/README.md) | The original Q&A, external evaluations, role and boundary reviews, and historical release acceptance matrix. |
 
 ## Run the Linux acceptance tests
 
@@ -205,7 +212,7 @@ Run the repository suite with `cargo test --locked --offline` after preparing th
 | Docker takeover, receiver receipt replay and launcher startup recovery | `python3 -B tests/docker_takeover.py target/debug/ascin IMAGE` with an existing Linux image containing Python 3.11+, Git, OpenSSL 3 and a compatible C runtime. The test uses two network-isolated containers and a shared test directory. |
 | Live managed Consumer of the newly approved tool | `python3 -B tests/tool_revisions.py target/debug/ascin --live-consumer` with the enrolled inference runtime signed in |
 
-The live run gives the Maintainer the failing behavior and reads its proposed fix and authored regression from the pinned candidate. The independent Tester exercises the regression against the previous and candidate executables. The fixture queues an edit across takeover and verifies which executable handles each edit. On success it writes a receipt summary under `.ascin/scratch`. Omit `--live` for the scripted-provider run.
+The existing live fixture describes a CRLF failure and supplies the expected regression file and structure. It reads the Maintainer's proposed fix and regression from the pinned candidate. The independent Tester exercises the regression against the previous and candidate executables. The fixture queues an edit across takeover and verifies which executable handles each edit. On success it writes a receipt summary under `.ascin/scratch`. Omit `--live` for the scripted-provider run.
 
 Participant builds use an offline Cargo worker with a private Linux namespace. Its check receipt names the isolated suite. The separate host suite exercises nested tool isolation on the enrolled Linux host. Running the full Cargo suite there includes both sets of tests.
 
@@ -218,6 +225,8 @@ A maintenance job can call `registry.register.v1` with `kind`, `id` and `definit
 Register a SourceSet with named Git, database or API members. A Git member specifies its repository, branch and operations. A database or API member specifies its `kind`, `receiver`, registered `tool` and fixed `input`. The receiver owns the SQL, endpoint credentials and execution. The example monitor connector accepts named HTTPS paths under `reads` and local read-only SQLite queries under `queries` in its credential configuration. For a standalone database, `health_query` reads the site identity from the database itself.
 
 To attach a set to future jobs, register a `source-binding` with the set ID and a definition containing `receiver` and `job_type`. Each new job reports its shared sets and pins their Git commits. Call `source.query.v1` with `{}` to discover those roles. Supply `source_set` and `role` to read one. Git also accepts a repository-relative `path`. Connector reads produce an ordinary invocation receipt. Resolve identifies the receiver operation and binding revision.
+
+The Phase 3 excerpt brief extends job open with optional starting lines on the selected primary or shared Git set. Today's reader takes a path and returns a bounded file. The planned managed assignment and its acceptance cases are in the [source contract](DESIGN.md#start-here-excerpts-on-a-job-source-binding).
 
 To replace a binding, call `registry.register.v1` with the original binding ID and its current generation. The catalog's `shared_bindings` lists the selected set and generation for each receiver and JobType.
 

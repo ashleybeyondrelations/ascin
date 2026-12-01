@@ -1,20 +1,24 @@
-# Initial design for ascin
+# Ascin architecture
 
-Planning draft. ascin is a central monitoring and command bridge as well as a harness for collaborative tool use and development. The hub and central tools currently target Linux x86-64. Windows support follows the Linux buildout. Remote participants register and exchange packets over HTTP, using HTTPS for network deployments.
+Ascin is a central monitoring and command bridge and a harness for collaborative tool use and development. The deployment target is Linux x86-64, with Windows support following the Linux buildout. Remote participants register and exchange packets over HTTP, with HTTPS for network deployments. The contracts below describe the intended system. The README documents the running prototype and the briefs identify work still to do. [Operator guide](README.md) · [Phase 3 briefs](IMPLEMENTATION-BRIEFS.md#delivery-order)
 
 ## Core Coordination and Ascin Flow
 
-Core Coordination is an independently deployable access registry and invocation service. A person, agent or external portal can register an API, discover a shared tool, invoke it manually or run a registered chain with Flow offline. Each call goes through Core's identity, grant, source binding, admission and receipt checks. A chain's declared steps and branch conditions can execute under those checks.
+| Owner | Responsibility |
+| --- | --- |
+| Core Coordination | Standalone registry, authenticated HTTP API, grants, admission, source and invocation pins, dispatch and receipts. Core owns the transaction that admits work and the selection that a receiver is authorized to serve. A direct client or external portal can register, discover, invoke or run a manual chain with Flow offline. |
+| Registered tools, connectors and workers | Read or apply pinned source, build, validate, run commands, call external APIs and transport approved artifacts. Each operates within its declared inputs, effects and execution authority. Agent Provisioning starts an assignment with its registered role, model/effort, context and tools. |
+| Ascin Flow State (Flow) | Optional client for issue workflows. Flow owns the versioned definition and an issue's route, role assignments, evidence requirements, clarification, rework and acceptance. It uses Core's public interface as a scoped participant and keeps its own store. Core continues to serve other clients while Flow is offline. |
+| Launcher and receiver | Launcher selects the installed service and handles exclusive dataset takeover and offline recovery. A remote receiver confirms what it actually installed. Signed selection, target generation and observed installation are distinct records. |
+| External portal | Optional presentation and administration client. A direct client can make the same authorized registrations and grant decisions while the portal is offline. |
 
-Ascin Flow State (Ascin Flow) is an optional workflow client that depends on Core. Flow owns the versioned workflow definition and an issue's position in it. It interprets role outcomes, chooses the next assignment, waits for a shared build, routes rework and decides when issue acceptance criteria are satisfied. Flow requests transitions through Core under scoped authority. Core records the occurrence, checks the expected prior state and candidate revision, enforces the authorized allowance, and records dispatch and its receipt so a retry can recover the same decision.
+A **Core job** fixes the receiver, JobType, approved source bindings and work context. A **Flow issue** can span separate author, Tester and deployment jobs. A standalone job or manual chain can run without an issue record. Phase 3 adds a guarded occurrence that links issue, definition digest, expected position, exact job/input, assignment and receipt. Core enforces the allowance and atomically reserves dispatch. Flow interprets the outcome and decides where the issue goes next. Two issues can share a build receipt and reach different acceptance decisions. The user decides production readiness.
 
-For example, if two issues share a build, the Deployer can return one artifact reference. Flow sends each Acceptor its own criteria and the exact deployed version. One issue can close while the other waits or goes back for rework. Production readiness remains a separate user decision. Workers execute scoped tasks and return evidence. Launcher retains host takeover and offline recovery independently of Flow.
+Manual chains already compose registered operations. Flow can use a chain as one step and advance routine successes from receipts. Decisions such as whether a failed acceptance warrants rework or a change of scope belong to Flow and its delegated specialists. Cross-job transfers use authorized, recipient-scoped evidence references. A registration, a source pointer and a workflow instruction each require the receiving participant's ordinary authority to act. [Chain execution](src/chains.rs) · [Receipt handoffs](src/contexts.rs)
 
-This is the agreed ownership boundary for subsequent implementation. The existing Rust chain and composition modules combine reusable execution with authoritative selection and validation. Preserve manual chains and their grants while extracting execution helpers. [Source boundary review](docs/phase-3-review/ascin-core-coordination-and-flow-boundary.md) · [Role handoffs](docs/phase-3-review/ascin-flow-roles-and-handoffs.md)
+## Object model
 
-## Object model working draft
-
-For review before implementation. The names below describe information the portal needs to represent. Storage tables, classes, endpoints and the choice of runtime remain open.
+The registry gives a participant enough information to discover an object, determine what it may do, and reproduce a decision at the relevant revision. Proposed contracts appear alongside existing operations where interoperability matters.
 
 ### Identity and references
 
@@ -50,7 +54,35 @@ For example, a health poller and a diagnostic routine can both use SiteMonitorin
 
 Admitted processes share the JobType’s ordinary actions by default within their admission and the receiver’s approved source bindings. A narrower admission, such as read-only observation, limits what that participant can do.
 
-Proposed permission rule for review: the JobType revision explicitly lists exposed operations. A shared operation is granted through job membership; a restricted operation also requires a matching explicit grant. This permits an entirely shared type, a mixed type, or one where every operation requires an explicit grant, using the same evaluation rule. Unlisted operations are unavailable, including newly published methods until the type explicitly exposes them. Existing restrictions and revocation still apply.
+The JobType revision explicitly lists exposed operations. Job membership grants a shared operation. A restricted operation also requires a matching explicit grant. This permits an entirely shared type, a mixed type, or one where every operation requires an explicit grant, using the same evaluation rule. Unlisted operations are unavailable, including newly published methods until the type explicitly exposes them. Existing restrictions and revocation still apply.
+
+### Start here excerpts on a job source binding
+
+The advisory excerpt contract below is the first feature brief for a managed Maintainer. The Scoper chooses useful entry points when opening a job. Save optional, ordered `start_here` references on that job's pinned SourceSet bindings. Other jobs can reuse the same shared set with different hints. A source set still defines shared access once per JobType and receiver.
+
+Example of the proposed job-open field on a maintenance job. The versioned SourceSet ID and member role resolve the registered repository. The commit identifies the exact blob at the path.
+
+```json
+{
+  "start_here": [
+    {
+      "source_set": "ascin.build-sources.v1",
+      "role": "coordination-source",
+      "commit": "751b1d615a91faec4a60ee9e01c8b118be3878e4",
+      "path": "src/jobs.rs",
+      "start_line": 43,
+      "end_line": 47,
+      "reason": "The job-open input where the Scoper will attach its reading hints."
+    }
+  ]
+}
+```
+
+* **Pin and replay.** Use the same pinning operation for direct HTTP opens and the managed successor to the immutable `job.open.v1` contract. In its transaction, resolve the primary or shared set, check its readable Git member and exact pin, and validate the tracked relative path and 1-based inclusive range. Bound the number and size of hints. Reject stale commits, missing members, ambiguous references, invalid ranges and unavailable files. Treat an omitted list like an empty list on old requests. An authorized exact retry uses the stored pins and hints even after a branch advances. Conflicting input for the same job ID fails. A rework job on a changed candidate validates its own hints.
+* **Offer and read.** Expose authorized hints in job lookup and assignment context as small references. The Reviewer can ask for one range, group related ranges, expand around it or request the full file under the existing read and size limits. The planned registered operation is `source.excerpt.v1`. Its trusted source reader resolves every request against the job's actual bindings. Return the repository identity, set, member, commit, path, actual lines and content digest or retained receipt per result. Report an exceeded bound explicitly. Grouped reads must enforce the same scope per item as individual calls.
+* **Explain a decision.** A hint records what the Scoper recommended. A read receipt records what the tool returned to a named job and assignment. Carry both references into a handoff where the recipient is authorized. They answer different audit questions. Wider reads within the same authorized binding require no new grant or handoff. Changing the files available or authorizing edits still goes through ordinary scope and grant checks.
+
+The current primary and shared Git readers return listings or bounded whole files. SourceSet discovery, commit pins and ordinary reads are usable now. The managed assignment covers the new field, retrieval contract, range reader and regression evidence. Phase 4 may enforce an explicitly authorized hard excerpt at source pinning where the owner needs limited disclosure. That policy requires enforcement at every data-release path, including the worker workspace and handoffs. Phase 3's hints carry no disclosure restrictions. [Primary reader](src/authoring.rs) · [Shared reader](src/source_sets.rs) · [Managed assignment](IMPLEMENTATION-BRIEFS.md#p3-02-ship-start-here-as-a-managed-feature)
 
 ### Grant management through the portal
 
@@ -70,7 +102,7 @@ Administrative grants specify which operations a manager may grant, to which rec
 
 Removing a manager’s administrative grant ends that manager’s ability to act under it. Grants already issued under it retain their own scope, expiry and revocation state. Other authorized managers continue to administer them. For a compromised authority, an authorized manager can identify grants issued under that exact administrative grant and explicitly revoke the affected grants, preserving the issuer and revocation records.
 
-### Proposed action-by-source-set view
+### Actions by SourceSet
 
 Describe each exposed action with the source roles it uses and the operation it needs on each role. The receiver binds those roles to named entries in approved SourceSets. A shared action can be restricted for a particular binding. For example, publishing to a test destination can be shared while publishing to a release destination requires a grant naming that destination. A binding can narrow the JobType’s exposure and the source owner’s limits. The owning connector checks actual access against the resolved binding.
 
@@ -102,6 +134,7 @@ For example, a site-health chain runs MonitorSite using SiteMonitoring. A degrad
 | Piece | Identity, relationship and lifetime |
 |---|---|
 | Job | Owner, purpose and source-set references, with related messages and invocations. Each job has one owning hub. A change job, rollout job and monitoring job can use the same structure. Adding a result appends to that job’s history without copying its entire packet set. |
+| Issue and occurrence (Phase 3) | Flow owns the issue and its workflow definition. Core keys each requested occurrence to its issue, definition digest, expected position, job, exact input, authority and assignment. An accepted report advances that occurrence once and remains available to an authorized client after restart. |
 | Message (packet) | A typed record with a stable message ID, job, authenticated sender, schema and inline value or references. Include a target, causal reference, expected state revision or expiry when relevant. The hub assigns its position on acceptance. Observation, command, proposal, approval, result and receipt are message kinds. Approval is effective only when the issuer has authority for the named revision, scope and use. |
 | Invocation and attempt | A command can admit a logical invocation with its request identity, exact tool or set, input references and result status. Each execution attempt records its own worker, lease and outcome. A retry keeps the logical invocation and its pins. A subscription delivery keys the invocation to the subscription and source message. |
 | Rollout, transfer and current views | A rollout job links an immutable manifest, validation and approval messages, target bindings and per-target acknowledgments. A transfer offer identifies content, destination and expiry; its receipt identifies the verified content. Approved-revision lookup, pending deliveries, and latest readings need efficient indexes. Their facts already belong to definitions, bindings and job history. |
@@ -119,9 +152,9 @@ Coordination exposes these bounded reads directly through Resolve. The portal an
 1. **Introduce a tool.** Either kind of agent resolves the same tools and source grant, opens a change job, and sends the patch reference. The build invocation publishes an artifact and a candidate tool revision. A tester targets that exact revision in an isolated space. The approval names the tested revision or set. A rollout job updates the service binding after readiness. A fresh caller uses the contract and an admitted invocation pins the confirmed revision. The hub can answer who authored, tested, approved and actually served it. No caller-specific route is needed.
 2. **Monitor and command.** A registered poller reads a site source and sends a result to its monitoring job. A getter resolves the current value and observation time according to the stream’s ordering rule. A subscription matches the result and queues a handler invocation. A peer API forwards an approved summary to its own job. A command back to the site names the target and expected state revision. The source owner records either the applied change or a conflict. A diagnostic bundle travels by artifact reference and receives its own transfer acknowledgment.
 
-### Next design walkthrough: one chain run
+### Exercising one chain run
 
-Use the same SiteHealth chain to settle four open boundaries before choosing implementation classes or storage. Begin with testMonitor already enrolled and a poll result that triggers diagnostics.
+Use the SiteHealth chain to exercise the following boundaries. Begin with testMonitor already enrolled and a poll result that triggers diagnostics.
 
 | Boundary | Decision to exercise |
 |---|---|
@@ -132,14 +165,12 @@ Use the same SiteHealth chain to settle four open boundaries before choosing imp
 
 For each example, record the caller-visible result, the durable record that explains it, and any step that still needs an outside operator. Keep owner approval and initial host enrollment explicit.
 
-### First review questions
-
-Two further simplifications are proposed for review:
+### Source access and operation defaults
 
 - Derive source access from the pinned SourceSet for the job type and receiver. Dispatch selects a ready worker in a compatible execution space that can use the required source bindings. A remote connector can provide that access across sites. A source available only on one host constrains placement through its binding. Jobs reuse those bindings.
 - Register deadline, maximum result size and concurrency defaults where they are enforced (operation or worker). Most callers can omit them. A job-specific request can narrow a limit within the registered allowance. Revisit the shared definition to raise its ceiling. Apply execution deadlines to invocations; a long-lived monitoring job can outlive many polls.
 
-Walk one receiver from registration to first invocation before introducing any general profile or override mechanism.
+Exercise these defaults with one enrolled receiver before adding an override.
 
 ## One rule for participation
 
@@ -258,16 +289,18 @@ Use the existing durable invocation queue. Record each delivery under the subscr
 
 ## The first registered development tools
 
-| Tool | What it contributes |
-|---|---|
-| Read source | Read a file or source tree at a pinned revision. Use it to inspect ascin, an existing tool or a proposed change. |
-| Apply change | Apply edits against a pinned base in an isolated workspace. Return the candidate tree and reviewable diff. A candidate may contain both code and its registry definition. |
-| Build and check | Execute a named recipe against that candidate. Publish an immutable candidate for testing. Record its artifact reference, checks and results in the change job. |
-| Activate | Request a centrally coordinated rollout of the validated revision or tool set to the named services. Verify approval and target readiness before switching bindings. A repeated request for the same activation must be safe. |
+| Purpose | Operations and ownership |
+| --- | --- |
+| Open context and propose source | `job.open.v1`, `source.read.v1`, `source.query.v1`, `source.apply.v1`, `receipt.share.v1`. Core pins the job and controls handoff. Source tools operate on the pinned repository. |
+| Define, check and expose a tool | `tool.define.v1`, `tool.publish.v1`, `tool.check.v1`, `tool.activate.v1`, `registry.register.v1`. A separately owned Tester checks the candidate. A signed selection names the receiver and expected generation. A scoped grant permits consumer enrollment. |
+| Run a managed step | `agent.provision.v1` snapshots role, context, model and effort. Its adapter executes calls under the assignment's authority. Direct clients can use the same underlying tool contracts. |
+| Change native coordination | `coordination.check.v1`, `coordination.build.v1`, `release.publish.v1`, `release.validate.v1`, `migration.rehearse.v1`, `release.stage.v1`, `release.activate.v1`. Build a candidate while the prior service runs. Rehearse the data change, bind approval to the artifact and generation, and let Launcher perform the switch. |
 
-A small bootstrap starts one registry, one durable invocation queue with artifact storage, and one worker that can run these tools. It seeds the definitions of those components and their schemas. After startup, a managed agent and an outside developer use the same job and packet interfaces to propose changes, including changes to these tools. The four tools describe capabilities and can initially share one process. A change to the hub itself also needs a restart path outside that running process.
+Phase 3 adds the excerpt reader as a managed assignment, then uses it to author a scoped session-usage connector. Other planned registered tools handle remote Cargo builds, verified off-drive archiving and local release of artifacts. Flow uses the same tools. Native changes are justified where a trusted pin, grant, atomic admission or durable selection must be enforced by Core. Each new feature should reuse registered runtimes, receivers and public interfaces. [Seed operations](tools.json) · [Authoring queue](IMPLEMENTATION-BRIEFS.md#delivery-order)
 
-## Proposed design: agents maintain tools through the hub
+## Agents maintain tools through the hub
+
+The first live feature assignment supplies the desired behavior, access to the serving toolchain and observable acceptance criteria. The managed author discovers the implementation, writes the feature and regression, publishes the candidate and hands its exact receipt to an independent Tester. The approved old revision keeps serving while the candidate is checked. On activation, existing invocations retain their revision. A fresh managed assignment must discover and use the new revision to add its own feature. An initial bootstrap and an independent signed approval are attributable actions in this chain.
 
 Any authorized participant can open a change job naming a tool, its base revision, the desired behavior and an observable check. An agent can act on that job directly or subscribe to change requests for tools it maintains. A second participant can take over from the recorded source, diff and evidence if the first leaves. The coordinator records, delivers and enforces version and permission checks. The decision about what to change belongs to the participants working the job.
 
@@ -329,9 +362,9 @@ A registered API defines a default availability period for the packets and artif
 
 The registered API contract also describes its own availability. A version can be open-ended or carry a retirement time for new calls. Calls already accepted retain their pinned implementation and the deadlines agreed when they were accepted. Packet delivery, permission expiry and API retirement each apply to the particular promise being made.
 
-## Open design review: extending ascin from inside a hub
+## Extension through the running hub
 
-The comparison with Agent Workflows raises four questions for the prototype. These are proposed design tests.
+These questions exercise the same extension path on tools, chains and external receivers. The Phase 3 assignment and live gate establish which steps a managed author can complete on the serving hub.
 
 - **Can a managed participant supply everything a worker needs?** The development tools mention a named build recipe, a checked artifact and activation. Specify how a participant authors and registers a new recipe, its input and output schemas, an executable entry point, a readiness check and the binding to an enrolled worker. Try the first unfamiliar tool on an already supported runtime. Record every dependency prepared outside the hub.
 - **Can a participant compose a new workflow through definitions?** Define how a registered chain connects tool inputs to outputs, selects the next action on a given result and records what completes the original request. Test a chain the coordinator and calling thread have never seen. Use the same tool in a second chain with a different next action.
@@ -350,27 +383,17 @@ Assume testMonitor already reports a source sequence that increments once per sa
 | Approver to operator | Approval names the tested revision. Activate checks readiness on the enrolled worker and binds the diagnostic to testMonitor. A newly added operation also needs explicit exposure under the monitoring JobType. If missing, the maintainer requests that change through coordination and the authorized manager decides it. |
 | Operator to original request | A fresh operator resolves the operation, calls it on the reported sample window, and links the diagnostic result to the original monitoring request. The resulting packet identifies the invocation, inputs and revision that served it. |
 
-The central design test is whether Build and check can accept a previously unseen recipe and an enrolled worker can serve the resulting operation from its registered definition. If an outside developer has to install the recipe, edit a dispatch table or configure a route by hand, record that step as a missing capability. The existing bootstrap and owner approval are explicit prerequisites. This paper trace establishes the route to exercise. The separate Apply change regression case exercises self-maintenance of the development tools themselves.
+The central design test is whether Build and check can accept a previously unseen recipe and an enrolled worker can serve the resulting operation from its registered definition. If an outside developer has to install the recipe, edit a dispatch table or configure a route by hand, record that step as a missing capability. The existing bootstrap and owner approval are explicit prerequisites. This diagnostic illustrates another use of the P3-02 and P3-03 authoring route. The separate Apply change regression case exercises self-maintenance of the development tools themselves.
 
-## Build pieces and framework review
+## Implementation components
 
-The agreed first milestones are to add and use a remote-monitor diagnostic through coordination, then use that same path to improve one of ascin’s own development tools. The following implementation choices are proposals for review.
+The Linux prototype uses Rust, Cargo, Tokio and Axum for coordination and SQLite in WAL mode for registry and execution state. Git supplies source identities. Digest-addressed files hold binaries and larger evidence. Registered Python executors, connectors and provider adapters have their own contracts. Source, build and release recipes identify their runtime and target. Windows x86-64 follows the Linux work. [Dependencies](Cargo.toml) · [Store and migrations](src/store.rs)
 
-| Piece | Responsibility and proposed starting point |
-|---|---|
-| Coordination hub and contracts | One long-running service. Keep the core rules independent of the HTTP framework. Use versioned, language-independent schemas for registered definitions and packets. Register, resolve and invoke through a small stable API. Tool operations come from the registry. |
-| Durable state and artifacts | Keep definitions, grants, jobs, invocations and the delivery queue in a transactional SQL store. A command receipt and the queued invocation it admits should commit together. Store large artifacts by digest. Review the database engine and takeover storage together. |
-| Worker and inference adapter | Run a separate worker process, initially with one supported runtime. The worker stages an exact artifact and executes its registered entry point. A registered inference adapter gives a managed thread a session and hub access under its own identity. Choose the first agent integration when reviewing the worker. |
-| Seed tools and first workloads | Package Read source, Apply change, Build and check, and Activate as registered capabilities. Start with a Git source, a named build recipe, a test monitor and its connector. Use the four tools to publish the diagnostic and then update one of the four. |
-| Clients and operations | Use the same HTTPS interface for direct clients and the managed portal. Start with a thin operator client for both milestones. Provide initial enrollment, service startup and takeover for Linux x86-64. Review the portal UI and deployment packaging separately. |
-
-Framework choice remains open. For coordination and core utilities, the current recommendation is Rust with Cargo, Tokio for asynchronous I/O and Axum for HTTP. Use one source tree with a tested native build for each supported target. Keep tools and worker adapters language-independent. Spring Boot remains an option if existing Java libraries, operator tooling or team familiarity materially lower delivery or maintenance cost. Its JVM packaging supports a common JAR, and GraalVM provides a per-target native option. Compare startup and idle memory separately from sustained throughput and tail latency for durable admission and worker claims under load.
-
-Go is the closest alternative for the coordinator’s expected I/O-heavy workload. Its standard HTTP library and goroutines support a small service, with garbage collection adding a memory and CPU tradeoff. C# with ASP.NET Core Minimal APIs and Native AOT fits a class-oriented design and per-platform native deployment, provided hub dependencies support ahead-of-time compilation. C++ offers comparable low-level control to Rust, with more responsibility for memory and lifetime correctness. No ascin benchmark establishes a performance ranking. For a comparison, hold the database, durability settings and workload constant across implementations.
+Flow is planned as a separate process with its own durable store of versioned workflow definitions and per-issue copies. Core retains the digest and records needed for authorization, admission, retry and audit. Launcher has its own recovery entry point outside both processes. An operator portal, remote build worker and archive destination can each be deployed separately.
 
 ## Managed coordinator build and planned takeover
 
-Working assumption for this walkthrough: Rust, Cargo, Tokio and Axum for the hub and native core utilities. Start with one enrolled Linux x86-64 builder. The running hub can initiate its own replacement from a maintenance job. Compilation uses an isolated workspace while the serving executable continues to run. Initial installation seeds the approved tools, host launcher, service identity and first grants.
+The Linux hub starts with one enrolled x86-64 builder. The running hub can initiate its own replacement from a maintenance job. Compilation uses an isolated workspace while the serving executable continues to run. Initial installation seeds the approved tools, host launcher, service identity and first grants.
 
 ### Registered build and release chains
 
@@ -410,13 +433,15 @@ Proposed simplification: make the launcher a versioned utility invoked for one h
 
 ### Coordination database
 
-Propose bundled SQLite through rusqlite, one database per active hub on a local filesystem, with WAL, full durability for acknowledged writes, short transactions and a bounded writer queue off the async HTTP executor. Store logical hub identity, definitions, revisions, grants, packets, invocation and lease records, delivery cursors, release manifests and migration history. Store large immutable artifacts by digest outside the database. Atomically commit a command’s unique receipt and queued invocation, and acknowledge after commit. The store is private to coordination; managed participants use registered operations.
+Core uses bundled SQLite through rusqlite, one database per active hub on a local filesystem, with WAL and short transactions. Phase 4 calls for a bounded writer queue off the async HTTP executor and overload tests. Acknowledged writes require durable commit. Store logical hub identity, definitions, revisions, grants, packets, invocation and lease records, delivery cursors, release manifests and migration history. Store large immutable artifacts by digest outside the database. Atomically commit a command’s unique receipt and queued invocation, and acknowledge after commit. The store is private to coordination. Managed participants use registered operations.
 
 Use SQLite’s backup API for live rehearsal snapshots. A recoverable dataset includes the database, all referenced artifacts and access to the separately provisioned service identity and connector credentials. An interrupted host can leave committed data in its WAL. Recover an intact volume or a verified database backup and account for its recovery point. Never treat copying a live main database file alone as a transfer. A second machine taking over the latest state must have exclusive access to the surviving volume and the old host must be fenced. If replacement hosts need to connect directly to an independently hosted live database, or measured write contention exceeds a hub’s budget, prefer PostgreSQL. Benchmark a mixed workload of monitoring packets, grants, invocation admissions and worker claims.
 
-Linux acceptance exercise: start a release from a managed thread, disconnect the thread, interrupt the launcher after shutdown and again after migration in separate runs, and verify that restart converges to one active owner and one release outcome. Queue work before cutover, accept work after it, then demonstrate compatible rollback with both records intact. Run an incompatible migration rehearsal separately and demonstrate its write-preserving recovery boundary.
+For Linux acceptance, start a release from a managed thread, disconnect the thread, interrupt the launcher after shutdown and again after migration in separate runs, and verify that restart converges to one active owner and one release outcome. Queue work before cutover, accept work after it, then demonstrate compatible rollback with both records intact. Run an incompatible migration rehearsal separately and demonstrate its write-preserving recovery boundary.
 
 ## Acceptance cases
+
+Cases 1–32 are the original platform scenarios. Keep their numbering to match the historical evidence. The Phase 3 queue adds a live managed-authorship gate and the following source and workflow cases. [Historical matrix](docs/archive/implementation-briefs-751b1d6.md#acceptance-coverage-after-the-linux-implementation) · [Phase 3 delivery order](IMPLEMENTATION-BRIEFS.md#delivery-order)
 
 1. **Extend capability.** From a managed thread, use Read source, Apply change, and Build and check to add a tool that counts the lines in a referenced artifact. After review, use Activate. A second thread discovers its input schema, invokes the published revision and receives the correct count for a known artifact from another space. Record where any human intervention was needed. Review is expected. A manual file transfer or registry edit identifies missing tooling.
    Run the extension case first with an unmanaged author working entirely through the portal, then with a managed author using equivalent grants and a fresh copy of the same starting state. Use the same registered tools and approval policy in both runs. Compare the resulting capability as seen by a fresh consumer and the operations used to produce it. Any required host edit, private handoff or direct configuration change identifies an operation missing from the portal.
@@ -451,3 +476,6 @@ Linux acceptance exercise: start a release from a managed thread, disconnect the
 30. **Discover a new registration schema.** Register a monitor type using supported field kinds. With unchanged portal and client implementations, discover its schema, register one instance through the generated form and another through the API, and verify both resolve to the same type and schema revision. Omit a required source binding in a direct submission and verify coordination identifies the missing field.
 31. **Migrate an instance explicitly.** Make Monitor v2 the registration default with expectedSite required. Verify an existing v1 monitor still serves and a new v2 registration requires the field. Attempt to migrate the existing monitor with a mismatched site, then with the verified site. Confirm only the second attempt changes the instance to v2 and its object ID is preserved.
 32. **Apply an inventory-backed migration.** Preview updates for monitors using an exact stable-ID match against approved inventory. Include one ambiguous match and edit another monitor after preview. Verify the ambiguous match stays pending, the stale proposal reports a conflict, and the other authorized proposals migrate through the ordinary update operation. Also change an inventory value after approving the preview. Verify execution uses the reviewed value, and that refreshing the proposal with the changed value produces a different digest requiring its own approval.
+33. **Follow a Scoper's job-bound excerpts.** Open two jobs on the same shared SourceSet with different hints. In one, read the suggested lines and a caller outside them without another grant. Exercise primary and shared bindings, branch advance, changed-candidate rework and an older job with no hints. Verify the distinction between suggested lines and actual read receipts.
+34. **Use an authored feature to create another.** From an outcome-only brief, have a managed author ship the excerpt feature through registered tools. Have another managed author use it to build the session-usage connector. Follow independent test, signed approval and subsequent consumer receipts for both. Keep the old selections available to pinned calls during validation.
+35. **Recover a workflow independently of Core.** Pin a Flow definition, interrupt and replay a handoff, and process two issues sharing one artifact. Verify the same occurrence dispatches once, the target issue can pause or rework independently, and a direct client can use Core with Flow offline. Exercise the two-change installed takeover separately.
