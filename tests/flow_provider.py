@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Scripted provider for the disposable feature and restart rehearsal."""
 import hashlib
+from pathlib import Path
 import json
 import sys
 
@@ -40,10 +41,14 @@ def perform(context):
         checked=yield task("case.check.v1",{"regression":regression,"patch":patch["result"]})
         yield report("passed","Proposed a patch against the original base.",[patch,checked])
     elif stage=="Reviewer":
+        decisions=[entry["decision"] for entry in context["case_owner_decisions"]]
+        assert decisions[0]=="The expected count is two."
         artifacts=[r["result"] for r in evidence if r["tool"]=="artifact.put.v1"]
         checked=yield task("case.check.v1",{"regression":artifacts[0],"patch":artifacts[-1]})
         yield report("passed" if checked["result"]["passed"] else "failed","Independent regression checked.",[checked])
     elif stage=="Implementer":
+        assert [entry["decision"] for entry in context["case_owner_decisions"]]==[
+            "The expected count is two.","Continue after two failed reviews."]
         reviewed=next(r for r in reversed(evidence) if r["tool"]=="case.check.v1" and r["result"]["passed"])
         published=yield task("case.publish.v1",{"check":reviewed["id"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
@@ -64,9 +69,28 @@ for line in sys.stdin:
     method=msg.get("method")
     if method=="initialize":
         emit(id=msg["id"],result={})
+    elif method=="project/create":
+        assert msg["params"]=={"idempotencyKey":"ascin-flows-project-v1","name":"Ascin Flows","roots":[]}
+        emit(id=msg["id"],result={"project":{"id":"ascin-flow-fixture"}})
     elif method in ("thread/start","thread/resume"):
         p=msg["params"]
-        emit(id=msg["id"],result={"thread":{"id":"fixture"},"model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
+        title=None
+        creating=method=="thread/start"
+        if creating:
+            assert p["projectId"]=="ascin-flow-fixture" and not p["ephemeral"]
+        else:
+            assert p["threadId"]=="fixture" and "projectId" not in p
+            assert Path("fixture-thread-released").read_text()=="fixture"
+        emit(id=msg["id"],result={"thread":{"id":"fixture","projectId":"ascin-flow-fixture"},
+                                "model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
+    elif method=="thread/name/set":
+        assert creating and msg["params"]["threadId"]=="fixture"
+        title=msg["params"]["name"]
+        emit(id=msg["id"],result={})
+    elif method=="thread/unsubscribe":
+        assert msg["params"]["threadId"]=="fixture"
+        Path("fixture-thread-released").write_text("fixture")
+        emit(id=msg["id"],result={"status":"unsubscribed"})
     elif method=="turn/interrupt":
         emit(id=msg["id"],result={})
         emit(method="turn/completed",params={"threadId":"fixture","turn":{"id":"turn","status":"interrupted"}})
@@ -75,6 +99,22 @@ for line in sys.stdin:
         context=msg["params"]["input"][0]["text"]
         resumed=context.startswith("Continue the interrupted assignment")
         context=json.loads(context.split("\n",1)[-1] if resumed else context)
+        if creating:
+            role={"AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer"}.get(context["stage"],context["stage"])
+            assert title and title.startswith(role+" "),title
+            number=int(title.removeprefix(role+" "))
+            counts_path="role-thread-numbers.json"
+            try:
+                with open("../"+counts_path) as saved:
+                    counts=json.load(saved)
+            except FileNotFoundError:
+                counts={}
+            assert number==counts.get(role,0)+1,(role,number,counts)
+            counts[role]=number
+            with open("../"+counts_path,"w") as saved:
+                json.dump(counts,saved)
+        else:
+            assert title is None
         program=perform(context)
         pause_after_artifact=not resumed and context["stage"]=="Tester"
         step=next(program)

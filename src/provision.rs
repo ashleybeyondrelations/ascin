@@ -312,9 +312,17 @@ fn execute(
         if previous.is_some() && recovery.is_none() && continuation.is_none() {
             return Err("provider recovery lease ended".into());
         }
+        // Count admitted occurrences so concurrent starts and retries agree on the number.
+        let role_thread_number: Option<i64> = db.lock().unwrap().query_row(
+            "SELECT (SELECT count(*) FROM occurrences prior JOIN assignments a ON a.invocation=prior.id
+                     WHERE prior.rowid<=current.rowid AND json_extract(a.settings,'$.name')=?2)
+             FROM occurrences current WHERE current.id=?1",
+            params![a.id,a.settings["name"].as_str()],
+            |row| row.get(0),
+        ).optional()?;
         send(
             &mut output,
-            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,"continuation":continuation,"limits":limits}),
+            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,"continuation":continuation,"limits":limits,"role_thread_number":role_thread_number}),
         )?;
         let mut started = false;
         let mut completed = None;

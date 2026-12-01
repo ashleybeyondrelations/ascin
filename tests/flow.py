@@ -118,6 +118,9 @@ def exercise(root):
                 owner.call("PUT",path,"Continue after two failed reviews.")
             if stage=="Reviewer" and not stopped:
                 flow.kill();flow.wait(5)
+                # Rebuild case decisions from the original admitted handoff after upgrading older state.
+                with sqlite3.connect(root/"flow.sqlite") as db:
+                    db.execute("DROP TABLE case_decisions")
                 assert owner.call("PUT","/invocations/feature-one",start)["state"]=="succeeded"
                 # Core remains independently usable while Flow is down.
                 owner.call("PUT","/jobs/manual",{"receiver":"flow","job_type":"ascin.monitor.v1"})
@@ -181,6 +184,10 @@ def exercise(root):
             if response["state"]=="succeeded":break
             time.sleep(.05);response=owner.call("GET","/invocations/final-status")
         assert response["result"]["state"]=="accepted"
+        sources=response["result"]["case_sources"]
+        assert [item["decision"] for item in sources["owner_decisions"]]==[
+            "The expected count is two.","Continue after two failed reviews."]
+        assert {entry["stage"] for entry in sources["evidence"] if entry["tool"]=="artifact.put.v1"}=={"Tester","Coder"}
         security.call("DELETE","/grants/permit-start")
         reject(403,lambda:owner.call("PUT","/invocations/fresh",start))
         print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],
