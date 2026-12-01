@@ -86,6 +86,14 @@ for line in sys.stdin:
     elif method=="thread/name/set":
         assert creating and msg["params"]["threadId"]=="fixture"
         title=msg["params"]["name"]
+        role={"AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer"}.get(context["stage"],context["stage"])
+        assert title.startswith(role+" "),title
+        number=int(title.removeprefix(role+" "))
+        counts_path=Path("../role-thread-numbers.json")
+        counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}
+        assert number==counts.get(role,0)+1,(role,number,counts)
+        counts[role]=number
+        counts_path.write_text(json.dumps(counts))
         emit(id=msg["id"],result={})
     elif method=="thread/unsubscribe":
         assert msg["params"]["threadId"]=="fixture"
@@ -99,26 +107,13 @@ for line in sys.stdin:
         context=msg["params"]["input"][0]["text"]
         resumed=context.startswith("Continue the interrupted assignment")
         context=json.loads(context.split("\n",1)[-1] if resumed else context)
-        if creating:
-            role={"AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer"}.get(context["stage"],context["stage"])
-            assert title and title.startswith(role+" "),title
-            number=int(title.removeprefix(role+" "))
-            counts_path="role-thread-numbers.json"
-            try:
-                with open("../"+counts_path) as saved:
-                    counts=json.load(saved)
-            except FileNotFoundError:
-                counts={}
-            assert number==counts.get(role,0)+1,(role,number,counts)
-            counts[role]=number
-            with open("../"+counts_path,"w") as saved:
-                json.dump(counts,saved)
-        else:
-            assert title is None
+        assert title is None
         program=perform(context)
         pause_after_artifact=not resumed and context["stage"]=="Tester"
         step=next(program)
         count=100
+        if creating:
+            continue
     elif "result" in msg and msg.get("id",0)>=100:
         receipt=json.loads(msg["result"]["contentItems"][0]["text"])
         assert receipt["state"]=="succeeded",receipt
@@ -134,5 +129,5 @@ for line in sys.stdin:
             continue
     else:
         continue
-    if method=="turn/start" or "result" in msg:
+    if method in ("turn/start","thread/name/set") or "result" in msg:
         emit(id=count,method="item/tool/call",params={"threadId":"fixture","turnId":"turn","tool":step[0],"arguments":step[1],"callId":str(count)})

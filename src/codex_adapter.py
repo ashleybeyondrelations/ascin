@@ -128,6 +128,7 @@ def run(provider, request, recovery=None):
                    developerInstructions=settings["purpose"] + " " + settings["handoff"] +
                    " Use only the tools supplied with this assignment.")
     instructions = request["instructions"]
+    title = None
     if request.get("continuation"):
         thread = rpc(2, "thread/resume", threadId=request["continuation"], **options)
         session = thread["thread"]["id"]
@@ -149,7 +150,7 @@ def run(provider, request, recovery=None):
         if number is not None:
             if thread["thread"].get("projectId") != project["id"] or thread["thread"].get("parentThreadId"):
                 raise RuntimeError("provider started the thread outside the Ascin Flows project")
-            rpc(6, "thread/name/set", threadId=session, name=f"{settings['name']} {number}")
+            title = f"{settings['name']} {number}"
     else:
         thread = rpc(2, "thread/resume", threadId=recovery.session, **options)
         session = thread["thread"]["id"]
@@ -169,6 +170,9 @@ def run(provider, request, recovery=None):
     turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"],
                input=[{"type": "text", "text": instructions}])["turn"]["id"]
     try:
+        if title:
+            # The provider persists the first user message when the turn starts.
+            rpc(6, "thread/name/set", threadId=session, name=title)
         while True:
             msg = next_message()
             fields = msg.get("params", {})
