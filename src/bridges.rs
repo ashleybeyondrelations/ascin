@@ -69,9 +69,14 @@ pub async fn local(State(hub): State<Hub>) -> Result<Json<Value>, HttpError> {
         .and_then(|p| std::fs::read(p.join("journal.json")).ok())
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap_or(Value::Null);
-    Ok(Json(
-        json!({"hub":identity(&db).map_err(internal)?,"schema_version":schema,"release":journal["selected"]["release_id"],"generation":journal["selected"]["generation"],"dataset":journal["selected"]["dataset_id"]}),
-    ))
+    Ok(Json(json!({
+        "hub": identity(&db).map_err(internal)?,
+        "schema_version": schema,
+        "release": journal["selected"]["release_id"],
+        "generation": journal["selected"]["generation"],
+        "dataset": journal["selected"]["dataset_id"],
+        "draining": crate::rollout::paused(&db).map_err(internal)?,
+    })))
 }
 pub async fn register(
     State(hub): State<Hub>,
