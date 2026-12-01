@@ -1,6 +1,6 @@
 # Review archive
 
-These files preserve what was proposed or observed at the revision reviewed. Use the active [implementation briefs](../../IMPLEMENTATION-BRIEFS.md) for assignment order and the [deployment plan](../../DEPLOYMENT-PLAN.md) for phase gates.
+These files preserve what was proposed or observed at the revision reviewed. The active queue maps the Q&A, role handoffs, boundary review and latest briefs to their assignments and records the remaining owner decisions. [Four-document coverage](../../IMPLEMENTATION-BRIEFS.md#coverage-of-the-four-review-documents) · [Delivery order](../../IMPLEMENTATION-BRIEFS.md#delivery-order) · [Phase gates](../../DEPLOYMENT-PLAN.md)
 
 | Archived document | Origin and use |
 | --- | --- |

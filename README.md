@@ -10,7 +10,7 @@ A small starting set of tools can bring the hub online. From there, each registe
 
 One test of this principle is to ask a managed agent to add a tool that ascin lacks. The test succeeds when a second managed agent discovers and uses the reviewed version through an ordinary execution chain. If someone has to carry the patch between spaces or wire up the registry entry by hand, that step identifies a development capability the hub still needs.
 
-The current target is Linux x86-64. The next managed assignment will add the Scoper’s optional “start here” excerpts to a job’s pinned sources. A second managed author will use that feature to build a session-usage connector. The running prototype's commands are documented below. [Architecture](DESIGN.md) · [Phase 3 work queue](IMPLEMENTATION-BRIEFS.md#delivery-order)
+The current target is Linux x86-64. Phase 3 first proves that Core runs a manual chain alone and a separate Ascin Flow process can recover an agent handoff. Flow's first live maintenance issue builds the Scoper’s optional “start here” excerpts for pinned sources. On its next issue, a different managed author uses those excerpts to build a session-usage connector. The running prototype's commands are documented below. [Architecture](DESIGN.md) · [Phase 3 work queue](IMPLEMENTATION-BRIEFS.md#delivery-order)
 
 ## Coordination and its clients
 
@@ -192,7 +192,7 @@ Use the active documents below when opening an assignment.
 
 | Document | What to use it for |
 | --- | --- |
-| [Implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) | The ordered Phase 3 assignments, dependencies, acceptance evidence and disposition of all eleven incoming review briefs. |
+| [Implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) | The boundary-first delivery order, live feature assignments and acceptance evidence. The [coverage table](IMPLEMENTATION-BRIEFS.md#coverage-of-the-four-review-documents) traces the three earlier documents and all eleven incoming briefs. |
 | [Deployment plan](DEPLOYMENT-PLAN.md) | The Linux self-maintenance gate, Phase 4 provenance and access, and Phase 5 transition from Agent Workflows. |
 | [Architecture](DESIGN.md#core-coordination-and-ascin-flow) | Ownership of Core, Flow, registered tools and Launcher, and the contracts that cross those boundaries. |
 | [Archived reviews and earlier briefs](docs/archive/README.md) | The original Q&A, external evaluations, role and boundary reviews, and historical release acceptance matrix. |
@@ -226,7 +226,7 @@ Register a SourceSet with named Git, database or API members. A Git member speci
 
 To attach a set to future jobs, register a `source-binding` with the set ID and a definition containing `receiver` and `job_type`. Each new job reports its shared sets and pins their Git commits. Call `source.query.v1` with `{}` to discover those roles. Supply `source_set` and `role` to read one. Git also accepts a repository-relative `path`. Connector reads produce an ordinary invocation receipt. Resolve identifies the receiver operation and binding revision.
 
-The Phase 3 excerpt brief extends job open with optional starting lines on the selected primary or shared Git set. Today's reader takes a path and returns a bounded file. The planned managed assignment and its acceptance cases are in the [source contract](DESIGN.md#start-here-excerpts-on-a-job-source-binding).
+After its handoff rehearsal, the Flow agent chain is assigned to extend job open with optional starting lines on the selected primary or shared Git set. Today's reader takes a path and returns a bounded file. The planned managed assignment and its acceptance cases are in the [source contract](DESIGN.md#start-here-excerpts-on-a-job-source-binding).
 
 To replace a binding, call `registry.register.v1` with the original binding ID and its current generation. The catalog's `shared_bindings` lists the selected set and generation for each receiver and JobType.
 
