@@ -144,7 +144,7 @@
     "Deployer": {
       "role": "deployer.flow.v1",
       "worker": "flow-deployer",
-      "instruction": "Inspect the settled deployment or observation failure. Reconcile the original operation at the target. Request owner clarification for uncertain effects. Report passed to observe the target again, or failed to send a defect back for rework. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Inspect the settled deployment or observation failure. Reconcile the original operation at the target. Request owner clarification for uncertain effects. Report passed when it is safe to proceed. Flow retries a failed disposable install or verifies a confirmed installation. Report failed to send a defect back for rework. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "passed": "Verify",
       "failed": "Coder"
     },

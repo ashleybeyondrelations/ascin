@@ -68,7 +68,7 @@ class DisposablePreparation:
                 production_key.exists() and public_key == production_key.read_bytes()):
             raise ValueError("automatic preparation requires the disposable-only signing key")
 
-    def package(self, directory, publication, receipt, issue):
+    def package(self, directory, publication, receipt, issue, *, attempt=None):
         config = self.policy
         journal = read(self.host/"journal.json")
         previous = journal["selected"]
@@ -90,7 +90,8 @@ class DisposablePreparation:
             raise ValueError("expected the retained preflight artifact digest")
         try:
             stage = prepare(*self.clients, publication, schema,
-                            {"release": previous["release_id"], "schema_version": schema})
+                            {"release": previous["release_id"], "schema_version": schema},
+                            **({"attempt": attempt} if attempt else {}))
         except RuntimeError as error:
             raise ValueError(str(error)) from error
         if stage["artifact_sha256"] != artifact or stage["commit"] != receipt["commit"]:
@@ -169,7 +170,7 @@ class NativeTargets:
         directory=self.approvals/publication_id
         if target == "disposable" and self.disposable and not directory.exists():
             origin = self.occurrence(publication_record)
-            self.disposable.package(directory, publication_id, publication, origin["issue"])
+            self.disposable.package(directory, publication_id, publication, origin["issue"], attempt=work["id"])
         stage=read(directory/"stage.json")
         if stage["commit"]!=publication["commit"]:
             raise ValueError("prepared release does not match the reviewed commit")

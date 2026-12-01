@@ -468,6 +468,12 @@ class Flow:
                 self.block(issue,"required evidence missing from "+stage)
                 return
         successor = stage if outcome in ("clarification","blocked") else node.get(outcome)
+        if (stage == "Deployer" and outcome == "passed" and successor == "Verify"
+                and spec.get("automatic_disposable")
+                and spec["steps"]["Deploy"].get("operation") == "maintenance.deploy.v1"):
+            deployment = next(r for r in reversed(history) if r["stage"] == "Deploy")
+            if deployment["report"]["outcome"] == "failed":
+                successor = "Deploy"
         if (outcome == "mediate" and stage != mediator) or (outcome == "blocked" and mediate_blocked):
             successor = mediator
         if successor == "$waiting":

@@ -19,7 +19,7 @@ def invoke(client, ident, job, tool, inputs=None):
     return receipt
 
 
-def prepare(operator, builder, tester, deployer, publication, schema, previous):
+def prepare(operator, builder, tester, deployer, publication, schema, previous, *, attempt=None):
     receipt = operator.call("GET", "/invocations/" + publication)
     if receipt["tool"] != "case.publish.v1" or receipt["state"] != "succeeded":
         raise ValueError("A successful case publication is required")
@@ -47,7 +47,25 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous):
         builder.call("PUT", f"/handoffs/{release['id']}/{recipient}", {})
     inputs = {"release_id": release["id"]}
     invoke(tester, run + "-validate", test_job, "release.validate.v1", inputs)
-    invoke(tester, run + "-rehearse", test_job, "migration.rehearse.v1", inputs)
+    rehearsal = run + "-rehearse"
+    if attempt:
+        record = operator.call("GET", "/releases/" + release["id"])
+        manifest = record["manifest"]
+        rehearsed = any(
+            item["state"] == "succeeded"
+            and evidence.get("release_id") == release["id"]
+            and evidence.get("manifest_sha256") == record["manifest_sha256"]
+            and evidence.get("artifact_sha256") == manifest["artifact_sha256"]
+            and evidence.get("previous_release") == previous["release"]
+            and evidence.get("migration", {}).get("from_schema") == previous["schema_version"]
+            and evidence.get("migration", {}).get("to_schema") == schema
+            and evidence.get("recovery", {}).get("strategy") == "compatible-rollback"
+            for item in record["rehearsals"] for evidence in (item.get("evidence") or {},)
+        )
+        if not rehearsed:
+            invoke(tester, rehearsal + "-" + digest(attempt)[:12], test_job, "migration.rehearse.v1", inputs)
+    else:
+        invoke(tester, rehearsal, test_job, "migration.rehearse.v1", inputs)
     stage = invoke(deployer, run + "-stage", deploy_job, "release.stage.v1",
                    {"publication": release["id"]})["result"]
     return dict(stage, commit=commit, schema_version=schema, previous_release=previous["release"])

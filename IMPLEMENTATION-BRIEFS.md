@@ -268,6 +268,8 @@ The status-message pilot stopped before publication. Reviewer and preflight pass
 
 **Publication contract checkpoint.** Advertise the optional Compile receipt on the granted `case.publish.v1` tool in the Implementer assignment. Reviewed candidates with preflight still require the exact review and Compile receipts in one call. The legacy input remains valid for cases with no preflight. Verify the actual provisioned tool schema and that a granted publication consumes the exact pair. The thread-callback case exposed this gap before reaching disposable deployment.
 
+**Disposable retry checkpoint.** When Deployer reconciles a settled failed install and reports it is safe to retry, Flow submits a new disposable deployment invocation for the same publication and artifact. Issue the exact single-use grant for that attempt. Reuse a passing rehearsal only when it matches the target artifact, release manifest, previous release, and schema pair. If rehearsal must run again, correlate it with the new invocation. Keep the failed attempt in history. Once an install has passed, route recovery from a verification failure back to Verify. Enroll Git checkouts with a self-contained object store so the isolated migration worker can resolve all retained pins.
+
 **Stop point.** Run one fresh live case with no per-case grant or deployment signature after intake. Reuse the exact reviewed build, retrieve the installed probe and Test Acceptor receipts, and confirm production remains idle. Verify the automatic approver cannot grant production work. Rehearse a changed schema using the manual migration route. Complete P3-07D before sharing the target across overlapping cases.
 
 #### Production batch follow-on
