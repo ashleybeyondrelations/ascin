@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from git_pin import HUB, PROJECT
 sys.path.insert(0,str(PROJECT/"flow"))
 from ascin_flow import Client
-from enroll import enroll
+from enroll import enroll, enroll_native_delivery
 
 
 def exercise(root):
@@ -26,15 +26,19 @@ def exercise(root):
     (repo/"counter.py").write_text("def count():\n    return 1\n")
     git("add",".")
     git("-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","baseline")
+    base=git("rev-parse","HEAD")
+    git("update-ref","refs/ascin/pins/"+base,base)
+    git("-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","--allow-empty","-qm","same tree")
+    assert git("rev-parse","HEAD")!=base and git("rev-parse","HEAD^{tree}")==git("rev-parse",base+"^{tree}")
     token=secrets.token_hex(32)
     core=subprocess.Popen([HUB,repo,root/"core"],stdout=subprocess.PIPE,text=True,env={**os.environ,"ASCIN_PORT":"0",
-        "ASCIN_TOKEN":token,"ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py")})
+        "ASCIN_TOKEN":token,"ASCIN_SERVING_SOURCE":base,"ASCIN_SERVING_REPOSITORY":str(repo),"ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py")})
     flow=None
     try:
         url=core.stdout.readline().strip()
         admin=Client(url,token)
         keys=root/"keys"
-        route=PROJECT/"flow/maintenance.json"
+        route=PROJECT/"flow/native-maintenance.json"
         os.environ["ASCIN_TOKEN"]=token
         enroll(url,keys,json.loads(route.read_text()))
         del os.environ["ASCIN_TOKEN"]
@@ -61,28 +65,22 @@ def exercise(root):
         target=Client(url+"/receivers/target",secret)
         target.call("PUT","/connectors/1/health",{"connected":True,"reported_site":"test"})
         admin.call("PUT","/connectors/target/1/select",{})
-        for verb in ("deploy","observe"):
-            fields={"publication":{"type":"object"}} if verb=="deploy" else {}
-            tool="maintenance."+verb+".v1"
-            admin.call("PUT","/connectors/target/operations/"+tool,{"description":verb,"input_schema":{"type":"object",
-                "properties":fields,"required":list(fields),"additionalProperties":False},"output_schema":{"type":"object"}})
-        # Separate receiver identity and job, with only target-specific operation grants.
-        deployer_key=secrets.token_hex(32)
-        admin.call("PUT","/participants/target-client",{"receiver":"target","role":"monitor.v1","token_sha256":hashlib.sha256(deployer_key.encode()).hexdigest()})
-        deployer=Client(url,deployer_key)
-        deployer.call("PUT","/jobs/flow-deployment",{"receiver":"target","job_type":"ascin.monitor.v1"})
-        admin.call("PUT","/grants/target-observe",{"recipient":"target-client","tool":"maintenance.observe.v1","job":"flow-deployment"})
+        os.environ["ASCIN_TOKEN"]=token
+        deployer=enroll_native_delivery(url,keys,"target")
+        del os.environ["ASCIN_TOKEN"]
 
         def launch():
             return subprocess.Popen([sys.executable,"-B",PROJECT/"flow/ascin_flow.py",url,"flow",root/"flow.sqlite",route],
                 env={**os.environ,"ASCIN_FLOW_TOKEN":(keys/"flow-route").read_text(),"ASCIN_RECEIVER_TOKEN":(keys/"flow-receiver").read_text(),
-                     "ASCIN_FLOW_DELIVERY_TOKEN":deployer_key})
+                     "ASCIN_FLOW_DELIVERY_TOKEN":deployer.token})
         flow=launch()
         owner.call("PUT","/invocations/feature-one",start)
         stopped=False
         outstanding=False
         continued=False
         deployed=None
+        production=None
+        artifact=None
         state={}
         deadline=time.monotonic()+75
         while time.monotonic()<deadline:
@@ -123,7 +121,7 @@ def exercise(root):
                 assert owner.call("PUT","/invocations/feature-one",start)["state"]=="succeeded"
                 # Core remains independently usable while Flow is down.
                 owner.call("PUT","/jobs/manual",{"receiver":"flow","job_type":"ascin.monitor.v1"})
-                manual={"tool":"maintenance.observe.v1","job":"flow-deployment","input":{}}
+                manual={"tool":"maintenance.observe.v1","job":"flow-deployment","input":{"deployment_receipt":"manual"}}
                 direct=deployer.call("PUT","/invocations/manual-observe",manual)
                 claim=target.call("POST","/claim")
                 assert claim["id"]==direct["id"]
@@ -135,30 +133,47 @@ def exercise(root):
                 admin.call("PUT","/grants/checked-publication",{"recipient":"flow-implementer","tool":"case.publish.v1",
                            "input":{"check":review},"single_use":True})
                 outstanding=True
-            if stage=="Deploy" and not deployed:
-                publication=history[-1]["exports"][0]["result"]
-                admin.call("PUT","/grants/deliver-checked",{"recipient":"target-client","tool":"maintenance.deploy.v1",
-                    "job":"flow-deployment","input":{"publication":publication},"single_use":True})
+            if stage in ("Deploy","Promote"):
+                with sqlite3.connect(root/"flow.sqlite") as db:
+                    saved=db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue,position)).fetchone()
+                if saved:
+                    call=json.loads(saved[0])
+                    admin.call("PUT","/grants/deliver-"+str(position),{"recipient":"flow-native-delivery","tool":call["tool"],
+                        "job":call["job"],"input":call["input"],"single_use":True})
             attempt=target.call("POST","/claim")
             if attempt:
-                if attempt["tool"]=="maintenance.deploy.v1":
-                    record=attempt["input"]["publication"]
+                verb=attempt["tool"]
+                inputs=attempt["input"]
+                if verb in ("maintenance.deploy.v1","maintenance.promote.v1"):
+                    record=inputs["publication"]
                     assert git("rev-parse",record["reference"])==record["commit"]
-                    # Copy the exact tracked bytes; the post-deployment observation executes only the known fixture.
-                    deployed=record["commit"]
-                    path=root/"installed.py"
-                    path.write_bytes(subprocess.check_output(["git","-C",repo,"show",deployed+":counter.py"]))
+                    assert admin.call("GET","/invocations/"+inputs["publication_receipt"])["result"]==record
+                    payload=subprocess.check_output(["git","-C",repo,"show",record["commit"]+":counter.py"])
+                    checksum=hashlib.sha256(payload).hexdigest()
+                    if verb=="maintenance.deploy.v1":
+                        deployed,artifact=record["commit"],checksum
+                        path=root/"installed.py"
+                    else:
+                        assert inputs["accepted_artifact"]==artifact==checksum
+                        assert admin.call("GET","/invocations/"+inputs["disposable_verification"])["result"]["artifact_sha256"]==artifact
+                        assert admin.call("GET","/invocations/"+inputs["disposable_acceptance"])["result"]["outcome"]=="passed"
+                        production=record["commit"]
+                        path=root/"production.py"
+                    path.write_bytes(payload)
                     assert path.read_text()=="def count():\n    return 2\n"
-                    result={"commit":deployed,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+                    result={"commit":record["commit"],"artifact_sha256":checksum}
                 else:
-                    assert attempt["tool"]=="maintenance.observe.v1" and deployed
-                    observed=subprocess.check_output([sys.executable,"-ISB","-c","import runpy,sys;print(runpy.run_path(sys.argv[1])['count']())",root/"installed.py"],text=True)
-                    result={"commit":deployed,"count":int(observed)}
+                    assert verb in ("maintenance.observe.v1","maintenance.observe-production.v1")
+                    commit=production if verb=="maintenance.observe-production.v1" else deployed
+                    path=root/("production.py" if verb=="maintenance.observe-production.v1" else "installed.py")
+                    assert admin.call("GET","/invocations/"+inputs["deployment_receipt"])["result"]["commit"]==commit
+                    observed=subprocess.check_output([sys.executable,"-ISB","-c","import runpy,sys;print(runpy.run_path(sys.argv[1])['count']())",path],text=True)
+                    result={"commit":commit,"artifact_sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"count":int(observed)}
                 target.call("PUT","/outcomes/"+attempt["id"],{"attempt":attempt["attempt"],"outcome":result})
             if status=="accepted":break
             time.sleep(.06)
-        assert state[2]=="accepted" and stopped and outstanding and deployed and continued,state
-        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Implementer","Deploy","Verify","Acceptor"]
+        assert state[2]=="accepted" and stopped and outstanding and deployed==production and production and continued,state
+        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Implementer","Deploy","Verify","Acceptor","Promote","ObserveProduction","AcceptProduction"]
         assert len({r["id"] for r in history})==len(history)
         status_call={"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}}
         response=owner.call("PUT","/invocations/final-status",status_call)
