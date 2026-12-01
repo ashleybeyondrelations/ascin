@@ -81,6 +81,18 @@ def open_store(path):
     return db
 
 
+def mediator_addenda(definition, history):
+    if not definition.get("mediator_addenda"):
+        return []
+    mediator = definition["mediate"]
+    return [
+        {"occurrence": entry["id"], "receipt": entry["report_id"],
+         "decision": entry["report"]["detail"]}
+        for entry in history
+        if entry["stage"] == mediator and entry["report"]["outcome"] == "passed"
+    ]
+
+
 class Flow:
     def __init__(self, db, core, receiver, definition, delivery, compiler=None, *,
                  thread_delivery=None, thread_public_key=None):
@@ -88,6 +100,7 @@ class Flow:
         self.thread_public_key = thread_public_key
         self.delivery = delivery
         self.compiler = compiler
+        self.disposable_approver = None
         self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
 
     def case_decisions(self, issue):
@@ -104,6 +117,10 @@ class Flow:
                         for step in steps if step["receipt"]
                         for entry in step["receipt"].get("exports",[])],
         }
+        addenda = mediator_addenda(json.loads(issue["definition"]),
+                                  [step["receipt"] for step in steps if step["receipt"]])
+        if addenda:
+            case_sources["mediator_addenda"] = addenda
         status = {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
             "steps":steps,"case_sources":case_sources}
         if issue["id"] == SCRATCH_CLEANUP_ISSUE:
@@ -282,11 +299,35 @@ class Flow:
             with self.db:
                 self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?",(state,reason,issue["id"]))
 
+    def authorize_disposable(self, issue, spec, stage, ident, body):
+        if not spec.get("automatic_disposable") or stage not in ("Implementer", "Deploy"):
+            return
+        if self.disposable_approver is None:
+            raise ValueError("automatic disposable approval is not configured")
+        if stage == "Implementer":
+            grant, = body["required_grants"]
+            inputs = grant["input"]
+            if (body["worker"] != "flow-implementer" or grant["tool"] != "case.publish.v1"
+                    or set(inputs) != {"check", "preflight"} or not all(inputs.values())):
+                raise ValueError("disposable publication requires exact review and build receipts")
+            scope = {"recipient": "flow-implementer", "tool": "case.publish.v1", "input": inputs}
+        else:
+            if body["tool"] != "maintenance.deploy.v1" or body["job"] != "flow-deployment":
+                raise ValueError("automatic approval is limited to the enrolled disposable job")
+            if not body["input"]["publication"].get("artifact_sha256"):
+                raise ValueError("disposable delivery requires the retained reviewed build")
+            scope = {"recipient": "flow-native-delivery", "job": "flow-deployment",
+                     "tool": body["tool"], "input": body["input"]}
+        key = "disposable-" + digest([issue["id"], ident, scope])[:40]
+        self.disposable_approver.call("PUT", "/grants/" + key, {**scope, "single_use": True})
+
     def advance(self, issue):
         spec=json.loads(issue["definition"])
         stage=issue["stage"]
         node=spec["steps"][stage]
         scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE
+        mediator = spec.get("mediate")
+        mediate_blocked = spec.get("mediate_blocked") and mediator and stage != mediator
         if node.get("operation") == "maintenance.promote.v1":
             saved = self.db.execute("SELECT 1 FROM steps WHERE issue=? AND position=?",
                                     (issue["id"], issue["position"])).fetchone()
@@ -329,6 +370,12 @@ class Flow:
                     " passing report and stop at production eligibility."
                 )
                 context["scratch_verification"] = latest["Verify"]["id"]
+            addenda = mediator_addenda(spec, history)
+            if addenda:
+                context["case_addenda"] = addenda
+                mediation = context["history"][spec["mediate"]]
+                if mediation["outcome"] == "passed":
+                    mediation["detail"] = "See the recorded case addenda."
             if stage in ("Repair", "Implementer") and "Compile" in latest:
                 context["compile_receipt"] = latest["Compile"]["id"]
                 context["compile_diagnostic"] = latest["Compile"]["report"]["detail"]
@@ -367,8 +414,12 @@ class Flow:
                 body={"issue":issue["id"],"definition":issue["digest"],"parent":issue["parent"],
                       "role":node["role"],"worker":node["worker"],"instructions":encode(context),
                       "evidence":list(evidence),"required_grants":grants}
+                if mediate_blocked:
+                    body["mediate_blocked"] = True
             with self.db:
                 self.db.execute("INSERT INTO steps VALUES(?,?,?,?,NULL)",(issue["id"],issue["position"],stage,encode(body)))
+        if not saved or issue["state"] == "waiting":
+            self.authorize_disposable(issue, spec, stage, ident, body)
         if "operation" in node:
             receipt=self.delivery.call("PUT","/invocations/"+ident,body)
             if receipt["state"] in ("queued","running","remote-queued","remote-running","waiting","handoff"):
@@ -417,10 +468,12 @@ class Flow:
                 self.block(issue,"required evidence missing from "+stage)
                 return
         successor = stage if outcome in ("clarification","blocked") else node.get(outcome)
-        if outcome=="mediate" and stage!=spec.get("mediate"):
-            successor=spec.get("mediate")
-        if successor=="$waiting":
-            successor=next(r["stage"] for r in reversed(history) if r["report"]["outcome"]=="mediate")
+        if (outcome == "mediate" and stage != mediator) or (outcome == "blocked" and mediate_blocked):
+            successor = mediator
+        if successor == "$waiting":
+            mediation_outcomes = ("mediate", "blocked") if spec.get("mediate_blocked") else ("mediate",)
+            successor = next(r["stage"] for r in reversed(history)
+                             if r["stage"] != mediator and r["report"]["outcome"] in mediation_outcomes)
         if successor == "$production-eligible" or (
                 successor and spec["steps"][successor].get("operation") == "maintenance.promote.v1"):
             successor = None
@@ -504,6 +557,7 @@ def main():
     parser.add_argument("definition",type=Path)
     parser.add_argument("--once",action="store_true")
     parser.add_argument("--thread-public-key", type=Path, help="enable originating-thread opt-in on a disposable route")
+    parser.add_argument("--automatic-disposable", action="store_true")
     args=parser.parse_args()
     thread_token = os.environ.get("ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
     if args.thread_public_key and not thread_token:
@@ -513,6 +567,11 @@ def main():
     core=Client(args.core,os.environ["ASCIN_FLOW_TOKEN"])
     receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
     definition=json.loads(args.definition.read_text())
+    approver_token = os.environ.get("ASCIN_DISPOSABLE_APPROVER_TOKEN")
+    if args.automatic_disposable:
+        if not approver_token or definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1":
+            parser.error("automatic disposable requires a native maintenance route and its delegated approver")
+        definition["automatic_disposable"] = True
     import fcntl
     with open(str(args.state)+".lock","a") as lock, closing(open_store(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -521,6 +580,8 @@ def main():
         delivery = Client(args.core, os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"]))
         flow = Flow(db, core, receiver, definition, delivery, compiler,
                     thread_delivery=thread_delivery, thread_public_key=args.thread_public_key)
+        if approver_token:
+            flow.disposable_approver = Client(args.core, approver_token)
         health_at=0
         while True:
             try:

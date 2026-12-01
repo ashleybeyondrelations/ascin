@@ -10,7 +10,7 @@
     "Tester": {
       "role": "tester.flow.v1",
       "worker": "flow-tester",
-      "instruction": "Author the initial Python regression as an artifact. It runs in /source against the pinned checkout. Run case.check on the baseline. Report passed only when the regression reproduces the missing behavior. Export the regression artifact and the observed failing check. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Author the initial Python regression as an artifact. It runs in /source against the pinned checkout. Run case.check on the baseline. Report passed only when the regression reproduces the missing behavior. Export the regression artifact and the observed failing check. Follow the brief and recorded case addenda. Use mediate when the question is which stage can run a check under existing authority. Use clarification when the owner must clarify the requested behavior. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "requires": [
         "artifact.put.v1",
         "case.check.v1"
@@ -30,7 +30,7 @@
     "Reviewer": {
       "role": "reviewer.flow.v1",
       "worker": "flow-reviewer",
-      "instruction": "Use case.check to test the latest patch artifact from Coder or Implementer repair, whichever came last, with the original Tester regression. Review any repair in the context of the original Coder patch. Inspect the proposed diff. Export the independent check receipt. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Use case.check to test the latest patch artifact from Coder or Implementer repair, whichever came last, with the original Tester regression. Review any repair in the context of the original Coder patch. Inspect the proposed diff. Export the independent check receipt. Follow the brief and recorded case addenda. Use mediate when a check needs to be defined or assigned to an authorized stage. Use clarification when the owner must clarify the requested behavior. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "requires": [
         "case.check.v1"
       ],
@@ -138,7 +138,7 @@
     "Mediator": {
       "role": "mediator.flow.v1",
       "worker": "flow-mediator",
-      "instruction": "Review the waiting role’s scope question and evidence. Report passed with a decision within delegated scope, or clarification for the owner. A recommendation never changes a Core grant. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Review the waiting role’s blocker or scope question and evidence. Within the existing acceptance criteria and grants, decide what evidence is sufficient for the current handoff. If the current role lacks authority for a check, identify an authorized later stage and state what work can proceed now. You may define a regression within those criteria. Record the criterion, check, stage and expected receipt in a concise case addendum, and preserve Tester’s original regression. Report passed with the addendum in detail so Flow can carry it to later roles. Report clarification when the owner must decide the requested behavior, wider scope or additional authority. A recommendation never changes a Core grant. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
       "passed": "$waiting"
     },
     "Deployer": {
@@ -154,5 +154,7 @@
       "instruction": "Check the running Ascin API on the production target for this issue. Compare the serving generation and artifact to the batch observation and require evidence from a fresh job on that revision. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job."
     }
   },
-  "mediate": "Mediator"
+  "mediate": "Mediator",
+  "mediator_addenda": true,
+  "mediate_blocked": true
 }

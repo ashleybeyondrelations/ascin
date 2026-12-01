@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from unittest.mock import Mock, patch
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "flow"))
 from ascin_flow import Flow, SCRATCH_CLEANUP_ISSUE, digest, encode, open_store
-from native_receiver import NativeTargets
+from native_receiver import DisposablePreparation, NativeTargets
 
 ROUTE = json.loads((PROJECT / "flow/native-maintenance.json").read_text())
 
@@ -49,6 +50,57 @@ class IsolatedBatchCore:
 
 
 class TestBatchFlow(unittest.TestCase):
+    def test_automatic_package_signs_the_exact_disposable_artifact(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            host, production, staging = (root/name for name in ("test", "production", "stage"))
+            host.mkdir()
+            production.mkdir()
+            private = root/"test-key.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", private], check=True)
+            public = subprocess.check_output(["openssl", "pkey", "-in", private, "-pubout"])
+            (host/"approval.pub").write_bytes(public)
+            (host/"host.json").write_text(encode({"host_id":"test-host", "hub_id":"test-hub"}))
+            (host/"journal.json").write_text(encode({"hub_id":"test-hub", "pending":None, "selected":{
+                "host_id":"test-host", "release_id":"before", "generation":1, "schema_version":33,
+                "dataset_id":"current"}}))
+            policy = {"host_id":"test-host", "hub_id":"test-hub", "staging_root":str(staging),
+                      "approval_key":str(private), "cases":{"case":{"schema_version":33, "requests":[
+                          {"method":"GET", "path":"/hub", "field":["release"], "equals":"{release}"}]}}}
+            (production/"approval.pub").write_bytes(public)
+            with self.assertRaisesRegex(ValueError, "disposable-only"):
+                DisposablePreparation(policy, host, production, [])
+            (production/"approval.pub").unlink()
+            authorizer = DisposablePreparation(policy, host, production, [])
+            files = {"artifacts":b"exact preflight binary", "releases":b"release evidence"}
+            digests = {folder:hashlib.sha256(value).hexdigest() for folder, value in files.items()}
+            for folder, value in files.items():
+                (staging/folder).mkdir(parents=True)
+                suffix = ".json" if folder == "releases" else ""
+                (staging/folder/(digests[folder]+suffix)).write_bytes(value)
+            artifact = digests["artifacts"]
+            receipt = {"build":"preflight", "artifact_sha256":artifact, "commit":"a"*40}
+            stage = {"publication":"after", "commit":receipt["commit"], "artifact_sha256":artifact,
+                     "manifest_sha256":"a"*64, "release_evidence_sha256":digests["releases"]}
+            output = root/"approvals"/"pub"
+            with patch("native_receiver.prepare", return_value={**stage, "artifact_sha256":"b"*64}):
+                with self.assertRaisesRegex(ValueError, "independent review and build"):
+                    authorizer.package(output, "pub", receipt, "case")
+                self.assertFalse(output.exists())
+            with patch("native_receiver.prepare", return_value=stage) as prepare:
+                authorizer.package(output, "pub", receipt, "case")
+                prepare.assert_called_once_with("pub",33,{"release":"before", "schema_version":33})
+            self.assertEqual((host/"artifacts"/artifact).read_bytes(), files["artifacts"])
+            request = output/"disposable.json"
+            document = json.loads(request.read_text())
+            self.assertEqual((document["host_id"], document["release_id"], document["expected_generation"]),
+                             ("test-host", "after", 1))
+            subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", host/"approval.pub",
+                            "-rawin", "-in", request, "-sigfile", output/"disposable.sig"],
+                           check=True, capture_output=True)
+            self.assertFalse((output/"production.json").exists())
+            self.assertEqual(json.loads((output/"probe.json").read_text())["artifact_sha256"], artifact)
+
     def test_describe_adds_waiting_details_to_the_eligible_status(self):
         with tempfile.TemporaryDirectory() as root:
             db = open_store(Path(root) / "flow.sqlite")
@@ -56,7 +108,8 @@ class TestBatchFlow(unittest.TestCase):
                 receiver = IsolatedBatchCore()
                 flow = Flow(db, receiver, None, ROUTE, receiver)
                 issue = {"id":"alpha", "digest":digest(ROUTE), "stage":"Acceptor",
-                         "state":"running", "detail":"", "position":4}
+                         "state":"running", "detail":"", "position":4,
+                         "definition":json.dumps(ROUTE)}
                 self.assertNotIn("production_waiting", flow.describe(issue))
                 self.assertEqual(receiver.requests, [])
 

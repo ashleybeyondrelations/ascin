@@ -145,7 +145,16 @@ pub fn granted_tools(db: &Connection, participant: &str, job: &str) -> store::Re
     let rows = stmt.query_map(params![job, participant], |r| r.get::<_, String>(0))?;
     let mut tools = Vec::new();
     for r in rows {
-        tools.push(serde_json::from_str(&r?)?)
+        let mut tool: Value = serde_json::from_str(&r?)?;
+        if tool["id"] == "case.publish.v1" {
+            // Publication already accepts this field. Advertise it in the
+            // assignment snapshot without changing the immutable tool seed.
+            tool["input_schema"]["properties"]["preflight"] = json!({
+                "type":"string",
+                "description":"Passing Compile receipt for the exact reviewed candidate, when required by the publication grant."
+            });
+        }
+        tools.push(tool);
     }
     Ok(tools)
 }
@@ -176,8 +185,8 @@ pub async fn actions(
             .map_err(internal)?
         {
             result.push(json!({"tool":def,"access":"shared"}))
-        } else if scoped.iter().any(|v| v["id"] == tool) {
-            result.push(json!({"tool":def,"access":"scoped_grant"}))
+        } else if let Some(granted) = scoped.iter().find(|v| v["id"] == tool) {
+            result.push(json!({"tool":granted,"access":"scoped_grant"}))
         }
     }
     Ok(Json(result))

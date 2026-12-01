@@ -21,6 +21,10 @@ def rust_patch(array_type):
             f"+pub const MIGRATIONS: {array_type} = [1, 2];\n")
 
 
+MEDIATOR_ADDENDUM = ("The current source grant covers the counter. Tester records the source baseline. "
+                      "Test Acceptor verifies the installed result on disposable.")
+
+
 def perform(context):
     stage=context["stage"]
     evidence=context["evidence"]
@@ -28,7 +32,7 @@ def perform(context):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})
     if stage=="Scoper":
         if "Mediator" not in context["history"]:
-            yield report("mediate","Does this change require new access?")
+            yield report("blocked","Can an authorized stage run the installed check?")
         elif "owner_decision" not in context:
             read=yield task("source.read.v1",{"path":"counter.py"})
             yield report("clarification","Specify the expected displayed count.",[read])
@@ -36,8 +40,12 @@ def perform(context):
             read=yield task("source.read.v1",{"path":"counter.py"})
             yield report("passed","The deployed counter must return two.",[read])
     elif stage=="Mediator":
-        yield report("passed","The current source grant covers the counter.")
+        decision = ("Use the settled disposable observation for installed acceptance."
+                    if context["history"].get("Acceptor", {}).get("outcome") == "blocked"
+                    else MEDIATOR_ADDENDUM)
+        yield report("passed",decision)
     elif stage=="Tester":
+        assert [a["decision"] for a in context["case_addenda"]] == [MEDIATOR_ADDENDUM]
         test=yield packet("from pathlib import Path\nimport runpy\nassert runpy.run_path(str(Path.cwd()/'counter.py'))['count']() == 2\n")
         baseline=yield task("case.check.v1",{"regression":test["result"]})
         assert not baseline["result"]["passed"],baseline
@@ -52,6 +60,7 @@ def perform(context):
         checked=yield task("case.check.v1",{"regression":regression,"patch":patch["result"]})
         yield report("passed","Proposed a patch against the original base.",[patch,checked])
     elif stage=="Reviewer":
+        assert [a["decision"] for a in context["case_addenda"]] == [MEDIATOR_ADDENDUM]
         decisions=[entry["decision"] for entry in context["case_owner_decisions"]]
         assert decisions[0]=="The expected count is two."
         artifacts=[r["result"] for r in evidence if r["tool"]=="artifact.put.v1"]
@@ -71,6 +80,9 @@ def perform(context):
         published=yield task("case.publish.v1",{"check":reviewed["id"],"preflight":context["compile_receipt"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
     elif stage in ("Acceptor","AcceptProduction"):
+        if stage == "Acceptor" and "Acceptor" not in context["history"]:
+            yield report("blocked", "Which settled evidence proves the installed result?")
+            return
         observed="Verify" if stage=="Acceptor" else "ObserveProduction"
         serving=json.loads(context["history"][observed]["detail"])
         publication=next(r["result"] for r in evidence if r["tool"]=="case.publish.v1")

@@ -89,6 +89,8 @@ struct Start {
     evidence: Vec<String>,
     #[serde(default)]
     required_grants: Vec<RequiredGrant>,
+    #[serde(default)]
+    mediate_blocked: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,16 +98,21 @@ struct RequiredGrant {
     tool: String,
     input: Value,
 }
+const MEDIATOR_ROLE: &str = "mediator.flow.v1";
+
 fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    let row:Option<String>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
+    let row:Option<(String, bool)>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
         'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
         'role',json_extract(o.request,'$.role'),
         'origin_job',(SELECT job FROM calls WHERE id=o.issue),'continuation',(SELECT answer FROM continuations WHERE parent=o.id),
         'exports',json((SELECT json_group_array(json_object('id',e.id,'tool',e.tool,'result',json(e.result))) FROM calls e
         JOIN json_each(r.result,'$.evidence') ref ON e.id=ref.value WHERE c.state='succeeded')),
         'report',CASE WHEN c.state='succeeded' THEN json(r.result) END)
-        FROM occurrences o JOIN calls c ON c.id=o.id LEFT JOIN calls r ON r.id=o.report WHERE o.id=?",[id],|r|r.get(0)).optional()?;
-    let Some(row) = row else {
+        ,coalesce(json_extract(o.request,'$.mediate_blocked')=1
+            AND json_extract(o.request,'$.role')<>?2,0)
+        FROM occurrences o JOIN calls c ON c.id=o.id LEFT JOIN calls r ON r.id=o.report WHERE o.id=?1",
+        params![id,MEDIATOR_ROLE],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((row, mediate_blocked)) = row else {
         return Ok(None);
     };
     let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
@@ -125,8 +132,9 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
             coalesce((SELECT compile_failed FROM rework WHERE id=?2),0)",
         params![value["issue"].as_str(), id], |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let awaiting_mediator = mediate_blocked && outcome == Some("blocked");
     let awaiting_owner = value["continuation"].is_null()
-        && (matches!(outcome, Some("clarification" | "blocked"))
+        && ((matches!(outcome, Some("clarification" | "blocked")) && !awaiting_mediator)
             || ((outcome == Some("failed") || compile_failed) && failures >= 2));
     if awaiting_owner && outcome == Some("clarification") {
         let question = value["report"]["detail"].clone();
@@ -138,6 +146,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         });
     }
     value["awaiting_owner"] = json!(awaiting_owner);
+    value["awaiting_mediator"] = json!(awaiting_mediator);
     Ok(Some(value))
 }
 pub async fn get(
@@ -239,6 +248,11 @@ pub async fn start(
         WHERE g.dispatcher=? AND g.worker=? AND g.active AND r.id=? AND rc.tool='case.report.v1'",
         params![dispatcher,req.worker,req.role],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)?;
     let (receiver, job_type) = scope.ok_or_else(forbidden)?;
+    if req.mediate_blocked && req.role == MEDIATOR_ROLE {
+        return Err(conflict(
+            "Mediator must escalate unresolved blocks to the owner",
+        ));
+    }
     let last: Option<String> = tx
         .query_row(
             "SELECT id FROM occurrences WHERE issue=? ORDER BY rowid DESC LIMIT 1",
@@ -261,6 +275,9 @@ pub async fn start(
         }
         if parent["awaiting_owner"] == true {
             return Err(conflict("issue owner continuation required"));
+        }
+        if parent["awaiting_mediator"] == true && req.role != MEDIATOR_ROLE {
+            return Err(conflict("blocked occurrence requires mediation"));
         }
     }
     if req.role == "production-acceptor.flow.v1" {

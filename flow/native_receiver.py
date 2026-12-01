@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
-from native_release import invoke
+from native_release import invoke, prepare
 
 
 OPERATIONS = {
@@ -36,11 +36,97 @@ def identifier(value):
     return value
 
 
+def install_staged_file(source, destination, expected):
+    if destination.exists():
+        with destination.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError("installed file differs from its receipt")
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+        temporary = Path(scratch)/destination.name
+        shutil.copy2(source, temporary)
+        with temporary.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError("copied file differs from its receipt")
+        temporary.replace(destination)
+
+
+class DisposablePreparation:
+    def __init__(self, policy, host, production, clients):
+        self.policy, self.host, self.clients = policy, host, clients
+        self.staging = Path(policy["staging_root"]).resolve()
+        self.key = Path(policy["approval_key"]).resolve()
+        config = read(host/"host.json")
+        if (host == production or host.is_relative_to(production) or production.is_relative_to(host)
+                or self.staging.is_relative_to(production) or self.key.is_relative_to(production)
+                or (config["host_id"], config["hub_id"]) != (policy["host_id"], policy["hub_id"])):
+            raise ValueError("policy must bind to a separate disposable host and hub")
+        public_key = subprocess.check_output(["openssl", "pkey", "-in", self.key, "-pubout"], timeout=5)
+        production_key = production/"approval.pub"
+        if public_key != (host/"approval.pub").read_bytes() or (
+                production_key.exists() and public_key == production_key.read_bytes()):
+            raise ValueError("automatic preparation requires the disposable-only signing key")
+
+    def package(self, directory, publication, receipt, issue):
+        config = self.policy
+        journal = read(self.host/"journal.json")
+        previous = journal["selected"]
+        if journal["pending"] or not previous:
+            raise TimeoutError("waiting for a confirmed disposable baseline")
+        if (previous["host_id"], journal["hub_id"]) != (config["host_id"], config["hub_id"]):
+            raise ValueError("disposable baseline differs from the enrolled policy")
+        recipe = config["cases"].get(issue, config.get("default"))
+        if not recipe:
+            raise ValueError("no enrolled disposable acceptance probe for this case")
+        schema = recipe["schema_version"]
+        if type(schema) is not int or schema != previous["schema_version"]:
+            raise ValueError("automatic disposable activation requires the existing dataset schema")
+        requests = recipe["requests"]
+        if not isinstance(requests, list) or not requests:
+            raise ValueError("automatic disposable activation requires a registered acceptance probe")
+        artifact = receipt["artifact_sha256"]
+        if not receipt.get("build") or not re.fullmatch(r"[0-9a-f]{64}", artifact):
+            raise ValueError("expected the retained preflight artifact digest")
+        try:
+            stage = prepare(*self.clients, publication, schema,
+                            {"release": previous["release_id"], "schema_version": schema})
+        except RuntimeError as error:
+            raise ValueError(str(error)) from error
+        if stage["artifact_sha256"] != artifact or stage["commit"] != receipt["commit"]:
+            raise ValueError("prepared release differs from the independent review and build")
+        evidence = stage["release_evidence_sha256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", evidence):
+            raise ValueError("invalid staged release evidence digest")
+        for subdir, name, checksum in (("artifacts", artifact, artifact),
+                                      ("releases", evidence+".json", evidence)):
+            install_staged_file(self.staging/subdir/name, self.host/subdir/name, checksum)
+        signed = {
+            "version": 1, "action": "activate", "transaction_id": "test-" + digest(publication)[:40],
+            "host_id": config["host_id"], "hub_id": config["hub_id"],
+            "expected_generation": previous["generation"], "release_id": stage["publication"],
+            "manifest_sha256": stage["manifest_sha256"], "release_evidence_sha256": evidence,
+            "dataset_id": previous["dataset_id"],
+        }
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
+            package = Path(scratch)/"package"
+            package.mkdir()
+            (package/"stage.json").write_text(encode(stage))
+            (package/"probe.json").write_text(encode({"artifact_sha256": artifact, "requests": requests}))
+            doc = package/"disposable.json"
+            doc.write_text(encode(signed))
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key,
+                            "-in", doc, "-out", package/"disposable.sig"], check=True, timeout=5)
+            package.rename(directory)
+
+
 class NativeTargets:
-    def __init__(self, core, hosts, approvals):
+    def __init__(self, core, hosts, approvals, disposable=None):
         self.core = core
         self.hosts = hosts
         self.approvals = approvals
+        self.disposable = disposable
 
     def record(self, ident, tool):
         result = self.core.call("GET", "/invocations/"+identifier(ident))
@@ -81,6 +167,9 @@ class NativeTargets:
         if publication!=inputs["publication"]:
             raise ValueError("publication differs from the reviewed case receipt")
         directory=self.approvals/publication_id
+        if target == "disposable" and self.disposable and not directory.exists():
+            origin = self.occurrence(publication_record)
+            self.disposable.package(directory, publication_id, publication, origin["issue"])
         stage=read(directory/"stage.json")
         if stage["commit"]!=publication["commit"]:
             raise ValueError("prepared release does not match the reviewed commit")
@@ -293,7 +382,8 @@ class NativeTargets:
 
         def materialize(value):
             if isinstance(value,str):
-                return value.replace("{run}",run).replace("{commit}",deployed["commit"])
+                return (value.replace("{run}", run).replace("{commit}", deployed["commit"])
+                        .replace("{release}", deployed["release"]).replace("{artifact}", deployed["artifact_sha256"]))
             if isinstance(value,list):
                 return [materialize(item) for item in value]
             if isinstance(value,dict):
@@ -372,12 +462,19 @@ def main():
     parser.add_argument("approvals",type=Path)
     parser.add_argument("disposable",type=Path)
     parser.add_argument("production",type=Path)
+    parser.add_argument("--disposable-policy", type=Path)
     args=parser.parse_args()
     os.umask(0o077)
     import fcntl
     core=Client(args.core,os.environ["ASCIN_NATIVE_CONTROL_TOKEN"])
     receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
-    targets=NativeTargets(core,{"disposable":args.disposable.resolve(),"production":args.production.resolve()},args.approvals)
+    hosts = {"disposable": args.disposable.resolve(), "production": args.production.resolve()}
+    preparation = None
+    if args.disposable_policy:
+        clients = [core] + [Client(args.core, os.environ[name]) for name in
+                           ("ASCIN_NATIVE_BUILDER_TOKEN", "ASCIN_NATIVE_TESTER_TOKEN", "ASCIN_NATIVE_DEPLOYER_TOKEN")]
+        preparation = DisposablePreparation(read(args.disposable_policy), hosts["disposable"], hosts["production"], clients)
+    targets = NativeTargets(core, hosts, args.approvals, preparation)
     with open(str(args.state)+".lock","a") as lock, closing(sqlite3.connect(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL)")

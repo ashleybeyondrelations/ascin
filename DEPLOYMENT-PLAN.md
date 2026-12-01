@@ -4,7 +4,7 @@ First deliver standalone Core Coordination and a separately deployable Ascin Flo
 
 ## Production target
 
-The designated production copy is the native Ascin installation on `brs-ubuntu`, with its original dataset in the checkout’s `.ascin/state/`. The launcher-managed datasets are under `.ascin/production/datasets/`. Preserve the job history when commissioning the service. Flow deploys a release to a disposable Linux receiver first. After acceptance there, Deployer has standing authority to promote the same artifact digest to this native target. Acceptor verifies the serving revision and exercises the feature on production before closing the issue.
+The designated production copy is the native Ascin installation on `brs-ubuntu`, with its original dataset in the checkout’s `.ascin/state/`. The launcher-managed datasets are under `.ascin/production/datasets/`. Preserve the job history when commissioning the service. Flow deploys each candidate to a disposable Linux receiver and records its individual Test Acceptor result. An authorized batch trigger selects the production changes. Deployer promotes the combined artifact verified on disposable, and Production Acceptor verifies the serving revision and each selected issue before closure.
 
 At designation the hub was offline. An offline rehearsal on a WAL-aware copy migrated schema 4 to 29, passed SQLite integrity checking and retained all 8 jobs and 17 successful calls. The signed native launcher confirmed generation 1 on schema 29 from source commit `09de23d` as `commission-baseline`. The original dataset and pre-commission database backup remain on disk. Coordination and Flow run as separate enabled user services. A registered Flow status call verified that the receiver responds through Coordination. The fixture deployment operations still need an Ascin release receiver for disposable and production acceptance.
 
@@ -42,6 +42,8 @@ The standalone Core read and revocation checkpoint has passed on a disposable Li
 
 ## Phase 3. Managed feature authoring and in-place self-maintenance
 
+The next milestone is [two live jobs through disposable acceptance](IMPLEMENTATION-BRIEFS.md#p3-08a-run-two-live-jobs-through-disposable). Finish the in-progress single-case disposable path and prove the automatic disposable release path on a fresh case. Deliver the originating-thread callback next, then complete per-job scratch cleanup, the shared disposable reservation, and the two-worker provisioning checkpoint. Once those checkpoints pass on the intended disposable setup, start P3-08A as the two-issue test. Use production eligibility as the stop point for both cases.
+
 | Checkpoint | Deliverable and evidence | Briefs |
 | --- | --- | --- |
 | Core stands alone | Deploy Core without Flow. Register a read-only connector and call it directly and in a manual chain. Retain the receiver, source, grant and result receipts. Keep signed activation and recovery with their current owners. | P3-01 |
@@ -49,10 +51,16 @@ The standalone Core read and revocation checkpoint has passed on a disposable Li
 | First live Flow issue | Submit one outcome to the rehearsed chain. Using the existing pinned readers, its agents scope, test, author, review, integrate, deploy and accept “start here” excerpts. A fresh job opens with hints and a consumer expands the actual excerpt on the approved revision. Keep the Flow occurrences and Core receipts together. | P3-05 |
 | The chain uses its own feature | The Scoper receives an outcome-only brief and supplies pinned starting lines for building the Ascin Flows app project and visible role threads. Capture actual reads and compare time and read counts with the excerpt rehearsal. | P3-05A |
 | Session usage | Use the promoted reader to build the scoped session-usage connector. Call it directly, through a manual chain and through Flow under equivalent authority. | P3-06 |
-| Explicit production batches | Keep disposable verification and Test Acceptor results per job. First prove one job reaches disposable acceptance and waits. Then add explicit batch admission and, in a separate assignment, verify and deploy one combined artifact with separate acceptance results for every included issue. Keep a single production run per receiver through acceptance and recovery. | P3-07A |
-| Per-job scratch cleanup | Reclaim disposable checkouts and build targets as jobs settle. Preserve handoff and recovery evidence, verify selected NAS copies, and exercise failure, cancellation and restart. Complete before concurrent live maintenance. | P3-07B |
+| One live disposable acceptance | Resolve the installed verification access denial. Prove one approved artifact goes from publication through release preparation, installed verification and Test Acceptor. Stop when the case is production-eligible. | P3-07A.1 |
+| Automatic disposable release | Enroll test-only signing and exact grant delegation. Reuse the reviewed executable and stop at Test Acceptor without individual release approval. | P3-07A.1b |
+| Originating-thread callback | Deliver one scoped owner question to the initiating thread and resume after an authenticated answer. Prove acceptance and failure notices in separate checkpoints. | P3-08.3 |
+| Per-job scratch cleanup | Reclaim disposable checkouts and build targets as jobs settle. Preserve handoff and recovery evidence, verify selected NAS copies, and exercise failure, cancellation and restart. | P3-07B |
+| Shared disposable target | Reserve the target before deployment and hold it through Test Acceptor. Verify that waiting jobs can keep authoring or building and that restart preserves the reservation. | P3-07D |
+| Two provisioning workers | Show two Coder assignments overlap. Verify Deployer can also start while Coder is active and a third assignment waits for capacity. | P3-08A.0 |
+| Two overlapping live jobs | Run two small independent cases with separate artifacts and acceptance receipts. Both reach production eligibility while the production queue stays idle. | P3-08A |
+| Explicit production batches | Admit an authorized batch and verify the combined artifact on disposable. Deploy once with separate acceptance results for each included issue. Keep one production run per target through acceptance and recovery. | P3-07A.2–3 |
 | After production acceptance | Reclaim completed batch scratch once holds are released. Verify selected NAS copies and retain the serving and rollback releases, datasets and per-job evidence. Keep cleanup retryable independently of deployment. | P3-07C |
-| Scale and installed acceptance | Exercise receiver-specific checks, six active logical issues, shared builds, bounded rework, a leased builder, archive and recovery. On a disposable Linux host the same Flow chain drives two successive live changes and a fresh job on the final release. | P3-07–11 |
+| Scale and installed acceptance | Exercise receiver-specific checks, six active logical issues, shared builds, bounded rework, a leased builder, archive and recovery. On a disposable Linux host the same Flow chain drives two successive live changes and a fresh job on the final release. | P3-08–11 |
 
 The excerpt build begins after the separate Flow process passes its handoff rehearsal. The Scoper initially has ordinary authorized whole-file access. The new hint-bearing job-open contract and reader are products of that issue. Initial trust enrollment and signed owner selection are expected. A human preparing the patch, choosing each next role or carrying evidence between agents leaves an open self-maintenance gap. Native changes use build, rehearsal and Launcher. Compatible registered tools can be promoted on their enrolled runtime. [Registered development tools](DESIGN.md#the-first-registered-development-tools)
 
@@ -60,25 +68,72 @@ The excerpt build begins after the separate Flow process passes its handoff rehe
 
 ## Phase 4. Enforce security provenance and scoped access
 
-- **Named administration.** Delegate appointment separately from grant issuance. Record issuer and revoker identities, the authorizing authority references, scope, and effective times. Prevent appointment from widening role, receiver, action, source or grant lifetime. Keep bootstrap recovery authority attributable in audit.
-- **Durable invocation evidence.** At job open, record available SourceSet revisions and pinned members. At admission, record the actor and delegation, authoritative JobType and policy revisions, the matching grant or shared rule, and exact call-scoped data and execution pins. Before claim, recheck authority that must still be live and record the result. Settle queued calls whose authority was withdrawn. Reconcile claimed calls according to their cancellation and external-effect contract. Require scoped authority for receipt handoffs.
-- **Three source facts.** Resolve separately shows which sources the job was allowed to use, which bindings the invocation selected, and which data versions the connector observed. Keep Git repository and commit, SourceSet generation, query/API contract and binding revision, and an upstream version or snapshot reference when available. For an unversioned live source, record observation time and the retained result reference or digest under its retention policy. Carry forward the job’s advisory starting lines and actual read receipts as separate facts. Record source and output permissions per action. Credentials and raw sensitive data stay under connector and evidence custody.
-- **Shared discovery.** Apply managed assignment visibility to invocation search and use queries. Expose permitted actions by source role and grant requirement. Expose owner checks through authorized reads. Give every scheduled call a durable poller reference and let subscriptions match that reference. Pin the serving tool or native executable digest in invocation evidence.
-- **File and command enforcement.** Resolve registered repository and dataset identities to pinned readable inputs. Use isolated writable workspaces for proposed changes. Enforce allowed paths and operations at the worker or connector, including after symlink resolution. Authorize commands by registered recipe, executable or runtime identity, validated arguments, input/output scope, target and effect. Use the same scope at dispatch and at execution. Changes to a recipe or target require matching authority. Keep credentials in the owning adapter.
-- **Optional hard excerpts.** Only a principal authorized to restrict disclosure may narrow a job's pinned source binding to explicit ranges. Carry that policy separately from the Scoper's reading hints. Enforce it across readers, bundled responses, workspaces, artifacts, exports and handoffs. Give the receiver only the permitted excerpt where it cannot enforce the policy itself. Check revocation on reads and handoffs. Test that the same repository at another revision, alternate access paths or a wider export cannot disclose other lines. Keep the ordinary full-file authoring path for jobs that grant it.
-- **Operating limits and recovery.** Extend Phase 3's build limits into centrally registered quotas per participant or role. Apply admission limits to jobs, calls, packets and retained bytes. Bind provider reservations to launch policy, expiry, model, effort and spend. Give due polls a fair turn and measure admission latency, queue growth and poll lag. Move synchronous writes off the HTTP executor through a bounded queue and test overload behavior. Settle permanent receiver rejections and reconcile uncertain effects before allowing another execution. Run VM cold-boot and independently fenced two-host recovery before enabling those deployment modes.
+Start after Phase 3 is stable. Coordination owns authorization, source provenance and execution records. Workers and connectors enforce the assigned scope at the point of use. Flow carries the registered references and receipts through the workflow. Keep direct administration and inspection available with Flow offline.
 
-**Gate.** After a grant revocation, a source replacement and a hub restart, an authorized managed agent and direct client can reconstruct the same original decision and data scope. An unrelated caller cannot inspect the record. Two schedules using the same tool deliver only the intended subscription callbacks, including across restart. Historical receipts retain their evidence even where current access has changed. Tests deny out-of-scope file and command access through managed and direct paths, including changed arguments, targets and symlink escapes. A slow job or blocked receiver leaves unrelated work responsive, and a retried start uses the same reservation.
+| Brief | Deliverable | Depends on |
+| --- | --- | --- |
+| [P4-01](#p4-01-track-inference-and-deterministic-tool-time) | Separate inference, deterministic tool time and elapsed job time | Stable Phase 3 |
+| [P4-02](#p4-02-delegate-scoped-administration) | Named grant managers, bounded registration and attributable recovery | Stable Phase 3 |
+| [P4-03](#p4-03-record-authority-and-source-provenance) | Reconstruct the authority and dataset scope of one invocation | P4-02 |
+| [P4-04](#p4-04-enforce-file-command-and-connector-scope) | Enforce actions, paths, command recipes and connector data at execution | P4-02, P4-03 |
+| [P4-05](#p4-05-expose-authorized-discovery-and-scheduled-results) | Discover allowed operations, owner checks and pinned scheduled results | P4-03 |
+| [P4-06](#p4-06-enforce-optional-hard-excerpts) | Limit disclosure to authorized pinned ranges across all read paths | P4-03, P4-04 |
+| [P4-07](#p4-07-enforce-operating-limits) | Bound capacity and consumption while keeping short work and polls responsive | P4-01, P4-03 |
+| [P4-08](#p4-08-verify-overload-and-recovery) | Verify bounded writes, uncertain outcomes, cold boot and fenced takeover | P4-03, P4-07 |
 
-### Track inference and deterministic tool time
+### P4-01 Track inference and deterministic tool time
 
-Schedule this Phase 4 work after Phase 3 runs stably. Record active inference, deterministic tool wait and elapsed job time separately. Pause the inference allowance while the provider waits for a test or build, then resume it when the provider can continue. Keep tool deadlines, cancellation and the overall job limit in force. Preserve the timing record through interruption and continuation.
+Record active inference, deterministic tool wait and elapsed job time separately. Pause the inference allowance while the provider waits for a test or build, then resume it when the provider can continue. Keep tool deadlines, cancellation and the overall job limit in force. Preserve the timing record through interruption and continuation.
 
-Use provider timing when available. Use observed provider and tool boundaries as an estimate when they are reliable. If timing cannot be split reliably, enforce a separate inference limit using the controls the provider supports and give the overall job a longer, bounded window for registered deterministic work. Surface which timing or limit was applied.
+Use provider timing when available. Use observable turn and tool boundaries as an estimate when reliable. If timing cannot be split reliably, use a separately enforceable inference limit and a longer, bounded job window for registered deterministic work. Report which timing or limit was applied.
 
-- Run a deliberately slow synchronous regression check. Verify the time counts toward tool wait and elapsed job time, and that inference keeps its remaining allowance.
-- Exercise a held wait, a failed or timed-out tool and a restart with work pending. Verify that time is counted once and that the tool deadline and overall job limit still apply.
-- Exercise the fallback without provider timing. Verify that deterministic work can finish within its job allowance and the inference limit still takes effect.
+**Acceptance.** Run a slow synchronous regression check and verify it consumes tool time and job time while leaving the remaining inference allowance intact. Exercise a held wait, a timed-out tool and a restart with work pending. Count elapsed time once. Verify that the fallback allows deterministic work within its job window while still enforcing the inference limit.
+
+### P4-02 Delegate scoped administration
+
+Give named administrators separate authority to appoint grant managers, issue or revoke grants, and register approved resources. Bound delegated authority by recipient, role, action, receiver, source and lifetime. Record issuer, revoker, authority reference and effective times. Keep bootstrap recovery attributable and available through Coordination’s direct interface.
+
+**Acceptance.** Appoint two managers with different scopes. Verify a permitted registration or grant, deny an out-of-scope action and revoke one manager’s authority without disturbing the other’s. Recover administrative access with Flow and the primary key holder offline and verify the audit trail.
+
+### P4-03 Record authority and source provenance
+
+At job open, record the available SourceSet revisions and pinned members. At admission, retain the caller, delegation, JobType and policy revisions, matching grant or shared rule, selected bindings and executable digest. Recheck revocable authority before claim. Settle queued work whose authority was revoked and reconcile effects for work already claimed. Apply scoped read authority to receipt handoffs.
+
+Resolve answers three separate questions: what sources the job could access, which bindings the invocation selected and which data versions the connector observed. Record repository and commit, SourceSet generation, API or query contract and binding revision, and an upstream version or snapshot when available. For an unversioned source, retain its observation time and an authorized result reference or digest. Keep advisory starting lines and actual reads as separate evidence.
+
+**Acceptance.** Revoke a grant, replace a source and restart Coordination. A managed agent and a direct client reconstruct the same original decision and dataset scope from their authorized views. Deny the same inspection to an unrelated caller.
+
+### P4-04 Enforce file, command and connector scope
+
+Resolve repository and dataset identities to pinned inputs. Give proposed changes an isolated writable workspace. Enforce path and action scope at the worker or connector, including after symlink resolution. Match commands against the registered recipe, executable or runtime, validated arguments, permitted inputs and outputs, target and side effects. Recheck changed recipes and targets. Keep endpoint credentials with the owning connector.
+
+**Acceptance.** Exercise the same granted operations through Flow and direct calls. Deny changed arguments, changed targets, unauthorized job data, path aliases and symlink escapes. Verify a usage connector can read only the job covered by its effective authority.
+
+### P4-05 Expose authorized discovery and scheduled results
+
+Apply managed assignment visibility to invocation search and use queries. Show available actions by source role, which actions require grants and which owner checks apply. Give each poll schedule a durable reference so subscriptions can select that schedule rather than every use of its tool. Include the serving implementation pin in the returned evidence.
+
+**Acceptance.** Run two schedules against the same tool. Verify each subscription delivers only its selected results across restart and replay. Confirm that authorized callers can correlate each result with its exact source binding and serving implementation.
+
+### P4-06 Enforce optional hard excerpts
+
+Allow an authorized source owner or delegate to restrict disclosure to explicit ranges when binding a pinned source to a job. Retain ordinary full-file access where granted. Enforce restricted ranges across readers, bundled responses, workspaces, artifacts, exports and handoffs. When a receiver cannot enforce the range, give it only the permitted excerpt. Recheck live authority on reads and handoffs.
+
+**Acceptance.** Deny adjacent lines, wider exports, alternate read paths and a different commit for a range-restricted job. Verify revocation and independence of other jobs using the same shared source set. Test a separate job with ordinary full-file access.
+
+### P4-07 Enforce operating limits
+
+Extend the Phase 3 limits into registered quotas by participant or role. Apply limits to jobs, calls, packets and retained bytes. Bind provider reservations to launch policy, expiry, model, effort and spend. Schedule due polls fairly and retain admission latency, queue growth and poll lag.
+
+**Acceptance.** Run a long build, short work and due polls under load. Confirm that caps apply to the intended participant or role, unrelated jobs remain responsive and replay uses the original reservation. Inspect the recorded reason for a held or denied admission.
+
+### P4-08 Verify overload and recovery
+
+Move synchronous store writes off the HTTP executor into a bounded writer queue. Acknowledge accepted work after durable commit. Settle permanent receiver rejections and reconcile uncertain effects before a repeat can execute. Rehearse VM cold boot and independently fenced two-host takeover before enabling either deployment mode.
+
+**Acceptance.** Overload the queue and verify that accepted work remains durable and a slow or blocked receiver leaves unrelated calls responsive. Interrupt a state-changing call and verify replay reconciles its effect before retry. Rehearse cold boot and takeover from a fenced prior host, retaining the launch, fencing and recovery evidence.
+
+**Phase gate.** Collect passing evidence for the applicable briefs. After revocation, source replacement and restart, verify provenance reconstruction, scoped file and command denials, isolated scheduled callbacks and bounded operation under load. Record any deployment mode still awaiting its recovery rehearsal. Use the resulting contracts and evidence when starting Phase 5.
 
 ## Phase 5. Bring in specialist-led issue workflows
 

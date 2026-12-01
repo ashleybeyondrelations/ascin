@@ -249,6 +249,12 @@ Use the active documents below when opening an assignment.
 | [Architecture](DESIGN.md#core-coordination-and-ascin-flow) | Ownership of Core, Flow, registered tools and Launcher, and the contracts that cross those boundaries. |
 | [Archived reviews and earlier briefs](docs/archive/README.md) | The original Q&A, external evaluations, role and boundary reviews, and historical release acceptance matrix. |
 
+## Automatic disposable releases
+
+For a dedicated disposable maintenance receiver, use `flow/enroll.py --native-receiver RECEIVER --automatic-disposable` with `--definition flow/native-maintenance.json`. Run Flow with `--automatic-disposable` and the enrolled `flow-disposable-approver` token in `ASCIN_DISPOSABLE_APPROVER_TOKEN`. This applies to cases opened under that Flow definition. The approver issues exact, single-use grants for publication and disposable delivery.
+
+Run the native receiver with `--disposable-policy POLICY.json`, its control token and the enrolled `ASCIN_NATIVE_BUILDER_TOKEN`, `ASCIN_NATIVE_TESTER_TOKEN` and `ASCIN_NATIVE_DEPLOYER_TOKEN`. The protected policy names `host_id`, `hub_id`, the disposable `approval_key`, the controller's release `staging_root` (the Core service's `ASCIN_HOST_ROOT`) and `cases`. Each case entry is keyed by issue ID and contains `schema_version` and `requests` for the installed probe. A `default` entry can supply a common recipe. Probe fields support `{run}`, `{commit}`, `{release}` and `{artifact}`. The control hub must already have a validated release record and executable for the disposable baseline so the existing migration rehearsal can verify compatibility. Automatic activation uses the current schema. Use a dedicated receiver for the single-case pilot. Shared receiver admission is tracked in P3-07D.
+
 ## Run the Linux acceptance tests
 
 Run the repository suite with `cargo test --locked --offline` after preparing the local Rust toolchain. The additional rollout tests use disposable datasets under `.ascin/scratch`.

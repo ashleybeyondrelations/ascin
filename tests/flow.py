@@ -14,13 +14,13 @@ from urllib.error import HTTPError
 from git_pin import HUB, PROJECT
 sys.path.insert(0,str(PROJECT/"flow"))
 from ascin_flow import Client
-from enroll import enroll, enroll_native_delivery
+from enroll import enroll, enroll_native_delivery, enroll_disposable_approver
 from native_release import invoke
 import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
 
 
-def exercise(root):
+def exercise(root, automatic=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -96,6 +96,13 @@ def exercise(root):
         admin.call("PUT","/connectors/target/1/select",{})
         os.environ["ASCIN_TOKEN"]=token
         deployer=enroll_native_delivery(url,keys,"target")
+        if automatic:
+            enroll_disposable_approver(url,keys,"target")
+            approver=member("flow-disposable-approver")
+            reject(403,lambda:approver.call("PUT","/grants/no-production",{
+                "recipient":"flow-native-delivery","tool":"maintenance.promote.v1","job":"flow-deployment"}))
+            reject(403,lambda:approver.call("PUT","/grants/no-wildcard-publication",{
+                "recipient":"flow-implementer","tool":"case.publish.v1","single_use":True}))
         del os.environ["ASCIN_TOKEN"]
 
         def launch():
@@ -105,6 +112,9 @@ def exercise(root):
             if relay:
                 command.extend(["--thread-public-key",str(public)])
                 env["ASCIN_FLOW_THREAD_DELIVERY_TOKEN"]=member(thread.DELIVERY).token
+            if automatic:
+                command.append("--automatic-disposable")
+                env["ASCIN_DISPOSABLE_APPROVER_TOKEN"] = approver.token
             return subprocess.Popen(command,env=env)
 
         def case_status(invocation):
@@ -235,7 +245,7 @@ def exercise(root):
                 target.call("PUT","/outcomes/manual-observe",{"attempt":claim["attempt"],"outcome":{"online":True}})
                 assert deployer.call("GET","/invocations/manual-observe")["result"]["online"]
                 flow=launch();stopped=True
-            if stage=="Implementer" and not outstanding:
+            if stage=="Implementer" and not outstanding and not automatic:
                 failed, passed = [r for r in history if r["stage"]=="Compile"]
                 assert failed["report"]["outcome"]=="failed" and "E0308" in failed["report"]["detail"]
                 assert passed["report"]["outcome"]=="passed"
@@ -252,7 +262,7 @@ def exercise(root):
                     admin.call("PUT","/grants/checked-publication",{"recipient":"flow-implementer","tool":"case.publish.v1",
                                "input":previous | {"preflight":passed["id"]},"single_use":True})
                     outstanding=True
-            if stage=="Deploy":
+            if stage=="Deploy" and not automatic:
                 with sqlite3.connect(root/"flow.sqlite") as db:
                     saved=db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue,position)).fetchone()
                 if saved:
@@ -294,9 +304,26 @@ def exercise(root):
                     break
             time.sleep(.06)
         assert not relay, "the disposable thread rehearsal did not complete"
-        assert state[2]=="eligible" and stopped and outstanding and deployed and continued,state
-        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile","Implementer","Deploy","Verify","Acceptor"]
+        assert state[2]=="eligible" and stopped and (outstanding or automatic) and deployed and continued,state
+        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile","Implementer","Deploy","Verify","Acceptor","Mediator","Acceptor"]
         assert len({r["id"] for r in history})==len(history)
+        for blocked, mediation in (history[:2], history[-3:-1]):
+            assert blocked["report"]["outcome"] == "blocked"
+            assert blocked["awaiting_mediator"] and not blocked["awaiting_owner"]
+            assert mediation["stage"] == "Mediator" and mediation["parent"] == blocked["id"]
+            reject(409,lambda:owner.call("PUT","/occurrences/"+blocked["id"]+"/continue","Skip mediation."))
+        if automatic:
+            grants = [g for g in admin.call("GET", "/grants") if g["issued_by"] == "participant:flow-disposable-approver"]
+            assert {g["tool"] for g in grants} == {"case.publish.v1", "maintenance.deploy.v1"}, grants
+            assert len(grants) == 2 and all(g["single_use"] and g["used_by"] for g in grants), grants
+            approval = next(g for g in grants if g["tool"] == "case.publish.v1")
+            compile_receipt = [r for r in history if r["stage"] == "Compile"][-1]
+            assert approval["input"] == {"check": compile_receipt["observed"]["check"], "preflight": compile_receipt["id"]}
+
+        implementer = next(step for step in history if step["stage"] == "Implementer")
+        assignment = admin.call("GET", "/assignments/" + implementer["id"])
+        publish_tool = next(tool for tool in assignment["settings"]["tools"] if tool["id"] == "case.publish.v1")
+        assert publish_tool["input_schema"]["properties"]["preflight"]["type"] == "string"
         publication = next(e["id"] for r in history if r["stage"]=="Implementer"
                            for e in r["exports"] if e["tool"]=="case.publish.v1")
         build = admin.call("GET","/invocations/"+publication)["result"]["build"]
@@ -311,7 +338,19 @@ def exercise(root):
             assert "release build must match" in str(error), error
         else:
             raise AssertionError("a different build receipt authorized the release")
-        released=invoke(admin,"same-release","prepare-release","release.publish.v1",payload)["result"]["manifest"]
+        if automatic:
+            admin.call("PUT", "/handoffs/"+publication+"/flow-native-builder", {})
+            builder = member("flow-native-builder")
+            opened = builder.call("PUT","/jobs/scoped-release",{"candidate":publication,
+                "receiver":"ascin.coordination","job_type":"ascin.build-release.v1"})
+            assert opened["source_commits"]["coordination-source"] == deployed
+            check = invoke(builder,"scoped-release-check","scoped-release","coordination.check.v1")
+            released = invoke(builder,"same-release","scoped-release","release.publish.v1",
+                payload | {"check":check["id"]})["result"]["manifest"]
+            builder.call("PUT", "/handoffs/same-release/flow-native-tester", {})
+            builder.call("PUT", "/handoffs/same-release/flow-native-deployer", {})
+        else:
+            released=invoke(admin,"same-release","prepare-release","release.publish.v1",payload)["result"]["manifest"]
         assert released["artifact_sha256"]==artifact and released["build"]==build
         status_call={"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}}
         response=owner.call("PUT","/invocations/final-status",status_call)
@@ -321,6 +360,9 @@ def exercise(root):
         assert response["result"]["state"]=="eligible"
         assert response["result"]["production_batches"]==[]
         sources=response["result"]["case_sources"]
+        assert sources["mediator_addenda"]==[
+            {"occurrence":step["id"],"receipt":step["report_id"],"decision":step["report"]["detail"]}
+            for step in history if step["stage"] == "Mediator"]
         assert [item["decision"] for item in sources["owner_decisions"]]==[
             "The expected count is two.","Continue after two failed reviews."]
         assert {entry["stage"] for entry in sources["evidence"] if entry["tool"]=="artifact.put.v1"}=={"Tester","Coder","Repair"}
@@ -339,4 +381,4 @@ def exercise(root):
 if __name__=="__main__":
     (PROJECT/".ascin/scratch").mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=PROJECT/".ascin/scratch",prefix="flow-") as temp:
-        exercise(Path(temp))
+        exercise(Path(temp), automatic="--automatic-disposable" in sys.argv)

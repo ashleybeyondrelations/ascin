@@ -77,6 +77,29 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
     return delivery
 
 
+def enroll_disposable_approver(url, keys, receiver):
+    admin = Client(url, os.environ["ASCIN_TOKEN"])
+    participant = "flow-disposable-approver"
+    token = credential(keys, participant)
+    admin.call("PUT", "/participants/" + participant, {
+        "role": "monitor.v1", "receiver": receiver,
+        "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
+    for name, role, target, tool in (
+        ("publish", "implementer.flow.v1", RECEIVER, "case.publish.v1"),
+        ("deploy", "monitor.v1", receiver, "maintenance.deploy.v1"),
+    ):
+        admin.call("PUT", "/grant-managers/flow-disposable-" + name, {
+            "participant": participant, "role": role, "receiver": target, "tool": tool})
+
+    for purpose, role in (("builder", "builder.v1"), ("tester", "release-tester.v1"),
+                          ("deployer", "deployer.v1")):
+        name = "flow-native-" + purpose
+        token = credential(keys, name)
+        admin.call("PUT", "/participants/" + name, {
+            "role": role, "receiver": RECEIVER,
+            "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
+
+
 def credential(directory,name):
     path=directory/name
     try:
@@ -217,11 +240,18 @@ if __name__=="__main__":
     parser.add_argument("--native-receiver", help="enrolled receiver for the native maintenance operations")
     parser.add_argument("--production-receiver", help="separately enrolled batch production receiver")
     parser.add_argument("--thread-relay-token-sha256", help="digest of the Core receiver token held by the app relay")
+    parser.add_argument("--automatic-disposable", action="store_true")
     args=parser.parse_args()
     if args.production_receiver and not args.native_receiver:
         parser.error("--production-receiver requires --native-receiver")
+    definition = json.loads(args.definition.read_text())
+    if args.automatic_disposable and (not args.native_receiver or
+            definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1"):
+        parser.error("--automatic-disposable requires a native maintenance route and --native-receiver")
     os.umask(0o077)
-    enroll(args.core, args.credentials, json.loads(args.definition.read_text()),
+    enroll(args.core, args.credentials, definition,
            thread_relay_digest=args.thread_relay_token_sha256)
     if args.native_receiver:
         enroll_native_delivery(args.core,args.credentials,args.native_receiver,args.production_receiver)
+    if args.automatic_disposable:
+        enroll_disposable_approver(args.core, args.credentials, args.native_receiver)
