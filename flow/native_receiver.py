@@ -226,8 +226,11 @@ class NativeTargets:
                    "baseline":baseline, "patch":patch, "regression":regression,
                    "commit":deployed["commit"], "generation":deployed["generation"],
                    "artifact_sha256":artifact, "disposable_builds":disposable_builds}
-        retained = retain(self.core, "retained", encode(lineage))
-        evidence = (retained["invocation"], lineage["publication"], lineage["deployment"], build["id"], check["id"],
+        # Keep the receiver-scoped deployment receipt in the lineage. Only case-scoped
+        # evidence is handed off to the Acceptor.
+        attempt = digest(verification)[:8]
+        retained = retain(self.core, f"{attempt}-retained", encode(lineage))
+        evidence = (retained["invocation"], lineage["publication"], build["id"], check["id"],
                     release_id, review["id"], baseline, patch["invocation"], regression["invocation"])
         for ident in evidence:
             self.core.call("PUT", f"/handoffs/{identifier(ident)}/flow-acceptor", {})
@@ -246,7 +249,7 @@ class NativeTargets:
             raise ValueError("installed probe did not refuse the fixture's missing evidence")
 
         cleanup = api.call("PUT", route, {
-            "host":str(host), "verification":verification, "publication":lineage["publication"],
+            "host":str(host), "verification":run, "publication":lineage["publication"],
             "release":release_id, "generation":deployed["generation"], "commit":deployed["commit"],
             "artifact_sha256":artifact, **copies,
         })
@@ -271,7 +274,7 @@ class NativeTargets:
         if serving["generation"] != deployed["generation"]:
             raise ValueError("disposable generation changed during the scratch probe")
 
-        proof = retain(self.core, "proof", encode({
+        proof = retain(self.core, f"{attempt}-proof", encode({
             **lineage, "retained":retained,
             "proof":{"cleanup":cleanup, "missing_evidence":negative, "receipt_reads_after_cleanup":post,
                      "build_download_after_cleanup":{"path":artifact_path, "sha256":retrieved_digest}},

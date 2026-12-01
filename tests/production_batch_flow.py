@@ -176,7 +176,7 @@ class TestBatchFlow(unittest.TestCase):
                         return build_job
                     self.assertEqual((method, path), ("PUT", "/disposable-scratch/" + SCRATCH_CLEANUP_ISSUE))
                     self.assertEqual(body["host"], str(disposable))
-                    self.assertEqual(body["verification"], "observation")
+                    self.assertEqual(body["verification"], run)
                     self.assertEqual(body["patch"], reference(run+"-patch", "patch"))
                     events.append(("cleanup", None))
                     return {"state":"absent" if outcome == "absent" else "removed",
@@ -219,11 +219,13 @@ class TestBatchFlow(unittest.TestCase):
                     if outcome == "removed":
                         proof = targets.scratch_cleanup_probe(api, disposable, work, deploy, publication, case)
                         evidence = json.loads(retained[proof["invocation"]])
+                        self.assertEqual(evidence["deployment"], "deploy")
+                        self.assertNotIn(("handoff", "deploy"), events)
                         self.assertEqual(evidence["proof"]["build_download_after_cleanup"]["sha256"], artifact)
                         cleanup_at = events.index(("cleanup", None))
                         self.assertLess(events.index(("build", run+"-owned")), cleanup_at)
                         self.assertLess(events.index(("build", run+"-neighbor")), cleanup_at)
-                        self.assertLess(events.index(("handoff", run+"-retained")), cleanup_at)
+                        self.assertLess(events.index(("handoff", run+"-"+digest("observation")[:8]+"-retained")), cleanup_at)
                         self.assertGreater(events.index(("download", None)), cleanup_at)
                         self.assertGreater(events.index(("read", run+"-after-patch")), cleanup_at)
                         self.assertEqual(events[-1], ("handoff", proof["invocation"]))
@@ -231,7 +233,7 @@ class TestBatchFlow(unittest.TestCase):
                         target = production if outcome == "production" else disposable
                         with self.assertRaises(ValueError):
                             targets.scratch_cleanup_probe(api, target, work, deploy, publication, case)
-                        self.assertNotIn(run+"-proof", retained)
+                        self.assertNotIn(run+"-"+digest("observation")[:8]+"-proof", retained)
                         if outcome in ("production", "wrong-host"):
                             self.assertEqual(events, [])
                             core.call.assert_not_called()
