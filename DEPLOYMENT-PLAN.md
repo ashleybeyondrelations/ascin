@@ -68,6 +68,16 @@ The excerpt build begins after the separate Flow process passes its handoff rehe
 
 **Gate.** After a grant revocation, a source replacement and a hub restart, an authorized managed agent and direct client can reconstruct the same original decision and data scope. An unrelated caller cannot inspect the record. Two schedules using the same tool deliver only the intended subscription callbacks, including across restart. Historical receipts retain their evidence even where current access has changed. Tests deny out-of-scope file and command access through managed and direct paths, including changed arguments, targets and symlink escapes. A slow job or blocked receiver leaves unrelated work responsive, and a retried start uses the same reservation.
 
+### Track inference and deterministic tool time
+
+Schedule this Phase 4 work after Phase 3 runs stably. Record active inference, deterministic tool wait and elapsed job time separately. Pause the inference allowance while the provider waits for a test or build, then resume it when the provider can continue. Keep tool deadlines, cancellation and the overall job limit in force. Preserve the timing record through interruption and continuation.
+
+Use provider timing when available. Use observed provider and tool boundaries as an estimate when they are reliable. If timing cannot be split reliably, enforce a separate inference limit using the controls the provider supports and give the overall job a longer, bounded window for registered deterministic work. Surface which timing or limit was applied.
+
+- Run a deliberately slow synchronous regression check. Verify the time counts toward tool wait and elapsed job time, and that inference keeps its remaining allowance.
+- Exercise a held wait, a failed or timed-out tool and a restart with work pending. Verify that time is counted once and that the tool deadline and overall job limit still apply.
+- Exercise the fallback without provider timing. Verify that deterministic work can finish within its job allowance and the inference limit still takes effect.
+
 ## Phase 5. Bring in specialist-led issue workflows
 
 After the Phase 3 gate passes, carry its Ascin maintenance route, starting excerpts and independent acceptance into the pilot. At Phase 5 kickoff, review the then-current Agent Workflows implementation against its catalog and select the routing, handoff, evidence and limit mechanisms to reuse for the pilot. Use the Agent Workflows work catalog, durable request flow, scope issuance and guarded issue transitions as references for existing behavior. Keep office-specific steps in versioned chain definitions, role profiles and registered adapters. Start with the existing generic Maintainer and Tester where they fit. Define specialized roles with a purpose, permitted actions, SourceSets, model/effort, budget and completion receipt when a separate trust or evidence boundary requires one.
