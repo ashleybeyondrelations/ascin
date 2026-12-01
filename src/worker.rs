@@ -176,7 +176,9 @@ pub fn run(
     loop {
         let next = store::claim(&mut *db.lock().expect("database lock"), revisable)?;
         if let Some(mut work) = next {
-            if work.participant && work.tool.program == "cargo" {
+            let probe_build = work.tool.id == "coordination.build.v1"
+                && crate::scratch_probe::probe_build_id(&work.id);
+            if (work.participant || probe_build) && work.tool.program == "cargo" {
                 work.tool.program = "@isolated-cargo".into();
                 if work.tool.id == "coordination.check.v1" {
                     work.tool
@@ -277,6 +279,50 @@ pub fn run(
     }
 }
 
+pub(crate) fn build_scratch(state: &Path, id: &str) -> PathBuf {
+    state.join("build").join(format!("call-{id}"))
+}
+
+pub(crate) fn remove_build_scratch(state: &Path, id: &str) -> Result<bool> {
+    let path = build_scratch(state, id);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() || fs::canonicalize(&path)? != path {
+        return Err("build scratch is not an owned directory".into());
+    }
+    // A build's private namespace is gone. Also refuse host mounts within its scratch.
+    let mut encoded = Vec::new();
+    for byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b' ' => encoded.extend_from_slice(br"\040"),
+            b'\t' => encoded.extend_from_slice(br"\011"),
+            b'\n' => encoded.extend_from_slice(br"\012"),
+            b'\\' => encoded.extend_from_slice(br"\134"),
+            byte => encoded.push(*byte),
+        }
+    }
+    let mounts = fs::read("/proc/self/mountinfo")?;
+    let mounted = mounts
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .any(|mount| {
+            mount == encoded.as_slice()
+                || mount
+                    .strip_prefix(encoded.as_slice())
+                    .is_some_and(|suffix| suffix.starts_with(b"/"))
+        });
+    if mounted {
+        return Err("build scratch contains a host mount".into());
+    }
+    fs::remove_dir_all(path)?;
+    Ok(true)
+}
+
 pub(crate) fn execute_worktree(
     state_dir: &Path,
     source: PathBuf,
@@ -330,13 +376,33 @@ pub(crate) fn execute_worktree(
                     None => {
                         let isolated_check =
                             tool.id == "coordination.check.v1" && tool.program == "@isolated-cargo";
+                        // Keep executable build targets until their handoff. Other targets
+                        // leave with the checkout, in an untracked private directory.
+                        let checkout_target = || path.join(".git").join("target");
                         let build_target = if is_preflight(&tool.id) {
-                            path.join("target")
+                            if tool.id == "coordination.compile.v1" {
+                                checkout_target()
+                            } else {
+                                build_scratch(state_dir, id)
+                            }
                         } else {
-                            target.join(&oid)
+                            if tool.output_binary.is_some() {
+                                build_scratch(state_dir, id)
+                            } else {
+                                checkout_target()
+                            }
                         };
+                        let owns_scratch = build_target.starts_with(&target);
+                        if owns_scratch {
+                            fs::create_dir_all(&target)?;
+                        }
+                        fs::create_dir(&build_target)?;
                         let (digest, mut result) =
                             execute(state_dir, path, id, tool, build_target)?;
+                        if owns_scratch && digest.is_some() {
+                            result.get_or_insert_with(|| serde_json::json!({}))["scratch_owned"] =
+                                true.into();
+                        }
                         if let Some(result) = result.as_mut() {
                             result["commit"] = oid.as_str().into();
                         }

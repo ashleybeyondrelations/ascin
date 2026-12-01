@@ -31,6 +31,7 @@ mod retirement;
 mod revisions;
 mod rollout;
 mod schema;
+mod scratch_probe;
 mod source_sets;
 mod staging;
 mod store;
@@ -449,6 +450,9 @@ fn main() -> store::Result<()> {
     if args.first().is_some_and(|arg| arg == "rehearsal-store") {
         return migration::command(&args[1..]);
     }
+    if args.len() == 1 && args[0] == "disposable-scratch-probe" {
+        return scratch_probe::run();
+    }
     serve(args)
 }
 
@@ -611,6 +615,11 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/jobs/{job}/chains/{id}", put(chains::start))
         .route("/chain-runs/{id}", get(chains::get))
         .route("/hub", get(bridges::local))
+        .route(
+            "/disposable-scratch/{issue}",
+            get(scratch_probe::host).put(scratch_probe::cleanup),
+        )
+        .route("/disposable-scratch/{issue}/{id}", get(scratch_probe::retained_build))
         .route("/production-eligibility/{issue}", put(production_batch::eligible).get(production_batch::issue_batches))
         .route("/production-batch-queue", put(production_batch::advance))
         .route("/production-batches/{id}", put(production_batch::admit).get(production_batch::get))

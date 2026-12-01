@@ -1,15 +1,19 @@
 """Isolated Flow batch handoff regression. Run with python3 -ISB."""
 import copy
+import hashlib
+import io
 import json
 from pathlib import Path
 import socket
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "flow"))
-from ascin_flow import Flow, digest, encode, open_store
+from ascin_flow import Flow, SCRATCH_CLEANUP_ISSUE, digest, encode, open_store
+from native_receiver import NativeTargets
 
 ROUTE = json.loads((PROJECT / "flow/native-maintenance.json").read_text())
 
@@ -21,6 +25,7 @@ class IsolatedBatchCore:
         self.eligible = {}
         self.requests = []
         self.issue_status = []
+        self.disposable_report = None
 
     def call(self, method, path, body=None):
         self.requests.append((method, path))
@@ -37,6 +42,8 @@ class IsolatedBatchCore:
             if ident in self.acceptances and self.acceptances[ident] != body:
                 raise AssertionError("A replay changed acceptance instructions")
             self.acceptances[ident] = copy.deepcopy(body)
+            if json.loads(body["instructions"])["stage"] == "Acceptor" and self.disposable_report:
+                return copy.deepcopy(self.disposable_report)
             return {"id": ident, "state": "queued"}
         raise AssertionError((method, path))
 
@@ -71,6 +78,167 @@ class TestBatchFlow(unittest.TestCase):
                 self.assertNotIn("production_waiting", status)
             finally:
                 db.close()
+
+    def test_scratch_acceptor_must_read_the_installed_probe_receipt(self):
+        reference = {"invocation":"probe-proof", "sha256":"a"*64, "size":100}
+        for reads_proof in (False, True):
+            with self.subTest(reads_proof=reads_proof), tempfile.TemporaryDirectory() as root:
+                db = open_store(Path(root) / "flow.sqlite")
+                try:
+                    receiver = IsolatedBatchCore()
+                    flow = Flow(db, receiver, None, ROUTE, receiver)
+                    with db:
+                        db.execute("""INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail)
+                            VALUES(?,'job','request',?,?,'Acceptor',3,'running','')""",
+                            (SCRATCH_CLEANUP_ISSUE, encode(ROUTE), digest(ROUTE)))
+                        for pos, (stage, ident, exports, observed) in enumerate((
+                            ("Implementer", "implement", [{"tool":"case.publish.v1","id":"publication"}], {}),
+                            ("Deploy", "deployment", [], {}),
+                            ("Verify", "verification", [], {"artifact_sha256":"b"*64, "scratch_probe":reference}),
+                        )):
+                            result = {"stage":stage, "id":ident, "exports":exports, "observed":observed,
+                                      "report":{"outcome":"passed","detail":""}}
+                            db.execute("INSERT INTO steps VALUES (?,?,?,'{}',?)",
+                                       (SCRATCH_CLEANUP_ISSUE, pos, stage, encode(result)))
+
+                    issue = db.execute("SELECT * FROM issues WHERE id=?", (SCRATCH_CLEANUP_ISSUE,)).fetchone()
+                    flow.advance(issue)
+                    occurrence, body = next(iter(receiver.acceptances.items()))
+                    handoff = json.loads(body["instructions"])
+                    self.assertEqual(handoff["scratch_probe"], reference)
+                    self.assertEqual(handoff["scratch_verification"], "verification")
+                    self.assertEqual(flow.describe(issue)["scratch_probe"], reference)
+                    self.assertEqual(receiver.requests, [("PUT", "/occurrences/" + occurrence)])
+                    self.assertEqual(receiver.eligible, {})
+
+                    read_reference = reference if reads_proof else {**reference, "invocation":"unrelated"}
+                    receiver.disposable_report = {"id":occurrence, "state":"succeeded",
+                        "report_id":"acceptance", "report":{"outcome":"passed","detail":""},
+                        "exports":[{"id":"read-proof", "tool":"artifact.read.v1",
+                                    "result":{"reference":read_reference}}]}
+                    flow.advance(issue)
+                    issue = db.execute("SELECT * FROM issues WHERE id=?", (SCRATCH_CLEANUP_ISSUE,)).fetchone()
+                    self.assertEqual(issue["state"], "eligible" if reads_proof else "blocked")
+                    if reads_proof:
+                        flow.publish_eligibility(issue)
+                        self.assertEqual(receiver.eligible[SCRATCH_CLEANUP_ISSUE]["acceptance"], "acceptance")
+                    else:
+                        self.assertEqual(receiver.eligible, {})
+                finally:
+                    db.close()
+
+    def test_native_probe_requires_real_cleanup_before_exporting_proof(self):
+        binary = b"installed executable"
+        artifact = hashlib.sha256(binary).hexdigest()
+        run = "scratch-" + digest([SCRATCH_CLEANUP_ISSUE, "publication"])[:32]
+
+        def reference(ident, content):
+            return {"invocation":ident, "sha256":hashlib.sha256(content.encode()).hexdigest(),
+                    "size":len(content.encode())}
+
+        for outcome in ("removed", "absent", "digest-mismatch", "negative-accepted", "wrong-host", "production"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root:
+                core, api = Mock(), Mock(url="http://127.0.0.1:9111", token="disposable")
+                disposable = Path(root)
+                production = disposable / "production"
+                targets = NativeTargets(core, {"disposable":disposable, "production":production}, disposable)
+                deploy = {"release":"release", "artifact_sha256":artifact, "commit":"commit",
+                          "publication_receipt":"publication", "generation":3}
+                publication = {**deploy, "base":"base", "tree":"tree", "build":"preflight", "check":"review"}
+                case = {"issue":SCRATCH_CLEANUP_ISSUE, "worker":"flow-implementer", "report":{"outcome":"passed"}}
+                review = {"base":"base", "commit":"commit", "tree":"tree", "passed":True,
+                          "patch":reference("patch", "patch"), "regression":reference("regression", "regression")}
+                targets.receipt = Mock(return_value={"release_id":"release",
+                    "manifest":{"build":"preflight", "check":"check", "artifact_sha256":artifact,
+                                "source":{"commit":"commit"}}})
+                build_job = {"source_commits":{"coordination-source":"commit"}, "candidate":"review"}
+                records = {"preflight":{"id":"preflight", "job":build_job, "artifact_sha256":artifact,
+                                        "result":{"passed":True}},
+                           "check":{"id":"check", "job":build_job},
+                           "review":{"id":"review", "result":review},
+                           "regression":{"id":"regression"}, "baseline":{"id":"baseline"}}
+                targets.record = Mock(side_effect=lambda ident, _: records[ident])
+                targets.occurrence = Mock(return_value={**case, "worker":"flow-tester", "exports":[
+                    {"id":"baseline", "tool":"case.check.v1",
+                     "result":{"passed":False, "patch":None, "regression":review["regression"], "base":"base"}}]})
+                targets.inspect = Mock(return_value=(api, {"generation":3}))
+                events, retained = [], {}
+
+                def handoff(method, path, body):
+                    if path.startswith("/handoffs/"):
+                        events.append(("handoff", path.split("/")[2]))
+
+                def installed(method, path, body=None):
+                    if method == "GET":
+                        self.assertEqual(path, "/disposable-scratch/" + SCRATCH_CLEANUP_ISSUE)
+                        return {"host":str(production if outcome == "wrong-host" else disposable)}
+                    if path.startswith("/jobs/"):
+                        return build_job
+                    self.assertEqual((method, path), ("PUT", "/disposable-scratch/" + SCRATCH_CLEANUP_ISSUE))
+                    self.assertEqual(body["host"], str(disposable))
+                    self.assertEqual(body["verification"], "observation")
+                    self.assertEqual(body["patch"], reference(run+"-patch", "patch"))
+                    events.append(("cleanup", None))
+                    return {"state":"absent" if outcome == "absent" else "removed",
+                            "build":run+"-owned", "other_build":run+"-neighbor", "artifact_sha256":artifact,
+                            "owned_scratch_before":True, "owned_scratch_after":False,
+                            "other_scratch_preserved":True}
+
+                def tool(client, ident, job, tool, inputs):
+                    if tool == "artifact.put.v1":
+                        retained[ident] = inputs["content"]
+                        events.append(("retain", ident))
+                        return {"result":reference(ident, inputs["content"])}
+                    if tool == "artifact.read.v1":
+                        ref = inputs["invocation"]
+                        events.append(("read", ident))
+                        return {"id":ident, "result":{"reference":inputs, "content":retained.get(ref, ref)}}
+                    self.assertIs(client, api)
+                    self.assertEqual(tool, "coordination.build.v1")
+                    self.assertEqual(ident, job)
+                    events.append(("build", ident))
+                    return {"id":ident, "job":{"id":job}, "artifact_sha256":artifact,
+                            "result":{"scratch_owned":True, "commit":"commit"}}
+
+                def download(request, timeout):
+                    self.assertTrue(request.full_url.endswith("/" + run + "-owned"))
+                    self.assertEqual(request.get_header("Authorization"), "Bearer disposable")
+                    events.append(("download", None))
+                    return io.BytesIO(b"corrupt" if outcome == "digest-mismatch" else binary)
+
+                core.call.side_effect = handoff
+                api.call.side_effect = installed
+                api.http.open.side_effect = download
+                negative = {"missing_evidence_refused":True, "missing_evidence_scratch_preserved":True,
+                            "refusal":"retained build artifact unavailable: missing"}
+                work = {"id":"observation", "input":{"deployment_receipt":"deploy"}}
+                if outcome == "negative-accepted":
+                    negative["missing_evidence_refused"] = False
+                with patch("native_receiver.invoke", side_effect=tool), patch("native_receiver.subprocess.run") as cmd:
+                    cmd.return_value.stdout = encode(negative)
+                    if outcome == "removed":
+                        proof = targets.scratch_cleanup_probe(api, disposable, work, deploy, publication, case)
+                        evidence = json.loads(retained[proof["invocation"]])
+                        self.assertEqual(evidence["proof"]["build_download_after_cleanup"]["sha256"], artifact)
+                        cleanup_at = events.index(("cleanup", None))
+                        self.assertLess(events.index(("build", run+"-owned")), cleanup_at)
+                        self.assertLess(events.index(("build", run+"-neighbor")), cleanup_at)
+                        self.assertLess(events.index(("handoff", run+"-retained")), cleanup_at)
+                        self.assertGreater(events.index(("download", None)), cleanup_at)
+                        self.assertGreater(events.index(("read", run+"-after-patch")), cleanup_at)
+                        self.assertEqual(events[-1], ("handoff", proof["invocation"]))
+                    else:
+                        target = production if outcome == "production" else disposable
+                        with self.assertRaises(ValueError):
+                            targets.scratch_cleanup_probe(api, target, work, deploy, publication, case)
+                        self.assertNotIn(run+"-proof", retained)
+                        if outcome in ("production", "wrong-host"):
+                            self.assertEqual(events, [])
+                            core.call.assert_not_called()
+                        if outcome == "negative-accepted":
+                            self.assertNotIn(("cleanup", None), events)
+                        if outcome == "absent":
+                            self.assertNotIn(("download", None), events)
 
     def test_late_job_and_restart_preserve_per_issue_batch_handoff(self):
         network_attempts = []

@@ -14,6 +14,9 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -92,6 +95,14 @@ class Flow:
         }
         status = {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
             "steps":steps,"case_sources":case_sources}
+        if issue["id"] == SCRATCH_CLEANUP_ISSUE:
+            for step in reversed(steps):
+                receipt = step["receipt"]
+                if step["stage"] == "Verify" and receipt:
+                    reference = receipt.get("observed", {}).get("scratch_probe")
+                    if reference:
+                        status["scratch_probe"] = reference
+                    break
         if issue["state"] == "eligible" and self.eligibility_published(issue["id"]):
             batches = self.delivery.call("GET", "/production-eligibility/" + issue["id"])
             if isinstance(batches, dict):
@@ -216,6 +227,7 @@ class Flow:
         spec=json.loads(issue["definition"])
         stage=issue["stage"]
         node=spec["steps"][stage]
+        scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE
         if node.get("operation") == "maintenance.promote.v1":
             saved = self.db.execute("SELECT 1 FROM steps WHERE issue=? AND position=?",
                                     (issue["id"], issue["position"])).fetchone()
@@ -241,6 +253,23 @@ class Flow:
             context={"issue":issue["id"],"request":issue["request"],"stage":stage,"instruction":node["instruction"],
                      "history":{k:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"]} for k,r in latest.items()},
                      "evidence":[e.copy() for e in evidence.values()]}
+            if scratch_case and stage == "Reviewer":
+                context["instruction"] += (" Verify the installed disposable probe wiring, case and host scope,"
+                                           " and the Test Acceptor's receipt access.")
+            if scratch_case and stage == "Acceptor":
+                verified = latest["Verify"]["observed"]
+                context["scratch_probe"] = verified["scratch_probe"]
+                context["installed_artifact_sha256"] = verified["artifact_sha256"]
+                context["instruction"] += (
+                    " Use receipt.inspect.v1 on the scratch_probe invocation and artifact.read.v1 on its"
+                    " reference. Compare its case, verification and retained build SHA-256 to the installed"
+                    " evidence. Evaluate the settled disposable build receipts, observed scratch removal and the"
+                    " surviving neighbor, the post-cleanup build download and evidence reads, and the isolated"
+                    " missing-evidence refusal. Independently retrieve the original patch and regression using"
+                    " the references in the probe. Include your read of the probe receipt in a"
+                    " passing report and stop at production eligibility."
+                )
+                context["scratch_verification"] = latest["Verify"]["id"]
             if stage in ("Repair", "Implementer") and "Compile" in latest:
                 context["compile_receipt"] = latest["Compile"]["id"]
                 context["compile_diagnostic"] = latest["Compile"]["report"]["detail"]
@@ -287,7 +316,11 @@ class Flow:
             observed=receipt.get("result") or {}
             expected=resolve(node.get("match",{}),{r["stage"]:r for r in history})
             passed=receipt["state"]=="succeeded" and all(isinstance(observed,dict) and observed.get(k)==v for k,v in expected.items())
-            detail=encode(observed) if passed else encode({"receipt":ident,"state":receipt["state"],"observed":observed,"expected":expected,"detail":receipt.get("detail")})
+            reason = receipt.get("detail")
+            if passed and scratch_case and stage == "Verify" and not observed.get("scratch_probe"):
+                passed = False
+                reason = "installed disposable scratch probe receipt missing"
+            detail=encode(observed) if passed else encode({"receipt":ident,"state":receipt["state"],"observed":observed,"expected":expected,"detail":reason})
             result={"id":ident,"stage":stage,"exports":[],"observed":observed,
                     "report":{"outcome":"passed" if passed else "failed","detail":detail}}
             parent=issue["parent"]
@@ -310,6 +343,15 @@ class Flow:
             parent=ident
         outcome=result["report"]["outcome"]
         if outcome == "passed":
+            if scratch_case and stage == "Acceptor":
+                verified = next(r for r in reversed(history) if r["stage"] == "Verify")
+                reference = verified["observed"].get("scratch_probe")
+                if not reference or not any(
+                    e["tool"] == "artifact.read.v1" and (e["result"] or {}).get("reference") == reference
+                    for e in result.get("exports", [])
+                ):
+                    self.block(issue, "Test Acceptor did not export a read of the installed scratch probe receipt")
+                    return
             present={e["tool"] for e in result.get("exports",[])}
             if not set(node.get("requires",[])).issubset(present):
                 self.block(issue,"required evidence missing from "+stage)

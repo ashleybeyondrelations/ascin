@@ -9,10 +9,13 @@ import re
 import sqlite3
 import shutil
 import subprocess
+import tempfile
 import time
 from urllib.error import HTTPError, URLError
+from urllib.request import Request
 
-from ascin_flow import Client, encode
+from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
+from native_release import invoke
 
 
 OPERATIONS = {
@@ -128,6 +131,154 @@ class NativeTargets:
         _, state=self.inspect(host,result)
         return {**result,"generation":state["generation"]}
 
+    def scratch_cleanup_probe(self, api, host, work, deployed, publication, case):
+        if (case["issue"] != SCRATCH_CLEANUP_ISSUE or host != self.hosts["disposable"]
+            or host == self.hosts["production"] or case["worker"] != "flow-implementer"
+            or case["report"]["outcome"] != "passed"):
+            raise ValueError("scratch acceptance requires this case's disposable host and publication")
+
+        release_id = deployed["release"]
+        release = self.receipt(release_id, "release.publish.v1")
+        manifest = release["manifest"]
+        artifact = deployed["artifact_sha256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", artifact):
+            raise ValueError("invalid installed artifact digest")
+        build = self.record(manifest["build"], "coordination.preflight-build.v1")
+        check = self.record(manifest["check"], "coordination.check.v1")
+        review = self.record(publication["check"], "case.check.v1")
+        if (release["release_id"] != release_id or build["id"] != publication["build"]
+            or build["job"]["candidate"] != review["id"] or not build["result"]["passed"]
+            or not review["result"]["passed"] or manifest["source"]["commit"] != deployed["commit"]
+            or publication["commit"] != deployed["commit"]
+            or any(review["result"][key] != publication[key] for key in ("base", "commit", "tree"))
+            or any(r["job"]["source_commits"]["coordination-source"] != deployed["commit"]
+                   for r in (build, check))
+            or any(sha != artifact for sha in
+                   (manifest["artifact_sha256"], publication["artifact_sha256"], build["artifact_sha256"]))):
+            raise ValueError("scratch acceptance evidence differs from the installed publication")
+
+        patch, regression = (review["result"][key] for key in ("patch", "regression"))
+        tester = self.occurrence(self.record(regression["invocation"], "artifact.put.v1"))
+        baselines = [e["id"] for e in tester["exports"] if e["tool"] == "case.check.v1"
+                     and e["result"].get("passed") is False and e["result"].get("patch") is None
+                     and e["result"]["regression"] == regression
+                     and e["result"]["base"] == publication["base"]]
+        if (tester["issue"] != case["issue"] or tester["worker"] != "flow-tester"
+            or tester["report"]["outcome"] != "passed" or not baselines):
+            raise ValueError("scratch acceptance requires the original reported failing baseline")
+        baseline = self.record(baselines[-1], "case.check.v1")["id"]
+
+        route = "/disposable-scratch/" + case["issue"]
+        if api.call("GET", route) != {"host":str(host)}:
+            raise ValueError("installed scratch API belongs to a different host")
+        publication_id = identifier(deployed["publication_receipt"])
+        # The coordinating hub can still run the older worker, whose preflight
+        # checkout is ephemeral. Make two real jobs on the installed disposable
+        # worker so both scratch targets have settled, observable owners.
+        verification = identifier(work["id"])
+        run = "scratch-" + digest([case["issue"], publication_id])[:32]
+        metadata = {"receiver":"ascin.coordination", "job_type":"ascin.case.v1"}
+        self.core.call("PUT", "/jobs/" + run, metadata)
+        api.call("PUT", "/jobs/" + run, metadata)
+
+        def call_tool(client, ident, job, tool, inputs=None):
+            try:
+                return invoke(client, ident, job, tool, inputs)
+            except RuntimeError as error:
+                raise ValueError(str(error)) from error
+
+        def retrieve(label, reference, phase):
+            receipt = call_tool(self.core, f"{run}-{phase}-{label}", run, "artifact.read.v1", reference)
+            result = receipt["result"]
+            payload = result["content"].encode("utf-8")
+            if (result["reference"] != reference or len(payload) != reference["size"]
+                or hashlib.sha256(payload).hexdigest() != reference["sha256"]):
+                raise ValueError("retained evidence differs for " + label)
+            return receipt
+
+        def retain(client, label, content):
+            return call_tool(client, f"{run}-{label}", run, "artifact.put.v1", {
+                "content":content, "sha256":hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            })["result"]
+
+        copies = {}
+        for label, reference in (("patch", patch), ("regression", regression)):
+            receipt = retrieve(label, reference, "before")
+            copies[label] = retain(api, label, receipt["result"]["content"])
+
+        disposable_builds = {}
+        for purpose in ("owned", "neighbor"):
+            ident = f"{run}-{purpose}"
+            job = api.call("PUT", "/jobs/" + ident,
+                           {"job_type":"ascin.maintenance.v1", "receiver":"ascin.coordination"})
+            if job["source_commits"]["coordination-source"] != deployed["commit"]:
+                raise ValueError("disposable build selected a different source pin")
+            receipt = call_tool(api, ident, ident, "coordination.build.v1")
+            result = receipt.get("result") or {}
+            if (receipt["artifact_sha256"] != artifact or receipt["job"]["id"] != ident
+                or result.get("scratch_owned") is not True or result.get("commit") != deployed["commit"]):
+                raise ValueError("disposable build did not retain the exact installed artifact and owned scratch")
+            disposable_builds[purpose] = receipt
+
+        lineage = {"issue":case["issue"], "verification":verification,
+                   "publication":deployed["publication_receipt"], "deployment":work["input"]["deployment_receipt"],
+                   "release":release_id, "build":build["id"], "check":check["id"], "review":review["id"],
+                   "baseline":baseline, "patch":patch, "regression":regression,
+                   "commit":deployed["commit"], "generation":deployed["generation"],
+                   "artifact_sha256":artifact, "disposable_builds":disposable_builds}
+        retained = retain(self.core, "retained", encode(lineage))
+        evidence = (retained["invocation"], lineage["publication"], lineage["deployment"], build["id"], check["id"],
+                    release_id, review["id"], baseline, patch["invocation"], regression["invocation"])
+        for ident in evidence:
+            self.core.call("PUT", f"/handoffs/{identifier(ident)}/flow-acceptor", {})
+
+        with tempfile.TemporaryDirectory(prefix=run + "-", dir=host) as fixture:
+            try:
+                result = subprocess.run([host/"artifacts"/artifact, "disposable-scratch-probe"],
+                                        input=encode(artifact), text=True, cwd=fixture, check=True,
+                                        capture_output=True, timeout=30)
+            except subprocess.CalledProcessError as error:
+                raise ValueError("installed missing-evidence probe failed: " + error.stderr.strip()[-400:]) from error
+        negative = json.loads(result.stdout)
+        if (negative.get("missing_evidence_refused") is not True
+            or negative.get("missing_evidence_scratch_preserved") is not True
+            or not negative.get("refusal", "").startswith("retained build artifact unavailable:")):
+            raise ValueError("installed probe did not refuse the fixture's missing evidence")
+
+        cleanup = api.call("PUT", route, {
+            "host":str(host), "verification":verification, "publication":lineage["publication"],
+            "release":release_id, "generation":deployed["generation"], "commit":deployed["commit"],
+            "artifact_sha256":artifact, **copies,
+        })
+        owned = disposable_builds["owned"]["id"]
+        if (cleanup["state"] != "removed" or cleanup["build"] != owned
+            or cleanup["other_build"] != disposable_builds["neighbor"]["id"]
+            or cleanup["artifact_sha256"] != artifact or cleanup["owned_scratch_before"] is not True
+            or cleanup["owned_scratch_after"] is not False or cleanup["other_scratch_preserved"] is not True):
+            raise ValueError("installed cleanup did not observe removal of only the settled case build target")
+
+        artifact_path = route + "/" + identifier(owned)
+        request = Request(api.url + artifact_path, headers={"Authorization":"Bearer "+api.token})
+        with api.http.open(request, timeout=30) as retrieved:
+            retrieved_digest = hashlib.file_digest(retrieved, "sha256").hexdigest()
+        if retrieved_digest != artifact:
+            raise ValueError("post-cleanup build download differs from its retained digest")
+        post = {label:retrieve(label, reference, "after")["id"] for label, reference in
+                (("patch", patch), ("regression", regression), ("retained", retained))}
+        for ident in post.values():
+            self.core.call("PUT", f"/handoffs/{identifier(ident)}/flow-acceptor", {})
+        _, serving = self.inspect(host, deployed)
+        if serving["generation"] != deployed["generation"]:
+            raise ValueError("disposable generation changed during the scratch probe")
+
+        proof = retain(self.core, "proof", encode({
+            **lineage, "retained":retained,
+            "proof":{"cleanup":cleanup, "missing_evidence":negative, "receipt_reads_after_cleanup":post,
+                     "build_download_after_cleanup":{"path":artifact_path, "sha256":retrieved_digest}},
+        }))
+        self.core.call("PUT", f"/handoffs/{identifier(proof['invocation'])}/flow-acceptor", {})
+        return proof
+
     def observe(self, work, target, host):
         tool="maintenance.promote.v1" if target=="production" else "maintenance.deploy.v1"
         deployed=self.receipt(work["input"]["deployment_receipt"],tool)
@@ -169,7 +320,15 @@ class NativeTargets:
             if value!=check["equals"]:
                 raise ValueError("installed API failed acceptance at "+path)
             receipts.append({"path":path,"observed":value})
-        return {**deployed,"generation":state["generation"],"api_evidence":receipts}
+        result = {**deployed,"generation":state["generation"],"api_evidence":receipts}
+        if target == "disposable":
+            publication = self.record(deployed["publication_receipt"], "case.publish.v1")
+            case = self.occurrence(publication)
+            if case["issue"] == SCRATCH_CLEANUP_ISSUE:
+                if state["generation"] != deployed["generation"]:
+                    raise ValueError("scratch acceptance requires the generation settled by Deploy")
+                result["scratch_probe"] = self.scratch_cleanup_probe(api, host, work, deployed, publication["result"], case)
+        return result
 
     def run(self, work):
         target,mutating=OPERATIONS[work["tool"]]
