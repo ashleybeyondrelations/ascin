@@ -14,6 +14,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Mutex;
+
+const OWNER_ANSWER_MAX_BYTES: usize = 4096;
+
 fn conflict(msg: &str) -> HttpError {
     (StatusCode::CONFLICT, msg.into())
 }
@@ -96,6 +99,7 @@ struct RequiredGrant {
 fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     let row:Option<String>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
         'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
+        'role',json_extract(o.request,'$.role'),
         'origin_job',(SELECT job FROM calls WHERE id=o.issue),'continuation',(SELECT answer FROM continuations WHERE parent=o.id),
         'exports',json((SELECT json_group_array(json_object('id',e.id,'tool',e.tool,'result',json(e.result))) FROM calls e
         JOIN json_each(r.result,'$.evidence') ref ON e.id=ref.value WHERE c.state='succeeded')),
@@ -121,11 +125,19 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
             coalesce((SELECT compile_failed FROM rework WHERE id=?2),0)",
         params![value["issue"].as_str(), id], |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    value["awaiting_owner"] = json!(
-        value["continuation"].is_null()
-            && (matches!(outcome, Some("clarification" | "blocked"))
-                || ((outcome == Some("failed") || compile_failed) && failures >= 2))
-    );
+    let awaiting_owner = value["continuation"].is_null()
+        && (matches!(outcome, Some("clarification" | "blocked"))
+            || ((outcome == Some("failed") || compile_failed) && failures >= 2));
+    if awaiting_owner && outcome == Some("clarification") {
+        let question = value["report"]["detail"].clone();
+        let role = value["role"].clone();
+        value["scope_gate"] = json!({
+            "question": question,
+            "role": role,
+            "decisions": [{"type":"string","non_blank":true,"max_bytes":OWNER_ANSWER_MAX_BYTES}],
+        });
+    }
+    value["awaiting_owner"] = json!(awaiting_owner);
     Ok(Some(value))
 }
 pub async fn get(
@@ -153,7 +165,7 @@ pub async fn resume(
 ) -> Result<StatusCode, HttpError> {
     let db = h.db.lock().unwrap();
     writable(&db)?;
-    if answer.trim().is_empty() || answer.len() > 4096 {
+    if answer.trim().is_empty() || answer.len() > OWNER_ANSWER_MAX_BYTES {
         return Err(conflict("expected a bounded owner decision"));
     }
     let job: String = db

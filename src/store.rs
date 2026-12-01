@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 33] = [
+const MIGRATIONS: [(&str, &str); 34] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -91,6 +91,10 @@ const MIGRATIONS: [(&str, &str); 33] = [
     (
         "preflight-artifact.v33",
         include_str!("preflight_artifact.sql"),
+    ),
+    (
+        "originating-thread.v34",
+        include_str!("originating_thread.sql"),
     ),
 ];
 

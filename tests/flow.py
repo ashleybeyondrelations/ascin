@@ -16,6 +16,8 @@ sys.path.insert(0,str(PROJECT/"flow"))
 from ascin_flow import Client
 from enroll import enroll, enroll_native_delivery
 from native_release import invoke
+import originating_thread as thread
+from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
 
 
 def exercise(root):
@@ -42,14 +44,31 @@ def exercise(root):
     core=subprocess.Popen([HUB,repo,root/"core"],stdout=subprocess.PIPE,text=True,env={**os.environ,"ASCIN_PORT":"0",
         "ASCIN_TOKEN":token,"ASCIN_SERVING_SOURCE":base,"ASCIN_SERVING_REPOSITORY":str(repo),"ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py")})
     flow=None
+    relay=None
     try:
         url=core.stdout.readline().strip()
         admin=Client(url,token)
         keys=root/"keys"
         route=PROJECT/"flow/native-maintenance.json"
+        thread_id=os.environ.get("ASCIN_TEST_ORIGIN_THREAD")
+        relay_token=secrets.token_hex(32) if thread_id else None
         os.environ["ASCIN_TOKEN"]=token
-        enroll(url,keys,json.loads(route.read_text()))
+        enroll(url,keys,json.loads(route.read_text()),
+               thread_relay_digest=hashlib.sha256(relay_token.encode()).hexdigest() if relay_token else None)
         del os.environ["ASCIN_TOKEN"]
+        if thread_id:
+            socket=Path(os.environ["ASCIN_TEST_APP_SOCKET"])
+            account=os.environ["ASCIN_TEST_APP_ACCOUNT"]
+            binary=os.environ.get("ASCIN_TEST_APP_CODEX", "codex")
+            app=CodexApp(lambda: codex_proxy(binary,socket),account,thread_id)
+            private, public = root/"thread-signing.pem", root/"thread-public.pem"
+            subprocess.run(["openssl","genpkey","-algorithm","EC","-pkeyopt","ec_paramgen_curve:P-256",
+                            "-out",str(private)],check=True)
+            subprocess.run(["openssl","pkey","-in",str(private),"-pubout","-out",str(public)],check=True)
+            relay=ThreadRelay(app,"flow-rehearsal","owner",public,open_posts(root/"thread-relay.sqlite"),url)
+            relay_receiver=Client(url+"/receivers/"+thread.RECEIVER,relay_token)
+            relay.health(relay_receiver)
+            admin.call("PUT",f"/connectors/{thread.RECEIVER}/1/select",{})
         def member(name):
             return Client(url,(keys/name).read_text())
         flow_client=member("flow-route")
@@ -66,6 +85,8 @@ def exercise(root):
         reject(403,lambda:owner.call("PUT","/invocations/feature-one",start))
         for verb in ("start","status"):
             security.call("PUT","/grants/permit-"+verb,{"recipient":"owner","job":"feature","tool":"flow."+verb+".v1"})
+        if relay:
+            start["input"]["originating_thread"]=relay.enroll(thread_id,"feature","feature-one",private)
         # An independently enrolled deployment target exercised through normal Core calls.
         admin.call("PUT","/connectors/target/1",{"endpoint":"https://target.invalid","credential_ref":"target","expected_site":"test"})
         secret=secrets.token_hex(32)
@@ -78,15 +99,32 @@ def exercise(root):
         del os.environ["ASCIN_TOKEN"]
 
         def launch():
-            return subprocess.Popen([sys.executable,"-B",PROJECT/"flow/ascin_flow.py",url,"flow",root/"flow.sqlite",route],
-                env={**os.environ,"ASCIN_FLOW_TOKEN":(keys/"flow-route").read_text(),"ASCIN_RECEIVER_TOKEN":(keys/"flow-receiver").read_text(),
-                     "ASCIN_FLOW_DELIVERY_TOKEN":deployer.token,"ASCIN_FLOW_COMPILER_TOKEN":member("flow-compile").token})
+            command=[sys.executable,"-B",PROJECT/"flow/ascin_flow.py",url,"flow",root/"flow.sqlite",route]
+            env={**os.environ,"ASCIN_FLOW_TOKEN":(keys/"flow-route").read_text(),"ASCIN_RECEIVER_TOKEN":(keys/"flow-receiver").read_text(),
+                 "ASCIN_FLOW_DELIVERY_TOKEN":deployer.token,"ASCIN_FLOW_COMPILER_TOKEN":member("flow-compile").token}
+            if relay:
+                command.extend(["--thread-public-key",str(public)])
+                env["ASCIN_FLOW_THREAD_DELIVERY_TOKEN"]=member(thread.DELIVERY).token
+            return subprocess.Popen(command,env=env)
+
+        def case_status(invocation):
+            path="/invocations/"+invocation
+            response=owner.call("PUT",path,{"tool":"flow.status.v1","job":"feature","input":{"issue":"feature-one"}})
+            for _ in range(100):
+                if response["state"]=="succeeded":
+                    return response["result"]
+                time.sleep(.05)
+                response=owner.call("GET",path)
+            raise AssertionError(response)
         flow=launch()
         owner.call("PUT","/invocations/feature-one",start)
         stopped=False
         outstanding=False
         stale_granted=None
         continued=False
+        scope_answers=set()
+        scope_proof=None
+        relay_ack=None
         deployed=None
         artifact=None
         state={}
@@ -106,8 +144,66 @@ def exercise(root):
             issue,stage,status,detail,position=rows[0]
             state=rows[0]
             if status=="blocked":raise AssertionError(state)
-            if history and history[-1]["report"]["outcome"]=="clarification":
-                owner.call("PUT","/occurrences/"+history[-1]["id"]+"/continue","The expected count is two.")
+            if relay:
+                relay_ack=relay.receive(relay_receiver) or relay_ack
+            if scope_proof:
+                gate, before, pins, post, text = scope_proof
+                successors=[r for r in history if r["parent"]==gate["id"]]
+                if successors:
+                    after=case_status("scope-resumed")
+                    assert len(successors)==1 and successors[0]["issue"]==before["id"]==after["id"]
+                    assert before["digest"]==after["digest"]
+                    [resumed_step]=[step for step in after["steps"]
+                                    if step["receipt"] and step["receipt"]["id"]==successors[0]["id"]]
+                    assert resumed_step["position"]==before["position"]
+                    assert admin.call("GET","/jobs/"+gate["job"])["source_commits"]==pins
+                    assert before["case_sources"]["evidence"]
+                    assert all(e in after["case_sources"]["evidence"] for e in before["case_sources"]["evidence"])
+                    assert [decision for decision in after["case_sources"]["owner_decisions"]
+                            if decision["parent"]==gate["id"]]==[
+                                {"parent":gate["id"],"decision":"The expected count is two."}]
+                    with app.connect() as rpc:
+                        saved=app.read_thread(rpc,history=True)
+                    matches=[item["id"] for turn in saved["turns"] for item in turn["items"]
+                             if item["type"]=="userMessage" and any(
+                                 part.get("text")==text for part in item["content"])]
+                    assert matches==[post["follow_up"]]
+                    delivery=admin.call("GET","/invocations/"+relay_ack["id"])
+                    assert delivery["state"]=="succeeded" and delivery["result"]==post
+                    print(json.dumps({"app_item":post,"relay_receipt":delivery["id"],
+                                      "core_gate":gate,"flow_status":after,
+                                      "saved_pins":pins,"successor":successors[0]["id"]}),flush=True)
+                    return
+            if history and history[-1]["report"]["outcome"]=="clarification" and history[-1]["id"] not in scope_answers:
+                gate_id=history[-1]["id"]
+                gate=owner.call("GET","/occurrences/"+gate_id)
+                assert gate["scope_gate"]=={
+                    "role":"scoper.flow.v1", "question":history[-1]["report"]["detail"],
+                    "decisions":[{"type":"string","non_blank":True,"max_bytes":4096}],
+                }
+                if relay:
+                    notice=thread.packet_id(issue,gate_id)
+                    posted=relay.posts.execute("SELECT content,item FROM follow_ups WHERE notice=?",(notice,)).fetchone()
+                    if not posted or not posted[1]:
+                        time.sleep(.06)
+                        continue
+                    before=case_status("scope-waiting")
+                    assert before["state"]=="waiting" and before["owner_scope_notices"]==[{"gate":gate_id,"packet":notice}]
+                    pins=admin.call("GET","/jobs/"+gate["job"])["source_commits"]
+                    assert pins
+                path="/occurrences/"+gate_id+"/continue"
+                answer="The expected count is two."
+                reject(403,lambda:flow_client.call("PUT",path,answer))
+                owner.call("PUT",path,answer)
+                owner.call("PUT",path,answer)
+                decided=owner.call("GET","/occurrences/"+gate_id)
+                assert not decided["awaiting_owner"] and decided["continuation"]==answer
+                scope_answers.add(gate_id)
+                if relay:
+                    reject(409,lambda:owner.call("PUT",path,"A different answer."))
+                    binding,text=json.loads(posted[0])
+                    assert binding["thread"]==thread_id and text.endswith("\n\n"+gate["scope_gate"]["question"])
+                    scope_proof=(decided,before,pins,{"notice":notice,"thread":thread_id,"follow_up":posted[1]},text)
             if status=="waiting" and detail.startswith("job token allowance exhausted") and not continued:
                 assignment=detail.rsplit(" ",1)[-1]
                 before=admin.call("GET","/assignments/"+assignment)
@@ -197,6 +293,7 @@ def exercise(root):
                 if published:
                     break
             time.sleep(.06)
+        assert not relay, "the disposable thread rehearsal did not complete"
         assert state[2]=="eligible" and stopped and outstanding and deployed and continued,state
         assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile","Implementer","Deploy","Verify","Acceptor"]
         assert len({r["id"] for r in history})==len(history)
@@ -232,6 +329,8 @@ def exercise(root):
         print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],
               "published":deployed,"serving_count":2,"state":"eligible"}),flush=True)
     finally:
+        if relay:
+            relay.posts.close()
         if flow:
             flow.terminate();flow.wait(10)
         core.terminate();core.wait(10)

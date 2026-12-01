@@ -30,7 +30,8 @@ def perform(context):
         if "Mediator" not in context["history"]:
             yield report("mediate","Does this change require new access?")
         elif "owner_decision" not in context:
-            yield report("clarification","Specify the expected displayed count.")
+            read=yield task("source.read.v1",{"path":"counter.py"})
+            yield report("clarification","Specify the expected displayed count.",[read])
         else:
             read=yield task("source.read.v1",{"path":"counter.py"})
             yield report("passed","The deployed counter must return two.",[read])

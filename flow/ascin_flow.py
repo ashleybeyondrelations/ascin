@@ -7,11 +7,14 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import originating_thread as thread
 
 
 SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
@@ -62,6 +65,11 @@ def open_store(path):
         CREATE TABLE IF NOT EXISTS case_decisions(
             issue TEXT NOT NULL REFERENCES issues(id), parent TEXT NOT NULL,
             position INTEGER NOT NULL, decision TEXT NOT NULL, PRIMARY KEY(issue,parent));
+        CREATE TABLE IF NOT EXISTS originating_threads(
+            issue TEXT PRIMARY KEY REFERENCES issues(id), enrollment TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS originating_thread_notices(
+            issue TEXT NOT NULL REFERENCES originating_threads(issue), gate TEXT NOT NULL,
+            packet TEXT NOT NULL, PRIMARY KEY(issue,gate));
         -- Older Flow versions recorded a Core-approved decision only in its first handoff.
         INSERT OR IGNORE INTO case_decisions
             SELECT issue,json_extract(input,'$.parent'),position,
@@ -74,7 +82,10 @@ def open_store(path):
 
 
 class Flow:
-    def __init__(self, db, core, receiver, definition, delivery, compiler=None):
+    def __init__(self, db, core, receiver, definition, delivery, compiler=None, *,
+                 thread_delivery=None, thread_public_key=None):
+        self.thread_delivery = thread_delivery
+        self.thread_public_key = thread_public_key
         self.delivery = delivery
         self.compiler = compiler
         self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
@@ -103,6 +114,10 @@ class Flow:
                     if reference:
                         status["scratch_probe"] = reference
                     break
+        notices = [dict(row) for row in self.db.execute(
+            "SELECT gate,packet FROM originating_thread_notices WHERE issue=? ORDER BY rowid", (issue["id"],))]
+        if notices:
+            status["owner_scope_notices"] = notices
         if issue["state"] == "eligible" and self.eligibility_published(issue["id"]):
             batches = self.delivery.call("GET", "/production-eligibility/" + issue["id"])
             if isinstance(batches, dict):
@@ -112,6 +127,57 @@ class Flow:
             if batches and batches[-1]["stage"] == "accepted":
                 status.update(stage="AcceptProduction", state="accepted")
         return status
+
+    def start_issue(self, work):
+        ident = work["id"]
+        text = work["input"]["request"]
+        if not text.strip() or len(text.encode()) > 4096:
+            return {"error":"expected a feature request within 4096 bytes"}
+        enrollment = work["input"].get("originating_thread")
+        if "originating_thread" in work["input"]:
+            if self.thread_public_key is None or self.thread_delivery is None:
+                return {"error":"originating-thread callbacks are unavailable on this route"}
+            try:
+                binding = thread.verify_enrollment(enrollment, self.thread_public_key)
+            except (ValueError, OSError, TimeoutError, subprocess.TimeoutExpired):
+                return {"error":"invalid originating-thread enrollment"}
+            origin = work.get("origin", {})
+            owner = origin.get("owner")
+            if (not owner or origin.get("caller") != "participant:" + owner
+                    or (binding["owner"], binding["job"], binding["issue"]) != (owner, work["job"], ident)):
+                return {"error":"thread enrollment does not match the authenticated case owner and start"}
+        definition_digest = digest(self.definition)
+        self.db.execute(
+            "INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail) "
+            "VALUES(?,?,?,?,?,?,0,'running','')",
+            (ident, work["job"], text, encode(self.definition), definition_digest, self.definition["first"]))
+        if enrollment is not None:
+            self.db.execute("INSERT INTO originating_threads VALUES(?,?)", (ident, encode(enrollment)))
+        return {"issue":ident,"definition":definition_digest}
+
+    def notify_scope_gate(self, issue, predecessor):
+        scope = predecessor.get("scope_gate")
+        if not scope or self.thread_delivery is None:
+            return
+        gate = predecessor["id"]
+        enrollment = self.db.execute(
+            "SELECT enrollment FROM originating_threads WHERE issue=? AND NOT EXISTS("
+            "SELECT 1 FROM originating_thread_notices WHERE issue=? AND gate=?)",
+            (issue, issue, gate)).fetchone()
+        if not enrollment:
+            return
+        packet = thread.packet_id(issue, gate)
+        notice = {**scope, "issue":issue, "gate":gate, "notice":packet,
+                  "enrollment":json.loads(enrollment["enrollment"])}
+        try:
+            self.thread_delivery.call("PUT", f"/jobs/{thread.JOB}/messages/{packet}",
+                                      {"topic":thread.TOPIC, "body":notice})
+        except (URLError, TimeoutError, ConnectionError) as error:
+            print(f"Owner scope notice {packet} could not be queued: {error}", file=sys.stderr, flush=True)
+            return
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO originating_thread_notices VALUES(?,?,?)",
+                            (issue, gate, packet))
 
     def receive(self):
         work = self.receiver.call("POST","/claim")
@@ -125,14 +191,7 @@ class Flow:
                 outcome = json.loads(saved["outcome"])
             else:
                 if work["tool"] == "flow.start.v1":
-                    ident = work["id"]
-                    text = work["input"]["request"]
-                    if not text.strip() or len(text.encode()) > 4096:
-                        outcome = {"error":"expected a feature request within 4096 bytes"}
-                    else:
-                        self.db.execute("INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail) VALUES(?,?,?,?,?,?,0,'running','')",
-                            (ident,work["job"],text,encode(self.definition),digest(self.definition),self.definition["first"]))
-                        outcome = {"issue":ident,"definition":digest(self.definition)}
+                    outcome = self.start_issue(work)
                 elif work["tool"] == "flow.status.v1":
                     issue = self.db.execute("SELECT * FROM issues WHERE id=? AND job=?",(work["input"]["issue"],work["job"])).fetchone()
                     outcome = self.describe(issue) if issue else {"error":"issue outside caller job"}
@@ -278,6 +337,7 @@ class Flow:
                 if predecessor["awaiting_owner"]:
                     with self.db:
                         self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",("owner decision required: "+context.get("compile_diagnostic", predecessor["report"]["detail"]),issue["id"]))
+                    self.notify_scope_gate(issue["id"], predecessor)
                     return
                 if predecessor["continuation"]:
                     decision=predecessor["continuation"]
@@ -443,7 +503,12 @@ def main():
     parser.add_argument("state",type=Path)
     parser.add_argument("definition",type=Path)
     parser.add_argument("--once",action="store_true")
+    parser.add_argument("--thread-public-key", type=Path, help="enable originating-thread opt-in on a disposable route")
     args=parser.parse_args()
+    thread_token = os.environ.get("ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
+    if args.thread_public_key and not thread_token:
+        parser.error("--thread-public-key requires ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
+    thread_delivery = Client(args.core, thread_token) if args.thread_public_key else None
     os.umask(0o077)
     core=Client(args.core,os.environ["ASCIN_FLOW_TOKEN"])
     receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
@@ -454,7 +519,8 @@ def main():
         compiler_token = os.environ.get("ASCIN_FLOW_COMPILER_TOKEN")
         compiler = Client(args.core, compiler_token) if compiler_token else None
         delivery = Client(args.core, os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"]))
-        flow = Flow(db, core, receiver, definition, delivery, compiler)
+        flow = Flow(db, core, receiver, definition, delivery, compiler,
+                    thread_delivery=thread_delivery, thread_public_key=args.thread_public_key)
         health_at=0
         while True:
             try:

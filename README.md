@@ -31,6 +31,31 @@ python3 flow/ascin_flow.py "$CORE_URL" flow "$FLOW_STATE" flow/maintenance.json
 
 Enrollment reads `ASCIN_TOKEN`. Flow reads `ASCIN_FLOW_TOKEN`, `ASCIN_RECEIVER_TOKEN` and optionally `ASCIN_FLOW_DELIVERY_TOKEN`. Use a protected local state directory. The feature caller needs a job on the Flow receiver and a grant for `flow.start.v1`. Invoke it with a `request` string. Use the returned issue ID with `flow.status.v1` from the same job. An owner answers a clarification or approves further rework with a JSON string at `PUT /occurrences/{id}/continue`. The independent approver grants publication for the exact passing check and deployment for the exact publication. A target implements `maintenance.deploy.v1` and `maintenance.observe.v1` and returns the serving commit on observation.
 
+#### Originating-thread scope notices
+
+The disposable callback uses the Codex app-server control socket shared with the app client. Run the relay on that app host under the authenticated ChatGPT account. Pin the account email, its Core participant ID, and the exact Codex thread ID in the relay configuration. Keep the socket access, signing key, Core receiver token, and relay state on the app host. Generate an EC P-256 signing key with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256` and export the public key with `openssl pkey -pubout`.
+
+- Pass the SHA-256 of the receiver token to `flow/enroll.py --thread-relay-token-sha256`. Start the relay with `ASCIN_THREAD_RELAY_TOKEN` and a persistent SQLite path. Select receiver revision 1 after the relay reports health with the Core operator's `PUT /connectors/flow-thread-relay/1/select` and an empty JSON object.
+- Start Flow with `--thread-public-key PUBLIC_KEY` and `ASCIN_FLOW_THREAD_DELIVERY_TOKEN` from the enrolled `flow-thread-delivery` key file.
+- In the originating app thread, choose to opt in and use the relay's `start` command for that thread. It checks the signed-in Codex account and reads the selected thread through the app-server. It uses `ASCIN_THREAD_OWNER_TOKEN` to submit `flow.start.v1` with the signed binding. The owner still needs the ordinary Core job and start grant.
+
+Use these arguments for both relay commands. Set the two Core bearer tokens in their respective command environments.
+
+```sh
+python3 flow/thread_relay.py --socket "$CODEX_SOCKET" --site "$APP_SITE" \
+  --account "$APP_ACCOUNT" --owner "$CORE_OWNER" --allowed-thread "$THREAD_ID" \
+  --public-key "$PUBLIC_KEY" "$CORE_URL" serve --state "$RELAY_STATE"
+
+python3 flow/thread_relay.py --socket "$CODEX_SOCKET" --site "$APP_SITE" \
+  --account "$APP_ACCOUNT" --owner "$CORE_OWNER" --allowed-thread "$THREAD_ID" \
+  --public-key "$PUBLIC_KEY" "$CORE_URL" start --thread "$THREAD_ID" \
+  --job "$OWNER_JOB" --issue "$START_INVOCATION" --private-key "$PRIVATE_KEY" < request.txt
+```
+
+The follow-up enters the enrolled thread as a Codex turn input. The relay confirms the exact recorded text in that thread and returns its app item ID to Core. Replaying a confirmed notice returns the recorded ID. A reserved notice without a confirmed app item requires review. The notice contains the authenticated Core continuation URL. Submit an answer as a JSON string with the owner's Core credential.
+
+For an installed rehearsal, set `ASCIN_TEST_ORIGIN_THREAD`, `ASCIN_TEST_APP_ACCOUNT`, and `ASCIN_TEST_APP_SOCKET` to an opted-in disposable Codex thread, its signed-in ChatGPT account, and its daemon socket. Run the Linux Flow rehearsal below on the app host. It emits the app item reference, Core continuation readback, and resumed Flow status. Open that thread in the app and capture the visible follow-up with those receipts.
+
 The Linux rehearsal provisions a disposable repository, approval identities, deployment target and scripted provider. It covers independent regression authoring, two rejected patches, owner-authorized continuation, Flow restart, publication, deployment and readback.
 
 ```sh

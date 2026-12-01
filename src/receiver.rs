@@ -155,6 +155,16 @@ pub async fn claim(
     };
     let input: Value = serde_json::from_str(&input).map_err(internal)?;
     let mut payload = json!({"id":id,"job":job,"tool":tool,"input":input});
+    if receiver == "flow" && tool == "flow.start.v1" && input.get("originating_thread").is_some() {
+        let (caller, owner): (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT c.caller,j.owner FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(internal)?;
+        payload["origin"] = json!({"caller":caller,"owner":owner});
+    }
     if let Some(binding) = crate::connectors::binding(&tx, &id).map_err(internal)? {
         payload["binding"] = binding;
     }

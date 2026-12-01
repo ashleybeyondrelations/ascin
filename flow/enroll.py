@@ -9,6 +9,7 @@ import secrets
 import time
 
 from ascin_flow import Client, encode
+import originating_thread as thread
 
 HERE=Path(__file__).resolve().parent
 RECEIVER="ascin.coordination"
@@ -110,7 +111,7 @@ def enroll_preflight(admin, keys):
     admin.call("PUT", "/dispatch-grants/flow-route/flow-repair")
 
 
-def enroll(url,keys,route):
+def enroll(url,keys,route, *, thread_relay_digest=None):
     admin=Client(url,os.environ["ASCIN_TOKEN"])
     keys.mkdir(mode=0o700,parents=True,exist_ok=True)
     def put(path,body=None):
@@ -139,10 +140,15 @@ def enroll(url,keys,route):
     bindings=receiver.call("GET","/connectors")
     serving=next(b["serving"] for b in bindings if b["revision"]==1)
     put("/connectors/flow/1/select",{"expected_serving":serving})
+    enrollment_schema = object_schema({key: {"type":"string"} for key in thread.ENROLLMENT_FIELDS})
     for tool,field in (("flow.start.v1","request"),("flow.status.v1","issue")):
+        properties = {field:{"type":"string"}}
+        if tool == "flow.start.v1":
+            properties["originating_thread"] = enrollment_schema
         put("/connectors/flow/operations/"+tool,{"description":"Start a maintenance issue" if field=="request" else "Read this job's issue",
-            "input_schema":{"type":"object","properties":{field:{"type":"string"}},"required":[field],"additionalProperties":False},
-            "output_schema":{"type":"object"}})
+            "input_schema":object_schema(properties, [field]), "output_schema":{"type":"object"}})
+    if thread_relay_digest:
+        enroll_thread_relay(url, keys, put, register, participant, enrollment_schema, thread_relay_digest)
     participant("flow-route","monitor.v1","flow")
     put("/dispatch-origins/flow-route/flow/flow.start.v1")
     roles=dict(ROLES)
@@ -171,6 +177,38 @@ def enroll(url,keys,route):
         put("/grant-managers/"+name,{"participant":"flow-security-admin","role":role,"receiver":"flow","tool":tool})
 
 
+def object_schema(properties, required=None):
+    return {"type":"object", "properties":properties,
+            "required":list(properties) if required is None else required, "additionalProperties":False}
+
+
+def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema, token_digest):
+    put(f"/connectors/{thread.RECEIVER}/1", {
+        "endpoint":"https://ascin-thread-relay.invalid", "credential_ref":"thread_relay",
+        "expected_site":thread.SITE})
+    put(f"/receivers/{thread.RECEIVER}/credential", {"token_sha256":token_digest})
+    properties = {key:{"type":"string"} for key in ("issue", "gate", "notice", "question", "role")}
+    properties["enrollment"] = enrollment_schema
+    properties["decisions"] = {"type":"array", "items":object_schema({
+        "type":{"type":"string"}, "non_blank":{"type":"boolean"}, "max_bytes":{"type":"integer"}})}
+    put(f"/connectors/{thread.RECEIVER}/operations/{thread.TOOL}", {
+        "description":"Post the opted-in owner scope question in the originating app thread",
+        "input_schema":object_schema(properties),
+        "output_schema":object_schema({key:{"type":"string"} for key in ("thread", "notice", "follow_up")})})
+    role = "thread-delivery.v1"
+    register({"kind":"scoped-role", "id":role, "definition":{
+        "name":"Thread delivery", "purpose":"Deliver Flow owner scope notices.",
+        "handoff":"Return the posted app follow-up reference.",
+        "receiver":thread.RECEIVER, "job_type":"ascin.monitor.v1", "source_set":"ascin.no-sources.v1",
+        "profile":"sol-6.1-medium.v1", "completion":thread.TOOL, "actions":[thread.TOOL]}})
+    participant(thread.DELIVERY, role, thread.RECEIVER)
+    client = Client(url, credential(keys, thread.DELIVERY))
+    client.call("PUT", f"/jobs/{thread.JOB}", {"job_type":"ascin.monitor.v1", "receiver":thread.RECEIVER})
+    client.call("PUT", f"/jobs/{thread.JOB}/subscriptions/flow-owner-scope", {
+        "topic":thread.TOPIC, "sender":"participant:" + thread.DELIVERY, "tool":thread.TOOL,
+        "template":{"$packet":"/body"}})
+
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core")
@@ -178,10 +216,12 @@ if __name__=="__main__":
     parser.add_argument("--definition",type=Path,default=HERE/"maintenance.json")
     parser.add_argument("--native-receiver", help="enrolled receiver for the native maintenance operations")
     parser.add_argument("--production-receiver", help="separately enrolled batch production receiver")
+    parser.add_argument("--thread-relay-token-sha256", help="digest of the Core receiver token held by the app relay")
     args=parser.parse_args()
     if args.production_receiver and not args.native_receiver:
         parser.error("--production-receiver requires --native-receiver")
     os.umask(0o077)
-    enroll(args.core,args.credentials,json.loads(args.definition.read_text()))
+    enroll(args.core, args.credentials, json.loads(args.definition.read_text()),
+           thread_relay_digest=args.thread_relay_token_sha256)
     if args.native_receiver:
         enroll_native_delivery(args.core,args.credentials,args.native_receiver,args.production_receiver)

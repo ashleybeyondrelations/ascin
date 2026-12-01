@@ -309,6 +309,26 @@ _SEED_UPDATES = {
 _RETIRED_TESTER_ACTIONS = {("tester.v1", "coordination.check.v1"), ("tester.v1", "tool.validate.v1")}
 
 
+def _upgrade_flow_start(old: dict) -> dict:
+    definition = json.loads(old["definition"])
+    prior = {
+        "additionalProperties":False, "properties":{"request":{"type":"string"}},
+        "required":["request"], "type":"object",
+    }
+    if definition.get("protocol") != "receiver-json.v1" or definition.get("input_schema") != prior:
+        return old
+    fields = ("app_user", "host", "issue", "job", "owner", "signature", "thread")
+    prior["properties"] = {
+        "originating_thread":{
+            "additionalProperties":False, "properties":{field:{"type":"string"} for field in fields},
+            "required":list(fields), "type":"object",
+        },
+        **prior["properties"],
+    }
+    definition["input_schema"] = prior
+    return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
+
+
 def verify_continuity(before: dict, after: dict) -> None:
     """Raise ValueError if any historical record or reference was lost/changed.
 
@@ -331,6 +351,10 @@ def verify_continuity(before: dict, after: dict) -> None:
                 version, column, previous, replacement = update
                 if start < version <= end and old.get(column) == previous:
                     old = {**old, column: replacement}
+            if (category == "tools" and key == ("flow.start.v1",) and start < 34 <= end
+                    and any(row["receiver"] == "flow" and row["tool"] == key[0]
+                            for row in before["records"]["receiver_operations"])):
+                old = _upgrade_flow_start(old)
             if key not in new_rows:
                 raise ValueError(f"missing historical record in {category}: {key!r}")
             new = new_rows[key]
