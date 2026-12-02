@@ -76,6 +76,12 @@ Give Batcher a change with independently deliverable parts and a second change w
 
 Start Flow 2 against an **existing** batch job and revision. Bind the caller, authority, target, stable request/attempt ID, requested member versions, expected GitHub `main` head and independently observed production release, artifact and generation. Close that revision to ordinary arrivals. Replaying the request returns the admitted attempt. A stale revision or changed request with the same ID is rejected. Queue another request for a busy target and recheck the baseline on admission to the effect. Hand off the frozen snapshot, visible wait and proof Batcher can still place later work elsewhere.
 
+### P3-07A.2d.1 Prepare the batch request for owner approval
+
+**Assignment.** Let an authorized owner approve a ready batch by job number from the existing owner interface. Use the existing batch lookup to answer questions about its contents. Flow resolves the current membership revision, enrolled delivery definition, canonical main head, and production release and generation. Bind the approval to those values and submit through the existing admission contract with a stable attempt ID. If those inputs change before work starts, show what changed and ask for fresh approval. A busy target can queue the approved request and recheck it on admission.
+
+**Stop point.** Look up and report the contents of a batch of two accepted jobs. Give Flow the owner’s approval with the batch job number alone and verify it opens one attempt. Replay the approval after restart, reject a caller outside the batch’s authority, and surface a changed revision or starting state before starting work. [Current admission](../src/production_batch.rs) · [Owner interface](../IMPLEMENTATION-BRIEFS.md#p3-083-route-callbacks-to-the-job-owner)
+
 ## P3-07A.2e Compose the candidate and revise membership
 
 Implementer composes the reviewed changes against the expected canonical main head. Account for production-only changes and published changes awaiting deployment. Record how the proposed release preserves or intentionally replaces affected behavior. Migrator handles the transition from the actual installed state. Exercise an unresolvable conflict. Keep the original membership, create a successor revision listing actual inclusions and dependent exclusions, and give every excluded unit a reason and next owner. Still-valid work returns to Batcher, source defects to coding and review, and scope or authority questions to Mediator. If a changed selection exceeds the request’s authority, hold for the revised approval. Renew affected checks. Hand off the candidate commit, actual membership, member-to-change mapping and evidence for any resolutions.
@@ -129,6 +135,10 @@ Implement the native receiver operations that stage, install, observe and recove
 ## P3-07A.3e Report the batch and member lifecycle
 
 Extend the existing Flow status operation so a caller can follow either an authorized member or the batch job. Show placement or a named hold, requested and actual membership revisions, current attempt and waiting party, individual results, what is currently serving, and cleanup disposition. Follow a split member across two batches, a deferred member returned to Batcher and an installed member that later rolls back. Verify the original pass stays visible on its release, current availability follows the observed target and other jobs’ private evidence remains scoped. Link any originating-thread notices to the same receipts.
+
+### Follow-on batch interface
+
+Build the browse and detail interface as a separate client process. List ready batches from authorized data. Use the batch lookup and Flow status operation to show members and delivery state. Use the same approval-by-job-number action. Flow and Coordination retain responsibility for admission and permissions. The first installed batch proof can use the existing owner interface and operator lookup.
 
 ## P3-07A.4 Prove the first batch rollout
 
