@@ -167,6 +167,7 @@ fn reuse_role_thread(
         "SELECT a.session, json_extract(a.settings,'$.role_thread_number'),
                 o.issue=current.issue AS same_case,
                 (coalesce(json_extract(a.settings,'$.role_thread_busy_until'),0)>unixepoch()
+                 OR coalesce(reset.state IN ('remote-queued','remote-running'),0)
                  OR EXISTS (SELECT 1 FROM occurrences pending JOIN calls p ON p.id=pending.id
                    WHERE pending.issue=o.issue AND pending.id<>?1 AND (
                        p.state IN ('queued','running','waiting','handoff','interrupted')
@@ -181,6 +182,7 @@ fn reuse_role_thread(
          LEFT JOIN production_eligibility accepted ON accepted.issue=o.issue
          LEFT JOIN cancelled_jobs closed ON closed.job=origin.job
          LEFT JOIN calls report ON report.id=o.report
+         LEFT JOIN calls reset ON reset.id=json_extract(a.settings,'$.role_thread_initial_reset')
          WHERE a.session IS NOT NULL AND json_extract(a.settings,'$.role_thread_project')=?2
            AND json_extract(a.settings,'$.role_thread_scope')=?3
            AND json_type(a.settings,'$.role_thread_number')='integer'
@@ -282,8 +284,10 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
     loop {
         let row = tx
         .query_row(
-            "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition,a.completion_tool
+            "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition,a.completion_tool,
+                    coalesce(reset.state IN ('remote-queued','remote-running'),0)
         FROM calls c JOIN assignments a ON c.id=a.invocation JOIN tools t ON t.id=c.tool
+        LEFT JOIN calls reset ON reset.id=json_extract(a.settings,'$.role_thread_initial_reset')
         WHERE c.state='queued' AND coalesce(json_extract(a.settings,'$.role_thread_retry_at'),0)<=unixepoch()
         ORDER BY c.rowid LIMIT 1",
             [],
@@ -295,14 +299,21 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
                     r.get(3)?,
                     r.get::<_, String>(4)?,
                     r.get(5)?,
+                    r.get::<_, bool>(6)?,
                 ))
             },
         )
         .optional()?;
-        let Some((id, job, settings, instructions, definition, completion_tool)) = row else {
+        let Some((id, job, settings, instructions, definition, completion_tool, reset_pending)) =
+            row
+        else {
             tx.commit()?;
             return Ok(None);
         };
+        if reset_pending {
+            defer_for_writer(&tx, &id, WRITER_RETRY_SECONDS)?;
+            continue;
+        }
         let project = std::env::var("ASCIN_CODEX_PROJECT_ID").unwrap_or_default();
         let project = project.trim();
         let mut settings: Value = serde_json::from_str(&settings)?;
@@ -555,6 +566,18 @@ fn execute(
                     }
                     started = true;
                     send(&mut output, &json!({"ok":true}))?;
+                }
+                Some("desktop_opened")
+                    if started
+                        && previous.is_none()
+                        && number.is_some()
+                        && a.settings["role_thread_reuse"].is_null() =>
+                {
+                    db.lock().expect("database lock").execute(
+                        "UPDATE assignments SET settings=json_set(settings,'$.role_thread_desktop_opened',json('true'))
+                         WHERE invocation=?",
+                        [&a.id],
+                    )?;
                 }
                 Some("call" | "collect") if started => {
                     let (tool, work) = if event["event"] == "collect" {
@@ -873,13 +896,18 @@ mod tests {
         let db = role_thread_db()?;
         db.execute_batch(
             "INSERT INTO calls(id,state,result,job) VALUES ('case','succeeded',NULL,'job'), ('old','succeeded',NULL,NULL),
-                ('next','queued',NULL,NULL);
+                ('next','queued',NULL,NULL), ('reset','remote-queued',NULL,NULL);
              INSERT INTO assignments VALUES
                ('old',json_object('role_thread_project','ascin','role_thread_scope','same',
-                   'role_thread_number',1,'role_thread_naming','underscore'),'thread'),
+                   'role_thread_number',1,'role_thread_naming','underscore','role_thread_initial_reset','reset'),'thread'),
                ('next','{}',NULL);
              INSERT INTO occurrences VALUES ('old','case',NULL), ('next','case',NULL);",
         )?;
+        assert_eq!(
+            reuse_role_thread(&db, "next", "ascin", "same")?,
+            RoleThread::Waiting
+        );
+        db.execute("UPDATE calls SET state='succeeded' WHERE id='reset'", [])?;
         assert_eq!(
             reuse_role_thread(&db, "next", "ascin", "same")?,
             RoleThread::Reserved

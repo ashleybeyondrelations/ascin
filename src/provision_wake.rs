@@ -17,6 +17,7 @@ WITH context AS (
     FROM occurrences o
 ), lanes AS (
     SELECT a.rowid seq,a.invocation,a.session,c.state,origin.job,
+      json_extract(a.settings,'$.role_thread_desktop_opened') desktop_opened,
       closed.job IS NOT NULL closed, e.issue IS NOT NULL accepted,
       CASE
         WHEN o.role='production-acceptor.flow.v1'
@@ -38,11 +39,14 @@ WITH context AS (
 SELECT l.invocation,l.session,coalesce(json_extract(b.request,'$.batch_job'),l.job),l.batch
 FROM lanes l LEFT JOIN production_batches b ON b.id=l.batch
 LEFT JOIN cancelled_jobs batch_closed ON batch_closed.job=json_extract(b.request,'$.batch_job')
-WHERE ((l.batch IS NULL AND (l.closed OR l.accepted))
-  OR (json_type(b.request,'$.batch_job')='text' AND
-     (b.stage IN ('accepted','recovered') OR (b.stage='rejected' AND batch_closed.job IS NOT NULL))))
+WHERE ((l.invocation=?6 AND l.desktop_opened=1)
+  OR (?6 IS NULL
+      AND ((l.batch IS NULL AND (l.closed OR l.accepted))
+        OR (json_type(b.request,'$.batch_job')='text' AND
+           (b.stage IN ('accepted','recovered') OR (b.stage='rejected' AND batch_closed.job IS NOT NULL))))
+      AND coalesce(json_extract(b.request,'$.batch_job'),l.job)=?4 AND (?5 IS NULL OR l.batch=?5)))
   AND (l.state IN ('succeeded','failed','cancelled','expired')
-    OR (l.closed AND l.state='allowance-paused'))
+    OR ((l.closed OR l.invocation=?6) AND l.state='allowance-paused'))
   AND NOT EXISTS (SELECT 1 FROM assignment_calls ac JOIN calls c ON c.id=ac.invocation
     WHERE ac.assignment=l.invocation AND c.state IN
        ('queued','running','waiting','handoff','remote-queued','remote-running','interrupted'))
@@ -52,16 +56,22 @@ WHERE ((l.batch IS NULL AND (l.closed OR l.accepted))
         AND c.state IN ('queued','running','waiting','handoff','interrupted','allowance-paused')))
   AND NOT EXISTS (SELECT 1 FROM calls sent,json_each(sent.input,'$.assignments') member
     WHERE sent.job=?2 AND sent.tool=?3 AND member.value=l.invocation)
-  AND coalesce(json_extract(b.request,'$.batch_job'),l.job)=?4 AND (?5 IS NULL OR l.batch=?5)
 ORDER BY l.invocation";
 
-fn queue(db: &Connection, project: &str, case: &str, batch: Option<&str>) -> store::Result<()> {
+fn queue(
+    db: &Connection,
+    project: &str,
+    case: Option<&str>,
+    batch: Option<&str>,
+    first_open: Option<&str>,
+) -> store::Result<()> {
     let rows = {
         let mut query = db.prepare(LANES)?;
         let rows = query
-            .query_map(params![project.trim(), JOB, TOOL, case, batch], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
+            .query_map(
+                params![project.trim(), JOB, TOOL, case, batch, first_open],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
@@ -73,10 +83,20 @@ fn queue(db: &Connection, project: &str, case: &str, batch: Option<&str>) -> sto
     let id = format!("lane-wake-{}", &digest[..40]);
     let input = json!({"request_id":id,"threads":threads,"assignments":assignments});
     let actor = Actor::Participant(DISPATCHER.into());
-    match store::admit_as(db, &actor, &id, TOOL, Some(JOB), &input)? {
-        store::Admission::Accepted(_) => Ok(()),
-        _ => Err("the registered Provisioner wake was not admitted".into()),
+    if !matches!(
+        store::admit_as(db, &actor, &id, TOOL, Some(JOB), &input)?,
+        store::Admission::Accepted(_)
+    ) {
+        return Err("the registered Provisioner wake was not admitted".into());
     }
+    if let Some(assignment) = first_open {
+        db.execute(
+            "UPDATE assignments SET settings=json_set(settings,'$.role_thread_initial_reset',?2)
+             WHERE invocation=?1",
+            params![assignment, id],
+        )?;
+    }
+    Ok(())
 }
 
 fn project() -> Option<String> {
@@ -88,13 +108,16 @@ fn project() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-pub(crate) fn settled(db: &Connection, case: &str, batch: Option<&str>) {
-    let Some(project) = project() else {
-        return;
-    };
+fn enqueue(
+    db: &Connection,
+    project: &str,
+    case: Option<&str>,
+    batch: Option<&str>,
+    first_open: Option<&str>,
+) {
     let result = (|| -> store::Result<()> {
         db.execute_batch("SAVEPOINT queue_lane_wake")?;
-        if let Err(error) = queue(db, &project, case, batch) {
+        if let Err(error) = queue(db, project, case, batch, first_open) {
             db.execute_batch("ROLLBACK TO queue_lane_wake; RELEASE queue_lane_wake")?;
             return Err(error);
         }
@@ -103,6 +126,12 @@ pub(crate) fn settled(db: &Connection, case: &str, batch: Option<&str>) {
     })();
     if let Err(error) = result {
         eprintln!("desktop release queue: {error}");
+    }
+}
+
+pub(crate) fn settled(db: &Connection, case: &str, batch: Option<&str>) {
+    if let Some(project) = project() {
+        enqueue(db, &project, Some(case), batch, None);
     }
 }
 
@@ -122,9 +151,10 @@ pub(crate) fn assignment_case(db: &Connection, issue: &str) {
 }
 
 pub(crate) fn assignment_settled(db: &Connection, assignment: &str) {
-    if project().is_none() {
+    let Some(project) = project() else {
         return;
-    }
+    };
+    enqueue(db, &project, None, None, Some(assignment));
     if let Ok(Some(issue)) = db
         .query_row(
             "SELECT issue FROM occurrences WHERE id=?",

@@ -30,6 +30,8 @@ def open_project_thread(session):
                        check=True, timeout=3)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Could not open project thread in the desktop: {error}", file=sys.stderr, flush=True)
+    else:
+        write(sys.stdout, {"event": "desktop_opened"})
 
 
 class AllowancePause(Exception):
@@ -324,6 +326,7 @@ def main():
                     provider.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     provider.kill()
+                    provider.wait()
         break
     write(sys.stdout, {"event": "done"})
 
