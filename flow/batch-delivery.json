@@ -1,0 +1,32 @@
+{
+  "accept_combined": {
+    "role": "batch-test-acceptor.flow.v1",
+    "worker": "flow-batch-test-acceptor",
+    "instruction": "Independently inspect the supplied verification receipt with receipt.inspect.v1. Assess each included member's original regression, its installed observations, the combined interaction checks and the migration rehearsal. Verify that every check describes the same installed artifact as the release being considered. Report passed only with this evidence. Report failed for a source defect, or blocked with the missing evidence. Include the receipt inspection in your case.report evidence.",
+    "profile": "terra-6.1-high.v1"
+  },
+  "batcher": {
+    "role": "batcher.flow.v1",
+    "worker": "flow-batcher",
+    "passed": "$production-eligible",
+    "instruction": "Place the exact accepted whole job. Review the accepted member and the offered batch revisions. Choose an offered batch only when the changes are compatible. Otherwise open a separate batch. Report passed with JSON detail containing exactly batch (an offered ID or null for a new batch) and reason (a nonempty explanation). For an unvalidated split or dependency, report mediate with the required evidence. Never publish or install. Finish with case.report.v1."
+  },
+  "implementer": {
+    "role": "batch-implementer.flow.v1",
+    "worker": "flow-batch-implementer",
+    "profile": "sol-6.1-medium.v1",
+    "instruction": "Inspect the production generation receipt and the frozen, independently accepted membership. Confirm the proposed composition starts on the recorded canonical main and keeps installed behavior. Use the registered compose operation for the reviewed deltas. Report passed with the generation receipt inspection when ready. When scope or conflict resolution needs a different member or patch, report blocked and record which member and the next owner. Never publish or install."
+  },
+  "migrator": {
+    "role": "batch-migrator.flow.v1",
+    "worker": "flow-batch-migrator",
+    "profile": "sol-6.2-high.v1",
+    "instruction": "Inspect the composed candidate and actual serving baseline in the handoff. Record the supported starting releases, data intent, migration scripts and expected result. A change to the candidate or missing migration path is a blocker. The receiver will rehearse the enrolled Git-tracked path against each target. Report passed with the exact composition receipt inspection when the candidate is ready to rehearse. Put the proposed plan in JSON detail as schema_version, paths (object mapping starting release IDs to ordered applied migration IDs), and intent (nonempty string). For a same-schema release, use the current schema and an empty paths object. Never approve installation."
+  },
+  "installer": {
+    "role": "batch-installer.flow.v1",
+    "worker": "flow-batch-installer",
+    "profile": "astra-6.2-medium.v1",
+    "instruction": "Inspect the unresolved installation or recovery receipt, previous release and recorded target. Report the needed intervention and whether the effect is known. Identify a compatible rollback only when the dataset can preserve subsequent writes. For other cases request the specific forward-recovery plan or owner decision. Never mutate the target from this assignment."
+  }
+}

@@ -1,7 +1,11 @@
 """Prepare a reviewed Flow publication with the registered native release tools."""
 import argparse
+from contextlib import closing
 import json
 import os
+from pathlib import Path
+import sqlite3
+import tempfile
 import time
 
 from ascin_flow import Client, digest
@@ -37,7 +41,31 @@ def reviewed_candidate(operator, publication, *, allow_preflight):
                     "check":check, "build":publication, "artifact_sha256":receipt["artifact_sha256"]}
 
 
-def prepare(operator, builder, tester, deployer, publication, schema, previous, *, attempt=None):
+def snapshot_input(coordinator, target, snapshot_id):
+    if coordinator == target:
+        return None
+    control=json.loads((coordinator/"journal.json").read_text())
+    selected=json.loads((target/"journal.json").read_text())
+    if control["pending"] or selected["pending"]:
+        raise TimeoutError("wait for confirmed datasets before taking a rehearsal snapshot")
+    incoming=coordinator/"datasets"/control["selected"]["dataset_id"]/"rehearsal-inputs"
+    incoming.mkdir(exist_ok=True)
+    output=incoming/(snapshot_id+".sqlite")
+    source=target/"datasets"/selected["selected"]["dataset_id"]/"coordination.sqlite"
+    if not output.exists():
+        with tempfile.TemporaryDirectory(dir=incoming) as directory:
+            copy=Path(directory)/"snapshot.sqlite"
+            with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True)) as original, closing(sqlite3.connect(copy)) as staged:
+                original.backup(staged)
+            try:
+                os.link(copy,output)
+            except FileExistsError:
+                pass
+    return snapshot_id
+
+
+def prepare(operator, builder, tester, deployer, publication, schema, previous, *,
+            attempt=None, migrations=None, snapshot=None):
     _, candidate = reviewed_candidate(operator, publication, allow_preflight=True)
     commit = candidate["commit"]
     run = "release-" + digest([publication, schema, previous["release"], previous["schema_version"]])[:24]
@@ -58,11 +86,14 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous, 
     release = invoke(builder, run, build_job, "release.publish.v1", {
         "check": checked["id"], "build": build, "target": "linux-x86_64",
         "schema_version": schema, "previous_release": previous["release"],
-        "compatible_from_schemas": [schema] if schema == previous["schema_version"] else []})
+        "compatible_from_schemas": [schema] if schema == previous["schema_version"] else [],
+        **({"migrations":migrations} if migrations else {})})
     for recipient in ("flow-native-tester", "flow-native-deployer"):
         builder.call("PUT", f"/handoffs/{release['id']}/{recipient}", {})
     inputs = {"release_id": release["id"]}
     invoke(tester, run + "-validate", test_job, "release.validate.v1", inputs)
+    if snapshot:
+        inputs["snapshot"]=snapshot
     rehearsal = run + "-rehearse"
     if attempt:
         record = operator.call("GET", "/releases/" + release["id"])
@@ -75,7 +106,10 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous, 
             and evidence.get("previous_release") == previous["release"]
             and evidence.get("migration", {}).get("from_schema") == previous["schema_version"]
             and evidence.get("migration", {}).get("to_schema") == schema
-            and evidence.get("recovery", {}).get("strategy") == "compatible-rollback"
+            and (not migrations or evidence.get("migration",{}).get("applied_migrations")==migrations)
+            and (not snapshot or evidence.get("snapshot")==snapshot+".sqlite")
+            and evidence.get("recovery", {}).get("strategy") ==
+                ("compatible-rollback" if schema==previous["schema_version"] else "restore-before-write-forward-after")
             for item in record["rehearsals"] for evidence in (item.get("evidence") or {},)
         )
         if not rehearsed:

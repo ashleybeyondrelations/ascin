@@ -49,6 +49,15 @@ class Client:
             return json.load(reply) if reply.status != 204 else None
 
 
+def batch_route(definition):
+    route=json.loads(Path(__file__).with_name("batch-delivery.json").read_text())
+    if definition["steps"]["Acceptor"].get("passed") != "$production-eligible":
+        raise ValueError("batch placement requires the accepted disposable maintenance route")
+    steps={**definition["steps"],"Batcher":route["batcher"]}
+    steps["Acceptor"]={**steps["Acceptor"],"passed":"Batcher"}
+    return {**definition,"steps":steps,"batch_placement":True,"batch_route":route}
+
+
 def open_store(path):
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
@@ -101,6 +110,7 @@ class Flow:
         self.delivery = delivery
         self.compiler = compiler
         self.disposable_approver = None
+        self.batch_uses_disposable = False
         self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
 
     def case_decisions(self, issue):
@@ -155,7 +165,11 @@ class Flow:
         if issue["state"] == "eligible" and self.eligibility_published(issue["id"]):
             batches = self.delivery.call("GET", "/production-eligibility/" + issue["id"])
             if isinstance(batches, dict):
-                status["production_waiting"] = batches["waiting"]
+                if "waiting" in batches:
+                    status["production_waiting"] = batches["waiting"]
+                if "split" in batches:
+                    status["production_units"] = batches["split"]
+                    status["production_delivered"] = batches["delivered"]
                 batches = batches["batches"]
             status["production_batches"] = batches
             if batches and batches[-1]["stage"] == "accepted":
@@ -248,7 +262,7 @@ class Flow:
     def eligibility_published(self, issue):
         return self.db.execute("SELECT 1 FROM published_eligibility WHERE issue=?", (issue,)).fetchone()
 
-    def publish_eligibility(self, issue):
+    def record_eligibility(self, issue):
         history = {row["stage"]: json.loads(row["result"]) for row in self.db.execute(
             "SELECT stage,result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position", (issue["id"],))}
         receipts = {
@@ -257,8 +271,18 @@ class Flow:
             "verification": history["Verify"]["id"],
             "acceptance": history["Acceptor"]["report_id"],
         }
-        self.delivery.call("PUT", "/production-eligibility/" + issue["id"], receipts)
+        return self.delivery.call("PUT", "/production-eligibility/" + issue["id"], receipts)
+
+    def publish_eligibility(self, issue):
+        self.record_eligibility(issue)
+        definition = json.loads(issue["definition"])
+        if definition.get("batch_placement"):
+            placement = self.core.call("PUT", "/batch-placements/" + issue["id"], {})
+            detail = f"First flow complete - awaiting deployment. Batch {placement['batch']} revision {placement['revision']}."
+        else:
+            detail = issue["detail"]
         with self.db:
+            self.db.execute("UPDATE issues SET detail=? WHERE id=?", (detail, issue["id"]))
             self.db.execute("INSERT OR IGNORE INTO published_eligibility VALUES(?)", (issue["id"],))
 
     @staticmethod
@@ -269,15 +293,38 @@ class Flow:
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
-        if not batch or batch["stage"] != "accepting":
+        self.batch_uses_disposable = bool(batch and batch["stage"] in ("prepare","verify","combined-accepting"))
+        if not batch:
+            return
+        if decision:=batch.get("decision"):
+            route=self.definition.get("batch_route")
+            if not route or digest(route)!=batch["request"]["definition"]:
+                raise ValueError("the admitted batch requires its pinned delivery definition")
+            node=route[decision["step"]]
+            members=[{"issue":m["issue"],"publication":m["publication_receipt"],
+                      "disposable_acceptance":m["disposable_acceptance"]} for m in batch["members"]]
+            context={"batch":batch["id"],"stage":decision["step"],"evidence":[],
+                     "revision":batch["request"]["revision"],"prior":decision["prior"],
+                     "members":members,"source":batch["proof"].get("source"),
+                     "previous":batch["proof"].get("previous"),"instruction":node["instruction"]}
+            self.core.call("PUT","/occurrences/"+decision["occurrence"],
+                           {"issue":decision["prior"]["id"],"definition":digest(route),"parent":None,
+                            "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]})
+            return
+        if batch["stage"] != "accepting":
             return
         for member in batch["members"]:
-            if member["issue"] in batch["proof"].get("acceptances", {}):
-                continue
+            held=batch["proof"].get("acceptances",{}).get(member["issue"])
             issue = self.db.execute("SELECT * FROM issues WHERE id=?", (member["issue"],)).fetchone()
             if not issue:
                 continue
             spec = json.loads(issue["definition"])
+            if held:
+                if (batch.get("request",{}).get("batch_job")
+                        and held["report"]["outcome"] in ("blocked","mediate")
+                        and member["issue"] not in batch["proof"].get("acceptance_retries",{})):
+                    self.mediate_production(batch,issue,spec,member,held)
+                continue
             node = spec["steps"]["AcceptProduction"]
             production = batch["proof"]["production"]
             context = {"issue":issue["id"], "request":issue["request"], "stage":"AcceptProduction",
@@ -288,6 +335,11 @@ class Flow:
                     "evidence":[], "required_grants":[]}
             if "brief_revision" in node:
                 body["brief_revision"] = node["brief_revision"]
+            if batch.get("request",{}).get("batch_job"):
+                body["mediate_blocked"]=not bool(member.get("acceptance_addendum"))
+            if member.get("acceptance_addendum"):
+                context["case_addendum"]=member["acceptance_addendum"]
+                body["instructions"]=encode(context)
             try:
                 self.core.call("PUT", "/occurrences/" + member["production_occurrence"], body)
             except HTTPError as error:
@@ -295,11 +347,44 @@ class Flow:
                     continue
                 raise
 
+    def mediate_production(self,batch,issue,spec,member,held):
+        if not spec.get("mediate") or not held.get("occurrence"):
+            return
+        node=spec["steps"][spec["mediate"]]
+        parent=self.core.call("GET","/occurrences/"+held["occurrence"])
+        if parent.get("awaiting_owner"):
+            return
+        key="occ-batch-med-"+digest([batch["id"],held["occurrence"]])[:32]
+        context={"batch":batch["id"],"stage":spec["mediate"],"request":issue["request"],
+                 "instruction":node["instruction"],"production_blocker":held["report"]}
+        body={"issue":issue["id"],"definition":member["definition"],"parent":held["occurrence"],
+              "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]}
+        if "brief_revision" in node:
+            body["brief_revision"]=node["brief_revision"]
+        result=self.core.call("PUT","/occurrences/"+key,body)
+        report=result.get("report") or {}
+        if report.get("outcome")=="passed":
+            self.delivery.call("PUT",f"/production-batches/{batch['id']}/acceptance/{issue['id']}/{key}",{"parent":key})
+        elif result.get("awaiting_owner"):
+            self.notify_scope_gate(issue["id"],result)
+
+    def disposable_owner(self):
+        row=self.db.execute("""SELECT i.id FROM issues i
+            WHERE i.state IN ('running','waiting')
+              AND i.stage IN ('Deploy','Verify','Acceptor','Deployer','Mediator')
+              AND EXISTS(SELECT 1 FROM steps d WHERE d.issue=i.id AND d.stage='Deploy'
+                AND d.position>coalesce((SELECT max(a.position) FROM steps a WHERE a.issue=i.id
+                    AND a.stage='Acceptor' AND json_extract(a.result,'$.report.outcome') IN ('passed','failed')), -1))
+            ORDER BY i.rowid LIMIT 1""").fetchone()
+        return row["id"] if row else None
+
     def tick(self):
-        if self.definition["steps"].get("Acceptor", {}).get("passed") == "$production-eligible":
+        owns_disposable=self.definition.get("batch_placement") and self.disposable_owner()
+        if not owns_disposable and (self.definition.get("batch_placement")
+                or self.definition["steps"].get("Acceptor", {}).get("passed") == "$production-eligible"):
             try:
                 self.advance_production()
-            except (HTTPError, URLError, TimeoutError, ConnectionError) as error:
+            except (ValueError, HTTPError, URLError, TimeoutError, ConnectionError) as error:
                 print(f"Production batch progress paused: {error}", file=sys.stderr, flush=True)
         issue=self.db.execute("""SELECT * FROM issues i WHERE state IN ('running','waiting')
             OR (state='eligible' AND NOT EXISTS(SELECT 1 FROM published_eligibility e WHERE e.issue=i.id))
@@ -308,6 +393,9 @@ class Flow:
             return
         with self.db:
             self.db.execute("UPDATE issues SET touched=(SELECT max(touched)+1 FROM issues) WHERE id=?",(issue["id"],))
+        if issue["stage"] == "Deploy" and self.definition.get("batch_placement"):
+            if self.batch_uses_disposable or (owns_disposable and owns_disposable != issue["id"]):
+                return
         try:
             if issue["state"] == "eligible":
                 self.publish_eligibility(issue)
@@ -412,6 +500,9 @@ class Flow:
             if stage in ("Repair", "Implementer") and "Compile" in latest:
                 context["compile_receipt"] = latest["Compile"]["id"]
                 context["compile_diagnostic"] = latest["Compile"]["report"]["detail"]
+            if stage == "Batcher":
+                context["accepted_member"] = self.record_eligibility(issue)
+                context["open_batches"] = self.core.call("GET","/batch-placements/"+issue["id"])
             if stage == "Acceptor" and "Implementer" not in spec["steps"]:
                 context["disposable_candidate"] = latest["Compile"]["observed"]
             if issue["parent"]:
@@ -504,6 +595,12 @@ class Flow:
             if not set(node.get("requires",[])).issubset(present):
                 self.block(issue,"required evidence missing from "+stage)
                 return
+        if stage == "Batcher" and outcome == "passed":
+            placement = self.place_member(issue, body, result["report"]["detail"])
+            result["placement"] = placement
+            result["report"]["detail"] = (
+                f"First flow complete - awaiting deployment. Batch {placement['batch']} revision {placement['revision']}."
+            )
         successor = stage if outcome in ("clarification","blocked") else node.get(outcome)
         if (stage == "Deployer" and outcome == "passed" and successor == "Verify"
                 and spec.get("automatic_disposable")
@@ -527,6 +624,26 @@ class Flow:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",(encode(result),issue["id"],issue["position"]))
             self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
                 (successor or stage,state,result["report"]["detail"],parent,issue["id"],issue["position"]))
+
+    def place_member(self, issue, assignment, detail):
+        plan = json.loads(detail)
+        if (not isinstance(plan,dict) or set(plan)!={"batch","reason"}
+                or not isinstance(plan["reason"],str) or not plan["reason"].strip()):
+            raise ValueError("Batcher must return a batch choice and rationale")
+        path="/batch-placements/"+issue["id"]
+        if plan["batch"] is None:
+            return self.core.call("PUT",path,{"new_batch":True})
+        context=json.loads(assignment["instructions"])
+        choice=next((b for b in context["open_batches"] if b["batch"]==plan["batch"]),None)
+        if choice is None:
+            raise ValueError("Batcher chose a batch outside the assignment")
+        try:
+            return self.core.call("PUT",path,{"batch":choice["batch"],"expected_revision":choice["revision"]})
+        except HTTPError as error:
+            if error.code!=409:
+                raise
+            # The chosen draft may have frozen between assignment and report.
+            return self.core.call("PUT",path,{"new_batch":True})
 
     def compile_candidate(self, issue, node, ident, history):
         if self.compiler is None:
@@ -601,6 +718,7 @@ def main():
     parser.add_argument("--once",action="store_true")
     parser.add_argument("--thread-public-key", type=Path, help="enable originating-thread opt-in on a disposable route")
     parser.add_argument("--automatic-disposable", action="store_true")
+    parser.add_argument("--batch-delivery", action="store_true")
     args=parser.parse_args()
     thread_token = os.environ.get("ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
     if args.thread_public_key and not thread_token:
@@ -610,6 +728,8 @@ def main():
     core=Client(args.core,os.environ["ASCIN_FLOW_TOKEN"])
     receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
     definition=json.loads(args.definition.read_text())
+    if args.batch_delivery:
+        definition=batch_route(definition)
     approver_token = os.environ.get("ASCIN_DISPOSABLE_APPROVER_TOKEN")
     if args.automatic_disposable:
         if not approver_token or definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1":

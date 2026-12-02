@@ -1,0 +1,536 @@
+//! Durable membership and manifest references for ordinary Ascin batch jobs.
+use crate::{
+    bridges::writable,
+    internal, jobs,
+    participants::{forbidden, Actor},
+    HttpError, Hub,
+};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+pub const JOB_TYPE: &str = "ascin_maintenance_batch";
+
+pub fn snapshot(db: &Connection, job: &str, revision: u64) -> Result<Vec<String>, HttpError> {
+    let mut query = db.prepare("SELECT issue FROM batch_placements WHERE job=?1 AND revision<=?2 AND (removed_revision IS NULL OR removed_revision>?2) ORDER BY revision")
+        .map_err(internal)?;
+    let ids = query
+        .query_map(params![job, revision], |r| r.get(0))
+        .map_err(internal)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(internal)?;
+    Ok(ids)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    batch: Option<String>,
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    new_batch: bool,
+}
+
+fn conflict(detail: &str) -> HttpError {
+    (StatusCode::CONFLICT, detail.into())
+}
+
+fn authorize(db: &Connection, actor: &Actor, issue: &str) -> Result<(), HttpError> {
+    let authorized: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM production_eligibility e
+         JOIN calls origin ON origin.id=e.issue
+         JOIN occurrences a ON a.id=json_extract(e.member,'$.disposable_occurrence')
+         WHERE e.issue=? AND (?2='operator' OR 'participant:'||a.dispatcher=?2)
+         AND NOT EXISTS (SELECT 1 FROM cancelled_jobs WHERE job=origin.job)
+         AND NOT EXISTS (SELECT 1 FROM batch_units u WHERE u.parent=origin.id))",
+            params![issue, actor.label()],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if !authorized {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+
+pub async fn choices(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(issue): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let db = hub.db.lock().unwrap();
+    authorize(&db, &actor, &issue)?;
+    let mut query=db.prepare("SELECT job,revision FROM batch_drafts
+        WHERE attempt IS NULL AND (SELECT count(*) FROM batch_placements m WHERE m.job=batch_drafts.job AND removed_revision IS NULL)<16 ORDER BY rowid LIMIT 16").map_err(internal)?;
+    let batches = query
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))
+        .map_err(internal)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(internal)?;
+    let choices = batches
+        .into_iter()
+        .map(|(job, revision)| {
+            let members = snapshot(&db, &job, revision)?;
+            Ok(json!({"batch":job,"revision":revision,"members":members}))
+        })
+        .collect::<Result<Vec<Value>, HttpError>>()?;
+    Ok(Json(json!(choices)))
+}
+
+pub async fn place(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(issue): Path<String>,
+    Json(input): Json<Placement>,
+) -> Result<Json<Value>, HttpError> {
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    writable(&tx)?;
+    authorize(&tx, &actor, &issue)?;
+    let held: bool = tx
+        .query_row(
+            "SELECT coalesce((SELECT next_owner<>'Batcher' FROM batch_deferrals
+        WHERE issue=? ORDER BY rowid DESC LIMIT 1),0)",
+            [&issue],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if held {
+        return Err(conflict(
+            "accepted version requires rework or a scope decision before placement",
+        ));
+    }
+    if let Some((batch, revision)) = tx
+        .query_row(
+            "SELECT job,revision FROM batch_placements WHERE issue=? AND removed_revision IS NULL",
+            [&issue],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?
+    {
+        if input.batch.is_some_and(|wanted| wanted != batch)
+            || input
+                .expected_revision
+                .is_some_and(|wanted| wanted.checked_add(1) != Some(revision))
+        {
+            return Err(conflict("accepted version already has a placement"));
+        }
+        return Ok(Json(
+            json!({"issue":issue,"batch":batch,"revision":revision}),
+        ));
+    }
+    if input.batch.is_some() != input.expected_revision.is_some()
+        || (input.new_batch && input.batch.is_some())
+    {
+        return Err(conflict("a named batch requires its expected revision"));
+    }
+    let generated = || format!("batch-{:x}", Sha256::digest(issue.as_bytes()))[..46].to_owned();
+    let batch = if input.new_batch {
+        generated()
+    } else if let Some(batch) = input.batch {
+        crate::validate_id(&batch)?;
+        batch
+    } else if let Some(batch) = tx.query_row(
+        "SELECT job FROM batch_drafts WHERE attempt IS NULL AND (SELECT count(*) FROM batch_placements m WHERE m.job=batch_drafts.job AND removed_revision IS NULL)<16 ORDER BY rowid LIMIT 1", [],
+        |r| r.get(0),
+    ).optional().map_err(internal)? {
+        batch
+    } else {
+        generated()
+    };
+    if jobs::lookup(&tx, &batch).map_err(internal)?.is_none() {
+        let result = jobs::open_in(
+            &tx,
+            &batch,
+            &jobs::OpenJob {
+                candidate: None,
+                receiver: "ascin.coordination".into(),
+                job_type: JOB_TYPE.into(),
+            },
+            None,
+        )
+        .map_err(internal)?;
+        if !matches!(result, jobs::Opening::Open(_)) {
+            return Err(conflict("batch job source bindings unavailable"));
+        }
+    }
+    if jobs::lookup(&tx, &batch)
+        .map_err(internal)?
+        .is_none_or(|j| j.job_type != JOB_TYPE)
+    {
+        return Err(conflict(
+            "placement requires an Ascin maintenance batch job",
+        ));
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO batch_drafts(job) VALUES(?)",
+        [&batch],
+    )
+    .map_err(internal)?;
+    let revision = tx.query_row(
+        "UPDATE batch_drafts SET revision=revision+1 WHERE job=?1 AND attempt IS NULL
+          AND (SELECT count(*) FROM batch_placements m WHERE m.job=?1 AND removed_revision IS NULL)<16
+          AND (?2 IS NULL OR revision=?2) RETURNING revision",
+        params![batch, input.expected_revision], |r| r.get::<_,u64>(0),
+    ).optional().map_err(internal)?.ok_or_else(|| conflict("batch membership is stale, full or frozen"))?;
+    tx.execute(
+        "INSERT INTO batch_placements(issue,job,revision) VALUES(?,?,?)",
+        params![issue, batch, revision],
+    )
+    .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(
+        json!({"issue":issue,"batch":batch,"revision":revision}),
+    ))
+}
+
+pub async fn inspect(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(batch): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let db = hub.db.lock().unwrap();
+    if !actor.job(&db, &batch).map_err(internal)? {
+        return Err(forbidden());
+    }
+    let (revision, attempt) = db
+        .query_row(
+            "SELECT revision,attempt FROM batch_drafts WHERE job=?",
+            [&batch],
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown batch job".into()))?;
+    let mut query = db
+        .prepare(
+            "SELECT revision,issue,reason,next_owner FROM batch_deferrals
+        WHERE job=? ORDER BY revision,issue",
+        )
+        .map_err(internal)?;
+    let deferred = query
+        .query_map([&batch], |r| {
+            Ok(json!({
+                "revision":r.get::<_,u64>(0)?,"issue":r.get::<_,String>(1)?,
+                "reason":r.get::<_,String>(2)?,"next_owner":r.get::<_,String>(3)?
+            }))
+        })
+        .map_err(internal)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(internal)?;
+    Ok(Json(
+        json!({"job":batch,"revision":revision,"attempt":attempt,
+        "issues":snapshot(&db,&batch,revision)?,"deferrals":deferred,"manifests":manifests(&db,&batch)?}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revision {
+    expected_revision: u64,
+    supersedes: Option<String>,
+    defer: Vec<Deferral>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deferral {
+    issue: String,
+    reason: String,
+    next_owner: String,
+}
+
+pub async fn revise(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(batch): Path<String>,
+    Json(input): Json<Revision>,
+) -> Result<Json<Value>, HttpError> {
+    if !matches!(actor, Actor::Operator) {
+        return Err(forbidden());
+    }
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    writable(&tx)?;
+    if input.defer.is_empty() && input.supersedes.is_none() {
+        return Err(conflict(
+            "an open revision needs a named deferral to change its membership",
+        ));
+    }
+    // Every revised candidate requires another explicit request and fresh verification.
+    let revision=tx.query_row("UPDATE batch_drafts SET revision=revision+1,attempt=NULL
+        WHERE job=?1 AND revision=?2 AND attempt IS ?3 AND (?3 IS NULL OR EXISTS(SELECT 1 FROM production_batches
+            WHERE id=batch_drafts.attempt AND stage IN ('rejected','recovered'))) RETURNING revision",
+        params![batch,input.expected_revision,input.supersedes],|r|r.get::<_,u64>(0),
+    ).optional().map_err(internal)?.ok_or_else(|| conflict("batch revision or completed attempt changed"))?;
+    for member in input.defer {
+        if member.reason.trim().is_empty()
+            || member.reason.len() > 4096
+            || !matches!(member.next_owner.as_str(), "Batcher" | "Coder" | "Mediator")
+        {
+            return Err(conflict(
+                "each deferred member needs a reason and a recognized next owner",
+            ));
+        }
+        let changed = tx
+            .execute(
+                "UPDATE batch_placements SET removed_revision=?
+            WHERE job=? AND issue=? AND removed_revision IS NULL",
+                params![revision, batch, member.issue],
+            )
+            .map_err(internal)?;
+        if changed != 1 {
+            return Err(conflict("deferred member does not belong to this revision"));
+        }
+        tx.execute(
+            "INSERT INTO batch_deferrals VALUES(?,?,?,?,?)",
+            params![
+                batch,
+                revision,
+                member.issue,
+                member.reason,
+                member.next_owner
+            ],
+        )
+        .map_err(internal)?;
+    }
+    let issues = snapshot(&tx, &batch, revision)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(
+        json!({"job":batch,"revision":revision,"issues":issues}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitUnit {
+    issue: String,
+    scope: String,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+// Each unit is an independently reviewed and accepted ordinary job. The split
+// groups those exact versions; it does not turn an untested subset into a release.
+pub async fn split(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(parent): Path<String>,
+    Json(units): Json<Vec<SplitUnit>>,
+) -> Result<Json<Value>, HttpError> {
+    if !matches!(actor, Actor::Operator) {
+        return Err(forbidden());
+    }
+    if !(2..=16).contains(&units.len()) {
+        return Err(conflict("split requires 2-16 independently accepted units"));
+    }
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    writable(&tx)?;
+    let prior = self::units(&tx, &parent)?;
+    if !prior.is_empty() {
+        if prior.len() == units.len()
+            && prior.iter().zip(&units).all(|(a, b)| {
+                a["issue"] == b.issue
+                    && a["scope"] == b.scope
+                    && a["dependencies"] == json!(b.dependencies)
+            })
+        {
+            return Ok(Json(json!({"parent":parent,"units":units.len()})));
+        }
+        return Err(conflict(
+            "this accepted version already has a different split",
+        ));
+    }
+    if tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM batch_units WHERE issue=?)",
+            [&parent],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(internal)?
+    {
+        return Err(conflict("a split unit cannot be split again"));
+    }
+    authorize(&tx, &actor, &parent)?;
+    let mut earlier = std::collections::HashSet::new();
+    for unit in &units {
+        if unit.scope.trim().is_empty()
+            || unit.scope.len() > 4096
+            || unit.issue == parent
+            || unit.dependencies.iter().any(|dep| !earlier.contains(dep))
+            || !earlier.insert(unit.issue.clone())
+        {
+            return Err(conflict(
+                "units must be distinct and dependencies must precede their dependents",
+            ));
+        }
+        authorize(&tx, &actor, &unit.issue)?;
+        let free: bool=tx.query_row("SELECT
+            (SELECT parent.owner FROM calls c JOIN jobs parent ON parent.id=c.job WHERE c.id=?1)
+            IS (SELECT child.owner FROM calls c JOIN jobs child ON child.id=c.job WHERE c.id=?2)
+            AND NOT EXISTS(SELECT 1 FROM batch_placements WHERE issue IN (?1,?2) AND removed_revision IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM batch_units WHERE parent=?2 OR issue=?2)
+            AND NOT EXISTS(SELECT 1 FROM production_batches b,json_each(b.members) m
+                WHERE json_extract(m.value,'$.issue') IN (?1,?2) AND b.stage NOT IN ('rejected','recovered'))",
+            params![parent,unit.issue], |r|r.get(0)).map_err(internal)?;
+        if !free {
+            return Err(conflict(
+                "a split requires unplaced accepted units of the same owner",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO batch_units VALUES(?,?,?,?)",
+            params![
+                parent,
+                unit.issue,
+                unit.scope,
+                json!(unit.dependencies).to_string()
+            ],
+        )
+        .map_err(internal)?;
+    }
+    tx.commit().map_err(internal)?;
+    Ok(Json(json!({"parent":parent,"units":earlier.len()})))
+}
+
+pub fn dependencies(db: &Connection, issues: &[String]) -> Result<(), HttpError> {
+    let mut earlier = std::collections::HashSet::new();
+    for issue in issues {
+        let parent: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM batch_units WHERE parent=?)",
+                [issue],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if parent {
+            return Err(conflict(
+                "a split parent is delivered through its independently accepted units",
+            ));
+        }
+        let raw = db
+            .query_row(
+                "SELECT dependencies FROM batch_units WHERE issue=?",
+                [issue],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some(raw) = raw {
+            let deps: Vec<String> = serde_json::from_str(&raw).map_err(internal)?;
+            for dep in deps {
+                let delivered: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM production_batches b,json_each(b.members) m
+                    WHERE b.stage='accepted' AND json_extract(m.value,'$.issue')=?)",
+                        [&dep],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if !delivered && !earlier.contains(&dep) {
+                    return Err(conflict(
+                        "batch must deliver dependencies before their dependents",
+                    ));
+                }
+            }
+        }
+        earlier.insert(issue.clone());
+    }
+    Ok(())
+}
+
+pub fn units(db: &Connection, issue: &str) -> Result<Vec<Value>, HttpError> {
+    let mut stmt = db
+        .prepare(
+            "SELECT u.issue,u.scope,u.dependencies,EXISTS(SELECT 1 FROM production_batches b,
+        json_each(b.members) m WHERE b.stage='accepted' AND json_extract(m.value,'$.issue')=u.issue)
+        FROM batch_units u WHERE u.parent=? ORDER BY u.rowid",
+        )
+        .map_err(internal)?;
+    let result = stmt
+        .query_map([issue], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(internal)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(internal)?;
+    result.into_iter().map(|(issue,scope,deps,delivered)| {
+        let dependencies:Value=serde_json::from_str(&deps).map_err(internal)?;
+        Ok(json!({"issue":issue,"scope":scope,"dependencies":dependencies,"delivered":delivered}))
+    }).collect()
+}
+
+pub async fn job_manifests(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(job): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let db = hub.db.lock().unwrap();
+    if !actor.job(&db, &job).map_err(internal)? {
+        return Err(forbidden());
+    }
+    if jobs::lookup(&db, &job).map_err(internal)?.is_none() {
+        return Err((StatusCode::NOT_FOUND, "unknown job".into()));
+    }
+    Ok(Json(manifests(&db, &job)?))
+}
+
+pub fn manifests(db: &Connection, job: &str) -> Result<Value, HttpError> {
+    let mut stmt = db
+        .prepare(
+            "SELECT revision,release,sha256 FROM job_release_manifests WHERE job=? ORDER BY rowid",
+        )
+        .map_err(internal)?;
+    let rows = stmt.query_map([job], |r| Ok(json!({
+        "revision":r.get::<_,String>(0)?,"release_id":r.get::<_,String>(1)?,"manifest_sha256":r.get::<_,String>(2)?
+    }))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+    Ok(json!(rows))
+}
+
+pub fn pin_manifest(
+    db: &Connection,
+    job: &str,
+    revision: &str,
+    release: &Value,
+) -> Result<(), HttpError> {
+    let id = release["release_id"]
+        .as_str()
+        .ok_or_else(|| conflict("release identity is missing"))?;
+    let sha = release["manifest_sha256"]
+        .as_str()
+        .ok_or_else(|| conflict("manifest digest is missing"))?;
+    let saved = crate::release::lookup(db, id)
+        .map_err(internal)?
+        .ok_or_else(|| conflict("manifest publication is missing"))?;
+    if saved["manifest_sha256"] != sha {
+        return Err(conflict("manifest digest differs from publication"));
+    }
+    let changed = db
+        .execute(
+            "INSERT INTO job_release_manifests VALUES(?,?,?,?)
+        ON CONFLICT(job,revision) DO UPDATE SET revision=excluded.revision
+        WHERE release=excluded.release AND sha256=excluded.sha256",
+            params![job, revision, id, sha],
+        )
+        .map_err(internal)?;
+    if changed != 1 {
+        return Err(conflict(
+            "job revision already has a different release manifest",
+        ));
+    }
+    Ok(())
+}

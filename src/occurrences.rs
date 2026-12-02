@@ -239,8 +239,9 @@ pub async fn start(
     }
     writable(&tx)?;
     let origin:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM calls c JOIN call_context j ON j.id=c.id
-        JOIN dispatch_origins d ON d.receiver=j.receiver AND d.tool=c.tool WHERE c.id=?1 AND c.state='succeeded' AND d.dispatcher=?2
-        AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job))",params![req.issue,dispatcher],|r|r.get(0)).map_err(internal)?;
+        JOIN dispatch_origins d ON d.receiver=j.receiver AND d.tool=c.tool WHERE c.id=?1 AND d.dispatcher=?2 AND
+        (c.state='succeeded' OR (?3 AND c.tool='maintenance.batch-recover.v1' AND c.state='failed'))
+        AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job))",params![req.issue,dispatcher,req.role=="batch-installer.flow.v1"],|r|r.get(0)).map_err(internal)?;
     if !origin {
         return Err(forbidden());
     }
@@ -280,6 +281,11 @@ pub async fn start(
         if parent["awaiting_mediator"] == true && req.role != MEDIATOR_ROLE {
             return Err(conflict("blocked occurrence requires mediation"));
         }
+    }
+    if crate::production_batch::is_batch_role(&req.role) {
+        crate::production_batch::decision_context(&tx,&id,&req.issue,&req.role,&req.definition,&req.instructions)?;
+        tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![req.issue, req.worker])
+            .map_err(internal)?;
     }
     if req.role == "production-acceptor.flow.v1" {
         let observation = crate::production_batch::acceptance_context(

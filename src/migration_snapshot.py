@@ -126,6 +126,11 @@ _CATEGORIES = (
     ("tool_set_validations", "SELECT * FROM tool_set_validations ORDER BY invocation", ("invocation",), 9),
     ("tool_set_bindings", "SELECT * FROM tool_set_bindings ORDER BY receiver", ("receiver",), 9),
     ("tool_set_dependencies", "SELECT * FROM tool_set_dependencies ORDER BY parent", ("parent",), 9),
+    ("batch_drafts", "SELECT * FROM batch_drafts ORDER BY job", ("job",), 35),
+    ("batch_placements", "SELECT * FROM batch_placements ORDER BY job,issue,revision", ("job","issue","revision"), 35),
+    ("batch_units", "SELECT * FROM batch_units ORDER BY issue", ("issue",), 35),
+    ("batch_deferrals", "SELECT * FROM batch_deferrals ORDER BY job,revision,issue", ("job","revision","issue"), 35),
+    ("job_release_manifests", "SELECT * FROM job_release_manifests ORDER BY job,revision", ("job","revision"), 35),
 )
 
 

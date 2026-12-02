@@ -118,7 +118,7 @@ pub fn open_in(
         return Ok(Opening::Unbound);
     }
     let candidate = if let Some(call) = &request.candidate {
-        let found:Option<(String,String,String)> = tx.query_row(
+        let mut found:Option<(String,String,String)> = tx.query_row(
             "SELECT parent.receiver,s.path,json_extract(c.result,'$.commit') FROM calls c
              JOIN jobs parent ON parent.id=c.job JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
              WHERE c.id=?1 AND c.state='succeeded' AND (
@@ -134,6 +134,14 @@ pub fn open_in(
                     AND json_type(c.result,'$.commit')='text'
                 )))",params![call,request.job_type],
              |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if found.is_none() && owner.is_none() && matches!(request.job_type.as_str(),
+            "ascin.build-release.v1" | crate::batch_jobs::JOB_TYPE)
+        {
+            found=tx.query_row("SELECT 'ascin.coordination',w.path,json_extract(b.proof,'$.source')
+                FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=? AND b.stage IN ('prepare','verify')
+                AND json_type(b.request,'$.batch_job')='text' AND json_type(b.proof,'$.source')='text'",
+                [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        }
         let Some((receiver, path, oid)) = found else {
             return Ok(Opening::Unbound);
         };
@@ -141,7 +149,7 @@ pub fn open_in(
             return Ok(Opening::Unbound);
         }
         if request.job_type == "ascin.build-release.v1"
-            && tx.query_row("SELECT tool='coordination.preflight-build.v1' FROM calls WHERE id=?", [call], |row| row.get::<_, bool>(0))?
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE id=? AND tool='coordination.preflight-build.v1')", [call], |row| row.get::<_, bool>(0))?
             && crate::case_check::disposable_build(tx, call)
                 .map_err(rusqlite::Error::ToSqlConversionFailure)?.is_none()
         {

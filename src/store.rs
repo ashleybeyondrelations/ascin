@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 34] = [
+const MIGRATIONS: [(&str, &str); 35] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -96,6 +96,7 @@ const MIGRATIONS: [(&str, &str); 34] = [
         "originating-thread.v34",
         include_str!("originating_thread.sql"),
     ),
+    ("batch-jobs.v35", include_str!("batch_jobs.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -262,6 +263,11 @@ pub fn admit_as(
                 return Ok(Admission::Forbidden);
             }
         }
+    }
+    if prior.is_none() && tool == "maintenance.deploy.v1"
+        && crate::production_batch::disposable_reserved(db)?
+    {
+        return Ok(Admission::Draining);
     }
     let outcome = admit_linked(db, id, tool, job, input, None)?;
     if let Admission::Accepted(mut receipt) = outcome {

@@ -100,6 +100,22 @@ class TestBatchFlow(unittest.TestCase):
                            check=True, capture_output=True)
             self.assertFalse((output/"production.json").exists())
             self.assertEqual(json.loads((output/"probe.json").read_text())["artifact_sha256"], artifact)
+            recipe=policy["cases"]["case"]
+            recipe["schema_version"]=35
+            changed=root/"approvals"/"schema-change"
+            with self.assertRaisesRegex(ValueError,"exact disposable release"):
+                authorizer.package(changed,"schema-pub",receipt,"case")
+            recipe["migration_paths"]={"before":["originating-thread.v34","batch-jobs.v35"]}
+            with (patch("native_receiver.snapshot_input",return_value="isolated-snapshot") as snapshot,
+                  patch("native_receiver.prepare",return_value=stage) as prepare):
+                authorizer.package(changed,"schema-pub",receipt,"case")
+                self.assertEqual(snapshot.call_args.args[:2],(production,host))
+                prepare.assert_called_once_with("schema-pub",35,{"release":"before","schema_version":33},
+                    migrations=recipe["migration_paths"]["before"],snapshot="isolated-snapshot")
+            managed=json.loads((changed/"disposable.json").read_text())
+            self.assertNotEqual(managed["dataset_id"],"current")
+            self.assertEqual(managed["drain_seconds"],30)
+            self.assertEqual(managed["expected_generation"],1)
 
     def test_describe_adds_waiting_details_to_the_eligible_status(self):
         with tempfile.TemporaryDirectory() as root:

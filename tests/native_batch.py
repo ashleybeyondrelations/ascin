@@ -1,0 +1,173 @@
+"""Guarded publication and native batch handoff checks using an isolated Git remote."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from git_pin import HUB, PROJECT
+
+sys.path.insert(0, str(PROJECT/"flow"))
+from native_batch import BatchTargets, CanonicalGit, write_once
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git","-C",repo,*args],text=True,stderr=subprocess.DEVNULL).strip()
+
+
+class BatchNative(unittest.TestCase):
+    def test_publish_only_the_composed_fast_forward_and_reconcile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            repo=root/"work"
+            remote=root/"origin"
+            repo.mkdir()
+            remote.mkdir()
+            git(repo,"init","-qb","main")
+            git(repo,"config","user.name","Fixture")
+            git(repo,"config","user.email","fixture@example.invalid")
+            git(remote,"init","--bare","-q")
+            (repo/"base").write_text("common input\n")
+            git(repo,"add",".")
+            git(repo,"commit","-qm","base")
+            base=git(repo,"rev-parse","HEAD")
+            git(repo,"push",str(remote),"HEAD:refs/heads/main")
+            canonical=CanonicalGit(repo,str(remote))
+            self.assertEqual(canonical.head(),base)
+            canonical.retain(base)
+            candidates=[]
+            for name in ("first","second"):
+                git(repo,"switch","-c",name,base)
+                (repo/name).write_text(name)
+                git(repo,"add",name)
+                git(repo,"commit","-qm",name)
+                commit=git(repo,"rev-parse","HEAD")
+                git(repo,"update-ref","refs/ascin/pins/"+commit,commit)
+                candidates.append((base,commit))
+            git(repo,"switch","-c","installed-only",base)
+            (repo/"installed-config").write_text("retain production behavior")
+            git(repo,"add","installed-config")
+            git(repo,"commit","-qm","production-only source")
+            serving=git(repo,"rev-parse","HEAD")
+            git(repo,"update-ref","refs/ascin/pins/"+serving,serving)
+            git(repo,"switch","main")
+            candidate=subprocess.check_output([HUB,"compose-batch-source",repo,root/"private"/"index"],
+                input=json.dumps({"head":base,"serving":serving,"members":candidates}),text=True).strip()
+            self.assertEqual(git(repo,"rev-parse","HEAD"),base)
+            self.assertEqual(git(repo,"ls-tree","--name-only",candidate).splitlines(),["base","first","installed-config","second"])
+            stage={"release_id":"production-release","manifest_sha256":"a"*64}
+            receiver=object.__new__(BatchTargets)
+            receiver.git=canonical
+            batch={"request":{"expected_main":base},"proof":{
+                "verify":{"id":"verify","result":{"commit":candidate,"artifact_sha256":"b"*64,"release":stage}},
+                "accept_combined":{"report":"accept","outcome":{"outcome":"passed"}},
+            }}
+            inputs={"expected_main":base,"source":candidate,"artifact_sha256":"b"*64,"release":stage,
+                    "disposable_verification":"verify","combined_acceptance":"accept"}
+            with self.assertRaises(ValueError):
+                receiver.publish("publish",{**inputs,"combined_acceptance":"unrelated"},batch)
+            self.assertEqual(canonical.head(),base)
+            receipt=receiver.publish("publish",inputs,batch)
+            self.assertEqual(receipt["new"],candidate)
+            self.assertEqual(canonical.head(),candidate)
+            self.assertEqual(receiver.publish("publish",inputs,batch),receipt)
+            with self.assertRaises(ValueError):
+                canonical.publish(candidate,base)
+            with self.assertRaises(ValueError):
+                canonical.publish(base,candidates[0][1])
+            self.assertEqual(canonical.head(),candidate)
+
+    def test_one_build_and_both_installed_acceptance_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime=object.__new__(BatchTargets)
+            runtime.ledger=runtime.coordinator=Path(directory)
+            runtime.host=runtime.ledger/"disposable"
+            runtime.native=Mock()
+            runtime.native.hosts={"disposable":runtime.host,"production":runtime.coordinator}
+            artifact,source,membership="a"*64,"b"*40,"c"*64
+            members=[{"issue":name,"publication":{"check":name+"-review"}} for name in ("first","second")]
+            probes=[{"path":"/hub","method":"GET","field":["release"],"equals":"{release}"}]
+            runtime.policy={"probes":{"first":probes,"second":probes},"combined_probes":probes}
+            previous={"release":"production-base","schema_version":35}
+            disposable={"release":"disposable-base","schema_version":35}
+            installed={"release":"disposable-batch","schema_version":35,"commit":source,
+                       "artifact_sha256":artifact,"generation":4}
+            api=Mock()
+            api.call.return_value={"release":"disposable-batch"}
+            runtime.current=Mock(return_value=(api,disposable))
+            runtime.install=Mock(return_value=installed)
+            runtime.open=Mock(return_value={"source_commits":{"coordination-source":source}})
+            runtime.snapshot=Mock(return_value=None)
+            runtime.core=Mock()
+            runtime.core.call.return_value={"result":{"regression":{"invocation":"regression"}}}
+            (runtime.coordinator/"journal.json").write_text('{"selected":{"dataset_id":"current"}}')
+            calls=[]
+            def tool(ident,job,name,inputs=None):
+                calls.append((name,inputs))
+                result={"id":ident,"artifact_sha256":artifact,"result":{
+                    "passed":True,"base":source,"artifact_sha256":artifact}}
+                if name=="migration.rehearse.v1":
+                    result["result"]["migration"]={"from_schema":35,"to_schema":35,"applied_migrations":[]}
+                if name=="release.stage.v1":
+                    result["result"].update({"publication":inputs["publication"],"manifest_sha256":"d"*64})
+                return result
+            runtime.reusable=tool
+            batch={"id":"test-attempt","proof":{"previous":previous,"compose":{"id":"combine"},"migrator":{"outcome":{
+                "detail":json.dumps({"schema_version":35,"paths":{},"intent":"same schema"})}}}}
+            inputs={"source":source,"membership_sha256":membership,"members":members}
+            prepared=runtime.prepare("prepare",inputs,batch)
+            self.assertEqual(runtime.prepare("prepare",inputs,batch),prepared)
+            self.assertEqual(sum(tool=="coordination.build.v1" for tool, _ in calls),1)
+            self.assertEqual(sum(tool=="case.check.v1" for tool, _ in calls),2)
+            releases=[data for tool,data in calls if tool=="release.publish.v1"]
+            self.assertEqual([release["previous_release"] for release in releases],
+                             ["production-base","disposable-base"])
+            self.assertEqual(releases[0]["build"],releases[1]["build"])
+            batch["proof"]["prepare"]={"id":"prepare","result":prepared}
+            runtime.current.return_value=(api,installed)
+            arguments={**inputs,"deployment":"prepare","artifact_sha256":artifact}
+            verified=runtime.verify("verify",arguments,batch)
+            self.assertEqual(verified["artifact_sha256"],artifact)
+            self.assertTrue(all(status["passed"] for status in verified["member_results"].values()))
+            self.assertEqual(api.call.call_count,3)
+            runtime.current.return_value=(api,{**installed,"generation":5})
+            with self.assertRaises(ValueError):
+                runtime.verify("verify",arguments,batch)
+
+    def test_staging_plan_and_promotion_are_pinned_to_one_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime=object.__new__(BatchTargets)
+            runtime.ledger=runtime.host=Path(directory)
+            runtime.git=Mock()
+            runtime.install=Mock(return_value={"generation":12})
+            source="a"*40
+            artifact="b"*64
+            release={"release_id":"candidate","manifest_sha256":"c"*64}
+            baseline={"generation":11}
+            stage={"publication":"candidate","manifest_sha256":"c"*64,"artifact_sha256":artifact}
+            runtime.git.head.return_value=source
+            request={"source":source,"expected_generation":11,"previous":baseline,"artifact_sha256":artifact,
+                     "disposable_verification":"verified","git_publication":"published"}
+            batch={"id":"test-attempt","proof":{"publish":{"id":"published","result":{"new":source,
+                   "artifact_sha256":artifact,"disposable_verification":"verified","release":release}}}}
+            plan={"source":source,"targets":{"production":{"stage":stage,"baseline":baseline}}}
+            write_once(runtime.plan_path(batch),plan)
+            write_once(runtime.plan_path(batch),plan)
+            with self.assertRaises(ValueError):
+                write_once(runtime.plan_path(batch),{**plan,"source":"d"*40})
+            (runtime.host/"journal.json").write_text('{"transactions":{}}')
+            with self.assertRaises(ValueError):
+                runtime.promote("install",{**request,"git_publication":"unpublished"},batch)
+            runtime.install.assert_not_called()
+            self.assertEqual(runtime.promote("install",request,batch),{"selected":{"generation":12}})
+            runtime.install.assert_called_once_with("install",stage,baseline)
+            runtime.git.head.return_value="d"*40
+            with self.assertRaises(ValueError):
+                runtime.promote("install",request,batch)
+
+
+if __name__=="__main__":
+    # git_pin takes the binary argument. unittest has no need to parse it.
+    unittest.main(argv=[sys.argv[0]])

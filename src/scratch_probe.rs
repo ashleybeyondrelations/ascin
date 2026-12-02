@@ -129,6 +129,27 @@ fn reclaim(state: &Path, build: &str, digest: &str, retain: impl FnOnce() -> Res
     remove_build_scratch(state, build)
 }
 
+pub fn reclaim_batch(args: &[std::ffi::OsString]) -> Result<()> {
+    let [dataset, build, digest] = args else {
+        return Err("expected a batch dataset, build receipt and artifact digest".into());
+    };
+    let build=build.to_str().ok_or("invalid batch build receipt")?;
+    crate::validate_id(build).map_err(|e| e.1)?;
+    let digest=digest.to_str().ok_or("invalid batch artifact digest")?;
+    if digest.len()!=64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("invalid batch artifact digest".into());
+    }
+    let dataset=fs::canonicalize(dataset)?;
+    let path=build_scratch(&dataset,build);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => verify_target(&dataset,build,digest)?,
+        Err(error) if error.kind()==io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    reclaim(&dataset,build,digest,|| Ok(()))?;
+    Ok(())
+}
+
 fn clean(db: &Connection, state: &Path, input: &Cleanup) -> Result<Value> {
     crate::validate_id(&input.verification).map_err(|e| e.1)?;
     crate::validate_id(&input.publication).map_err(|e| e.1)?;

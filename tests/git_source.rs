@@ -128,6 +128,11 @@ fn enrolled_linux_host_validates_composed_tools() {
 #[test]
 fn enrolled_linux_host_flow_rehearses_a_feature() {
     assert!(Command::new("python3")
+        .args(["-B", "tests/native_batch.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("native batch handoff fixture")
+        .success());
+    assert!(Command::new("python3")
         .args(["-B", "tests/role_thread_adapter.py"])
         .status()
         .expect("role thread adapter fixture")

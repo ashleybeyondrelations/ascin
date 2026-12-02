@@ -27,7 +27,7 @@ MEDIATOR_ADDENDUM = ("The current source grant covers the counter. Tester record
 
 def perform(context):
     stage=context["stage"]
-    evidence=context["evidence"]
+    evidence=context.get("evidence",[])
     def report(outcome,detail,receipts=()):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})
     if stage=="Scoper":
@@ -79,6 +79,23 @@ def perform(context):
         reviewed=next(r for r in reversed(evidence) if r["tool"]=="case.check.v1" and r["result"]["passed"])
         published=yield task("case.publish.v1",{"check":reviewed["id"],"preflight":context["compile_receipt"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
+    elif stage in ("implementer","migrator","accept_combined"):
+        reference=yield task("receipt.inspect.v1",{"invocation":context["prior"]["id"]})
+        assert reference["result"]["id"]==context["prior"]["id"]
+        detail="Compose the exact reviewed changes on canonical main."
+        if stage=="migrator":
+            detail=json.dumps({"schema_version":context["previous"]["schema_version"],
+                               "paths":{},"intent":"This is a same-schema fixture."})
+        yield report("passed",detail,[reference])
+    elif stage=="Batcher":
+        assert context["accepted_member"]["disposable_acceptance"]
+        assert context["open_batches"]==[]
+        yield report("passed",json.dumps({"batch":None,"reason":"Open the first isolated batch."}))
+    elif stage=="AcceptProduction" and "production" in context:
+        assert context["production"]["generation"]==2
+        proof=yield task("receipt.inspect.v1",{"invocation":context["production"]["observation"]})
+        assert proof["result"]["result"]["selected"]["artifact_sha256"]==context["production"]["artifact_sha256"]
+        yield report("passed","Observed the exact accepted production selection.",[proof])
     elif stage in ("Acceptor","AcceptProduction"):
         if stage == "Acceptor" and "Acceptor" not in context["history"]:
             yield report("blocked", "Which settled evidence proves the installed result?")
@@ -128,7 +145,9 @@ for line in sys.stdin:
             emit(id=msg["id"],error={"code":-32000,"message":"rollout is empty"})
         else:
             title=msg["params"]["name"]
-            role={"Repair":"Implementer","AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer"}.get(context["stage"],context["stage"])
+            role={"Repair":"Implementer","AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer",
+                  "implementer":"Implementer","migrator":"Migrator",
+                  "accept_combined":"Batch Test Acceptor"}.get(context["stage"],context["stage"])
             counts_path=Path("../role-thread-numbers.json")
             counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}
             number=counts.get(role,0)+1

@@ -1,0 +1,493 @@
+"""Run an explicitly authorized Ascin batch with enrolled Linux targets and canonical Git."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError
+
+from ascin_flow import Client, digest, encode
+from native_release import invoke, snapshot_input
+from native_receiver import identifier, install_staged_file, read
+
+
+OPERATIONS = {
+    "disposable": {"batch-compose", "batch-prepare", "batch-verify"},
+    "production": {"batch-generation", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
+}
+MAIN = "refs/heads/main"
+
+
+def oid(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value):
+        raise ValueError("expected an exact Git commit")
+    return value
+
+
+def write_once(path, data):
+    """Keep the signed or observed input stable across process and network failures."""
+    content = encode(data).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / "record"
+        with temporary.open("wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if path.read_bytes() != content:
+                raise ValueError("a previous attempt recorded different inputs")
+        fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class CanonicalGit:
+    def __init__(self, repository, remote):
+        self.repository = Path(repository).resolve(strict=True)
+        self.remote = remote
+        self.last_request = 0
+        if (not (remote.startswith(("/", "https://", "ssh://")) or re.match(r"git@[a-zA-Z0-9.-]+:", remote))
+                or any(c.isspace() for c in remote)):
+            raise ValueError("expected one enrolled canonical Git remote")
+
+    def git(self, *args):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("ASCIN_", "GIT_"))}
+        env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+        # A literal URL is used for both directions, so a configured pushurl
+        # cannot redirect a publication away from the verified remote.
+        if args[0] in ("ls-remote","fetch","push") and not self.remote.startswith("/"):
+            time.sleep(max(0,1-(time.monotonic()-self.last_request)))
+            self.last_request=time.monotonic()
+        result = subprocess.run(["git", "-C", self.repository, "-c", "core.hooksPath=/dev/null",
+                                 "-c", "protocol.ext.allow=never", *args],
+                                text=True, capture_output=True, env=env, timeout=45)
+        if result.returncode:
+            raise ValueError("canonical Git operation failed: " + args[0])
+        return result.stdout.strip()
+
+    def head(self):
+        observed, ref = self.git("ls-remote", "--exit-code", "--refs", "--", self.remote, MAIN).split("\t")
+        if ref != MAIN:
+            raise ValueError("canonical remote did not return main")
+        return oid(observed)
+
+    def retain(self, commit):
+        pin = f"refs/ascin/pins/{oid(commit)}"
+        # Fetching an exact object avoids a shared FETCH_HEAD and cannot pin a
+        # newer main after the separate observation.
+        self.git("fetch", "--no-tags", "--no-write-fetch-head", "--", self.remote, f"{commit}:{pin}")
+        if self.git("rev-parse", "--verify", f"{pin}^{{commit}}") != commit:
+            raise ValueError("canonical source pin differs")
+
+    def publish(self, old, new):
+        old, new = oid(old), oid(new)
+        self.git("merge-base", "--is-ancestor", old, new)
+        observed = self.head()
+        if observed == new:
+            return
+        if observed != old:
+            raise ValueError(f"canonical main changed from {old} to {observed}")
+        try:
+            self.git("push", f"--force-with-lease={MAIN}:{old}", "--", self.remote, f"{new}:{MAIN}")
+        except (ValueError, subprocess.TimeoutExpired):
+            if self.head() != new:
+                raise
+        if self.head() != new:
+            raise ValueError("canonical main did not confirm the tested commit")
+
+
+class BatchTargets:
+    def __init__(self, native, side, policy, directory):
+        self.native = native
+        self.core = native.core
+        self.side = side
+        self.host = native.hosts[side]
+        self.coordinator = native.hosts["production"]
+        self.config = read(self.host/"host.json")
+        self.policy = policy
+        self.ledger = directory
+        self.git = CanonicalGit(self.config["repository"], policy["canonical_remote"])
+        self.key = Path(policy["signing_key"]).resolve(strict=True)
+        other = native.hosts["production" if side == "disposable" else "disposable"]
+        if (self.host == other or policy["host_id"] != self.config["host_id"]
+                or policy["hub_id"] != self.config["hub_id"]):
+            raise ValueError("batch policy is for a different host")
+        signer = subprocess.check_output(["openssl","pkey","-in",self.key,"-pubout"],timeout=5)
+        if signer != (self.host/"approval.pub").read_bytes() or signer == (other/"approval.pub").read_bytes():
+            raise ValueError("batch target requires its own enrolled approval key")
+
+    def run(self, work):
+        operation = work["tool"].removeprefix("maintenance.").removesuffix(".v1")
+        if operation not in OPERATIONS[self.side]:
+            raise ValueError("batch operation belongs to a different receiver")
+        input = work["input"]
+        batch = self.core.call("GET","/production-batches/"+identifier(input["batch"]))
+        if not batch["request"].get("batch_job"):
+            raise ValueError("native delivery requires an explicit batch job revision")
+        action = {
+            "batch-generation": self.generation, "batch-compose": self.compose, "batch-prepare": self.prepare,
+            "batch-verify": self.verify, "batch-publish": self.publish,
+            "batch-promote": self.promote, "batch-recover": self.recover, "batch-clean": self.clean,
+        }[operation]
+        return {"batch":batch["id"], **action(work["id"], input, batch)}
+
+    def current(self, host, deployment):
+        journal = read(host/"journal.json")
+        if journal["pending"]:
+            raise TimeoutError("target activation is still pending")
+        selected = journal["selected"]
+        record = read(host/"releases"/(selected["release_evidence_sha256"]+".json"))
+        evidence = {"release":selected["release_id"],"commit":record["manifest"]["source"]["commit"],
+                    "artifact_sha256":selected["artifact_sha256"],"deployment":deployment,
+                    "schema_version":selected["schema_version"],"dataset_id":selected["dataset_id"]}
+        if record["manifest_sha256"] != selected["manifest_sha256"]:
+            raise ValueError("serving manifest differs from the journal")
+        api, state = self.native.inspect(host,evidence)
+        if state["draining"] or state["schema_version"] != evidence["schema_version"]:
+            raise TimeoutError("target is not ready")
+        return api, {**evidence,"generation":state["generation"],"manifest_sha256":selected["manifest_sha256"]}
+
+    def generation(self, ident, input, batch):
+        if input["phase"] == "observe":
+            promoted = batch["proof"]["promote"]
+            switch=self.confirmed(self.host,self.transaction(promoted["id"]),promoted["result"]["selected"]["release"])
+            _, selected = self.current(self.host,promoted["id"])
+            return {"selected":selected,"migration":switch.get("migration")}
+        main = self.git.head()
+        if main == input["expected_main"]:
+            self.git.retain(main)
+        _, selected = self.current(self.host,ident)
+        return {"selected":selected,"main":main}
+
+    @staticmethod
+    def transaction(ident):
+        return "batch-switch-"+digest(ident)[:40]
+
+    def compose(self, ident, input, batch):
+        journal=read(self.coordinator/"journal.json")
+        if journal["pending"]:
+            raise TimeoutError("coordination is switching releases")
+        binary=self.coordinator/"artifacts"/journal["selected"]["artifact_sha256"]
+        if self.git.head()!=input["main"]:
+            raise ValueError("canonical main moved before batch composition")
+        pairs=[(m["publication"]["base"],m["publication"]["commit"]) for m in input["members"]]
+        self.ledger.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.ledger,prefix="compose-") as directory:
+            result=subprocess.run([binary,"compose-batch-source",self.git.repository,Path(directory)/"index"],
+                input=encode({"head":input["main"],"serving":input["previous"]["commit"],"members":pairs}),
+                capture_output=True,text=True,timeout=60)
+        if result.returncode:
+            raise ValueError(result.stderr.strip()[-512:])
+        commit=oid(result.stdout.strip())
+        return {"commit":commit,"main":input["main"],"membership_sha256":input["membership_sha256"]}
+
+    def plan_path(self, batch):
+        return self.ledger/identifier(batch["id"])/"plan.json"
+
+    def reusable(self, ident, job, tool, inputs=None):
+        try:
+            prior = self.core.call("GET","/invocations/"+ident)
+        except HTTPError as error:
+            if error.code not in (403,404):
+                raise
+        else:
+            if prior["state"] == "succeeded":
+                if prior["job"]["id"] != job or prior["tool"] != tool:
+                    raise ValueError("batch receipt reused for a different job or operation")
+                return prior
+        try:
+            return invoke(self.core,ident,job,tool,inputs)
+        except RuntimeError as error:
+            raise ValueError(str(error)) from error
+
+    def open(self, job, kind, candidate=None):
+        return self.core.call("PUT","/jobs/"+job,{"receiver":"ascin.coordination",
+            "job_type":kind,**({"candidate":candidate} if candidate else {})})
+
+    def snapshot(self, snapshot_id, host):
+        return snapshot_input(self.coordinator,host,snapshot_id)
+
+    def prepare(self, ident, input, batch):
+        folder = self.plan_path(batch)
+        if folder.exists():
+            plan = read(folder)
+        else:
+            _, disposable = self.current(self.host,ident)
+            production = batch["proof"]["previous"]
+            migration=json.loads(batch["proof"]["migrator"]["outcome"]["detail"])
+            schema=self.policy.get("schema_version",production["schema_version"])
+            if type(schema) is not int or min(schema,production["schema_version"],disposable["schema_version"])<=0:
+                raise ValueError("batch policy requires a valid target schema")
+            paths=self.policy.get("migration_paths",{})
+            if (not isinstance(migration,dict) or set(migration)!={"schema_version","paths","intent"}
+                    or migration["schema_version"]!=schema or migration["paths"]!=paths
+                    or not isinstance(migration["intent"],str) or not migration["intent"].strip()):
+                raise ValueError("Migrator plan differs from the enrolled release migration policy")
+            for baseline in (disposable,production):
+                current=baseline["schema_version"]
+                if schema<current or (schema>current and not paths.get(baseline["release"])):
+                    raise ValueError("enroll a migration path from each exact starting release")
+            requested = self.policy.get("probes",{})
+            if any(not requested.get(member["issue"]) for member in input["members"]):
+                raise ValueError("every batch member needs an enrolled installed acceptance probe")
+            if not self.policy.get("combined_probes"):
+                raise ValueError("enroll a combined installed acceptance probe")
+            prefix = "batch-"+digest(batch["id"])[:23]
+            build_job, test_job, stage_job = (prefix+"-"+name for name in ("build","check","stage"))
+            for job in (build_job,test_job):
+                opened=self.open(job,"ascin_maintenance_batch",batch["proof"]["compose"]["id"])
+                if opened["source_commits"]["coordination-source"]!=input["source"]:
+                    raise ValueError("batch work opened on a different source pin")
+            self.open(stage_job,"ascin.deployment.v1")
+            checks={}
+            for member in input["members"]:
+                issue=member["issue"]
+                review=self.core.call("GET","/invocations/"+member["publication"]["check"])
+                regression=review["result"]["regression"]
+                check=self.reusable(prefix+"-m-"+digest(issue)[:20],test_job,"case.check.v1",
+                                    {"regression":regression})
+                if check["result"]["passed"] is not True or check["result"]["base"] != input["source"]:
+                    raise ValueError("combined candidate failed the independent regression for "+issue)
+                checks[issue]=check["id"]
+            checked=self.reusable(prefix+"-suite",build_job,"coordination.check.v1")
+            built=self.reusable(prefix+"-binary",build_job,"coordination.build.v1")
+            stages={}
+            for side, baseline in (("production",production),("disposable",disposable)):
+                host=self.native.hosts[side]
+                release=prefix+"-"+side
+                current=baseline["schema_version"]
+                migrations=paths.get(baseline["release"],[])
+                self.reusable(release,build_job,"release.publish.v1",
+                    {"check":checked["id"],"build":built["id"],"target":"linux-x86_64","schema_version":schema,
+                     "previous_release":baseline["release"],
+                     "compatible_from_schemas":[schema] if schema==current else [],"migrations":migrations})
+                self.reusable(release+"-validate",test_job,"release.validate.v1",{"release_id":release})
+                inputs={"release_id":release}
+                snapshot=self.snapshot(release,host)
+                if snapshot:
+                    inputs["snapshot"]=snapshot
+                rehearsal=self.reusable(release+"-rehearse",test_job,"migration.rehearse.v1",inputs)
+                stage=self.reusable(release+"-stage",stage_job,"release.stage.v1",{"publication":release})["result"]
+                if not stage["artifact_sha256"]==built["artifact_sha256"]==rehearsal["result"]["artifact_sha256"]:
+                    raise ValueError("staged targets did not retain the one checked executable")
+                expected={"from_schema":current,"to_schema":schema,"applied_migrations":migrations}
+                if rehearsal["result"]["migration"]!=expected:
+                    raise ValueError("observed migration steps differ from the approved release path")
+                stages[side] = {"stage":{**stage,"schema_version":schema},
+                                "baseline":baseline,"rehearsal":rehearsal["id"]}
+            build_dataset=read(self.coordinator/"journal.json")["selected"]["dataset_id"]
+            plan={"source":input["source"],"build":built["id"],"build_dataset":build_dataset,"membership_sha256":input["membership_sha256"],
+                  "targets":stages,"artifact_sha256":built["artifact_sha256"],"regressions":checks}
+            write_once(folder,plan)
+        if any(plan[k]!=input[k] for k in ("source","membership_sha256")):
+            raise ValueError("batch plan differs from the frozen request")
+        target=plan["targets"]["disposable"]
+        selected=self.install(ident,target["stage"],target["baseline"])
+        return {"commit":plan["source"],"artifact_sha256":plan["artifact_sha256"],
+                "membership_sha256":plan["membership_sha256"],"selected":selected}
+
+    def acceptance(self, api, requests, values):
+        results = []
+        for request in requests:
+            path = request["path"]
+            if not path.startswith("/") or path.startswith("//") or "://" in path:
+                raise ValueError("acceptance requires a path on the enrolled disposable host")
+            if request["method"] != "GET":
+                raise ValueError("batch acceptance probes must be read-only")
+            value = api.call("GET",path)
+            for field in request["field"]:
+                value=value[field]
+            wanted=values.get(request["equals"],request["equals"]) if isinstance(request["equals"],str) else request["equals"]
+            if value!=wanted:
+                raise ValueError("installed batch acceptance failed at "+path)
+            results.append({"path":path,"observed":value})
+        return results
+
+    def verify(self, ident, input, batch):
+        plan=read(self.plan_path(batch))
+        prepared=batch["proof"]["prepare"]
+        if (input["deployment"]!=prepared["id"] or plan["source"]!=input["source"]
+                or plan["membership_sha256"]!=input["membership_sha256"]
+                or plan["artifact_sha256"]!=input["artifact_sha256"]):
+            raise ValueError("batch verification must reuse the prepared artifact")
+        api, selected=self.current(self.host,prepared["id"])
+        if selected!=prepared["result"]["selected"]:
+            raise ValueError("disposable selected a different batch candidate")
+        values={"{release}":selected["release"],"{commit}":selected["commit"],
+                "{artifact}":selected["artifact_sha256"],"{generation}":selected["generation"]}
+        combined=self.acceptance(api,self.policy["combined_probes"],values)
+        results={}
+        for member in input["members"]:
+            issue=member["issue"]
+            results[issue]={"passed":True,"regression":plan["regressions"][issue],
+                            "observations":self.acceptance(api,self.policy["probes"][issue],values)}
+        if self.current(self.host,prepared["id"])[1]!=selected:
+            raise ValueError("disposable changed during batch acceptance")
+        stage=plan["targets"]["production"]["stage"]
+        release={"release_id":stage["publication"],"manifest_sha256":stage["manifest_sha256"]}
+        install_proof={**selected,"combined_observations":combined,
+                       "rehearsal":plan["targets"]["disposable"]["rehearsal"]}
+        verified={"commit":input["source"],"artifact_sha256":plan["artifact_sha256"],
+                  "membership_sha256":input["membership_sha256"],"verified":True,"deployment":input["deployment"],
+                  "release":release,"install_proof":install_proof,"member_results":results}
+        write_once(self.plan_path(batch).with_name("verified.json"),verified)
+        return verified
+
+    def publish(self, ident, input, batch):
+        verified=batch["proof"]["verify"]
+        if (batch["proof"]["accept_combined"]["report"]!=input["combined_acceptance"]
+                or batch["proof"]["accept_combined"]["outcome"]["outcome"]!="passed"
+                or verified["id"]!=input["disposable_verification"]
+                or verified["result"]["release"]!=input["release"]
+                or verified["result"]["artifact_sha256"]!=input["artifact_sha256"]
+                or verified["result"]["commit"]!=input["source"]
+                or input["expected_main"]!=batch["request"]["expected_main"]):
+            raise ValueError("Git publication requires the exact tested release")
+        self.git.publish(input["expected_main"],input["source"])
+        return {"old":input["expected_main"],"new":input["source"],"artifact_sha256":input["artifact_sha256"],
+                "release":input["release"],"disposable_verification":input["disposable_verification"],
+                "combined_acceptance":input["combined_acceptance"]}
+
+    def promote(self, ident, input, batch):
+        published=batch["proof"]["publish"]
+        if (published["id"]!=input["git_publication"] or published["result"]["new"]!=input["source"]
+                or published["result"]["artifact_sha256"]!=input["artifact_sha256"]
+                or published["result"]["disposable_verification"]!=input["disposable_verification"]):
+            raise ValueError("production requires the confirmed canonical publication")
+        plan=read(self.plan_path(batch))
+        target=plan["targets"]["production"]
+        stage=target["stage"]
+        if (input["previous"]!=target["baseline"] or input["expected_generation"]!=target["baseline"]["generation"]
+                or stage["artifact_sha256"]!=input["artifact_sha256"] or plan["source"]!=input["source"]
+                or published["result"]["release"]!={"release_id":stage["publication"],
+                                                     "manifest_sha256":stage["manifest_sha256"]}):
+            raise ValueError("production plan differs from the published batch")
+        existing=read(self.host/"journal.json")["transactions"].get(self.transaction(ident))
+        if not existing and self.git.head()!=input["source"]:
+            raise ValueError("canonical main moved before production installation")
+        return {"selected":self.install(ident,stage,target["baseline"])}
+
+    def confirmed(self, host, transaction, release):
+        journal=read(host/"journal.json")
+        state=journal["transactions"].get(transaction,{})
+        if (state.get("phase")!="confirmed" or state["target"]["release_id"]!=release
+                or journal["selected"]!=state["target"]):
+            raise ValueError("launcher did not confirm the original batch switch")
+        return state
+
+    def install(self, ident, stage, baseline, *, rollback=False):
+        tx=self.transaction(ident)
+        journal=read(self.host/"journal.json")
+        if tx not in journal["transactions"]:
+            if self.current(self.host,baseline["deployment"])[1]!=baseline:
+                raise ValueError("installed generation or source changed before batch activation")
+        elif journal["transactions"][tx]["phase"]=="confirmed":
+            self.confirmed(self.host,tx,stage["publication"])
+            return self.current(self.host,ident)[1]
+        elif journal["transactions"][tx]["phase"] in ("aborted","failed","restored","rolled-back"):
+            raise ValueError("original signed batch switch did not take effect")
+        selected=journal["selected"]
+        for folder,name,sha in (
+            ("artifacts",stage["artifact_sha256"],stage["artifact_sha256"]),
+            ("releases",stage["release_evidence_sha256"]+".json",stage["release_evidence_sha256"]),
+        ):
+            install_staged_file(self.coordinator/folder/name,self.host/folder/name,sha)
+        doc=self.host/"approvals"/(tx+".json")
+        approval={"version":1,"action":"rollback" if rollback else "activate","transaction_id":tx,
+                  "host_id":self.config["host_id"],"hub_id":self.config["hub_id"],
+                  "expected_generation":baseline["generation"],"dataset_id":selected["dataset_id"],
+                  "release_id":stage["publication"],"manifest_sha256":stage["manifest_sha256"],
+                  "release_evidence_sha256":stage["release_evidence_sha256"]}
+        changes_schema=stage.get("schema_version",baseline["schema_version"])!=baseline["schema_version"]
+        managed=self.side=="production" or changes_schema
+        if changes_schema:
+            approval["dataset_id"]="batch-data-"+digest(tx)[:36]
+        if managed:
+            approval["drain_seconds"]=self.policy.get("drain_seconds",30)
+        write_once(doc,approval)
+        signature=doc.with_suffix(".sig")
+        if not signature.exists():
+            with tempfile.TemporaryDirectory(dir=doc.parent) as temp:
+                pending=Path(temp)/"approval.sig"
+                subprocess.run(["openssl","pkeyutl","-sign","-rawin","-inkey",self.key,
+                                "-in",doc,"-out",pending],check=True,timeout=5)
+                os.replace(pending,signature)
+        if not managed:
+            subprocess.run(["/usr/bin/python3","-B",self.host/"bootstrap/launcher_bootstrap.py",self.host,
+                            "exec","submit",doc,signature],check=True,capture_output=True,timeout=90)
+        else:
+            api=self.core if self.side=="production" else Client(
+                "http://127.0.0.1:"+str(self.config["port"]),(self.host/"service.token").read_text().strip())
+            self.native.activate_managed(api,approval)
+        confirmed=self.confirmed(self.host,tx,stage["publication"])
+        if confirmed["target"]["artifact_sha256"]!=stage["artifact_sha256"]:
+            raise ValueError("installed batch artifact differs from approved release")
+        return self.current(self.host,ident)[1]
+
+    def recover(self, ident, input, batch):
+        prior=input["previous"]
+        previous_recovery=read(self.host/"journal.json")["transactions"].get(self.transaction(ident))
+        if previous_recovery and previous_recovery["phase"]=="confirmed":
+            self.confirmed(self.host,self.transaction(ident),prior["release"])
+            return {"resolution":"restored","selected":self.current(self.host,ident)[1]}
+        _, selected=self.current(self.host,ident)
+        if all(selected[k]==prior[k] for k in ("generation","release","artifact_sha256","commit")):
+            return {"resolution":"no-effect","selected":selected}
+        previous=batch["proof"]["promote"]
+        if (not self.policy.get("compatible_rollback") or selected["artifact_sha256"]!=input["artifact_sha256"]
+                or selected["generation"]!=prior["generation"]+1 or selected["schema_version"]!=prior["schema_version"]):
+            raise ValueError("production recovery needs a separately authorized forward or rollback plan")
+        switched=self.confirmed(self.host,self.transaction(previous["id"]),selected["release"])
+        if switched["previous"]["release_id"]!=prior["release"]:
+            raise ValueError("serving release has a different rollback predecessor")
+        target=switched["previous"]
+        stage={"publication":target["release_id"], "manifest_sha256":target["manifest_sha256"],
+               "release_evidence_sha256":target["release_evidence_sha256"],"artifact_sha256":target["artifact_sha256"]}
+        restored=self.install(ident,stage,selected,rollback=True)
+        return {"resolution":"restored","selected":restored}
+
+
+    def clean(self, ident, input, batch):
+        plan=read(self.plan_path(batch))
+        proof=batch["proof"]
+        if (input["source"]!=plan["source"] or input["artifact_sha256"]!=plan["artifact_sha256"]
+                or any(report["report"]["outcome"]!="passed" for report in proof["acceptances"].values())
+                or len(proof["acceptances"])!=len(batch["members"])):
+            raise ValueError("batch cleanup requires every production acceptance and the retained build")
+        states=plan["targets"]["production"]
+        stage=states["stage"]
+        for record in (stage,states["baseline"]):
+            name=record["artifact_sha256"]
+            try:
+                verified=self.native.inspect_artifact(self.host,name)
+            except FileNotFoundError as error:
+                raise ValueError("serving or rollback input is unavailable") from error
+            if verified!=name:
+                raise ValueError("serving or rollback input differs from its retained digest")
+        dataset=self.coordinator/"datasets"/identifier(plan["build_dataset"])
+        build=identifier(plan["build"])
+        scratch=dataset/"build"/("call-"+build)
+        binary=self.host/"artifacts"/stage["artifact_sha256"]
+        record=self.plan_path(batch).with_name("cleanup.json")
+        if not record.exists():
+            used=0
+            if scratch.exists():
+                used=int(subprocess.check_output(["du","-sb","--",scratch],timeout=10).split()[0])
+            write_once(record,{"build":build,"artifact_sha256":input["artifact_sha256"],"bytes":used})
+        retained=read(record)
+        if retained["build"]!=build or retained["artifact_sha256"]!=input["artifact_sha256"]:
+            raise ValueError("cleanup retry differs from retained inputs")
+        subprocess.run([binary,"reclaim-batch-build",dataset,build,input["artifact_sha256"]],
+                       check=True,capture_output=True,timeout=45)
+        if scratch.exists():
+            raise ValueError("batch build scratch remains")
+        stats=os.statvfs(dataset)
+        return {**retained,"state":"removed","available_bytes":stats.f_bavail * stats.f_frsize}

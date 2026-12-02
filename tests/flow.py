@@ -13,15 +13,16 @@ from urllib.error import HTTPError
 
 from git_pin import HUB, PROJECT
 sys.path.insert(0,str(PROJECT/"flow"))
-from ascin_flow import Client
+from ascin_flow import Client, batch_route, digest as definition_digest
 from enroll import enroll, enroll_native_delivery, enroll_disposable_approver
 from native_release import invoke, reviewed_candidate
+from native_batch import BatchTargets, CanonicalGit
 from role_briefs import check_new_case
 import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
 
 
-def exercise(root, automatic=False, patch_only=False):
+def exercise(root, automatic=False, patch_only=False, batching=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -54,7 +55,10 @@ def exercise(root, automatic=False, patch_only=False):
         thread_id=os.environ.get("ASCIN_TEST_ORIGIN_THREAD")
         relay_token=secrets.token_hex(32) if thread_id else None
         os.environ["ASCIN_TOKEN"]=token
-        enroll(url,keys,json.loads(route.read_text()),
+        definition=json.loads(route.read_text())
+        if batching:
+            definition=batch_route(definition)
+        enroll(url,keys,definition,
                thread_relay_digest=hashlib.sha256(relay_token.encode()).hexdigest() if relay_token else None)
         del os.environ["ASCIN_TOKEN"]
         if thread_id:
@@ -113,6 +117,8 @@ def exercise(root, automatic=False, patch_only=False):
             if relay:
                 command.extend(["--thread-public-key",str(public)])
                 env["ASCIN_FLOW_THREAD_DELIVERY_TOKEN"]=member(thread.DELIVERY).token
+            if batching:
+                command.append("--batch-delivery")
             if automatic:
                 command.append("--automatic-disposable")
                 env["ASCIN_DISPOSABLE_APPROVER_TOKEN"] = approver.token
@@ -327,7 +333,7 @@ def exercise(root, automatic=False, patch_only=False):
         expected=["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile"]
         if not patch_only:
             expected.append("Implementer")
-        assert [r["stage"] for r in history]==expected+["Deploy","Verify","Acceptor","Mediator","Acceptor"]+(["Acceptor"] if patch_only else [])
+        assert [r["stage"] for r in history]==expected+["Deploy","Verify","Acceptor","Mediator","Acceptor"]+(["Acceptor"] if patch_only else [])+(["Batcher"] if batching else [])
         assert len({r["id"] for r in history})==len(history)
         acceptor_mediation = next(i for i in range(1,len(history)) if history[i-1]["stage"] == "Acceptor" and history[i]["stage"] == "Mediator")
         for blocked, mediation in (history[:2], history[acceptor_mediation-1:acceptor_mediation+1]):
@@ -394,6 +400,16 @@ def exercise(root, automatic=False, patch_only=False):
             assert settings["id"]=="reviewer.flow.v1" and settings["brief_revision"]=="reviewer.flow.v2"
             assert "Include the verified data intent" in settings["handoff"]
         assert response["result"]["production_batches"]==[]
+        if batching:
+            placement=response["result"]["production_waiting"]["placement"]
+            assert placement["revision"]==1
+            job=admin.call("GET","/jobs/"+placement["job"])
+            assert job["job_type"]=="ascin_maintenance_batch"
+            batch=admin.call("GET","/batch-jobs/"+placement["job"])
+            assert batch["attempt"] is None and batch["issues"]==["feature-one"]
+            reject(403,lambda:owner.call("GET","/batch-jobs/"+placement["job"]))
+            replay=flow_client.call("PUT","/batch-placements/feature-one",{})
+            assert replay["batch"]==placement["job"] and replay["revision"]==1
         sources=response["result"]["case_sources"]
         assert sources["mediator_addenda"]==[
             {"occurrence":step["id"],"receipt":step["report_id"],"decision":step["report"]["detail"]}
@@ -401,6 +417,115 @@ def exercise(root, automatic=False, patch_only=False):
         assert [item["decision"] for item in sources["owner_decisions"]]==[
             "The expected count is two.","Continue after two failed reviews."]+(["Use the settled verification receipt."] if patch_only else [])
         assert {entry["stage"] for entry in sources["evidence"] if entry["tool"]=="artifact.put.v1"}=={"Tester","Coder","Repair"}
+        if batching:
+            production_key=secrets.token_hex(32)
+            admin.call("PUT","/connectors/fixture-production/1",{"endpoint":"https://fixture-production.invalid",
+                 "credential_ref":"fixture_production","expected_site":"fixture-production"})
+            admin.call("PUT","/receivers/fixture-production/credential",{
+                "token_sha256":hashlib.sha256(production_key.encode()).hexdigest()})
+            production=Client(url+"/receivers/fixture-production",production_key)
+            production.call("PUT","/connectors/1/health",{"connected":True,"reported_site":"fixture-production"})
+            admin.call("PUT","/connectors/fixture-production/1/select",{})
+            os.environ["ASCIN_TOKEN"]=token
+            enroll_native_delivery(url,keys,"target","fixture-production")
+            del os.environ["ASCIN_TOKEN"]
+            canonical=git("rev-parse","HEAD")
+            git("update-ref","refs/ascin/pins/"+canonical,canonical)
+            trigger={"issues":["feature-one"],"batch_job":placement["job"],"revision":placement["revision"],
+                     "expected_main":canonical,"expected_generation":1,
+                     "definition":definition_digest(definition["batch_route"])}
+            assert admin.call("PUT","/production-batches/attempt-one",trigger)["stage"]=="queued"
+            deadline=time.monotonic()+30
+            remote=root/"bare-remote"
+            remote.mkdir()
+            subprocess.run(["git","init","--bare","-q",remote],check=True)
+            git("push",str(remote),canonical+":refs/heads/main")
+            publisher=object.__new__(BatchTargets)
+            publisher.git=CanonicalGit(repo,str(remote))
+            observed=[]
+            selected=None
+            def settle(target,work,result):
+                target.call("PUT","/outcomes/"+work["id"],{"attempt":work["attempt"],"outcome":
+                    {"batch":"attempt-one",**result}})
+            while time.monotonic()<deadline:
+                work=production.call("POST","/claim")
+                if work:
+                    args=work["input"]
+                    verb=work["tool"]
+                    if verb=="maintenance.batch-generation.v1" and args["phase"]=="generation":
+                        assert args["expected_main"]==canonical
+                        observed.append("generation")
+                        settle(production,work,{"main":canonical,"selected":{"generation":1,"commit":base,
+                            "deployment":"baseline","artifact_sha256":"a"*64,"schema_version":35}})
+                    elif verb=="maintenance.batch-publish.v1":
+                        observed.append("publish")
+                        assert publisher.git.head()==canonical
+                        delivery=admin.call("GET","/production-batches/attempt-one")
+                        assert delivery["proof"]["accept_combined"]["outcome"]["outcome"]=="passed"
+                        settle(production,work,publisher.publish(work["id"],args,delivery))
+                    elif verb=="maintenance.batch-promote.v1":
+                        observed.append("promote")
+                        assert publisher.git.head()==candidate==args["source"] and args["git_publication"]
+                        binary=root/"core/artifacts"/digest_value
+                        assert hashlib.sha256(binary.read_bytes()).hexdigest()==args["artifact_sha256"]
+                        assert subprocess.check_output([binary],text=True).strip()=="2"
+                        selected={"generation":2,"commit":candidate,"artifact_sha256":digest_value,
+                                  "deployment":work["id"],"release":release_record["release_id"]}
+                        settle(production,work,{"selected":selected})
+                    elif verb=="maintenance.batch-generation.v1" and args["phase"]=="observe":
+                        observed.append("observe")
+                        assert selected
+                        settle(production,work,{"selected":selected})
+                    elif verb=="maintenance.batch-clean.v1":
+                        observed.append("clean")
+                        settle(production,work,{"artifact_sha256":digest_value,"state":"removed"})
+                    else:
+                        raise AssertionError(work)
+                work=target.call("POST","/claim")
+                if work:
+                    args=work["input"]
+                    if work["tool"]=="maintenance.batch-prepare.v1":
+                        observed.append("prepare")
+                        job="fixture-combined-build"
+                        pin=admin.call("PUT","/jobs/"+job,{"job_type":"ascin_maintenance_batch",
+                                      "candidate":composition_receipt,"receiver":"ascin.coordination"})
+                        assert pin["source_commits"]["coordination-source"]==candidate
+                        check=invoke(admin,"combined-check",job,"coordination.check.v1")
+                        build=invoke(admin,"combined-build",job,"coordination.build.v1")
+                        digest_value=build["artifact_sha256"]
+                        release_record=invoke(admin,"combined-release",job,"release.publish.v1",{
+                            "check":check["id"],"build":build["id"],"target":"linux-x86_64","schema_version":35})["result"]
+                        settle(target,work,{"commit":candidate,"artifact_sha256":digest_value,"membership_sha256":args["membership_sha256"]})
+                    elif work["tool"]=="maintenance.batch-verify.v1":
+                        observed.append("verify")
+                        assert publisher.git.head()==canonical
+                        assert args["artifact_sha256"]==digest_value
+                        settle(target,work,{"commit":candidate,"artifact_sha256":digest_value,
+                            "membership_sha256":args["membership_sha256"],"verified":True,"deployment":args["deployment"],
+                            "release":{k:release_record[k] for k in ("release_id","manifest_sha256")},
+                            "install_proof":{"artifact_sha256":digest_value},
+                            "member_results":{"feature-one":{"passed":True}}})
+                    else:
+                        assert work["tool"]=="maintenance.batch-compose.v1" and args["main"]==canonical
+                        observed.append("compose")
+                        composition_receipt=work["id"]
+                        delta=args["members"][0]["publication"]
+                        candidate=subprocess.check_output([HUB,"compose-batch-source",repo,root/"batch.index"],text=True,
+                            input=json.dumps({"head":canonical,"serving":base,"members":[[delta["base"],delta["commit"]]]})).strip()
+                        settle(target,work,{"main":canonical,"commit":candidate,"membership_sha256":args["membership_sha256"]})
+                delivery=admin.call("GET","/production-batches/attempt-one")
+                if delivery["stage"]=="accepted":
+                    break
+                time.sleep(.06)
+            assert observed==["generation","compose","prepare","verify","publish","promote","observe","clean"],(observed,delivery)
+            for decision in ("implementer","migrator","accept_combined"):
+                assert delivery["proof"][decision]["outcome"]["outcome"]=="passed"
+            assert delivery["proof"]["source"]==candidate
+            assert delivery["proof"]["acceptances"]["feature-one"]["report"]["outcome"]=="passed"
+            assert delivery["proof"]["cleanup"]["state"]=="succeeded"
+            attachments=admin.call("GET","/jobs/"+placement["job"]+"/release-manifests")
+            assert attachments[0]["manifest_sha256"]==release_record["manifest_sha256"]
+            print("Verified the Core and Flow batch lifecycle against isolated operation receipts and a bare Git main.")
         security.call("DELETE","/grants/permit-start")
         reject(403,lambda:owner.call("PUT","/invocations/fresh",start))
         print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],
@@ -416,5 +541,7 @@ def exercise(root, automatic=False, patch_only=False):
 if __name__=="__main__":
     (PROJECT/".ascin/scratch").mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=PROJECT/".ascin/scratch",prefix="flow-") as temp:
-        patch_only = "--patch-only" in sys.argv
-        exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv, patch_only=patch_only)
+        batching = "--batch-delivery" in sys.argv
+        patch_only = batching or "--patch-only" in sys.argv
+        exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv,
+                 patch_only=patch_only,batching=batching)

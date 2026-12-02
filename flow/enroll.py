@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import time
 
-from ascin_flow import Client, encode
+from ascin_flow import Client, batch_route, encode
 import originating_thread as thread
 
 HERE=Path(__file__).resolve().parent
@@ -30,14 +30,19 @@ NATIVE_OPERATIONS = {
     "observe": {"deployment_receipt": "string"},
 }
 DISPOSABLE_BATCH_OPERATIONS = {
+    "batch-compose": {"batch":"string","main":"string","previous":"object","membership_sha256":"string","members":"array"},
     "batch-prepare": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
     "batch-verify": {"batch": "string", "source": "string", "deployment": "string",
                      "artifact_sha256": "string", "membership_sha256": "string", "members": "array"},
 }
 PRODUCTION_BATCH_OPERATIONS = {
     "batch-generation": {"batch": "string", "phase": "string"},
+    "batch-publish": {"batch":"string", "source":"string", "expected_main":"string",
+                      "artifact_sha256":"string", "disposable_verification":"string", "release":"object",
+                      "combined_acceptance":"string"},
     "batch-promote": {"batch": "string", "source": "string", "expected_generation": "integer",
                       "previous": "object", "artifact_sha256": "string", "disposable_verification": "string"},
+    "batch-clean": {"batch":"string","artifact_sha256":"string","source":"string"},
     "batch-recover": {"batch": "string", "previous": "object", "promotion": "string", "artifact_sha256": "string"},
 }
 
@@ -57,6 +62,9 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
             properties = {key: {"type": kind} for key, kind in fields.items()}
             if "members" in properties:
                 properties["members"]["items"] = {"type": "object"}
+            optional = {"batch-generation":{"expected_main":"string"},
+                        "batch-promote":{"git_publication":"string"}}.get(operation,{})
+            properties.update({key:{"type":kind} for key,kind in optional.items()})
             admin.call("PUT", f"/connectors/{target}/operations/maintenance.{operation}.v1", {
                 "description": "Ascin maintenance " + operation,
                 "input_schema": {"type": "object", "properties": properties,
@@ -74,6 +82,10 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
     if production_receiver:
         delivery_target("flow-native-production", production_receiver, "flow-production-batch-deployment",
                         PRODUCTION_BATCH_OPERATIONS)
+        for operation in ("batch-compose","batch-verify"):
+            admin.call("PUT",f"/dispatch-origins/flow-route/{receiver}/maintenance.{operation}.v1")
+        for operation in ("batch-generation","batch-recover"):
+            admin.call("PUT",f"/dispatch-origins/flow-route/{production_receiver}/maintenance.{operation}.v1")
     return delivery
 
 
@@ -175,7 +187,21 @@ def enroll(url,keys,route, *, thread_relay_digest=None):
     participant("flow-route","monitor.v1","flow")
     put("/dispatch-origins/flow-route/flow/flow.start.v1")
     roles=dict(ROLES)
-    for name,existing in (("Production-Acceptor","Acceptor"),("Production-Deployer","Deployer")):
+    if route.get("batch_placement"):
+        for key,name in (("implementer","Implementer"),("migrator","Migrator"),
+                         ("accept_combined","Batch Test Acceptor"),("installer","Installer")):
+            node=route["batch_route"][key]
+            role=node["role"]
+            definition={"name":name,"purpose":node["instruction"],
+                        "handoff":"Return a case.report with the exact inspected evidence.",
+                        "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
+                        "profile":node["profile"],"completion":"case.report.v1",
+                        "actions":["source.read.v1","receipt.inspect.v1","artifact.read.v1","case.report.v1"]}
+            register({"kind":"scoped-role","id":role,"definition":definition})
+            participant(node["worker"],role,RECEIVER)
+            put("/dispatch-grants/flow-route/"+node["worker"])
+    for name,existing in (("Batcher","Mediator"),("Production-Acceptor","Acceptor"),
+                          ("Production-Deployer","Deployer")):
         if any(v.get("role")==name.lower()+".flow.v1" for v in route["steps"].values()):
             roles[name]=ROLES[existing]
     baseline=json.loads((HERE/"maintenance.json").read_text())
@@ -247,10 +273,15 @@ if __name__=="__main__":
     parser.add_argument("--production-receiver", help="separately enrolled batch production receiver")
     parser.add_argument("--thread-relay-token-sha256", help="digest of the Core receiver token held by the app relay")
     parser.add_argument("--automatic-disposable", action="store_true")
+    parser.add_argument("--batch-delivery", action="store_true")
     args=parser.parse_args()
     if args.production_receiver and not args.native_receiver:
         parser.error("--production-receiver requires --native-receiver")
     definition = json.loads(args.definition.read_text())
+    if args.batch_delivery:
+        if not args.production_receiver:
+            parser.error("--batch-delivery requires two enrolled receivers")
+        definition=batch_route(definition)
     if args.automatic_disposable and (not args.native_receiver or
             definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1"):
         parser.error("--automatic-disposable requires a native maintenance route and --native-receiver")

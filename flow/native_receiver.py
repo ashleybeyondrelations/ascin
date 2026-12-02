@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
-from native_release import invoke, prepare, reviewed_candidate
+from native_release import invoke, prepare, reviewed_candidate, snapshot_input
 
 
 OPERATIONS = {
@@ -55,6 +55,7 @@ def install_staged_file(source, destination, expected):
 class DisposablePreparation:
     def __init__(self, policy, host, production, clients):
         self.policy, self.host, self.clients = policy, host, clients
+        self.production = production
         self.staging = Path(policy["staging_root"]).resolve()
         self.key = Path(policy["approval_key"]).resolve()
         config = read(host/"host.json")
@@ -80,18 +81,29 @@ class DisposablePreparation:
         if not recipe:
             raise ValueError("no enrolled disposable acceptance probe for this case")
         schema = recipe["schema_version"]
-        if type(schema) is not int or schema != previous["schema_version"]:
-            raise ValueError("automatic disposable activation requires the existing dataset schema")
+        if type(schema) is not int or schema < previous["schema_version"]:
+            raise ValueError("disposable policy requires a supported target schema")
+        changes_schema=schema!=previous["schema_version"]
+        migrations=recipe.get("migration_paths",{}).get(previous["release_id"]) if changes_schema else None
+        if changes_schema and not migrations:
+            raise ValueError("Migrator must enroll a path from the exact disposable release")
         requests = recipe["requests"]
         if not isinstance(requests, list) or not requests:
             raise ValueError("automatic disposable activation requires a registered acceptance probe")
         artifact = receipt["artifact_sha256"]
         if not receipt.get("build") or not re.fullmatch(r"[0-9a-f]{64}", artifact):
             raise ValueError("expected the retained preflight artifact digest")
+        snapshot=None
+        if changes_schema:
+            snapshot=snapshot_input(self.production,self.host,
+                                    "individual-"+digest([publication,previous["release_id"],previous["generation"]])[:28])
         try:
+            options={"attempt":attempt} if attempt else {}
+            if migrations:
+                options.update(migrations=migrations,snapshot=snapshot)
             stage = prepare(*self.clients, publication, schema,
-                            {"release": previous["release_id"], "schema_version": schema},
-                            **({"attempt": attempt} if attempt else {}))
+                            {"release": previous["release_id"], "schema_version": previous["schema_version"]},
+                            **options)
         except RuntimeError as error:
             raise ValueError(str(error)) from error
         if stage["artifact_sha256"] != artifact or stage["commit"] != receipt["commit"]:
@@ -109,6 +121,9 @@ class DisposablePreparation:
             "manifest_sha256": stage["manifest_sha256"], "release_evidence_sha256": evidence,
             "dataset_id": previous["dataset_id"],
         }
+        if changes_schema:
+            signed["dataset_id"]="individual-data-"+digest(publication)[:32]
+            signed["drain_seconds"]=config.get("drain_seconds",30)
         directory.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
             package = Path(scratch)/"package"
@@ -128,6 +143,7 @@ class NativeTargets:
         self.hosts = hosts
         self.approvals = approvals
         self.disposable = disposable
+        self.batch = None
 
     def record(self, ident, tool):
         result = self.core.call("GET", "/invocations/"+identifier(ident))
@@ -144,6 +160,13 @@ class NativeTargets:
             raise ValueError("expected a Flow occurrence receipt")
         return self.core.call("GET","/occurrences/"+identifier(job.removeprefix("work-")))
 
+    @staticmethod
+    def inspect_artifact(host, artifact):
+        if not re.fullmatch(r"[a-f0-9]{64}",artifact):
+            raise ValueError("invalid native artifact digest")
+        with (host/"artifacts"/artifact).open("rb") as binary:
+            return hashlib.file_digest(binary,"sha256").hexdigest()
+
     def inspect(self, host, expected):
         config = read(host/"host.json")
         api = Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
@@ -155,10 +178,21 @@ class NativeTargets:
         artifact = selected["artifact_sha256"]
         if artifact!=expected["artifact_sha256"] or selected["release_id"]!=state["release"]:
             raise ValueError("target selected a different artifact")
-        with (host/"artifacts"/artifact).open("rb") as binary:
-            if hashlib.file_digest(binary,"sha256").hexdigest()!=artifact:
-                raise ValueError("serving artifact digest differs")
+        if self.inspect_artifact(host,artifact)!=artifact:
+            raise ValueError("serving artifact digest differs")
         return api, state
+
+    @staticmethod
+    def activate_managed(api, approved):
+        tx=identifier(approved["transaction_id"])
+        job="native-activate-"+tx[:45]
+        api.call("PUT","/jobs/"+job,{"receiver":"ascin.coordination","job_type":"ascin.release.v3"})
+        receipt=api.call("PUT","/invocations/"+tx,{"job":job,"tool":"release.activate.v1",
+                                                  "input":{"release_id":approved["release_id"]}})
+        if receipt["state"] in ("queued","running","waiting","handoff"):
+            raise TimeoutError("waiting for launcher confirmation")
+        if receipt["state"]!="succeeded":
+            raise ValueError("native activation "+receipt["state"]+": "+str(receipt.get("detail")))
 
     def deploy(self, work, target, host):
         inputs=work["input"]
@@ -191,9 +225,9 @@ class NativeTargets:
         signed=read(request)
         if signed["release_id"]!=stage["publication"] or signed["manifest_sha256"]!=stage["manifest_sha256"] or signed["release_evidence_sha256"]!=stage["release_evidence_sha256"]:
             raise ValueError("signed activation differs from the prepared release")
-        if target == "production":
-            tx = identifier(signed["transaction_id"])
-            incoming = host/"approvals"
+        if target == "production" or "drain_seconds" in signed:
+            tx=identifier(signed["transaction_id"])
+            incoming=host/"approvals"
             for source,suffix in ((request,"json"),(signature,"sig")):
                 destination=incoming/(tx+"."+suffix)
                 if destination.exists():
@@ -203,14 +237,12 @@ class NativeTargets:
                     temporary=destination.with_suffix(".new-"+suffix)
                     shutil.copyfile(source,temporary)
                     temporary.replace(destination)
-            job="native-activate-"+tx[:45]
-            self.core.call("PUT","/jobs/"+job,{"receiver":"ascin.coordination","job_type":"ascin.release.v3"})
-            receipt=self.core.call("PUT","/invocations/"+tx,{"job":job,"tool":"release.activate.v1",
-                                                            "input":{"release_id":stage["publication"]}})
-            if receipt["state"] in ("queued","running","waiting","handoff"):
-                raise TimeoutError("waiting for launcher confirmation")
-            if receipt["state"]!="succeeded":
-                raise ValueError("native activation "+receipt["state"]+": "+str(receipt.get("detail")))
+            if target=="production":
+                api=self.core
+            else:
+                port=read(host/"host.json")["port"]
+                api=Client("http://127.0.0.1:"+str(port),(host/"service.token").read_text().strip())
+            self.activate_managed(api,signed)
         else:
             # The launcher verifies the signature, host, expected generation and staged evidence.
             subprocess.run(["/usr/bin/python3","-B",host/"bootstrap/launcher_bootstrap.py",host,"exec","submit",request,signature],
@@ -218,6 +250,14 @@ class NativeTargets:
         result={"release":stage["publication"],"commit":publication["commit"],"artifact_sha256":stage["artifact_sha256"],
                 "publication_receipt":publication_id}
         _, state=self.inspect(host,result)
+        if "drain_seconds" in signed:
+            transaction=read(host/"journal.json")["transactions"][signed["transaction_id"]]
+            if transaction["phase"]!="confirmed" or transaction["target"]["generation"]!=state["generation"]:
+                raise ValueError("signed migration transaction is not the serving selection")
+            if transaction.get("migration"):
+                result["migration"]={"previous_release":transaction["previous"]["release_id"],
+                                     "dataset_id":transaction["target"]["dataset_id"],
+                                     **transaction["migration"]}
         return {**result,"generation":state["generation"]}
 
     def scratch_cleanup_probe(self, api, host, work, deployed, publication, case):
@@ -424,6 +464,12 @@ class NativeTargets:
         return result
 
     def run(self, work):
+        if work["tool"].startswith("maintenance.batch-"):
+            if self.batch is None:
+                raise ValueError("native receiver has no enrolled batch policy")
+            return self.batch.run(work)
+        if self.batch and self.batch.side == "production":
+            raise ValueError("production batch receiver cannot run individual deployments")
         target,mutating=OPERATIONS[work["tool"]]
         host=self.hosts[target]
         return self.deploy(work,target,host) if mutating else self.observe(work,target,host)
@@ -463,7 +509,14 @@ def main():
     parser.add_argument("disposable",type=Path)
     parser.add_argument("production",type=Path)
     parser.add_argument("--disposable-policy", type=Path)
+    parser.add_argument("--batch-side", choices=("disposable","production"))
+    parser.add_argument("--batch-policy", type=Path)
+    parser.add_argument("--batch-ledger", type=Path, help="shared protected directory for prepared batch plans")
     args=parser.parse_args()
+    if bool(args.batch_side) != bool(args.batch_policy) or bool(args.batch_side) != bool(args.batch_ledger):
+        parser.error("configure the batch side, policy and ledger together")
+    if args.batch_side=="production" and args.disposable_policy:
+        parser.error("the production batch receiver cannot sign individual disposable releases")
     os.umask(0o077)
     import fcntl
     core=Client(args.core,os.environ["ASCIN_NATIVE_CONTROL_TOKEN"])
@@ -475,6 +528,9 @@ def main():
                            ("ASCIN_NATIVE_BUILDER_TOKEN", "ASCIN_NATIVE_TESTER_TOKEN", "ASCIN_NATIVE_DEPLOYER_TOKEN")]
         preparation = DisposablePreparation(read(args.disposable_policy), hosts["disposable"], hosts["production"], clients)
     targets = NativeTargets(core, hosts, args.approvals, preparation)
+    if args.batch_side:
+        from native_batch import BatchTargets
+        targets.batch = BatchTargets(targets,args.batch_side,read(args.batch_policy),args.batch_ledger.resolve())
     with open(str(args.state)+".lock","a") as lock, closing(sqlite3.connect(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL)")

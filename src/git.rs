@@ -157,6 +157,23 @@ pub fn with_checkout<T>(
     result
 }
 
+/// A different host commit can represent the same installed tree as canonical main.
+pub fn covers(repo: &Path, head: &str, serving: &str) -> Result<bool> {
+    check_pin(repo, head)?;
+    check_pin(repo, serving)?;
+    if run(repo, &["rev-parse",&format!("{head}^{{tree}}")])?
+        == run(repo, &["rev-parse",&format!("{serving}^{{tree}}")])?
+    {
+        return Ok(true);
+    }
+    let status=command(repo).args(["merge-base","--is-ancestor",serving,head]).status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err("could not compare canonical and installed source history".into()),
+    }
+}
+
 /// Apply each independently reviewed delta to the selected production source, in frozen order.
 /// An alternate index keeps the integration branch, work tree and user's index untouched.
 pub fn compose(
@@ -164,6 +181,16 @@ pub fn compose(
     index: &Path,
     selected: &str,
     members: &[(String, String)],
+) -> Result<String> {
+    compose_with_installed(repo,index,selected,None,members)
+}
+
+fn compose_with_installed(
+    repo: &Path,
+    index: &Path,
+    selected: &str,
+    installed: Option<(&str,&str)>,
+    members: &[(String,String)],
 ) -> Result<String> {
     use std::io::Write;
 
@@ -189,10 +216,12 @@ pub fn compose(
     let result = (|| -> Result<String> {
         check_pin(repo, selected)?;
         checked(context().args(["read-tree", selected]).output()?)?;
-        for (base, commit) in members {
+        let installed=installed.map(|(base,commit)| (base,commit,true));
+        let deltas=installed.into_iter().chain(members.iter().map(|(base,commit)| (base.as_str(),commit.as_str(),false)));
+        for (base, commit, production_only) in deltas {
             check_pin(repo, base)?;
             check_pin(repo, commit)?;
-            if run(repo, &["rev-parse", &format!("{commit}^")])? != *base {
+            if !production_only && run(repo, &["rev-parse", &format!("{commit}^")])? != base {
                 return Err("reviewed commit does not have its recorded base as parent".into());
             }
             let patch = command(repo)
@@ -212,7 +241,7 @@ pub fn compose(
                 .spawn()?;
             let sent = apply.stdin.take().ok_or("missing git apply input")?.write_all(&patch.stdout);
             if !apply.wait()?.success() {
-                return Err("reviewed changes conflict on the selected production source".into());
+                return Err(format!("source delta {commit} conflicts on the canonical candidate").into());
             }
             sent?;
         }
@@ -233,4 +262,41 @@ pub fn compose(
         fs::remove_file(index)?;
     }
     result
+}
+
+
+pub fn compose_command(args: &[std::ffi::OsString]) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        head: String,
+        serving: String,
+        members: Vec<(String,String)>,
+    }
+    let [repository,index] = args else {
+        return Err("expected repository and private batch index".into());
+    };
+    let input: Input = serde_json::from_reader(std::io::stdin().lock())?;
+    let oids = std::iter::once(&input.head).chain(std::iter::once(&input.serving))
+        .chain(input.members.iter().flat_map(|(base,candidate)| [base,candidate]));
+    if input.members.is_empty() || input.members.len()>16 || oids.into_iter().any(|oid| {
+        !matches!(oid.len(),40|64) || !oid.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
+        return Err("batch composition requires exact retained commits".into());
+    }
+    let repository=Path::new(repository);
+    let base=if covers(repository,&input.head,&input.serving)? {
+        None
+    } else {
+        let base=run(repository,&["merge-base","--all",&input.head,&input.serving])?;
+        if !matches!(base.len(),40|64) || !base.bytes().all(|c|c.is_ascii_hexdigit()) {
+            return Err("installed history has no unique merge base; Implementer must reconcile it".into());
+        }
+        run(repository,&["update-ref",&format!("refs/ascin/pins/{base}"),&base])?;
+        Some(base)
+    };
+    let installed=base.as_deref().map(|base|(base,input.serving.as_str()));
+    let commit=compose_with_installed(repository,Path::new(index),&input.head,installed,&input.members)?;
+    println!("{commit}");
+    Ok(())
 }

@@ -20,6 +20,7 @@ mod occurrences;
 mod participants;
 mod provision;
 mod production_batch;
+mod batch_jobs;
 use axum::Extension;
 use participants::Actor;
 mod capabilities;
@@ -445,6 +446,12 @@ fn main() -> store::Result<()> {
     if args.first().is_some_and(|arg| arg == "source-tool") {
         return authoring::command(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "reclaim-batch-build") {
+        return scratch_probe::reclaim_batch(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "compose-batch-source") {
+        return git::compose_command(&args[1..]);
+    }
     if args.len() == 1 && args[0] == "agent-provision" {
         return provision::adapter();
     }
@@ -623,9 +630,16 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         )
         .route("/disposable-scratch/{issue}/{id}", get(scratch_probe::retained_build))
         .route("/production-eligibility/{issue}", put(production_batch::eligible).get(production_batch::issue_batches))
+        .route("/batch-placements/{issue}", put(batch_jobs::place).get(batch_jobs::choices))
+        .route("/batch-jobs/{id}", get(batch_jobs::inspect))
+        .route("/batch-splits/{issue}", put(batch_jobs::split))
+        .route("/batch-jobs/{id}/revise", put(batch_jobs::revise))
+        .route("/jobs/{id}/release-manifests", get(batch_jobs::job_manifests))
         .route("/production-batch-queue", put(production_batch::advance))
         .route("/production-batches/{id}", put(production_batch::admit).get(production_batch::get))
         .route("/production-batches/{id}/recovery/{request}", put(production_batch::retry_recovery))
+        .route("/production-batches/{id}/cleanup/{request}", put(production_batch::retry_cleanup))
+        .route("/production-batches/{id}/acceptance/{issue}/{request}", put(production_batch::retry_acceptance))
         .route("/registry", get(registry))
         .route("/tools", get(tools))
         .route("/assignments/{id}", get(assignment))

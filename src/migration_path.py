@@ -2,7 +2,7 @@
 
 Callers supply trusted release records and an offline Git repository. They own
 artifact custody and hand the prepared package to the checker as evidence.
-Supported paths to schema 34 start at schema 32 or 33.
+Supported paths to schemas 34 and 35 use the registered scripts beginning at schema 32.
 """
 
 from contextlib import closing
@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 _MIGRATIONS = {
     33: ("preflight-artifact.v33", "src/preflight_artifact.sql"),
     34: ("originating-thread.v34", "src/originating_thread.sql"),
+    35: ("batch-jobs.v35", "src/batch_jobs.sql"),
 }
 _VERIFICATION = {
     "continuity": "Version 1 inventory and historical continuity rules.",
@@ -48,12 +49,16 @@ def _require(condition, detail):
         raise ValueError(detail)
 
 
-def _verification(start):
+def _verification(start, end):
     verification = deepcopy(_VERIFICATION)
     if start == 32:
         verification["changes"].insert(
             0, "Add the preflight build action bindings for the preflight job type and compile role."
         )
+    if start >= 34:
+        verification["changes"].clear()
+    if end == 35:
+        verification["changes"].append("Register the Ascin maintenance batch job and preserve its membership and release manifests.")
     return verification
 
 
@@ -119,8 +124,8 @@ def _verified_steps(package, repository):
              "target release must name the exact starting release as its predecessor")
     start, end = previous["schema_version"], target["schema_version"]
     _require(type(start) is int and type(end) is int, "release schemas must be integers")
-    _require(end == 34 and start in (32, 33), f"unsupported migration path {start} to {end}")
-    _require(package["verification"] == _verification(start), "migration verification rules differ")
+    _require(32 <= start < end and end in (34,35), f"unsupported migration path {start} to {end}")
+    _require(package["verification"] == _verification(start,end), "migration verification rules differ")
     required = [(version, *_MIGRATIONS[version]) for version in range(start + 1, end + 1)]
     expected = {"from_schema": start, "to_schema": end,
                 "applied_migrations": [step_id for _, step_id, _ in required]}
@@ -166,7 +171,8 @@ def prepare_package(request):
         package = deepcopy(request)
         package.update(
             version=1,
-            verification=_verification(package["previous"]["manifest"]["schema_version"]),
+            verification=_verification(package["previous"]["manifest"]["schema_version"],
+                                       package["target"]["manifest"]["schema_version"]),
             manifest_json={side: _manifest_json(package[side]) for side in ("previous", "target")},
         )
         _verified_steps(package, package["repository"])
@@ -233,6 +239,11 @@ def check_package(request):
                 _require(job_action in after["records"]["job_actions"]
                          and agent_action in after["records"]["agent_actions"],
                          "preflight-artifact.v33 did not add the required action bindings")
+            if migration["to_schema"] == 35:
+                binding = {"receiver":"ascin.coordination","job_type":"ascin_maintenance_batch",
+                           "source_set":"ascin.build-sources.v3"}
+                _require(binding in after["records"]["receiver_bindings"],
+                         "batch-jobs.v35 did not enroll the batch job binding")
             # Publish only the checked copy, without overwriting a concurrent result.
             os.link(staged, destination)
         return {"passed": True, "migration": migration}
