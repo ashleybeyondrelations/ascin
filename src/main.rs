@@ -19,6 +19,7 @@ mod objects;
 mod occurrences;
 mod participants;
 mod provision;
+mod provision_wake;
 mod production_batch;
 mod batch_jobs;
 use axum::Extension;

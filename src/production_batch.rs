@@ -191,6 +191,7 @@ pub async fn eligible(
             crate::batch_jobs::pin_manifest(&tx,&job,&input.acceptance,&release)?;
         }
     }
+    crate::provision_wake::assignment_case(&tx, &issue);
     tx.commit().map_err(internal)?;
     Ok(Json(member))
 }
@@ -805,6 +806,11 @@ pub async fn advance(
     }
     if updated["stage"] == "accepting" {
         member_work(&tx, &mut updated)?;
+    }
+    if matches!(updated["stage"].as_str(), Some("accepted" | "recovered" | "rejected")) {
+        if let Some(case) = updated["request"]["batch_job"].as_str() {
+            crate::provision_wake::settled(&tx, case, Some(&id));
+        }
     }
     tx.commit().map_err(internal)?;
     Ok(Json(updated))

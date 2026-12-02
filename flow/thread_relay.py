@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import sqlite3
 import subprocess
 import sys
@@ -14,16 +15,23 @@ import time
 
 from ascin_flow import Client, encode
 import originating_thread as thread
+import provisioner_wake as provisioner
 
 
 class AppError(RuntimeError):
     pass
 
 
+def codex_environment():
+    return {key: value for key, value in os.environ.items() if not key.startswith("ASCIN_")}
+
+
 class CodexRPC:
     """Use the authenticated local app-server daemon shared by the app client."""
-    def __init__(self, child):
+    def __init__(self, child, *, min_gap=0):
         self.child = child
+        self.min_gap = min_gap
+        self.last_send = 0.0
         self.messages = Queue()
         self.number = 0
         threading.Thread(target=self.read, daemon=True).start()
@@ -36,8 +44,13 @@ class CodexRPC:
             self.messages.put(None)
 
     def send(self, message):
+        self.pace()
         self.child.stdin.write(encode(message) + "\n")
         self.child.stdin.flush()
+
+    def pace(self):
+        time.sleep(max(0, self.min_gap - (time.monotonic() - self.last_send)))
+        self.last_send = time.monotonic()
 
     def call(self, method, **params):
         self.number += 1
@@ -59,18 +72,72 @@ class CodexRPC:
         raise AppError(f"Codex did not answer {method}")
 
 
+class CodexSocketRPC(CodexRPC):
+    def read(self):
+        from websockets.exceptions import ConnectionClosed
+
+        try:
+            for message in self.child:
+                self.messages.put(json.loads(message))
+        except (ConnectionClosed, OSError, ValueError):
+            pass
+        finally:
+            self.messages.put(None)
+
+    def send(self, message):
+        self.pace()
+        self.child.send(encode(message))
+
+
 @contextmanager
 def codex_proxy(binary, socket):
     # The user account and Unix socket authorize app access. Core credentials
     # belong to the caller or receiver and are never sent to the app process.
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("ASCIN_")}
-    with subprocess.Popen([binary, "app-server", "proxy", "--sock", str(socket)],
+    try:
+        from websockets.exceptions import WebSocketException
+        from websockets.sync.client import unix_connect
+    except ImportError as error:
+        raise AppError("install the desktop relay's websockets dependency") from error
+    from socket import socketpair
+
+    connection, peer = socketpair()
+    try:
+        with subprocess.Popen([binary, "app-server", "proxy", "--sock", str(socket)],
+                              stdin=peer, stdout=peer, stderr=subprocess.DEVNULL,
+                              env=codex_environment()) as child:
+            try:
+                peer.close()
+                with unix_connect(sock=connection, proxy=None, open_timeout=5,
+                                  close_timeout=2, max_size=None) as websocket:
+                    rpc = CodexSocketRPC(websocket, min_gap=1)
+                    rpc.call("initialize", clientInfo={"name":"ascin-thread-relay","version":"1"},
+                             capabilities={"experimentalApi":True})
+                    rpc.send({"method": "initialized"})
+                    yield rpc
+            finally:
+                connection.close()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+    except (OSError, WebSocketException) as error:
+        raise AppError("Codex control socket connection failed") from error
+    finally:
+        connection.close()
+        peer.close()
+
+
+@contextmanager
+def codex_read(binary):
+    with subprocess.Popen([binary, "--no-daemon", "app-server", "--listen", "stdio://"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          text=True, encoding="utf-8", env=environment) as child:
+                          env=codex_environment(), text=True) as child:
         try:
-            rpc = CodexRPC(child)
-            rpc.call("initialize", clientInfo={"name": "ascin-thread-relay", "version": "1"})
-            rpc.send({"method": "initialized"})
+            rpc = CodexRPC(child, min_gap=1)
+            rpc.call("initialize", clientInfo={"name":"ascin-thread-read","version":"1"},
+                     capabilities={"experimentalApi":True})
+            rpc.send({"method":"initialized"})
             yield rpc
         finally:
             child.stdin.close()
@@ -78,6 +145,7 @@ def codex_proxy(binary, socket):
                 child.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 child.kill()
+                child.wait()
 
 
 class CodexApp:
@@ -101,6 +169,15 @@ class CodexApp:
         with self.connect() as rpc:
             self.check_account(rpc)
             self.read_thread(rpc)
+
+    def check_lanes(self, project, lanes):
+        with self.connect() as rpc:
+            self.check_account(rpc)
+            for lane in lanes:
+                target = rpc.call("thread/read", threadId=lane, includeTurns=False)["thread"]
+                if (target["id"] != lane or target.get("projectId") != project
+                        or target.get("parentThreadId") or target.get("attachedToThreadId")):
+                    raise AppError("a release target is outside the enrolled role project")
 
     def post(self, text):
         content = [{"type": "text", "text": text, "text_elements": []}]
@@ -126,6 +203,33 @@ class CodexApp:
         raise AppError("the app-server did not confirm the follow-up in thread history")
 
 
+class CodexQueue(CodexApp):
+    def __init__(self, binary, account, thread_id, socket=None):
+        def connect():
+            return codex_proxy(binary, socket) if socket else codex_read(binary)
+
+        super().__init__(connect, account, thread_id)
+        self.binary = binary
+        self.socket = socket
+
+    def queue(self, text):
+        command = [self.binary, "queue", "--thread", self.thread_id, "--resume", "--message", text]
+        if self.socket:
+            command.extend(["--remote", f"unix://{self.socket}"])
+        time.sleep(1)
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30,
+                                    env=codex_environment())
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise AppError("Codex queue delivery was not confirmed") from error
+        queued = re.search(r"^Queued message ([\w-]+) for thread ([\w-]+)\.$", result.stdout,
+                           re.MULTILINE)
+        if result.returncode or queued is None or queued[2] != self.thread_id:
+            raise AppError("Codex did not confirm queueing to the enrolled Provisioner")
+        delivery = "queued-resume-unconfirmed" if result.stderr.strip() else "queued"
+        return {"follow_up": queued[1], "delivery": delivery}
+
+
 def follow_up_text(notice, core_url):
     gate_path = f"/occurrences/{notice['gate']}/continue"
     return (
@@ -149,13 +253,16 @@ def open_posts(path):
 
 
 class ThreadRelay:
-    def __init__(self, app, site, owner, public_key, posts, core_url):
+    def __init__(self, app, site, owner, public_key, posts, core_url, *,
+                 provisioner_app=None, provisioner_project=None):
         self.app = app
         self.site = site
         self.owner = owner
         self.public_key = public_key
         self.posts = posts
         self.core_url = core_url
+        self.provisioner = provisioner_app
+        self.provisioner_project = provisioner_project
 
     def enroll(self, selected_thread, job, issue, private_key):
         if selected_thread != self.app.thread_id:
@@ -175,7 +282,23 @@ class ThreadRelay:
             raise ValueError("notice does not match its originating-thread enrollment")
         notice_id = notice["notice"]
         message = follow_up_text(notice, self.core_url)
-        content = encode([binding, message])
+        item = self.post_once(notice_id, encode([binding, message]), lambda: self.app.post(message))
+        return {"notice": notice_id, "thread": binding["thread"], "follow_up": item}
+
+    def wake(self, request):
+        lanes = provisioner.target_lanes({key:request[key] for key in ("request_id", "threads")},
+                                         self.provisioner.thread_id)
+        request_id = request["request_id"]
+
+        def deliver():
+            self.provisioner.check_lanes(self.provisioner_project, lanes)
+            return encode(self.provisioner.queue(provisioner.release_message(request_id, lanes)))
+
+        content = encode([self.provisioner.thread_id, self.provisioner_project, lanes])
+        item = self.post_once("provisioner:" + request_id, content, deliver)
+        return {"request_id": request_id, "thread": self.provisioner.thread_id, **json.loads(item)}
+
+    def post_once(self, notice_id, content, deliver):
         with self.posts:
             inserted = self.posts.execute(
                 "INSERT INTO follow_ups VALUES(?,?,NULL) ON CONFLICT(notice) DO NOTHING",
@@ -189,26 +312,28 @@ class ThreadRelay:
         if inserted:
             # Commit the reservation before sending. An unconfirmed write is
             # never issued a second time on this disposable route.
-            item = self.app.post(message)
+            item = deliver()
             with self.posts:
                 self.posts.execute("UPDATE follow_ups SET item=? WHERE notice=?", (item, notice_id))
-        return {"notice": notice_id, "thread": binding["thread"], "follow_up": item}
+        return item
 
     def receive(self, receiver):
         work = receiver.call("POST", "/claim")
         if not work:
             return
-        if work["tool"] != thread.TOOL or work["job"] != thread.JOB:
-            outcome = {"error": "operation outside the owner scope relay contract"}
-        else:
-            try:
+        try:
+            if (work["tool"], work["job"]) == (thread.TOOL, thread.JOB) and self.app:
                 outcome = self.post(work["input"])
-            except (AppError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
-                outcome = {"error": "the originating-thread follow-up was not confirmed"}
+            elif (work["tool"], work["job"]) == (provisioner.TOOL, provisioner.JOB) and self.provisioner:
+                outcome = self.wake(work["input"])
+            else:
+                outcome = {"error": "operation outside the desktop relay contract"}
+        except (AppError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+            outcome = {"error": "the desktop follow-up was not confirmed"}
         return receiver.call("PUT", "/outcomes/" + work["id"], {"attempt": work["attempt"], "outcome": outcome})
 
     def health(self, receiver):
-        self.app.check()
+        (self.app or self.provisioner).check()
         for binding in receiver.call("GET", "/connectors"):
             if not binding["revoked"] and binding["spec"]["expected_site"] == thread.SITE:
                 receiver.call("PUT", f"/connectors/{binding['revision']}/health",
@@ -217,13 +342,13 @@ class ThreadRelay:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--socket", type=Path, required=True, help="the app account's Codex control socket")
+    parser.add_argument("--socket", type=Path, help="the app account's Codex control socket")
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--site", required=True)
     parser.add_argument("--account", required=True, help="ChatGPT account email for this app daemon")
-    parser.add_argument("--owner", required=True, help="Core participant mapped to that account")
-    parser.add_argument("--allowed-thread", required=True, help="the disposable Codex thread pinned by the app host")
-    parser.add_argument("--public-key", type=Path, required=True)
+    parser.add_argument("--owner", help="Core participant mapped to that account")
+    parser.add_argument("--allowed-thread", help="the originating Codex thread pinned by the app host")
+    parser.add_argument("--public-key", type=Path)
     parser.add_argument("core", help="Core URL")
     modes = parser.add_subparsers(dest="mode", required=True)
     start = modes.add_parser("start", help="opt in and start as the Core owner, using the request on stdin")
@@ -233,10 +358,23 @@ def main():
     start.add_argument("--private-key", type=Path, required=True)
     serve = modes.add_parser("serve")
     serve.add_argument("--state", type=Path, required=True, help="one persistent database shared by this relay")
+    serve.add_argument("--provisioner-thread", help="the enrolled desktop Provisioner chat")
+    serve.add_argument("--provisioner-project", help="the enrolled Codex project for worker lanes")
     args = parser.parse_args()
+    if args.mode == "serve" and bool(args.provisioner_thread) != bool(args.provisioner_project):
+        parser.error("provide both --provisioner-thread and --provisioner-project")
+    owner_settings = (args.owner, args.allowed_thread, args.public_key)
+    owner_enabled = args.mode == "start" or any(owner_settings)
+    if owner_enabled and (not all(owner_settings) or not args.socket):
+        parser.error("owner notices require --socket, --owner, --allowed-thread and --public-key")
+    if not owner_enabled and not args.provisioner_thread:
+        parser.error("serve requires an owner thread or a Provisioner thread")
 
     os.umask(0o077)
-    app = CodexApp(lambda: codex_proxy(args.codex, args.socket), args.account, args.allowed_thread)
+    def connect():
+        return codex_proxy(args.codex, args.socket)
+
+    app = CodexApp(connect, args.account, args.allowed_thread) if owner_enabled else None
     if args.mode == "start":
         owner = Client(args.core, os.environ["ASCIN_THREAD_OWNER_TOKEN"])
         request = sys.stdin.read(4097)
@@ -253,7 +391,10 @@ def main():
     receiver = Client(args.core.rstrip("/") + "/receivers/" + thread.RECEIVER,
                       os.environ["ASCIN_THREAD_RELAY_TOKEN"])
     with closing(open_posts(args.state)) as posts:
-        relay = ThreadRelay(app, args.site, args.owner, args.public_key, posts, args.core)
+        provisioner_app = (CodexQueue(args.codex, args.account, args.provisioner_thread, args.socket)
+                           if args.provisioner_thread else None)
+        relay = ThreadRelay(app, args.site, args.owner, args.public_key, posts, args.core,
+                            provisioner_app=provisioner_app, provisioner_project=args.provisioner_project)
         health_at = 0
         while True:
             try:

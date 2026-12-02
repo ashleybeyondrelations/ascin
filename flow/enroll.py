@@ -10,6 +10,7 @@ import time
 
 from ascin_flow import Client, batch_route, encode
 import originating_thread as thread
+import provisioner_wake as provisioner
 
 HERE=Path(__file__).resolve().parent
 RECEIVER="ascin.coordination"
@@ -146,7 +147,7 @@ def enroll_preflight(admin, keys):
     admin.call("PUT", "/dispatch-grants/flow-route/flow-repair")
 
 
-def enroll(url,keys,route, *, thread_relay_digest=None):
+def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False):
     admin=Client(url,os.environ["ASCIN_TOKEN"])
     keys.mkdir(mode=0o700,parents=True,exist_ok=True)
     def put(path,body=None):
@@ -183,7 +184,8 @@ def enroll(url,keys,route, *, thread_relay_digest=None):
         put("/connectors/flow/operations/"+tool,{"description":"Start a maintenance issue" if field=="request" else "Read this job's issue",
             "input_schema":object_schema(properties, [field]), "output_schema":{"type":"object"}})
     if thread_relay_digest:
-        enroll_thread_relay(url, keys, put, register, participant, enrollment_schema, thread_relay_digest)
+        enroll_thread_relay(url, keys, put, register, participant, enrollment_schema,
+                            thread_relay_digest, provisioner_wake)
     participant("flow-route","monitor.v1","flow")
     put("/dispatch-origins/flow-route/flow/flow.start.v1")
     roles=dict(ROLES)
@@ -237,7 +239,8 @@ def object_schema(properties, required=None):
             "required":list(properties) if required is None else required, "additionalProperties":False}
 
 
-def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema, token_digest):
+def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema, token_digest,
+                        enable_wake=False):
     put(f"/connectors/{thread.RECEIVER}/1", {
         "endpoint":"https://ascin-thread-relay.invalid", "credential_ref":"thread_relay",
         "expected_site":thread.SITE})
@@ -262,6 +265,24 @@ def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema
     client.call("PUT", f"/jobs/{thread.JOB}/subscriptions/flow-owner-scope", {
         "topic":thread.TOPIC, "sender":"participant:" + thread.DELIVERY, "tool":thread.TOOL,
         "template":{"$packet":"/body"}})
+    if enable_wake:
+        put(f"/connectors/{thread.RECEIVER}/operations/{provisioner.TOOL}", {
+            "description":"Wake the enrolled Provisioner to release settled role lanes",
+            "input_schema":object_schema({"request_id":{"type":"string"},
+                                          "threads":{"type":"array","items":{"type":"string"}},
+                                          "assignments":{"type":"array","items":{"type":"string"}}},
+                                         ["request_id","threads"]),
+            "output_schema":object_schema({field:{"type":"string"}
+                                           for field in ("request_id","thread","follow_up","delivery")})})
+        role = "provisioning-desktop.v1"
+        register({"kind":"scoped-role","id":role,"definition":{
+            "name":"Request desktop lane release", "purpose":"Wake the enrolled Provisioner.",
+            "handoff":"Return the queued message reference and the resume status.",
+            "receiver":thread.RECEIVER, "job_type":"ascin.monitor.v1", "source_set":"ascin.no-sources.v1",
+            "profile":"sol-6.1-medium.v1", "completion":provisioner.TOOL, "actions":[provisioner.TOOL]}})
+        participant(provisioner.DISPATCHER, role, thread.RECEIVER)
+        Client(url, credential(keys, provisioner.DISPATCHER)).call("PUT", f"/jobs/{provisioner.JOB}",
+            {"job_type":"ascin.monitor.v1", "receiver":thread.RECEIVER})
 
 
 if __name__=="__main__":
@@ -272,9 +293,12 @@ if __name__=="__main__":
     parser.add_argument("--native-receiver", help="enrolled receiver for the native maintenance operations")
     parser.add_argument("--production-receiver", help="separately enrolled batch production receiver")
     parser.add_argument("--thread-relay-token-sha256", help="digest of the Core receiver token held by the app relay")
+    parser.add_argument("--provisioner-wake", action="store_true")
     parser.add_argument("--automatic-disposable", action="store_true")
     parser.add_argument("--batch-delivery", action="store_true")
     args=parser.parse_args()
+    if args.provisioner_wake and not args.thread_relay_token_sha256:
+        parser.error("--provisioner-wake requires --thread-relay-token-sha256")
     if args.production_receiver and not args.native_receiver:
         parser.error("--production-receiver requires --native-receiver")
     definition = json.loads(args.definition.read_text())
@@ -287,7 +311,7 @@ if __name__=="__main__":
         parser.error("--automatic-disposable requires a native maintenance route and --native-receiver")
     os.umask(0o077)
     enroll(args.core, args.credentials, definition,
-           thread_relay_digest=args.thread_relay_token_sha256)
+           thread_relay_digest=args.thread_relay_token_sha256, provisioner_wake=args.provisioner_wake)
     if args.native_receiver:
         enroll_native_delivery(args.core,args.credentials,args.native_receiver,args.production_receiver)
     if args.automatic_disposable:

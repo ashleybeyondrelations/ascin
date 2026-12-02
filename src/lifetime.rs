@@ -117,6 +117,7 @@ pub async fn cancel_job(
     tx.execute("UPDATE invocation_waits SET state='cancelled' WHERE job=? AND state IN ('held','released')",[&id]).map_err(internal)?;
     tx.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation IN(SELECT id FROM calls WHERE job=?)",[&id]).map_err(internal)?;
     tx.execute("UPDATE calls SET state='cancelled',detail='Job cancelled before dispatch' WHERE job=? AND state IN('queued','remote-queued')",[&id]).map_err(internal)?;
+    crate::provision_wake::settled(&tx, &id, None);
     tx.commit().map_err(internal)?;
     Ok(Json(json!({"job":id,"cancelled":true})))
 }

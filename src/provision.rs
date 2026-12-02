@@ -709,6 +709,7 @@ pub fn run(
                 "UPDATE calls SET state=?,result=?,detail=? WHERE id=?",
                 params![status, reply, detail, a.id],
             )?;
+            crate::provision_wake::assignment_settled(&tx, &a.id);
             tx.commit()?;
         } else {
             let waiting: bool = db.lock().unwrap().query_row(
