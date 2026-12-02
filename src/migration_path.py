@@ -2,7 +2,7 @@
 
 Callers supply trusted release records and an offline Git repository. They own
 artifact custody and hand the prepared package to the checker as evidence.
-The currently supported transition is schema 33 to 34.
+Supported paths to schema 34 start at schema 32 or 33.
 """
 
 from contextlib import closing
@@ -19,7 +19,10 @@ from tempfile import TemporaryDirectory
 
 
 # Bind schema transitions to the stable IDs and paths in store.rs.
-_MIGRATIONS = {34: ("originating-thread.v34", "src/originating_thread.sql")}
+_MIGRATIONS = {
+    33: ("preflight-artifact.v33", "src/preflight_artifact.sql"),
+    34: ("originating-thread.v34", "src/originating_thread.sql"),
+}
 _VERIFICATION = {
     "continuity": "Version 1 inventory and historical continuity rules.",
     "changes": [
@@ -43,6 +46,15 @@ _spec.loader.exec_module(_snapshot)
 def _require(condition, detail):
     if not condition:
         raise ValueError(detail)
+
+
+def _verification(start):
+    verification = deepcopy(_VERIFICATION)
+    if start == 32:
+        verification["changes"].insert(
+            0, "Add the preflight build action bindings for the preflight job type and compile role."
+        )
+    return verification
 
 
 def _git(repository, *args):
@@ -96,7 +108,6 @@ def _verify_commit(repository, oid):
 def _verified_steps(package, repository):
     _require(type(package["version"]) is int and package["version"] == 1,
              "unsupported migration path package version")
-    _require(package["verification"] == _VERIFICATION, "migration verification rules differ")
     _require(package["repository"] == repository and repository.strip(),
              "package names a different Git repository")
     _require(package["recovery"].strip(), "package recovery instructions are required")
@@ -108,9 +119,9 @@ def _verified_steps(package, repository):
              "target release must name the exact starting release as its predecessor")
     start, end = previous["schema_version"], target["schema_version"]
     _require(type(start) is int and type(end) is int, "release schemas must be integers")
-    required = [(version, *entry) for version, entry in sorted(_MIGRATIONS.items())
-                if start < version <= end]
-    _require(start < end and len(required) == end - start, f"unsupported migration path {start} to {end}")
+    _require(end == 34 and start in (32, 33), f"unsupported migration path {start} to {end}")
+    _require(package["verification"] == _verification(start), "migration verification rules differ")
+    required = [(version, *_MIGRATIONS[version]) for version in range(start + 1, end + 1)]
     expected = {"from_schema": start, "to_schema": end,
                 "applied_migrations": [step_id for _, step_id, _ in required]}
     _require(package["expected"] == expected, "expected result differs from the required migration path")
@@ -155,7 +166,7 @@ def prepare_package(request):
         package = deepcopy(request)
         package.update(
             version=1,
-            verification=deepcopy(_VERIFICATION),
+            verification=_verification(package["previous"]["manifest"]["schema_version"]),
             manifest_json={side: _manifest_json(package[side]) for side in ("previous", "target")},
         )
         _verified_steps(package, package["repository"])
@@ -165,6 +176,7 @@ def prepare_package(request):
 
 
 def _apply_steps(database, scripts):
+    applied = []
     with closing(sqlite3.connect(database)) as db:
         db.execute("PRAGMA foreign_keys=ON")
         # Keep scripts confined to the disposable SQLite connection.
@@ -176,6 +188,8 @@ def _apply_steps(database, scripts):
             db.executescript(sql)
             observed, = db.execute("PRAGMA user_version").fetchone()
             _require(observed == version, f"step {step_id} left schema {observed}, expected {version}")
+            applied.append(step_id)
+    return applied
 
 
 def check_package(request):
@@ -206,11 +220,22 @@ def check_package(request):
                      "snapshot schema differs from the starting release")
             _require(before["records"]["workspace"] == [{"path": repository}],
                      "snapshot workspace differs from the release repository")
-            _apply_steps(staged, scripts)
-            _snapshot.verify_continuity(before, _snapshot.snapshot_inventory(staged))
+            applied = _apply_steps(staged, scripts)
+            after = _snapshot.snapshot_inventory(staged)
+            migration = {"from_schema": before["schema_version"], "to_schema": after["schema_version"],
+                         "applied_migrations": applied}
+            _require(migration == expected, "observed result differs from the required migration path")
+            _snapshot.verify_continuity(before, after)
+            if migration["from_schema"] == 32:
+                job_action = {"job_type": "ascin.preflight.v1", "tool": "coordination.preflight-build.v1",
+                              "role": "coordination-source", "operation": "read"}
+                agent_action = {"role": "compile.v1", "tool": "coordination.preflight-build.v1"}
+                _require(job_action in after["records"]["job_actions"]
+                         and agent_action in after["records"]["agent_actions"],
+                         "preflight-artifact.v33 did not add the required action bindings")
             # Publish only the checked copy, without overwriting a concurrent result.
             os.link(staged, destination)
-        return {"passed": True, "migration": expected}
+        return {"passed": True, "migration": migration}
     except (AttributeError, KeyError, OSError, TypeError, ValueError,
             sqlite3.Error, subprocess.SubprocessError) as error:
         recovery = _RECOVERY
