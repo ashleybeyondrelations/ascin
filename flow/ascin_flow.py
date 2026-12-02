@@ -527,7 +527,7 @@ class Flow:
             if stage == "Batcher":
                 context["accepted_member"] = self.record_eligibility(issue)
                 context["open_batches"] = self.core.call("GET","/batch-placements/"+issue["id"])
-            if stage == "Acceptor" and "Implementer" not in spec["steps"]:
+            if stage == "Acceptor" and not checks_enabled and "Implementer" not in spec["steps"]:
                 context["disposable_candidate"] = latest["Compile"]["observed"]
             if issue["parent"]:
                 predecessor=self.core.call("GET","/occurrences/"+issue["parent"])
@@ -739,9 +739,14 @@ class Flow:
         if stage == "Acceptor":
             verify = latest["Verify"]
             deploy = latest["Deploy"]
+            observed = verify["observed"]
+            deployed = deploy["observed"]
+            identity_fields = ("commit", "generation", "release", "artifact_sha256",
+                               "publication_receipt", "target_hub")
             context["installed_verification"] = {
                 "verification": verify["id"], "deployment": deploy["id"],
-                "result": verify["observed"], "deployed": deploy["observed"],
+                "result": {key: observed[key] for key in (*identity_fields, "installed_checks", "probe_result")},
+                "deployed": {key: deployed[key] for key in identity_fields},
             }
             context["instruction"] += (
                 " Read the probe_result and Tester recipe via artifact.read.v1 and export both reads in your report."
