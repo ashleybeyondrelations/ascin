@@ -132,7 +132,7 @@ for line in sys.stdin:
             counts_path=Path("../role-thread-numbers.json")
             counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}
             number=counts.get(role,0)+1
-            assert title==f"{role} {number:02d}",(title,role,number)
+            assert title==f"{role}_{number}",(title,role,number)
             counts[role]=number
             counts_path.write_text(json.dumps(counts))
             emit(id=msg["id"],result={})

@@ -74,6 +74,8 @@ Use agent nouns ending in *-er* for inference roles such as Maintainer. **Agent 
 
 A local Maintainer receives a pinned maintenance job and can read source and propose a candidate. Coordination associates each tool receipt with the assignment. A tester can open a separate job from the candidate receipt. The initial adapter runs one assignment at a time and records the provider session identity before sending work.
 
+Flow uses the disposable Test Acceptor receipt to release settled role threads for reuse. Agent Provisioning selects an idle thread for the same project, role and compatible profile and history scope, and gives the new assignment its own brief, tools, source pins and evidence. The reused thread keeps its title and has one writer at a time. [Thread reuse brief](IMPLEMENTATION-BRIEFS.md#p3-05a1-reuse-role-threads-after-disposable-acceptance)
+
 ### Provisioning sources by task
 
 Register a SourceSet for a recurring purpose such as site monitoring or project maintenance. Its definition names each source and the permitted view and operations for that role. The set is the unit of provisioning. Routines admitted to a recurring job use the approved job-type binding; adding another routine that already fits the binding requires no individual source setup. The hub checks the current grant and the source connector enforces the permitted operation. A pinned revision preserves the bindings while revocation can still stop access.

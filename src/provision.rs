@@ -116,8 +116,69 @@ struct Assignment {
     tool: Tool,
 }
 
-// Reserve the displayed number in the claim transaction. Historical chats have no
-// stored number. A retry reuses its reservation even if the provider has yet to start.
+fn role_thread_scope(
+    db: &Connection,
+    id: &str,
+    settings: &Value,
+    root: Option<&str>,
+) -> Result<Option<String>> {
+    let origin = db.query_row(
+        "SELECT o.dispatcher,o.worker,j.owner
+         FROM occurrences o JOIN calls c ON c.id=o.issue JOIN jobs j ON j.id=c.job
+         WHERE o.id=? AND j.owner IS NOT NULL AND c.caller='participant:'||j.owner",
+        [id], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?)),
+    ).optional()?;
+    let Some((dispatcher, worker, owner)) = origin else {
+        return Ok(None);
+    };
+    let job_id: String = db.query_row("SELECT job FROM calls WHERE id=?", [id], |r| r.get(0))?;
+    let job = crate::jobs::lookup(db, &job_id)?.ok_or("missing role job")?;
+    let mut statement = db.prepare(
+        "SELECT source_set,role,commit_id FROM shared_git_pins WHERE job=? ORDER BY source_set,role",
+    )?;
+    let shared = statement.query_map([&job_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let scope = json!({"dispatcher":dispatcher,"worker":worker,"owner":owner,
+        "receiver":job.receiver,"job_type":job.job_type,"source_set":job.source_set,
+        "source_commits":job.source_commits,"shared_sources":job.shared_source_sets,
+        "shared_commits":shared,"role":settings,"project_root":root});
+    use sha2::Digest;
+    Ok(Some(format!("{:x}", sha2::Sha256::digest(serde_json::to_vec(&scope)?))))
+}
+
+fn reuse_role_thread(db: &Connection, id: &str, project: &str, scope: &str) -> rusqlite::Result<bool> {
+    let candidate: Option<(String, i64)> = db.query_row(
+        "SELECT a.session, json_extract(a.settings,'$.role_thread_number')
+         FROM assignments a JOIN occurrences o ON o.id=a.invocation
+         JOIN calls c ON c.id=a.invocation AND c.state='succeeded'
+         JOIN production_eligibility accepted ON accepted.issue=o.issue
+         JOIN calls report ON report.id=o.report AND report.state='succeeded'
+           AND json_extract(report.result,'$.outcome')='passed'
+         WHERE a.session IS NOT NULL AND json_extract(a.settings,'$.role_thread_project')=?2
+           AND json_extract(a.settings,'$.role_thread_scope')=?3
+           AND json_type(a.settings,'$.role_thread_number')='integer'
+           AND json_extract(a.settings,'$.role_thread_naming')='underscore'
+           AND o.issue<>(SELECT issue FROM occurrences WHERE id=?1)
+           AND NOT EXISTS (SELECT 1 FROM occurrences pending JOIN calls p ON p.id=pending.id
+               WHERE pending.issue=o.issue AND p.state IN ('queued','running','allowance-paused','waiting','handoff'))
+           AND NOT EXISTS (SELECT 1 FROM assignments newer WHERE newer.rowid>a.rowid
+               AND coalesce(newer.session,json_extract(newer.settings,'$.role_thread_reuse'))=a.session)
+         ORDER BY a.rowid DESC LIMIT 1",
+        params![id,project,scope], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    let Some((session, number)) = candidate else {
+        return Ok(false);
+    };
+    db.execute("UPDATE assignments SET settings=json_set(settings,'$.role_thread_project',?2,
+                '$.role_thread_scope',?3,'$.role_thread_number',?4,'$.role_thread_reuse',?5,
+                '$.role_thread_naming','underscore') WHERE invocation=?1",
+                params![id,project,scope,number,session])?;
+    Ok(true)
+}
+
+// Reserve the displayed number in the claim transaction. The new format has its
+// own sequence. A retry keeps its original reservation.
 fn number_new_role_thread(
     db: &Connection,
     assignment: &str,
@@ -125,9 +186,10 @@ fn number_new_role_thread(
 ) -> rusqlite::Result<Option<String>> {
     db.query_row(
         "UPDATE assignments AS current SET settings=json_set(settings,
-             '$.role_thread_project',?2,'$.role_thread_number',(
+             '$.role_thread_project',?2,'$.role_thread_naming','underscore','$.role_thread_number',(
                  SELECT coalesce(max(json_extract(prior.settings,'$.role_thread_number')),0)+1
                  FROM assignments prior WHERE json_extract(prior.settings,'$.role_thread_project')=?2
+                 AND json_extract(prior.settings,'$.role_thread_naming')='underscore'
                  AND json_extract(prior.settings,'$.name')=json_extract(current.settings,'$.name')))
          WHERE invocation=?1 AND session IS NULL AND json_type(settings,'$.role_thread_number') IS NULL
          AND EXISTS(SELECT 1 FROM occurrences WHERE id=?1)
@@ -166,13 +228,39 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
         return Ok(None);
     };
     let project = std::env::var("ASCIN_CODEX_PROJECT_ID").unwrap_or_default();
-    let settings = number_new_role_thread(&tx, &id, project.trim())?.unwrap_or(settings);
+    let project = project.trim();
+    let mut settings: Value = serde_json::from_str(&settings)?;
+    // Persist the selection before launching the provider. A retry keeps the same reservation.
+    if settings.get("role_thread_number").is_none() {
+        let root = std::env::var("ASCIN_CODEX_PROJECT_ROOT")
+            .ok()
+            .filter(|p| !project.is_empty() && !p.is_empty());
+        let reuse = std::env::var("ASCIN_CODEX_REUSE_PROJECT_THREADS").as_deref() == Ok("1");
+        let scope = if reuse && !project.is_empty() {
+            role_thread_scope(&tx, &id, &settings, root.as_deref())?
+        } else {
+            None
+        };
+        let reused = if let Some(scope) = &scope {
+            reuse_role_thread(&tx, &id, project, scope)?
+        } else {
+            false
+        };
+        if reused || number_new_role_thread(&tx, &id, project)?.is_some() {
+            tx.execute("UPDATE assignments SET settings=json_set(settings,'$.role_thread_scope',?2,
+                '$.role_thread_root',?3) WHERE invocation=?1", params![id,scope,root])?;
+            let saved: String = tx.query_row(
+                "SELECT settings FROM assignments WHERE invocation=?", [&id], |r| r.get(0),
+            )?;
+            settings = serde_json::from_str(&saved)?;
+        }
+    }
     tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
     tx.commit()?;
     Ok(Some(Assignment {
         id,
         job,
-        settings: serde_json::from_str(&settings)?,
+        settings,
         instructions,
         completion_tool,
         tool: serde_json::from_str(&definition)?,
@@ -363,7 +451,8 @@ fn execute(
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or("missing session")?;
-                    if previous.as_deref().is_some_and(|id| id != session) {
+                    let expected = previous.as_deref().or(a.settings["role_thread_reuse"].as_str());
+                    if expected.is_some_and(|id| id != session) {
                         return Err("session differs from stored assignment".into());
                     }
                     db.lock().expect("database lock").execute("UPDATE assignments SET session=?,reported_model=?,reported_effort=? WHERE invocation=?",
@@ -522,13 +611,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_one_assignment_can_reserve_an_accepted_role_thread() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE calls(id TEXT PRIMARY KEY, state TEXT, result TEXT);
+             CREATE TABLE assignments(invocation TEXT PRIMARY KEY, settings TEXT, session TEXT);
+             CREATE TABLE occurrences(id TEXT PRIMARY KEY, issue TEXT, report TEXT);
+             CREATE TABLE production_eligibility(issue TEXT PRIMARY KEY);
+             INSERT INTO calls VALUES ('old','succeeded',NULL), ('pass','succeeded','{\"outcome\":\"passed\"}');
+             INSERT INTO assignments VALUES
+               ('old','{\"role_thread_project\":\"ascin\",\"role_thread_scope\":\"same\",\"role_thread_number\":1}','thread'),
+               ('first','{}',NULL), ('second','{}',NULL);
+             INSERT INTO occurrences VALUES ('old','old-case','pass'), ('first','first-case',NULL), ('second','second-case',NULL);",
+        )?;
+        assert!(!reuse_role_thread(&db, "first", "ascin", "same")?);
+        db.execute("INSERT INTO production_eligibility VALUES('old-case')", [])?;
+        assert!(!reuse_role_thread(&db, "first", "ascin", "same")?);
+        db.execute(
+            "UPDATE assignments SET settings=json_set(settings,'$.role_thread_naming','underscore') WHERE invocation='old'",
+            [],
+        )?;
+        assert!(!reuse_role_thread(&db, "first", "ascin", "narrower")?);
+        assert!(!reuse_role_thread(&db, "first", "unrelated", "same")?);
+        assert!(reuse_role_thread(&db, "first", "ascin", "same")?);
+        assert!(!reuse_role_thread(&db, "second", "ascin", "same")?);
+        let reservation: (String, i64) = db.query_row(
+            "SELECT json_extract(settings,'$.role_thread_reuse'),json_extract(settings,'$.role_thread_number')
+             FROM assignments WHERE invocation='first'", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(reservation, ("thread".into(), 1));
+        Ok(())
+    }
+
+    #[test]
     fn fresh_role_thread_numbers_start_per_project_and_survive_retries() -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(
             "CREATE TABLE assignments(invocation TEXT PRIMARY KEY, settings TEXT, session TEXT);
              CREATE TABLE occurrences(id TEXT PRIMARY KEY);
              INSERT INTO assignments VALUES
-                ('earlier',json_object('name','Coder'),'original-thread'),
+                ('earlier',json_object('name','Coder','role_thread_project','ascin','role_thread_number',8),'original-thread'),
                 ('first',json_object('name','Coder'),NULL),
                 ('second',json_object('name','Coder'),NULL),
                 ('scoper',json_object('name','Scoper'),NULL),
@@ -542,6 +664,7 @@ mod tests {
             };
             let settings: Value = serde_json::from_str(&raw)?;
             assert_eq!(settings["role_thread_project"], project);
+            assert_eq!(settings["role_thread_naming"], "underscore");
             Ok(settings["role_thread_number"].as_i64())
         };
         assert_eq!(reserve("earlier", "ascin")?, None);

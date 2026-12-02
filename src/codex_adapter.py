@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 
 def write(stream, packet):
@@ -16,6 +17,19 @@ def write(stream, packet):
 def exchange(event, **fields):
     write(sys.stdout, {"event": event, **fields})
     return json.loads(input())
+
+
+def open_project_thread(session):
+    if os.environ.get("ASCIN_CODEX_OPEN_PROJECT_THREADS") != "1":
+        return
+    try:
+        thread_id = uuid.UUID(session)
+        environment = {key:value for key,value in os.environ.items() if not key.startswith("ASCIN_")}
+        subprocess.run(["xdg-open", f"codex://threads/{thread_id}"], env=environment,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, timeout=3)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Could not open project thread in the desktop: {error}", file=sys.stderr, flush=True)
 
 
 class AllowancePause(Exception):
@@ -44,11 +58,27 @@ def run(provider, request, recovery=None):
 
     threading.Thread(target=receive, daemon=True).start()
     settings = request["settings"]
+    reused = settings.get("role_thread_reuse")
+    project_root = settings.get("role_thread_root")
+    usage_base = None
+    prior_usage = request.get("limits", {}).get("assignment_tokens", 0)
+    pending_usage = []
     tools = {t["id"].replace(".", "_"): t for t in settings["tools"]}
     dynamic = [{"type": "function", "name": name, "description": t["description"],
                 "inputSchema": t.get("input_schema", {"type":"object","properties":{},"additionalProperties":False})} for name, t in tools.items()]
     session = None
+    turn = None
     restored_receipt = None
+
+    def account_usage(fields):
+        nonlocal usage_base
+        usage = fields["tokenUsage"]
+        total = usage["total"]["totalTokens"]
+        if reused:
+            if usage_base is None:
+                usage_base = total - usage["last"]["totalTokens"]
+            total = prior_usage + max(0, total - usage_base)
+        return exchange("usage", tokens=total)
 
     def next_message():
         remaining = deadline - time.monotonic()
@@ -77,8 +107,12 @@ def run(provider, request, recovery=None):
         method = msg.get("method")
         fields = msg.get("params", {})
         if method == "thread/tokenUsage/updated" and session is not None and fields.get("threadId") == session:
-            total = fields["tokenUsage"]["total"]["totalTokens"]
-            pause = exchange("usage", tokens=total).get("pause")
+            if reused and turn is None:
+                pending_usage.append(msg)
+                return
+            if reused and fields.get("turnId") != turn:
+                return
+            pause = account_usage(fields).get("pause")
             if pause:
                 raise AllowancePause(pause)
             return
@@ -123,7 +157,9 @@ def run(provider, request, recovery=None):
     rpc(1, "initialize", clientInfo={"name": "ascin", "version": "1"},
         capabilities={"experimentalApi": True})
     write(provider.stdin, {"method": "initialized"})
-    options = dict(cwd=os.getcwd(), sandbox="read-only", approvalPolicy="never",
+    if project_root and (not os.path.isabs(project_root) or not os.path.isdir(project_root)):
+        raise RuntimeError("configured Codex project root must be an existing absolute directory")
+    options = dict(cwd=project_root or os.getcwd(), sandbox="read-only", approvalPolicy="never",
                    model=settings["model"], config={"model_reasoning_effort":settings["effort"]},
                    developerInstructions=settings["purpose"] + " " + settings["handoff"] +
                    " Use only the tools supplied with this assignment.")
@@ -136,6 +172,15 @@ def run(provider, request, recovery=None):
             raise RuntimeError("allowance continuation selected a different provider thread")
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
         instructions = "Continue the interrupted assignment using your existing work and receipts. Original assignment follows.\n" + instructions
+    elif recovery is None and reused:
+        thread = rpc(2, "thread/resume", threadId=reused, **options)
+        identity = thread["thread"]
+        if (identity["id"] != reused or identity.get("projectId") != settings["role_thread_project"]
+                or identity.get("parentThreadId")):
+            raise RuntimeError("reused thread differs from the reserved project thread")
+        session = reused
+        exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
+        instructions = "New Ascin case. Use the brief, source and tools for this assignment.\n\n" + instructions
     elif recovery is None:
         # Presentation is separate from the isolated working directory and tool authority.
         number = request.get("role_thread_number")
@@ -153,7 +198,11 @@ def run(provider, request, recovery=None):
         if number is not None:
             if thread["thread"].get("projectId") != project_id or thread["thread"].get("parentThreadId"):
                 raise RuntimeError("provider started the thread outside the requested Ascin project")
-            title = f"{settings['name']} {number:02d}"
+            name = settings["name"]
+            if settings.get("role_thread_naming") == "underscore":
+                title = f"{name}_{number}"
+            else:
+                title = f"{name} {number:02d}"
     else:
         thread = rpc(2, "thread/resume", threadId=recovery.session, **options)
         session = thread["thread"]["id"]
@@ -170,13 +219,17 @@ def run(provider, request, recovery=None):
             raise RuntimeError("held call could not be recovered")
         instructions = ("Continue from this completed tool call. Its receipt follows. " +
                         json.dumps(restored_receipt))
-    turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"],
+    turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"], environments=[],
                input=[{"type": "text", "text": instructions}])["turn"]["id"]
     try:
+        for message in pending_usage:
+            handle(message)
         if title:
             try:
                 rpc(6, "thread/name/set", threadId=session, name=title)
                 title = None
+                if project_root:
+                    open_project_thread(session)
             except RuntimeError as error:
                 # The first message may not yet have flushed to the thread store.
                 print(str(error), file=sys.stderr, flush=True)
@@ -200,8 +253,8 @@ def run(provider, request, recovery=None):
                 fields = msg.get("params", {})
                 if fields.get("threadId") != session:
                     continue
-                if msg.get("method") == "thread/tokenUsage/updated":
-                    exchange("usage", tokens=fields["tokenUsage"]["total"]["totalTokens"])
+                if msg.get("method") == "thread/tokenUsage/updated" and (not reused or fields.get("turnId") == turn):
+                    account_usage(fields)
                 elif msg.get("method") == "turn/completed" and fields["turn"]["id"] == turn:
                     break
         except (AllowancePause, RuntimeError, BrokenPipeError):
@@ -213,6 +266,8 @@ def run(provider, request, recovery=None):
                 deadline = time.monotonic() + 2
                 try:
                     rpc(8, "thread/name/set", threadId=session, name=title)
+                    if project_root:
+                        open_project_thread(session)
                 except (AllowancePause, RuntimeError, BrokenPipeError) as error:
                     print(str(error), file=sys.stderr, flush=True)
             deadline = time.monotonic() + 2
