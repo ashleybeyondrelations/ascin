@@ -132,7 +132,10 @@ def rehearse(request):
         require(change["applied_migrations"] == new_manifest["migrations"],
                 "applied migration IDs differ from release manifest")
     after = snapshot_inventory(migrated)
-    verify_continuity(before, after)
+    binding = {"release_id": previous["release_id"], "manifest_sha256": previous["manifest_sha256"],
+               "schema_version": old_manifest["schema_version"]}
+    patch = verification_patch(new_manifest, binding, request.get("generation"))
+    verify_continuity(before, after, patch)
 
     compatible = from_schema in new_manifest["compatible_from_schemas"]
     recovered = {}
@@ -155,6 +158,7 @@ def rehearse(request):
     require(snapshot_inventory(migrated) == after_write, "recovery probe changed the authoritative rehearsal copy")
     require(digest(original) == snapshot_sha256, "original snapshot changed during rehearsal")
     return {
+        **({"migration_patch_sha256": verification_patch_digest(patch)} if patch else {}),
         "release_id": target["release_id"],
         "manifest_sha256": target["manifest_sha256"],
         "artifact_sha256": new_manifest["artifact_sha256"],

@@ -16,7 +16,7 @@ import originating_thread as thread
 from thread_relay import AppError, CodexApp, ThreadRelay, open_posts
 
 sys.path.insert(0, str(ROOT / "src"))
-from migration_snapshot import _CATEGORIES, verify_continuity
+from migration_snapshot import _CATEGORIES, verification_patch, verify_continuity
 
 
 class AppServer:
@@ -213,9 +213,24 @@ def check_upgrade():
         after["schema_version"] = 34
         after["records"]["tools"][0]["definition"] = migrated
         verify_continuity(before, after)
+        base = {"release_id":"serving", "schema_version":33, "manifest_sha256":"a"*64}
+        target = {"artifact_sha256":"b"*64, "schema_version":34}
+        patch = {"version":1, "base":base | {"generation":8}, "target":target, "tool_inputs":{
+            definition["id"]: {"before":definition["input_schema"],
+                               "add_optional":{"originating_thread":expected["properties"]["originating_thread"]}}}}
+        manifest = target | {"migration_patch":patch}
+        verified = verification_patch(manifest, base, 8)
+        verify_continuity(before, after, verified)
+        for stale, generation in ((manifest, 9), (manifest | {"artifact_sha256":"c"*64}, 8)):
+            try:
+                verification_patch(stale, base, generation)
+            except ValueError as error:
+                assert "serving generation or target artifact" in str(error)
+            else:
+                raise AssertionError("accepted a stale migration patch")
         after["records"]["tools"][0]["definition"] = migrated.replace("receiver-json.v1", "unexpected")
         try:
-            verify_continuity(before, after)
+            verify_continuity(before, after, verified)
         except ValueError as error:
             assert "changed historical record in tools" in str(error)
         else:

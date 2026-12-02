@@ -1,0 +1,176 @@
+{
+  "first": "Scoper",
+  "steps": {
+    "Scoper": {
+      "role": "scoper.flow.v1",
+      "brief_revision": "latest",
+      "worker": "flow-scoper",
+      "instruction": "Read the pinned source, scope the requested change and report testable acceptance criteria. Use clarification when owner input is needed. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job. Choose reasonable bounds for this rehearsal unless the request gives limits. Ask for owner clarification only if essential.",
+      "passed": "Tester"
+    },
+    "Tester": {
+      "role": "tester.flow.v1",
+      "brief_revision": "latest",
+      "worker": "flow-tester",
+      "instruction": "Author the initial Python regression as an artifact. It runs in /source against the pinned checkout. Run case.check on the baseline. Report passed only when the regression reproduces the missing behavior. Export the regression artifact and the observed failing check. Follow the brief and recorded case addenda. Use mediate when the question is which stage can run a check under existing authority. Use clarification when the owner must clarify the requested behavior. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "requires": [
+        "artifact.put.v1",
+        "case.check.v1"
+      ],
+      "passed": "Coder"
+    },
+    "Coder": {
+      "role": "coder.flow.v1",
+      "brief_revision": "latest",
+      "worker": "flow-coder",
+      "instruction": "Read the source and the independent regression. Write a unified diff patch as a case artifact, run the regression with the patch, and report the patch and check receipts for independent review. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "requires": [
+        "artifact.put.v1",
+        "case.check.v1"
+      ],
+      "passed": "Reviewer"
+    },
+    "Reviewer": {
+      "role": "reviewer.flow.v1",
+      "brief_revision": "latest",
+      "worker": "flow-reviewer",
+      "instruction": "Use case.check to test the latest patch artifact from Coder or Repair, whichever came last, with the original Tester regression. Review any repair in the context of the original Coder patch. Inspect the proposed diff. Export the independent check receipt. Follow the brief and recorded case addenda. Use mediate when a check needs to be defined or assigned to an authorized stage. Use clarification when the owner must clarify the requested behavior. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "requires": [
+        "case.check.v1"
+      ],
+      "passed": "Compile",
+      "failed": "Coder"
+    },
+    "Compile": {
+      "compile": true,
+      "build_tool": "coordination.preflight-build.v1",
+      "check": {"export": ["Reviewer", "case.check.v1"], "field": "id"},
+      "passed": "Deploy",
+      "failed": "Repair"
+    },
+    "Repair": {
+      "role": "repair.flow.v1",
+      "worker": "flow-repair",
+      "instruction": "Handle a mechanical compile failure. Read the Compile diagnostic in the handoff and the latest reviewed patch. Correct mechanical integration errors only. Save a complete replacement diff against the original pinned base, keep the original Tester regression, run case.check, and report passed with both receipts. For behavior, schema semantics or permissions changes, report failed with the diagnostic and route back to Coder. Report blocked for an unavailable prerequisite. Finish with case.report.v1.",
+      "requires": ["artifact.put.v1", "case.check.v1"],
+      "passed": "Reviewer",
+      "failed": "Coder"
+    },
+    "Deploy": {
+      "instruction": "Install the retained reviewed build on disposable and return its serving identity.",
+      "operation": "maintenance.deploy.v1",
+      "job": "flow-deployment",
+      "input": {
+        "publication": {
+          "base": {
+            "export": [
+              "Reviewer",
+              "case.check.v1"
+            ],
+            "field": "result.base"
+          },
+          "commit": {
+            "export": [
+              "Reviewer",
+              "case.check.v1"
+            ],
+            "field": "result.commit"
+          },
+          "tree": {
+            "export": [
+              "Reviewer",
+              "case.check.v1"
+            ],
+            "field": "result.tree"
+          },
+          "patch": {
+            "export": [
+              "Reviewer",
+              "case.check.v1"
+            ],
+            "field": "result.patch"
+          },
+          "regression": {
+            "export": [
+              "Reviewer",
+              "case.check.v1"
+            ],
+            "field": "result.regression"
+          },
+          "check": {
+            "step": "Compile",
+            "field": "observed.check"
+          },
+          "build": {
+            "step": "Compile",
+            "field": "id"
+          },
+          "artifact_sha256": {
+            "step": "Compile",
+            "field": "observed.artifact_sha256"
+          }
+        },
+        "publication_receipt": {
+          "step": "Compile",
+          "field": "id"
+        }
+      },
+      "match": {
+        "artifact_sha256": {
+          "step": "Compile",
+          "field": "observed.artifact_sha256"
+        }
+      },
+      "passed": "Verify",
+      "failed": "Deployer"
+    },
+    "Verify": {
+      "instruction": "Read the serving target independently.",
+      "operation": "maintenance.observe.v1",
+      "job": "flow-deployment",
+      "input": {
+        "deployment_receipt": {
+          "step": "Deploy",
+          "field": "id"
+        }
+      },
+      "passed": "Acceptor",
+      "failed": "Deployer",
+      "match": {
+        "commit": {"step": "Compile", "field": "observed.commit"},
+        "artifact_sha256": {
+          "step": "Deploy",
+          "field": "observed.artifact_sha256"
+        }
+      }
+    },
+    "Acceptor": {
+      "role": "acceptor.flow.v1",
+      "worker": "flow-acceptor",
+      "instruction": "Compare the observed serving identity and behavior in Verify with the reviewed candidate and retained build and the issue criteria. Report passed, failed for a code defect, or blocked for an unavailable target. Preserve evidence for this exact revision. This is disposable acceptance. Require evidence from the running disposable Ascin API before passing. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "failed": "Coder",
+      "passed": "$production-eligible"
+    },
+    "Mediator": {
+      "role": "mediator.flow.v1",
+      "worker": "flow-mediator",
+      "instruction": "Review the waiting role’s blocker or scope question and evidence. Within the existing acceptance criteria and grants, decide what evidence is sufficient for the current handoff. If the current role lacks authority for a check, identify an authorized later stage and state what work can proceed now. You may define a regression within those criteria. Record the criterion, check, stage and expected receipt in a concise case addendum, and preserve Tester’s original regression. Report passed with the addendum in detail so Flow can carry it to later roles. Report clarification when the owner must decide the requested behavior, wider scope or additional authority. A recommendation never changes a Core grant. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "passed": "$waiting"
+    },
+    "Deployer": {
+      "role": "deployer.flow.v1",
+      "worker": "flow-deployer",
+      "instruction": "Inspect the settled deployment or observation failure. Reconcile the original operation at the target. Request owner clarification for uncertain effects. Report passed when it is safe to proceed. Flow retries a failed disposable install or verifies a confirmed installation. Report failed to send a defect back for rework. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "passed": "Verify",
+      "failed": "Coder"
+    },
+    "AcceptProduction": {
+      "role": "production-acceptor.flow.v1",
+      "worker": "flow-production-acceptor",
+      "instruction": "Check the running Ascin API on the production target for this issue. Compare the serving generation and artifact to the batch observation and require evidence from a fresh job on that revision. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job."
+    }
+  },
+  "mediate": "Mediator",
+  "mediator_addenda": true,
+  "mediate_blocked": true
+}

@@ -11,5 +11,6 @@ These files preserve what was proposed or observed at the revision reviewed. The
 | [Flow roles and handoffs](phase-3-review/ascin-flow-roles-and-handoffs.md) | External review of specialist responsibilities, clarification, rework and per-issue acceptance. |
 | [Earlier Phase 3 review notes](phase-3-review/phase-3-notes.md) | First suggested slices and owner questions, including the earlier connector-first sequence. |
 | [Incoming Phase 3 briefs at 751b1d6](phase-3-review/ascin-phase-3-briefs-751b1d6.md) | Original eleven-brief proposal. The [disposition table](../../IMPLEMENTATION-BRIEFS.md#disposition-of-the-external-briefs) traces each suggestion into the current plan. |
+| [Two flows, Batcher and batch delivery](Ascin_Two_Flow_Changes_and_Batch_Delivery.txt) | Original proposal reviewed against `8d27acf`. The [active batch briefs](../BATCH-ROLLOUT-BRIEFS.md) incorporate subsequent decisions on Migrator and Verifier, canonical GitHub main, ordinary batch jobs and delivery before multi-thread work. |
 
 The code baseline is `409ddd5`. Review checkout `751b1d6` includes the deployment plan and boundary decisions. Links in the two internally maintained historical notes were adjusted for their archive locations. The external reviews and Q&A retain their original contents.

@@ -27,6 +27,8 @@ struct Request {
     #[serde(default)]
     migrations: Vec<String>,
     previous_release: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_patch: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -176,10 +178,12 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
             // An artifact-bearing case publication selects its build receipt. Legacy
             // publications and operator-built releases continue using the release builder.
             let case_build: Option<(String, String)> = db.query_row(
-            "SELECT json_extract(p.result,'$.build'),json_extract(p.result,'$.artifact_sha256')
+            "SELECT CASE WHEN p.tool='case.publish.v1' THEN json_extract(p.result,'$.build') ELSE p.id END,
+                    CASE WHEN p.tool='case.publish.v1' THEN json_extract(p.result,'$.artifact_sha256') ELSE p.artifact_sha256 END
              FROM calls c JOIN jobs j ON j.id=c.job JOIN calls p ON p.id=j.candidate
-             WHERE c.id=? AND p.tool='case.publish.v1' AND p.state='succeeded'
-             AND json_type(p.result,'$.build')='text'",
+             WHERE c.id=? AND p.state='succeeded' AND (
+                (p.tool='case.publish.v1' AND json_type(p.result,'$.build')='text')
+                OR p.tool='coordination.preflight-build.v1')",
             [&work.id], |r| Ok((r.get(0)?,r.get(1)?))
         ).optional()?;
             let tool = if let Some((build, _)) = &case_build {
@@ -204,6 +208,17 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
             digest
         };
     verify(&artifact(state, &digest)?, &digest)?;
+    if let Some(patch) = &request.migration_patch {
+        if serde_json::to_vec(patch)?.len() > 32768
+            || patch["version"] != 1
+            || patch["target"]["artifact_sha256"] != digest
+            || patch["target"]["schema_version"] != request.schema_version
+            || request.previous_release.is_none()
+            || patch["base"]["release_id"].as_str() != request.previous_release.as_deref()
+        {
+            return Err("migration verification patch does not match this release".into());
+        }
+    }
     let mut body = serde_json::to_value(request)?;
     body["version"] = json!(1);
     body["source"] = json!({"repository": work.source,"commit":commit});

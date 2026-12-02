@@ -83,9 +83,13 @@ def perform(context):
         if stage == "Acceptor" and "Acceptor" not in context["history"]:
             yield report("blocked", "Which settled evidence proves the installed result?")
             return
+        if (stage == "Acceptor" and context.get("disposable_candidate")
+                and "owner_decision" not in context):
+            yield report("blocked", "The installed evidence still needs an owner decision.")
+            return
         observed="Verify" if stage=="Acceptor" else "ObserveProduction"
         serving=json.loads(context["history"][observed]["detail"])
-        publication=next(r["result"] for r in evidence if r["tool"]=="case.publish.v1")
+        publication=context.get("disposable_candidate") or next(r["result"] for r in evidence if r["tool"]=="case.publish.v1")
         assert serving["commit"]==publication["commit"] and serving["count"]==2
         yield report("passed","Observed count 2 on the published revision.")
 

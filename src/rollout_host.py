@@ -14,7 +14,7 @@ import time
 
 from host_journal import durable_json, maintenance_lock, read_json
 from host_launcher import Launcher, checksum, identifier, require, sync_path
-from migration_snapshot import backup_database, snapshot_inventory, verify_continuity
+from migration_snapshot import backup_database, snapshot_inventory, verify_continuity, verification_patch
 
 
 class Rollout(Launcher):
@@ -114,9 +114,11 @@ class Rollout(Launcher):
             ))
             require(migration["from_schema"] == previous["schema_version"]
                     and migration["to_schema"] == target["schema_version"], "migration disagrees with signed release")
-            declared = self.release(tx["approval"])["manifest"]["migrations"]
+            manifest = self.release(tx["approval"])["manifest"]
+            declared = manifest["migrations"]
             require(not declared or migration["applied_migrations"] == declared, "migration IDs differ from approved release")
-            verify_continuity(before, snapshot_inventory(database))
+            patch = verification_patch(manifest, previous, previous["generation"])
+            verify_continuity(before, snapshot_inventory(database), patch)
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                 require(db.execute("SELECT invocation FROM rollout_gate").fetchone() == (ident,),
                         "migration must preserve the rollout gate")

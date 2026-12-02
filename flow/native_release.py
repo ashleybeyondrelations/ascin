@@ -19,11 +19,27 @@ def invoke(client, ident, job, tool, inputs=None):
     return receipt
 
 
-def prepare(operator, builder, tester, deployer, publication, schema, previous, *, attempt=None):
+def reviewed_candidate(operator, publication, *, allow_preflight):
     receipt = operator.call("GET", "/invocations/" + publication)
-    if receipt["tool"] != "case.publish.v1" or receipt["state"] != "succeeded":
-        raise ValueError("A successful case publication is required")
-    commit = receipt["result"]["commit"]
+    if receipt["state"] == "succeeded" and receipt["tool"] == "case.publish.v1":
+        return receipt, receipt["result"]
+    if (not allow_preflight or receipt["state"] != "succeeded"
+            or receipt["tool"] != "coordination.preflight-build.v1"
+            or not receipt["result"]["passed"] or not receipt.get("artifact_sha256")):
+        raise ValueError("a successful reviewed candidate receipt is required")
+    check = receipt["job"]["candidate"]
+    review = operator.call("GET", "/invocations/" + check)
+    result = review["result"]
+    if (review["state"] != "succeeded" or review["tool"] != "case.check.v1"
+            or not result["passed"] or result["commit"] != receipt["result"]["commit"]):
+        raise ValueError("preflight does not match the reviewed source")
+    return review, {**{key:result[key] for key in ("base", "commit", "tree", "patch", "regression")},
+                    "check":check, "build":publication, "artifact_sha256":receipt["artifact_sha256"]}
+
+
+def prepare(operator, builder, tester, deployer, publication, schema, previous, *, attempt=None):
+    _, candidate = reviewed_candidate(operator, publication, allow_preflight=True)
+    commit = candidate["commit"]
     run = "release-" + digest([publication, schema, previous["release"], previous["schema_version"]])[:24]
     build_job, test_job, deploy_job = (run + "-" + purpose for purpose in ("build", "test", "stage"))
     for recipient in ("flow-native-builder", "flow-native-tester"):
@@ -36,7 +52,7 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous, 
     deployer.call("PUT", "/jobs/" + deploy_job, {"receiver": "ascin.coordination",
         "job_type": "ascin.deployment.v1"})
     checked = invoke(builder, run + "-check", build_job, "coordination.check.v1")
-    build = receipt["result"].get("build")
+    build = candidate.get("build")
     if build is None:
         build = invoke(builder, run + "-build", build_job, "coordination.build.v1")["id"]
     release = invoke(builder, run, build_job, "release.publish.v1", {

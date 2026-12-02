@@ -107,6 +107,40 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     )?;
     revisions::completed(&db.lock().unwrap(), &work.id, &result)
 }
+pub(crate) fn disposable_build(db: &Connection, id: &str) -> Result<Option<(String, Value)>> {
+    let record: Option<(String, String, String, String)> = db.query_row(
+        "SELECT review.issue, checked.id, checked.result, build.artifact_sha256
+         FROM calls build JOIN jobs j ON j.id=build.job AND j.job_type='ascin.preflight.v1'
+         JOIN participants compiler ON compiler.id=j.owner AND compiler.role='compile.v1'
+         JOIN calls checked ON checked.id=j.candidate AND checked.tool='case.check.v1'
+         JOIN assignment_calls ac ON ac.invocation=checked.id
+         JOIN occurrences review ON review.id=ac.assignment AND review.worker<>j.owner
+         JOIN calls report ON report.id=review.report AND report.state='succeeded'
+         JOIN json_each(report.result,'$.evidence') ev ON ev.value=checked.id
+         JOIN assignment_calls pa ON pa.invocation=json_extract(checked.result,'$.patch.invocation')
+         JOIN occurrences author ON author.id=pa.assignment AND author.issue=review.issue AND author.worker<>review.worker
+         JOIN assignment_calls ra ON ra.invocation=json_extract(checked.result,'$.regression.invocation')
+         JOIN occurrences tester ON tester.id=ra.assignment AND tester.issue=review.issue AND tester.worker<>author.worker
+         WHERE build.id=? AND build.tool='coordination.preflight-build.v1' AND build.state='succeeded'
+           AND build.caller='participant:'||j.owner AND build.artifact_sha256 IS NOT NULL
+           AND checked.state='succeeded' AND json_extract(checked.result,'$.passed')=1
+           AND json_extract(build.result,'$.passed')=1
+           AND json_extract(build.result,'$.commit')=json_extract(checked.result,'$.commit')
+           AND json_extract(report.result,'$.outcome')='passed'
+           AND EXISTS (SELECT 1 FROM assignment_calls ta JOIN calls b ON b.id=ta.invocation
+             WHERE ta.assignment=tester.id AND b.tool='case.check.v1' AND b.state='succeeded'
+               AND json_extract(b.result,'$.passed')=0 AND json_extract(b.result,'$.patch') IS NULL
+               AND json_extract(b.result,'$.regression')=json_extract(checked.result,'$.regression')
+               AND json_extract(b.result,'$.base')=json_extract(checked.result,'$.base'))",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional()?;
+    let Some((issue, check, raw, artifact)) = record else { return Ok(None) };
+    let review: Value = serde_json::from_str(&raw)?;
+    Ok(Some((issue, json!({"build":id,"check":check,"base":review["base"],
+        "commit":review["commit"],"tree":review["tree"],"patch":review["patch"],
+        "regression":review["regression"],"artifact_sha256":artifact}))))
+}
+
 fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]

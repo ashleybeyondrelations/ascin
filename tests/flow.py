@@ -15,13 +15,13 @@ from git_pin import HUB, PROJECT
 sys.path.insert(0,str(PROJECT/"flow"))
 from ascin_flow import Client
 from enroll import enroll, enroll_native_delivery, enroll_disposable_approver
-from native_release import invoke
+from native_release import invoke, reviewed_candidate
 from role_briefs import check_new_case
 import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
 
 
-def exercise(root, automatic=False):
+def exercise(root, automatic=False, patch_only=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -50,7 +50,7 @@ def exercise(root, automatic=False):
         url=core.stdout.readline().strip()
         admin=Client(url,token)
         keys=root/"keys"
-        route=PROJECT/"flow/native-maintenance.json"
+        route=PROJECT/"flow"/("patch-maintenance.json" if patch_only else "native-maintenance.json")
         thread_id=os.environ.get("ASCIN_TEST_ORIGIN_THREAD")
         relay_token=secrets.token_hex(32) if thread_id else None
         os.environ["ASCIN_TOKEN"]=token
@@ -138,6 +138,7 @@ def exercise(root, automatic=False):
         relay_ack=None
         deployed=None
         artifact=None
+        advanced_main=None
         state={}
         deadline=time.monotonic()+75
         while time.monotonic()<deadline:
@@ -226,12 +227,21 @@ def exercise(root, automatic=False):
                 usage=admin.call("GET","/assignments/"+assignment)["allowance"]
                 assert usage["assignment_tokens"]==8_000_000 and usage["job_tokens_left"]==8_000_000,usage
                 continued=True
+            if patch_only and stage == "Acceptor" and status == "waiting":
+                blocked = history[-1]
+                assert blocked["awaiting_owner"] and not blocked["awaiting_mediator"], blocked
+                owner.call("PUT", "/occurrences/"+blocked["id"]+"/continue", "Use the settled verification receipt.")
             failures=[r for r in history if r["report"]["outcome"]=="failed"]
             if len(failures)==2 and status=="waiting" and stage=="Coder":
                 path="/occurrences/"+failures[-1]["id"]+"/continue"
                 reject(403,lambda:flow_client.call("PUT",path,"Continue after two failed reviews."))
                 owner.call("PUT",path,"Continue after two failed reviews.")
             if stage=="Reviewer" and not stopped:
+                if patch_only:
+                    (repo/"integration-only.txt").write_text("Independent work on main.\n")
+                    git("add", "integration-only.txt")
+                    git("-c", "user.name=Fixture", "-c", "user.email=f@example.invalid", "commit", "-qm", "advance integration")
+                    advanced_main=git("rev-parse", "HEAD")
                 flow.kill();flow.wait(5)
                 check_new_case(root, route, admin, owner, flow_client,
                                Client(url+"/receivers/flow",member("flow-receiver").token))
@@ -278,8 +288,14 @@ def exercise(root, automatic=False):
                 inputs=attempt["input"]
                 if verb=="maintenance.deploy.v1":
                     record=inputs["publication"]
-                    assert git("rev-parse",record["reference"])==record["commit"]
-                    assert admin.call("GET","/invocations/"+inputs["publication_receipt"])["result"]==record
+                    if patch_only:
+                        assert git("rev-parse", "HEAD") == advanced_main
+                        assert record["base"] == base
+                        assert inputs["publication_receipt"] == record["build"]
+                    else:
+                        assert git("rev-parse",record["reference"])==record["commit"]
+                    _, verified = reviewed_candidate(admin, inputs["publication_receipt"], allow_preflight=patch_only)
+                    assert verified == record
                     accepted_build=admin.call("GET","/invocations/"+record["build"])
                     assert accepted_build["tool"]=="coordination.preflight-build.v1"
                     timing=admin.call("GET","/invocations/"+record["build"]+"/timing")
@@ -308,28 +324,39 @@ def exercise(root, automatic=False):
             time.sleep(.06)
         assert not relay, "the disposable thread rehearsal did not complete"
         assert state[2]=="eligible" and stopped and (outstanding or automatic) and deployed and continued,state
-        assert [r["stage"] for r in history]==["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile","Implementer","Deploy","Verify","Acceptor","Mediator","Acceptor"]
+        expected=["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile"]
+        if not patch_only:
+            expected.append("Implementer")
+        assert [r["stage"] for r in history]==expected+["Deploy","Verify","Acceptor","Mediator","Acceptor"]+(["Acceptor"] if patch_only else [])
         assert len({r["id"] for r in history})==len(history)
-        for blocked, mediation in (history[:2], history[-3:-1]):
+        acceptor_mediation = next(i for i in range(1,len(history)) if history[i-1]["stage"] == "Acceptor" and history[i]["stage"] == "Mediator")
+        for blocked, mediation in (history[:2], history[acceptor_mediation-1:acceptor_mediation+1]):
             assert blocked["report"]["outcome"] == "blocked"
             assert blocked["awaiting_mediator"] and not blocked["awaiting_owner"]
             assert mediation["stage"] == "Mediator" and mediation["parent"] == blocked["id"]
             reject(409,lambda:owner.call("PUT","/occurrences/"+blocked["id"]+"/continue","Skip mediation."))
         if automatic:
             grants = [g for g in admin.call("GET", "/grants") if g["issued_by"] == "participant:flow-disposable-approver"]
-            assert {g["tool"] for g in grants} == {"case.publish.v1", "maintenance.deploy.v1"}, grants
-            assert len(grants) == 2 and all(g["single_use"] and g["used_by"] for g in grants), grants
-            approval = next(g for g in grants if g["tool"] == "case.publish.v1")
-            compile_receipt = [r for r in history if r["stage"] == "Compile"][-1]
-            assert approval["input"] == {"check": compile_receipt["observed"]["check"], "preflight": compile_receipt["id"]}
+            tools = {"maintenance.deploy.v1"} if patch_only else {"case.publish.v1", "maintenance.deploy.v1"}
+            assert {g["tool"] for g in grants} == tools, grants
+            assert len(grants) == len(tools) and all(g["single_use"] and g["used_by"] for g in grants), grants
+            if not patch_only:
+                approval = next(g for g in grants if g["tool"] == "case.publish.v1")
+                compile_receipt = [r for r in history if r["stage"] == "Compile"][-1]
+                assert approval["input"] == {"check": compile_receipt["observed"]["check"], "preflight": compile_receipt["id"]}
 
-        implementer = next(step for step in history if step["stage"] == "Implementer")
-        assignment = admin.call("GET", "/assignments/" + implementer["id"])
-        publish_tool = next(tool for tool in assignment["settings"]["tools"] if tool["id"] == "case.publish.v1")
-        assert publish_tool["input_schema"]["properties"]["preflight"]["type"] == "string"
-        publication = next(e["id"] for r in history if r["stage"]=="Implementer"
-                           for e in r["exports"] if e["tool"]=="case.publish.v1")
-        build = admin.call("GET","/invocations/"+publication)["result"]["build"]
+        if patch_only:
+            publication = build = [r for r in history if r["stage"] == "Compile"][-1]["id"]
+            reject(403, lambda: member("flow-native-builder").call("PUT","/jobs/unshared-release",{
+                "candidate": publication, "receiver":"ascin.coordination", "job_type":"ascin.build-release.v1"}))
+            assert git("rev-parse", "HEAD") == advanced_main
+        else:
+            implementer = next(step for step in history if step["stage"] == "Implementer")
+            assignment = admin.call("GET", "/assignments/" + implementer["id"])
+            publish_tool = next(tool for tool in assignment["settings"]["tools"] if tool["id"] == "case.publish.v1")
+            assert publish_tool["input_schema"]["properties"]["preflight"]["type"] == "string"
+            publication = next(e["id"] for e in implementer["exports"] if e["tool"]=="case.publish.v1")
+            build = admin.call("GET","/invocations/"+publication)["result"]["build"]
         admin.call("PUT","/jobs/prepare-release",{"candidate":publication,"receiver":"ascin.coordination",
                   "job_type":"ascin.build-release.v1"})
         checked=invoke(admin,"release-check","prepare-release","coordination.check.v1")
@@ -372,7 +399,7 @@ def exercise(root, automatic=False):
             {"occurrence":step["id"],"receipt":step["report_id"],"decision":step["report"]["detail"]}
             for step in history if step["stage"] == "Mediator"]
         assert [item["decision"] for item in sources["owner_decisions"]]==[
-            "The expected count is two.","Continue after two failed reviews."]
+            "The expected count is two.","Continue after two failed reviews."]+(["Use the settled verification receipt."] if patch_only else [])
         assert {entry["stage"] for entry in sources["evidence"] if entry["tool"]=="artifact.put.v1"}=={"Tester","Coder","Repair"}
         security.call("DELETE","/grants/permit-start")
         reject(403,lambda:owner.call("PUT","/invocations/fresh",start))
@@ -389,4 +416,5 @@ def exercise(root, automatic=False):
 if __name__=="__main__":
     (PROJECT/".ascin/scratch").mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=PROJECT/".ascin/scratch",prefix="flow-") as temp:
-        exercise(Path(temp), automatic="--automatic-disposable" in sys.argv)
+        patch_only = "--patch-only" in sys.argv
+        exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv, patch_only=patch_only)

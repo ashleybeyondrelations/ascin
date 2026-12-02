@@ -224,9 +224,15 @@ class Launcher:
                 require(manifest["previous_release"] == selected["release_id"],
                         "release has a different previous release")
                 strategy = "compatible-rollback" if same_dataset else "restore-before-write-forward-after"
+                patch = manifest.get("migration_patch")
+                patch_digest = manifest_checksum(patch) if patch is not None else None
+                if patch is not None:
+                    require(patch.get("base", {}).get("generation") == selected["generation"],
+                            "migration patch has a stale production generation")
                 require(any(row["state"] == "succeeded"
                             and row["evidence"]["manifest_sha256"] == target["manifest_sha256"]
                             and row["evidence"]["previous_manifest_sha256"] == selected["manifest_sha256"]
+                            and row["evidence"].get("migration_patch_sha256") == patch_digest
                             and row["evidence"]["recovery"]["strategy"] == strategy
                             and row["evidence"]["migration"]["from_schema"] == selected["schema_version"]
                             and row["evidence"]["migration"]["to_schema"] == target["schema_version"]

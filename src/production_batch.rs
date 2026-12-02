@@ -91,23 +91,30 @@ pub async fn eligible(
     let tx = db.transaction().map_err(internal)?;
     flow(&tx, &actor)?;
     writable(&tx)?;
+    let prepared = crate::case_check::disposable_build(&tx, &input.publication).map_err(internal)?;
+    let (reference, publication) = match prepared {
+        Some((ref owner, ref candidate)) if owner == &issue =>
+            (candidate["check"].as_str().unwrap_or_default().to_owned(), candidate.clone()),
+        Some(_) => return Err(conflict("reviewed build belongs to a different issue")),
+        None => (input.publication.clone(), settled(&tx, &input.publication, "case.publish.v1")?),
+    };
     let related: Option<(String, String, String)> = tx.query_row(
         "SELECT a.id,a.definition,a.dispatcher FROM occurrences a
          JOIN calls origin ON origin.id=a.issue AND origin.tool='flow.start.v1' AND origin.state='succeeded'
          JOIN calls report ON report.id=a.report AND report.state='succeeded'
          JOIN assignment_calls ap ON ap.invocation=?3
-         JOIN occurrences p ON p.id=ap.assignment AND p.issue=a.issue AND json_extract(p.request,'$.role')='implementer.flow.v1'
+         JOIN occurrences p ON p.id=ap.assignment AND p.issue=a.issue
+           AND json_extract(p.request,'$.role')=CASE WHEN ?4 THEN 'reviewer.flow.v1' ELSE 'implementer.flow.v1' END
          JOIN calls pub_report ON pub_report.id=p.report AND pub_report.state='succeeded'
          JOIN json_each(pub_report.result,'$.evidence') e ON e.value=?3
          WHERE a.issue=?1 AND a.report=?2 AND json_extract(a.request,'$.role')='acceptor.flow.v1' AND p.rowid<a.rowid
            AND json_extract(report.result,'$.outcome')='passed'
            AND json_extract(pub_report.result,'$.outcome')='passed'",
-        params![issue, input.acceptance, input.publication],
+        params![issue, input.acceptance, reference, prepared.is_some()],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional().map_err(internal)?;
     let (acceptor, definition, dispatcher) = related
         .ok_or_else(|| conflict("publication and disposable acceptance must belong to the same issue"))?;
-    let publication = settled(&tx, &input.publication, "case.publish.v1")?;
     let deployment = settled(&tx, &input.deployment, "maintenance.deploy.v1")?;
     let verification = settled(&tx, &input.verification, "maintenance.observe.v1")?;
     let links: bool = tx.query_row(

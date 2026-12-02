@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
-from native_release import invoke, prepare
+from native_release import invoke, prepare, reviewed_candidate
 
 
 OPERATIONS = {
@@ -163,8 +163,7 @@ class NativeTargets:
     def deploy(self, work, target, host):
         inputs=work["input"]
         publication_id=identifier(inputs["publication_receipt"])
-        publication_record=self.record(publication_id,"case.publish.v1")
-        publication=publication_record["result"]
+        publication_record, publication = reviewed_candidate(self.core, publication_id, allow_preflight=target=="disposable")
         if publication!=inputs["publication"]:
             raise ValueError("publication differs from the reviewed case receipt")
         directory=self.approvals/publication_id
@@ -223,7 +222,7 @@ class NativeTargets:
 
     def scratch_cleanup_probe(self, api, host, work, deployed, publication, case):
         if (case["issue"] != SCRATCH_CLEANUP_ISSUE or host != self.hosts["disposable"]
-            or host == self.hosts["production"] or case["worker"] != "flow-implementer"
+            or host == self.hosts["production"] or case["worker"] not in ("flow-implementer", "flow-reviewer")
             or case["report"]["outcome"] != "passed"):
             raise ValueError("scratch acceptance requires this case's disposable host and publication")
 
@@ -416,12 +415,12 @@ class NativeTargets:
             receipts.append({"path":path,"observed":value})
         result = {**deployed,"generation":state["generation"],"api_evidence":receipts}
         if target == "disposable":
-            publication = self.record(deployed["publication_receipt"], "case.publish.v1")
-            case = self.occurrence(publication)
+            record, candidate = reviewed_candidate(self.core, deployed["publication_receipt"], allow_preflight=True)
+            case = self.occurrence(record)
             if case["issue"] == SCRATCH_CLEANUP_ISSUE:
                 if state["generation"] != deployed["generation"]:
                     raise ValueError("scratch acceptance requires the generation settled by Deploy")
-                result["scratch_probe"] = self.scratch_cleanup_probe(api, host, work, deployed, publication["result"], case)
+                result["scratch_probe"] = self.scratch_cleanup_probe(api, host, work, deployed, candidate, case)
         return result
 
     def run(self, work):

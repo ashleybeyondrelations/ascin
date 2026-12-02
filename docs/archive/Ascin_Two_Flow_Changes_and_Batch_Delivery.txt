@@ -1,0 +1,689 @@
+ASCIN: TWO FLOWS, THE BATCHER, AND BATCH DELIVERY
+Consolidated working specification
+December 1, 2026
+
+Canonical repository: https://github.com/ashleybeyondrelations/ascin
+Source review reference: 8d27acffb1dfe432263e7b50583733a5be3352bb
+
+1. PURPOSE AND GOVERNING DECISIONS
+
+Ascin will use two connected flows. The first processes an individual job
+through development, test acceptance, and placement into appropriate batches.
+The second processes a request to deploy an existing batch job.
+
+The decisions established in this conversation are:
+
+- Preserve the working development and acceptance process in the first flow.
+- Rename the previously proposed Batch Receiver to Batcher.
+- Make Batcher the final stage of the FIRST flow, after Test Acceptor.
+- Define a batch as a new type of job composed of a group of other jobs.
+- Let Batcher actively maintain multiple open batches, organized by job type
+  and compatible content, and find a batch that CAN accept arriving work.
+- Let Batcher divide a patch into meaningful, separately tracked parts when
+  those parts can be placed and delivered appropriately.
+- Start the SECOND flow with a Batch Deploy Request against an existing batch.
+- Use Implementer, Migrator, Test Deployer, and Test Acceptor responsibilities
+  in batch delivery, followed by installation. Invoke an Installer for
+  installation problems that require judgment or intervention.
+- Permit Implementer to remove or defer a member job when a merge conflict
+  cannot be resolved appropriately.
+
+The supporting contracts below carry forward the main-publication,
+verification, provenance, and recovery recommendations discussed alongside
+those decisions. Exact matching algorithms, registry identifiers, limits,
+and operational policies remain implementation choices, listed in section 15.
+
+This document consolidates the desired design. It does not claim that the
+changes have been implemented. It supersedes earlier descriptions that put
+Batcher at the beginning of Flow 2 or treated it as a receiver for one batch.
+
+2. FLOW 1: DEVELOP, ACCEPT, AND BATCH AN INDIVIDUAL JOB
+
+Successful sequence:
+
+1) Scoper
+2) Tester
+3) Coder
+4) Reviewer
+5) Compile, with Repair when required
+6) Implementer
+7) Test deployment and independent Verify
+8) Test Acceptor
+9) Batcher
+
+The existing native route through Acceptor is the baseline for this sequence.
+The proposed change adds the Batcher handoff as the final stage. [S1, S2]
+
+Scoper establishes the requested outcome, acceptance criteria, approved
+SourceSet, and pinned source context. Information requests, unclear scope,
+and missing authority continue to use their applicable existing routes.
+
+Tester prepares the regression or test plan that demonstrates the missing
+behavior and records the observed baseline result before coding.
+
+Coder prepares the proposed change against its pinned base and returns the
+patch with relevant check receipts.
+
+Reviewer independently examines and checks the exact candidate, preserving
+the original regression and identifying required compiled or installed checks.
+Defects return to the appropriate coding/review path.
+
+Compile builds the reviewed candidate and retains the resulting artifact and
+identity. Repair handles permitted mechanical corrections, with the changed
+candidate returning through the required independent review. Behavior or
+design changes follow the relevant coding/review path.
+
+Implementer in Flow 1 publishes the individual candidate covered by the
+required review, compile, and authority evidence. This publication identifies
+the job's accepted source; it is separate from publication of a combined
+production batch to main.
+
+Test deployment installs the approved candidate on the disposable target.
+Verify independently observes the source and artifact identity actually
+running. The Deployer role continues to handle faults requiring judgment.
+
+Test Acceptor tests the running candidate against the job criteria and
+applicable regressions. A passing result supplies the accepted-change
+package to Batcher. Failed and blocked outcomes retain their evidence and
+follow the appropriate rework, mediation, or waiting route.
+
+Batcher completes the handoff into suitable batches as defined in section 4.
+
+Flow 1 completes when Batcher has durably acknowledged the accepted work and
+recorded the placement of all required parts. Waiting for production release
+does not keep the development flow running. Unassigned or unresolved parts
+remain visible; the handoff must not claim complete placement while required
+work is unaccounted for.
+
+A suitable user-facing status is:
+  First flow complete - awaiting deployment.
+
+The working first-flow mechanics remain in place: review and repair routes,
+source pins, evidence receipts, job-specific grants, clarification, Mediator
+decisions, and configured rework and continuation rules. Waiting for an
+unavailable environment does not become a coding rework attempt.
+
+For Workflow maintenance, the existing option to share an expensive build
+among several integrated jobs can remain inside Flow 1 before their separate
+acceptance cycles. Production batching does not require rebuilding the
+Workflow application separately for every issue. [S7]
+
+3. A BATCH IS A FIRST-CLASS JOB
+
+A batch job has its own identity, job type, lifecycle, assigned roles,
+delivery attempts, evidence, and outcome. Its membership refers to other
+jobs and the specific accepted versions of their work.
+
+The batch job does not replace its member jobs. Each member retains its
+request, criteria, source, accepted candidate, attempts, and history. The
+batch records which of those accepted versions it intends to deliver.
+
+Distinguish these records:
+
+- Original job: the requested outcome and its development/acceptance history.
+- Accepted job version: the exact candidate and evidence accepted by Flow 1.
+- Change unit: an identified portion of accepted work when Batcher divides it.
+- Batch job: a collection of compatible member jobs or explicit portions of
+  their work, with every portion linked to its originating job.
+- Batch revision: a particular recorded membership and candidate composition.
+- Delivery attempt: execution of a Batch Deploy Request against that batch.
+
+Change units do not become anonymous patches. The implementation may model
+them as linked child jobs or explicit work portions, but must preserve their
+parent job, accepted version, classification, dependencies, and evidence.
+
+One original job can therefore contribute to more than one batch. Its first
+flow can be complete after all placements, while its delivery is still
+partial. It is fully released only after all required parts and dependencies
+satisfy its release conditions.
+
+4. BATCHER: THE FINAL STAGE OF FLOW 1
+
+Purpose
+
+Batcher actively organizes accepted work into compatible open batch jobs.
+It searches for a batch able to accept each incoming job or change unit and
+creates a suitable batch when no existing batch fits.
+
+Intake and classification
+
+Batcher receives the accepted-change package, validates the required
+references and evidence, and identifies the job type, affected components,
+repositories, targets, dependencies, and delivery requirements.
+
+It preserves the originating job type and authority lineage. Classification
+must not enlarge the job's approved source scope or permissions.
+
+Compatibility and placement
+
+Job type is the first grouping criterion. Additional compatibility checks
+consider target, repository, source integration, dependencies, release route,
+schema or configuration requirements, capacity, and whether the batch is open.
+
+Different source base commits can still be compatible. A newer main commit
+does not by itself require a new batch. Exact matching rules and tie-breaking
+among several suitable batches are configurable implementation decisions.
+Cross-type grouping, if supported, requires an explicit compatibility rule.
+
+For each arriving job or unit, Batcher records one of these outcomes:
+
+- Placed in a compatible open batch.
+- Placed in a newly created batch.
+- Held with a specific unresolved dependency, authority, or compatibility
+  reason and a named next action.
+
+Several open batches coexist. A batch already in delivery does not prevent
+Batcher from grouping other work.
+
+Patch division
+
+Batcher may divide work into meaningful units when useful for compatible
+placement. Division follows dependencies and release behavior, rather than
+file extensions or directory names alone.
+
+For example, an accepted job may contain a Core change and a Flow script
+change. They can be tracked separately and placed into suitable batches.
+If the script requires the Core change or its migration, that dependency
+must control their release order or require coupled delivery.
+
+Retain the original acceptance as evidence for its tested candidate. A
+separated subset needs the applicable review and validation for the version
+actually delivered; the parent's passing result alone does not prove the
+subset operates independently.
+
+Allocation accounting
+
+Record every unit, its origin, placement, dependencies, and placement history.
+No required part may disappear during splitting or reassignment. Prevent
+unintended duplicate placement of the same unit/version for the same intended
+target and release. Historical reselection after a failed batch and deliberate
+delivery to a different target remain possible.
+
+Retrying an acknowledged intake or placement returns its existing result.
+Batcher must survive interruption without losing work or duplicating a
+placement. Completion of the first flow depends on that durable handoff.
+
+Open batches and release admission
+
+Open batches can accept compatible work. A Batch Deploy Request closes the
+selected batch to ordinary new arrivals and creates the initial delivery
+snapshot. Capture the relevant source and production baseline identities
+for that attempt and recheck them before guarded operations.
+
+Batcher keeps working on other open batches while delivery proceeds.
+
+5. HANDOFF PACKAGE FROM TEST ACCEPTOR TO BATCHER
+
+The accepted-change package should identify:
+
+- Original job and request, job type, accepted candidate version, and attempt.
+- Pinned workflow definition and relevant Core job/assignment references.
+- Authorized repository, original source base, candidate commit, and patch.
+- Independent review, compile, and publication receipts.
+- Retained executable or package, component references, and recorded digests.
+- Test target, deployment, observed serving identity, and Test Acceptor result.
+- Acceptance criteria, original regression, and relevant additional checks.
+- Required scripts, configuration, registered tools, migrations, and probes.
+- Dependencies, coupled changes, ordering constraints, and known conflicts.
+- Applicable authority, target scope, and recovery/compatibility information.
+
+Batcher adds unit identities, classification, allocation records, and batch
+references. These records should point to retained Core evidence rather than
+creating a second independent evidence ledger.
+
+Accepted versions remain immutable. A corrected candidate on the same logical
+job receives a new accepted-version record. An admitted batch continues to
+reference its recorded member versions until a deliberate batch revision
+changes the selection.
+
+6. FLOW 2: BATCH DELIVERY
+
+Flow 2 starts with a Batch Deploy Request against an EXISTING batch job.
+Batch creation and ordinary job placement belong to Batcher in Flow 1.
+
+Logical sequence:
+
+1) Admit Batch Deploy Request and record the initial delivery snapshot.
+2) Implementer assembles the candidate and resolves membership/conflicts.
+3) Migrator prepares the consumable migration patch/package.
+4) Test Deployer builds and deploys the shared candidate on the test target.
+5) Test Acceptor tests the shared bundle and migration results.
+6) Publish the exact tested commit to main through the registered Git action.
+7) Install the accepted package on production; use Installer for problems.
+8) Verify the running production release and record member/job outcomes.
+9) Settle delivery/recovery holds and perform independently retryable cleanup.
+
+Migrator and Test Deployer may coordinate or overlap preparatory work where
+dependencies permit. The migration package must be bound to the actual
+shared source/build before combined acceptance. Routine operations use
+registered tools; specialist roles supply judgment when required.
+
+6.1 Batch Deploy Request
+
+Identify the batch job, requested revision, target, requesting authority,
+delivery attempt, and intended release outcome. Record the member versions,
+source baseline, expected main head, and production identity/generation
+used for the release snapshot.
+
+Close the batch to new arrivals. Check that required inputs and dependencies
+are accounted for. Record any permitted exclusions or revision policy under
+which Implementer can proceed.
+
+If the target has another active deployment or recovery, retain this request
+in a visible waiting condition. Reconcile any changed baseline before the
+waiting attempt performs its source publication or installation.
+
+6.2 Implementer
+
+Implementer combines the selected reviewed changes and necessary components
+into a shared source candidate. It handles merge conflicts within the
+applicable scope and records every resolution.
+
+The role may remove or defer a job when a conflict cannot be resolved
+appropriately. It must inspect dependent jobs, preserve the reason and
+evidence, and provide a definite return path for excluded work.
+
+Mechanical integration resolutions receive the required independent checks.
+A resolution that changes intended behavior, permissions, or scope follows
+the appropriate coding/review or mediation path.
+
+Output:
+- Batch revision and actual included member versions.
+- Combined candidate commit and member-to-change/component mapping.
+- Conflict resolutions and required review/check receipts.
+- Excluded or deferred jobs, reasons, dependencies, and next owners.
+
+6.3 Migrator
+
+Migrator prepares the consumable migration patch or package that installation
+and rollout verification will use to move the target from the declared
+starting state to the intended release.
+
+The migration covers applicable runtime components, files, configuration,
+registered tools, and database/data changes. It is not limited to database
+schema changes.
+
+Output:
+- Exact migration package identity and revision.
+- Expected starting release, configuration, schema/data conditions, and
+  prerequisites as applicable.
+- Ordered transition actions and required inputs.
+- Intended resulting state and verification checks.
+- Compatibility, interruption/retry, and recovery instructions.
+- Links to the batch revision, source candidate, and shared build.
+
+Test deployment must exercise this consumable package and verification must
+check its actual results. Production uses the accepted version with the
+appropriate target-specific authorization and verified inputs.
+
+6.4 Test Deployer
+
+Test Deployer runs the shared build and handles build, packaging, environment,
+and test-installation problems. It uses the Migrator's package when deploying
+the shared candidate to the disposable target.
+
+The normal build/deploy path can be deterministic. The specialist handles
+problems requiring judgment. Source defects or material source corrections
+return to the responsible integration/coding/review path with evidence.
+
+Build once for the selected shared candidate and retain the resulting
+artifact. Reuse an existing build only when its identity, inputs, and
+applicable recipe/platform evidence match the required candidate.
+
+Output:
+- Shared build and package identities, retained bytes, and checksums.
+- Build diagnostics and any settled corrective actions.
+- Migration execution and test deployment receipts.
+- Independent observation of the test target's installed release.
+
+6.5 Test Acceptor
+
+Test Acceptor tests the complete installed bundle against the included jobs'
+criteria, relevant regressions, cross-job interactions, and the migration's
+expected results. Passing individual jobs before batching does not replace
+acceptance of their combined release.
+
+Record results by batch revision, member job/unit, test, and installed
+artifact. Distinguish passed, failed, and blocked outcomes. Identify source
+defects, migration faults, deployment faults, and unavailable prerequisites
+so the appropriate role receives the next assignment.
+
+Output:
+- Combined acceptance disposition and per-member results.
+- Exact source, package, migration, target, and observation identities.
+- Reproducible failure or blocker evidence and required follow-up.
+
+6.6 Publish to main
+
+Implementer creates the combined candidate commit BEFORE build and testing.
+After Test Acceptor passes it, a registered Git action publishes that EXACT
+tested commit to the configured main branch.
+
+Use the expected old head as a guard and record old/new heads, batch revision,
+accepted package identity, and acceptance evidence. If main already equals
+the intended commit after an interrupted reply, reconcile that result.
+Other main movement requires the applicable replanning, integration,
+validation, and authority checks. Publishing must not silently create an
+untested merge or force-update a different history.
+
+Define whether publication completes at a configured local repository or
+requires confirmed publication to the canonical remote. Production
+installation requires the corresponding settled Git receipt.
+
+6.7 Installation and Installer
+
+Installation is the routine operation that applies the accepted release and
+migration package to the intended production target under the applicable
+authority and starting-state checks.
+
+Use the same accepted runtime/package content. Target-specific approvals,
+signatures, and operation receipts can be added without rebuilding it;
+changed executable, script, configuration, or migration content requires the
+applicable renewed validation.
+
+Invoke Installer when installation fails, has an uncertain result, or needs
+judgment about retry, continuation, or recovery. Give Installer the original
+operation identity, observed target state, package, prior release, diagnostic
+receipts, and permitted recovery actions.
+
+Installer first reconciles whether an uncertain operation took effect.
+A missing reply is not enough reason to install again.
+
+6.8 Production verification and completion
+
+Confirm the actual serving release, migration result, and required production
+behavior. Record results attributable to the member jobs and installed
+package. Test Acceptor can perform this work as a separate production
+assignment; a new agent title is not inherently required.
+
+Installation-command success alone does not establish verified delivery.
+Close the delivery attempt only when its required installation, verification,
+and disposition records are settled.
+
+Record included jobs, exclusions/deferrals, individual results, and the
+release currently serving. Cleanup of unneeded scratch follows separately;
+a cleanup retry must not repeat deployment or revoke valid release evidence.
+
+7. MEMBERSHIP CHANGES, CONFLICTS, AND REMOVED JOBS
+
+Closing a batch stops ordinary new arrivals. It does not erase Implementer's
+explicit ability to remove an unresolvable member during delivery.
+
+Preserve the originally requested membership. A deliberate removal or
+composition change creates a new recorded batch revision under the same
+batch job, with the preceding revision and reason retained.
+
+Example:
+- Revision 1 contains A, B, and C.
+- B has an unresolved conflict.
+- Implementer checks whether A or C depends on B.
+- B is removed, together with any work that cannot proceed without it, or
+  the affected work remains held pending a valid resolution.
+- Revision 2 records the actual candidate that will be built and tested.
+
+Return paths:
+- Still-valid accepted work that does not fit this batch returns to Batcher
+  for compatible placement, retaining its acceptance evidence.
+- A discovered code defect or required behavioral change returns to the
+  responsible job's coding/review path.
+- Scope or authority uncertainty goes to Mediator and the appropriate
+  clarification/authorization mechanism.
+
+Dependent jobs cannot silently ship without a prerequisite. If they can be
+delivered separately, record the ordering requirement and verify that it is
+satisfied. If they must operate together, keep the release coupled.
+
+Renew build, migration, review, and acceptance evidence affected by the new
+candidate. Earlier results remain historical evidence for their versions.
+Do not report an excluded job as delivered just because its former batch
+successfully released the remaining members.
+
+8. RELEASE IDENTITY, BASELINES, AND RECOVERY
+
+Retain a traceable chain from accepted member versions to combined source,
+shared build, migration package, test installation, acceptance, main
+publication, production installation, and observed serving release.
+
+Main and the currently running production source can differ. Preserve both
+identities. Resolve their difference during integration and account for
+every change the next release will introduce, including previously published
+but unreleased changes. The tested candidate must support the authorized
+main update; do not resolve a baseline discrepancy by modifying source after
+acceptance without renewed validation.
+
+Keep the original deployment operation through uncertain outcomes and
+restarts. A stable operation ID supports reconciliation; the receiver must
+also retain evidence of what actually happened at the target.
+
+Installer executes permitted recovery, and production verification confirms
+the resulting state. Compatible rollback and forward recovery are different
+possibilities; the rehearsed migration policy determines which is valid.
+
+Host rollback does not erase published Git history or historical test
+results. It changes the recorded serving release. Retain serving and recovery
+artifacts, datasets, and evidence while their holds remain active.
+
+9. STATUS, PARTIAL DELIVERY, AND FAILURE ROUTING
+
+Keep these facts separate:
+
+- Development acceptance of an individual candidate.
+- Completion of Flow 1 through Batcher placement.
+- Allocation of each required unit to a batch revision.
+- Delivery-attempt and batch-revision status.
+- Production results for each member/unit on a named release.
+- What is currently included in the serving installation.
+
+For a split job, one delivered unit does not establish complete delivery of
+the original requested outcome. Aggregate completion depends on all required
+units and dependencies.
+
+Preserve independent member results. If A passes production verification and
+B is blocked by an unavailable service, retain both results and keep the
+delivery hold while the blocker is resolved. Route blocked/uncertain outcomes
+through the appropriate specialist or Mediator; they do not inherently prove
+a source defect or determine recovery by themselves.
+
+If recovery restores an earlier release, A's historical pass remains valid
+for the tested release, while current availability shows whether A is still
+serving. Never use that historical result to claim a change is currently
+installed when it is not.
+
+Existing clarification flags, authority rules, attempt history, and approved
+continuation limits remain attributable. Define batch-specific limits
+explicitly rather than silently resetting or inheriting unrelated counters.
+
+10. OWNERSHIP AND CONCURRENCY
+
+Ascin Flow owns the two workflow definitions, job-type grouping policy,
+compatible-batch selection, sequencing, specialist assignments, rework,
+mediation, and completion decisions.
+
+Core Coordination owns authoritative identities and grants, approved source
+bindings, pins, artifact references, invocation admission, durable evidence,
+and generic execution/coordination mechanisms. A batch's membership does not
+grant access beyond the effective authority of its operations.
+
+Registered tools and receivers perform merge/build/migration/Git/deployment/
+verification operations within their contracts and retain their outcomes.
+Launcher owns installed service selection and host recovery. Core remains
+usable by direct clients and manual chains when Flow is absent. [S8]
+
+Multiple open batches may be collected and prepared concurrently where
+resources permit. Separately control deployment concurrency for each target.
+Retain the target's active delivery ownership through unresolved installation,
+verification, and recovery effects.
+
+When the two flows share a disposable target, reserve it before installation
+and retain the reservation through the applicable acceptance. A timeout alone
+does not authorize replacement while an earlier operation may still affect
+the target. Independent authoring and builds can continue while a target waits.
+
+11. RECORDS AND HANDOFFS TO ADD OR EXTEND
+
+Recommended record responsibilities, without prescribing final schema names:
+
+- Accepted-job versions: exact candidate and immutable acceptance lineage.
+- Change units: origin, content identity, job-type classification, dependency
+  relationships, and the evidence that covers each unit.
+- Batch jobs: identity, grouping rules, targets, state, and delivery policy.
+- Batch revisions and memberships: accepted member/unit versions, inclusion,
+  exclusions, reasons, and relevant source/production snapshots.
+- Allocations: placement, reassignment, acknowledgment, and duplicate handling.
+- Delivery requests/attempts: requester, authority, selected revision, target,
+  stage, waits, retries, and final disposition.
+- Release and migration packages: retained components, digests, build inputs,
+  transition instructions, verification requirements, and recovery references.
+- Results: per-role receipts, per-member results, aggregate job delivery,
+  current serving identity, and recovery history.
+
+Each stage handoff identifies its batch/job, revision, delivery attempt, exact
+inputs, required outcome, authority references, and previous receipts. Each
+return identifies its outputs, outcome, evidence, and next routing need.
+Late or duplicate results must not advance a different revision or attempt.
+
+12. CHANGES REQUIRED RELATIVE TO THE EARLIER DESIGN
+
+First-flow changes:
+- Append Batcher after Test Acceptor and make its durable placement the
+  completion condition for Flow 1.
+- Replace passive single-batch intake language with active classification,
+  compatible-batch selection, creation, optional division, and allocation.
+- Support several open job-type batches and explicit lineage across splits.
+- Distinguish development/handoff completion from production delivery.
+
+Batch and second-flow changes:
+- Introduce batch as a job composed of member jobs and accepted versions.
+- Start delivery through a Batch Deploy Request on an existing batch job.
+- Define Implementer conflict resolution and removal/deferment handoffs.
+- Define Migrator's consumable migration and verification package.
+- Define Test Deployer's shared-build and test-installation responsibilities.
+- Define Test Acceptor's combined-bundle and migration acceptance.
+- Retain the exact tested-commit publication step before production.
+- Separate routine installation from Installer exception handling, and
+  explicitly record post-installation verification and recovery.
+- Introduce batch revisions so permitted membership changes remain traceable.
+- Preserve independent member results and aggregate split-job delivery status.
+
+Documentation and routing changes:
+- Put the two flows and their active roles/handoffs in one current definition.
+- Update README, DESIGN, IMPLEMENTATION-BRIEFS, and DEPLOYMENT-PLAN to reference
+  the same boundary and terminology.
+- Keep archived decisions as historical context; remove contradictory active
+  descriptions that place Batcher in Flow 2.
+- Version workflow definitions and role contracts. Existing cases retain their
+  pins unless an authorized migration records the old/new definitions and
+  position mapping.
+
+13. IMPLEMENTATION CHECKPOINTS
+
+Checkpoint 1: Batcher and batch-job records
+Prove that two incompatible job-type batches can be open simultaneously.
+Route arriving accepted work to the compatible batch, create a suitable batch
+when needed, and record unresolved work visibly. Flow 1 completes on durable
+placement. Exercise split lineage, dependencies, restart, and duplicate intake.
+
+Checkpoint 2: Delivery admission and Implementer
+Start a Batch Deploy Request against an existing batch. Close ordinary intake,
+record a delivery snapshot, and compose a candidate. Exercise a conflict,
+member removal, dependent-job treatment, revised membership, and return of
+excluded work to Batcher or rework without lost history.
+
+Checkpoint 3: Migrator and shared test delivery
+Produce a consumable migration package and shared build. Install them on the
+test target, verify their identities, and accept the complete bundle against
+member criteria, interactions, migration results, and regressions.
+
+Checkpoint 4: Main publication and production delivery
+Publish the exact accepted commit, install the accepted package, and verify
+production. Exercise moved main, changed target baseline, and restart after
+publication but before installation. Reconcile a lost installation reply
+without causing a duplicate installation.
+
+Checkpoint 5: Outcomes and recovery
+Exercise one passing member and one blocked member, a real defect, and the
+permitted recovery path. Preserve historical results and main history while
+accurately reporting the serving release. Verify that split jobs do not show
+complete delivery prematurely and that cleanup retries preserve active and
+recovery material.
+
+14. SOURCE REVIEW CONTEXT
+
+The earlier review examined commit 8d27acf. It found a native route ending at
+production eligibility, a four-receipt eligibility handoff, retained combined
+source composition, and an initial production batch coordination structure.
+The active plan already described the tested-main update, while the inspected
+batch progression lacked that step. The deployment plan recorded combined
+receiver operations as outstanding. [S1-S6]
+
+That review also found a mismatch between independent member acceptance in
+the plan and the inspected all-members-pass/recovery decision. This
+consolidation calls for explicit blocked/failure routing and separate member,
+batch, and serving-state records. [S2, S3, S5]
+
+Five existing isolated tests in tests/production_batch_flow.py passed during
+the earlier review in this conversation. That result is limited to the
+existing tested behaviors. It is not evidence that Batcher allocation,
+splitting, batch jobs, the Migrator contract, or this complete delivery flow
+has been implemented or tested. No new code changes or production deployment
+are represented by this text document.
+
+15. CONFIGURATION DETAILS STILL TO SETTLE
+
+The architecture and role boundaries above can guide implementation while
+these operational choices are finalized:
+
+- Compatibility rules, supported cross-type exceptions, and selection order
+  when several open batches can accept the same work.
+- Batch capacity, priority, and the condition or authorized action that
+  closes a batch for delivery.
+- Representation of split work and rules for coupled or ordered releases.
+- Exact registered batch JobType, operation names, and record/API schemas.
+- Permitted conflict-resolution scope, exclusion policy, and how a changed
+  delivery request obtains any additional authority it requires.
+- Migration format, supported starting states, verification contract, and
+  compatible rollback versus forward-recovery policy.
+- Authoritative main repository/branch and whether confirmed remote
+  publication is required.
+- Target-specific scheduling, retry limits, and production verification scope.
+
+These are implementation choices to resolve explicitly. They do not move
+Batcher out of Flow 1 or change Flow 2's Batch Deploy Request entry point.
+
+16. REFERENCES
+
+Governing design source: the decisions and role discussion in this
+conversation, culminating in the request for this consolidated text file.
+
+Repository references below are pinned to the reviewed revision, not a claim
+about later repository changes or the currently installed environment.
+
+[S1] Native maintenance route
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/flow/native-maintenance.json
+
+[S2] Flow controller and eligibility handoff
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/flow/ascin_flow.py
+
+[S3] Production batch records, admission, and progression
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/src/production_batch.rs
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/src/production_batch.sql
+
+[S4] Reviewed source composition
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/src/git.rs
+
+[S5] Active implementation briefs and production batch follow-on
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/IMPLEMENTATION-BRIEFS.md
+
+[S6] Deployment status, release preparation, and native receiver
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/DEPLOYMENT-PLAN.md
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/flow/native_release.py
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/flow/native_receiver.py
+
+[S7] Archived roles and handoffs, including shared builds
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/docs/archive/phase-3-review/ascin-flow-roles-and-handoffs.md
+
+[S8] Core Coordination and Ascin Flow ownership
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/DESIGN.md
+
+[S9] Existing isolated batch handoff tests
+https://github.com/ashleybeyondrelations/ascin/blob/8d27acffb1dfe432263e7b50583733a5be3352bb/tests/production_batch_flow.py

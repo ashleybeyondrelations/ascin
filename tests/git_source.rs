@@ -43,6 +43,7 @@ fn published_release_records_exact_binary_validation() {
 fn host_launcher_recovers_both_selection_boundaries() {
     let status = Command::new("python3")
         .args(["-B", "tests/host_takeover.py", env!("CARGO_BIN_EXE_ascin")])
+        .env_remove("ASCIN_LAUNCHER_DIGEST")
         .status()
         .expect("Python is required for the Linux host launcher test");
     assert!(status.success(), "host launcher integration test failed");
@@ -77,6 +78,7 @@ fn launcher_upgrade_recovers_last_confirmed_package() {
             "tests/launcher_upgrade.py",
             env!("CARGO_BIN_EXE_ascin"),
         ])
+        .env_remove("ASCIN_LAUNCHER_DIGEST")
         .status()
         .expect("Python is required for the launcher upgrade regression");
     assert!(status.success(), "launcher upgrade integration test failed");

@@ -252,7 +252,7 @@ class Flow:
         history = {row["stage"]: json.loads(row["result"]) for row in self.db.execute(
             "SELECT stage,result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position", (issue["id"],))}
         receipts = {
-            "publication": resolve({"export":["Implementer","case.publish.v1"],"field":"id"}, history),
+            "publication": self.candidate_receipt(history),
             "deployment": history["Deploy"]["id"],
             "verification": history["Verify"]["id"],
             "acceptance": history["Acceptor"]["report_id"],
@@ -260,6 +260,12 @@ class Flow:
         self.delivery.call("PUT", "/production-eligibility/" + issue["id"], receipts)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO published_eligibility VALUES(?)", (issue["id"],))
+
+    @staticmethod
+    def candidate_receipt(history):
+        if "Implementer" in history:
+            return resolve({"export":["Implementer","case.publish.v1"],"field":"id"}, history)
+        return resolve({"step":"Compile","field":"id"}, history)
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
@@ -362,12 +368,16 @@ class Flow:
             return
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
         history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
+        if len(history) >= 2 and history[-1]["stage"] == mediator and history[-2]["stage"] == stage:
+            # A stage still blocked after mediation needs an owner decision.
+            mediate_blocked = False
         saved=self.db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue["id"],issue["position"])).fetchone()
         if node.get("compile"):
             self.compile_candidate(issue, node, ident, history)
             return
         if saved:
             body=json.loads(saved[0])
+            mediate_blocked = body.get("mediate_blocked", False)
         else:
             # Keep only the most recent report for each stage in the prompt. Full history stays in SQLite.
             latest = {r["stage"]: r for r in history}
@@ -402,6 +412,8 @@ class Flow:
             if stage in ("Repair", "Implementer") and "Compile" in latest:
                 context["compile_receipt"] = latest["Compile"]["id"]
                 context["compile_diagnostic"] = latest["Compile"]["report"]["detail"]
+            if stage == "Acceptor" and "Implementer" not in spec["steps"]:
+                context["disposable_candidate"] = latest["Compile"]["observed"]
             if issue["parent"]:
                 predecessor=self.core.call("GET","/occurrences/"+issue["parent"])
                 if predecessor["awaiting_owner"]:

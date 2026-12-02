@@ -136,6 +136,21 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
     fs::create_dir(&dir)?;
     let mut payload = json!({"snapshot":snapshot,"repository":work.source,"artifacts":state.join("artifacts"),
                          "target":target,"previous":previous,"source_name":snapshot.file_name()});
+    if !target["manifest"]["migration_patch"].is_null() {
+        let root = std::env::var_os("ASCIN_HOST_ROOT")
+            .ok_or("migration patch requires the serving host journal")?;
+        let journal: Value =
+            serde_json::from_slice(&fs::read(Path::new(&root).join("journal.json"))?)?;
+        let selected = &journal["selected"];
+        if selected["release_id"] != previous["release_id"]
+            || selected["manifest_sha256"] != previous["manifest_sha256"]
+            || selected["generation"].as_u64().is_none()
+            || !journal["pending"].is_null()
+        {
+            return Err("migration patch requires the current confirmed production release".into());
+        }
+        payload["generation"] = selected["generation"].clone();
+    }
     let result = (|| -> Result<Value> {
         let log = File::create(state.join("logs").join(format!("call-{}.log", work.id)))?;
         let copy = dir.join("input.sqlite");

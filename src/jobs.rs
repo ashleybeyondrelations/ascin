@@ -123,6 +123,8 @@ pub fn open_in(
              JOIN jobs parent ON parent.id=c.job JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
              WHERE c.id=?1 AND c.state='succeeded' AND (
                 (?2<>'ascin.preflight.v1' AND c.tool IN ('source.apply.v1','case.publish.v1'))
+                OR (?2='ascin.build-release.v1' AND c.tool='coordination.preflight-build.v1'
+                    AND json_extract(c.result,'$.passed')=1)
                 OR (?2='ascin.preflight.v1' AND c.tool='case.check.v1' AND EXISTS (
                     SELECT 1 FROM assignment_calls ac JOIN occurrences o ON o.id=ac.assignment
                     JOIN calls report ON report.id=o.report JOIN json_each(report.result,'$.evidence') e
@@ -136,6 +138,13 @@ pub fn open_in(
             return Ok(Opening::Unbound);
         };
         if receiver != request.receiver {
+            return Ok(Opening::Unbound);
+        }
+        if request.job_type == "ascin.build-release.v1"
+            && tx.query_row("SELECT tool='coordination.preflight-build.v1' FROM calls WHERE id=?", [call], |row| row.get::<_, bool>(0))?
+            && crate::case_check::disposable_build(tx, call)
+                .map_err(rusqlite::Error::ToSqlConversionFailure)?.is_none()
+        {
             return Ok(Opening::Unbound);
         }
         Some((path, oid))

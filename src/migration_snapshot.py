@@ -5,6 +5,7 @@ helper starts coordination or permits a running invocation to change state.
 """
 
 from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -329,7 +330,48 @@ def _upgrade_flow_start(old: dict) -> dict:
     return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
 
 
-def verify_continuity(before: dict, after: dict) -> None:
+def verification_patch(manifest: dict, previous: dict, generation: int):
+    """Bind a version-1 verification patch to a serving generation and exact build."""
+    patch = manifest.get("migration_patch")
+    if patch is None:
+        return None
+    if (not isinstance(patch, dict) or set(patch) != {"version", "base", "target", "tool_inputs"}
+            or type(patch["version"]) is not int or patch["version"] != 1):
+        raise ValueError("invalid migration verification patch")
+    base = {key: previous[key] for key in ("release_id", "manifest_sha256", "schema_version")}
+    base["generation"] = generation
+    target = {key: manifest[key] for key in ("artifact_sha256", "schema_version")}
+    if (type(generation) is not int or not isinstance(patch["base"], dict)
+            or type(patch["base"].get("generation")) is not int
+            or patch["base"] != base or patch["target"] != target):
+        raise ValueError("migration patch does not match the serving generation or target artifact")
+    inputs = patch["tool_inputs"]
+    if not isinstance(inputs, dict) or not 1 <= len(inputs) <= 32:
+        raise ValueError("migration patch requires one to 32 tool input additions")
+    return patch
+
+
+def verification_patch_digest(patch: dict) -> str:
+    data = json.dumps(patch, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _add_optional_input(old: dict, change: dict) -> dict:
+    if not isinstance(change, dict) or set(change) != {"before", "add_optional"}:
+        raise ValueError("invalid migration patch tool input rule")
+    definition = json.loads(old["definition"])
+    schema = definition.get("input_schema")
+    additions = change["add_optional"]
+    if (not isinstance(schema, dict) or schema.get("type") != "object"
+            or schema != change["before"] or not isinstance(schema.get("properties"), dict)
+            or not isinstance(additions, dict) or not additions or schema["properties"].keys() & additions.keys()
+            or not all(isinstance(value, dict) for value in additions.values())):
+        raise ValueError("migration patch requires the exact prior schema and new optional properties")
+    schema["properties"].update(additions)
+    return {**old, "definition":json.dumps(definition, sort_keys=True, ensure_ascii=False, separators=(",", ":"))}
+
+
+def verify_continuity(before: dict, after: dict, patch: dict | None = None) -> None:
     """Raise ValueError if any historical record or reference was lost/changed.
 
     Schema versions may differ and new rows/columns are allowed. Every column
@@ -338,6 +380,9 @@ def verify_continuity(before: dict, after: dict) -> None:
     introduced by an additive migration have no historical value to compare.
     """
     start, end = before["schema_version"], after["schema_version"]
+    changes = dict(patch["tool_inputs"]) if patch else {}
+    if patch and (patch["base"]["schema_version"], patch["target"]["schema_version"]) != (start, end):
+        raise ValueError("migration patch schema pair differs from the observed migration")
     for category, query, identity, introduced in _CATEGORIES:
         old_rows = _index(before["records"][category], identity, category)
         new_rows = _index(after["records"][category], identity, category)
@@ -351,7 +396,10 @@ def verify_continuity(before: dict, after: dict) -> None:
                 version, column, previous, replacement = update
                 if start < version <= end and old.get(column) == previous:
                     old = {**old, column: replacement}
-            if (category == "tools" and key == ("flow.start.v1",) and start < 34 <= end
+            patched_tool = category == "tools" and key[0] in changes
+            if patched_tool:
+                old = _add_optional_input(old, changes.pop(key[0]))
+            elif (patch is None and category == "tools" and key == ("flow.start.v1",) and start < 34 <= end
                     and any(row["receiver"] == "flow" and row["tool"] == key[0]
                             for row in before["records"]["receiver_operations"])):
                 old = _upgrade_flow_start(old)
@@ -368,12 +416,17 @@ def verify_continuity(before: dict, after: dict) -> None:
             # rows: an additive migration can give the new row extra fields.
             shared_columns = old.keys() & new.keys()
             for column in sorted(shared_columns):
+                if patched_tool and column == "definition":
+                    if json.loads(old[column]) == json.loads(new[column]):
+                        continue
                 if old[column] != new[column]:
                     raise ValueError(
                         f"changed historical record in {category}: "
                         f"{key!r}, column {column}"
                     )
 
+    if changes:
+        raise ValueError("migration patch names a missing historical tool")
     for field in ("repository_pins", "retained_git_commits", "artifact_sha256s"):
         missing = set(before[field]) - set(after[field])
         if missing:

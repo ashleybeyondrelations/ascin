@@ -10,7 +10,7 @@ A small starting set of tools can bring the hub online. From there, each registe
 
 One test of this principle is to ask a managed agent to add a tool that ascin lacks. The test succeeds when a second managed agent discovers and uses the reviewed version through an ordinary execution chain. If someone has to carry the patch between spaces or wire up the registry entry by hand, that step identifies a development capability the hub still needs.
 
-The current target is Linux x86-64. Phase 3 first proves that Core runs a manual chain alone and a separate Ascin Flow process can recover an agent handoff. Flow's first live maintenance issue builds the Scoper’s optional “start here” excerpts for pinned sources. On its next issue, Flow uses those excerpts to give Ascin maintenance roles distinct threads in an Ascin Flows app project. The session-usage connector follows. The running prototype's commands are documented below. [Architecture](DESIGN.md) · [Phase 3 work queue](IMPLEMENTATION-BRIEFS.md#delivery-order)
+The current target is Linux x86-64. The next Phase 3 milestone is an explicit production batch. The installed maintenance route supplies individual disposable Test Acceptor receipts. The planned extension gives those accepted jobs to Batcher, then uses a second Flow to deliver a named batch revision. Prove that path with two jobs accepted sequentially before running multiple live authoring threads. [Architecture and role handoffs](DESIGN.md#maintenance-and-batch-delivery) · [Batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md)
 
 ## Coordination and its clients
 
@@ -250,16 +250,21 @@ Use the active documents below when opening an assignment.
 
 | Document | What to use it for |
 | --- | --- |
-| [Implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) | The boundary-first delivery order, live feature assignments and acceptance evidence. The [coverage table](IMPLEMENTATION-BRIEFS.md#coverage-of-the-four-review-documents) traces the three earlier documents and all eleven incoming briefs. |
+| [Implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) | Phase 3 priorities, dependencies and the later multi-thread and self-maintenance gates. |
+| [Batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md) | The next assignments, from Git-tracked migration paths and Batcher placement through confirmed publication, production verification and recovery. |
 | [Deployment plan](DEPLOYMENT-PLAN.md) | The Linux self-maintenance gate, Phase 4 provenance and access, and Phase 5 transition from Agent Workflows. |
 | [Architecture](DESIGN.md#core-coordination-and-ascin-flow) | Ownership of Core, Flow, registered tools and Launcher, and the contracts that cross those boundaries. |
 | [Archived reviews and earlier briefs](docs/archive/README.md) | The original Q&A, external evaluations, role and boundary reviews, and historical release acceptance matrix. |
 
+## Planned maintenance and batch delivery
+
+The planned individual route builds the reviewed patch on its pinned source and deploys that build to disposable. Batcher will place each accepted job version, or its validated parts, into an ordinary job of type `ascin_maintenance_batch`. An authorized **Batch Deploy Request** will name an existing batch and revision. Implementer assembles the candidate from canonical GitHub `main`. Migrator prepares Git-tracked paths from supported installed states, including off-main releases. Verifier consumes the matching rehearsed path. After independent acceptance of the combined artifact on disposable, the registered Git action confirms the exact tested commit on GitHub. Production installs that same package, observes the running release and records results for each member. Installer handles uncertain or failed installation. [Batch design](DESIGN.md#maintenance-and-batch-delivery)
+
 ## Automatic disposable releases
 
-For a dedicated disposable maintenance receiver, use `flow/enroll.py --native-receiver RECEIVER --automatic-disposable` with `--definition flow/native-maintenance.json`. Run Flow with `--automatic-disposable` and the enrolled `flow-disposable-approver` token in `ASCIN_DISPOSABLE_APPROVER_TOKEN`. This applies to cases opened under that Flow definition. The approver issues exact, single-use grants for publication and disposable delivery.
+For a dedicated disposable maintenance receiver, use `flow/enroll.py --native-receiver RECEIVER --automatic-disposable` with `--definition flow/patch-maintenance.json`. Run Flow with the same definition, `--automatic-disposable` and the enrolled `flow-disposable-approver` token in `ASCIN_DISPOSABLE_APPROVER_TOKEN`. New cases use the passing review and retained build to obtain an exact, single-use grant for disposable delivery. Cases pinned to `flow/native-maintenance.json` use their existing publication and delivery grants.
 
-Run the native receiver with `--disposable-policy POLICY.json`, its control token and the enrolled `ASCIN_NATIVE_BUILDER_TOKEN`, `ASCIN_NATIVE_TESTER_TOKEN` and `ASCIN_NATIVE_DEPLOYER_TOKEN`. The protected policy names `host_id`, `hub_id`, the disposable `approval_key`, the controller's release `staging_root` (the Core service's `ASCIN_HOST_ROOT`) and `cases`. Each case entry is keyed by issue ID and contains `schema_version` and `requests` for the installed probe. A `default` entry can supply a common recipe. Probe fields support `{run}`, `{commit}`, `{release}` and `{artifact}`. The control hub must already have a validated release record and executable for the disposable baseline so the existing migration rehearsal can verify compatibility. Automatic activation uses the current schema. Use a dedicated receiver for the single-case pilot. Shared receiver admission is tracked in P3-07D.
+Run the native receiver with `--disposable-policy POLICY.json`, its control token and the enrolled `ASCIN_NATIVE_BUILDER_TOKEN`, `ASCIN_NATIVE_TESTER_TOKEN` and `ASCIN_NATIVE_DEPLOYER_TOKEN`. The protected policy names `host_id`, `hub_id`, the disposable `approval_key`, the controller's release `staging_root` (the Core service's `ASCIN_HOST_ROOT`) and `cases`. Each case entry is keyed by issue ID and contains `schema_version` and `requests` for the installed probe. A `default` entry can supply a common recipe. Probe fields support `{run}`, `{commit}`, `{release}` and `{artifact}`. The control hub must already have a validated release record and executable for the disposable baseline so the existing migration rehearsal can verify compatibility. Automatic activation uses the current schema. Use a dedicated receiver for the single-case pilot. The next batch briefs add schema-changing disposable activation. P3-07D covers a receiver shared by the individual and batch flows.
 
 ## Run the Linux acceptance tests
 
