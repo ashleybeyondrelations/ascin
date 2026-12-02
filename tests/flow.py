@@ -56,6 +56,11 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
         relay_token=secrets.token_hex(32) if thread_id else None
         os.environ["ASCIN_TOKEN"]=token
         definition=json.loads(route.read_text())
+        if patch_only:
+            # Exercise the pre-recipe patch route, as pinned by cases already in flight.
+            definition.pop("installed_checks", None)
+            route=root/"legacy-patch-maintenance.json"
+            route.write_text(json.dumps(definition))
         if batching:
             definition=batch_route(definition)
         enroll(url,keys,definition,

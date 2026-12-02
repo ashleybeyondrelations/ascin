@@ -14,6 +14,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import handoff_rehearsal as rehearsal
+import installed_checks as installed
 import originating_thread as thread
 
 
@@ -198,6 +200,20 @@ class Flow:
             definition = self.pin_definition()
         except ValueError as error:
             return {"error": str(error)}
+        if definition.get("handoff_rehearsal"):
+            if not rehearsal.selected(ident, text):
+                return {"error": "this disposable route accepts the fixed handoff rehearsal brief"}
+            active = self.db.execute(
+                "SELECT 1 FROM issues WHERE state IN ('running', 'waiting') "
+                "AND json_extract(definition, '$.rehearsal_case')=1 LIMIT 1"
+            ).fetchone()
+            if active:
+                return {"error": "one handoff rehearsal is already active on this disposable route"}
+            steps = dict(definition["steps"])
+            steps["Compile"] = {**steps["Compile"], "passed": "RehearsalTamper"}
+            steps["RehearsalTamper"] = {**steps["Deploy"], "passed": "Deploy"}
+            steps["Acceptor"] = {**steps["Acceptor"], "passed": None}
+            definition = {**definition, "steps": steps, "rehearsal_case": True}
         definition_digest = digest(definition)
         self.db.execute(
             "INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail) "
@@ -380,7 +396,7 @@ class Flow:
 
     def tick(self):
         owns_disposable=self.definition.get("batch_placement") and self.disposable_owner()
-        if not owns_disposable and (self.definition.get("batch_placement")
+        if not owns_disposable and not self.definition.get("handoff_rehearsal") and (self.definition.get("batch_placement")
                 or self.definition["steps"].get("Acceptor", {}).get("passed") == "$production-eligible"):
             try:
                 self.advance_production()
@@ -417,7 +433,7 @@ class Flow:
                 self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?",(state,reason,issue["id"]))
 
     def authorize_disposable(self, issue, spec, stage, ident, body):
-        if not spec.get("automatic_disposable") or stage not in ("Implementer", "Deploy"):
+        if not spec.get("automatic_disposable") or stage not in ("Implementer", "Deploy", "RehearsalTamper"):
             return
         if self.disposable_approver is None:
             raise ValueError("automatic disposable approval is not configured")
@@ -442,7 +458,8 @@ class Flow:
         spec=json.loads(issue["definition"])
         stage=issue["stage"]
         node=spec["steps"][stage]
-        scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE
+        checks_enabled = spec.get("installed_checks") is True
+        scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE and not checks_enabled
         mediator = spec.get("mediate")
         mediate_blocked = spec.get("mediate_blocked") and mediator and stage != mediator
         if node.get("operation") == "maintenance.promote.v1":
@@ -474,6 +491,13 @@ class Flow:
             context={"issue":issue["id"],"request":issue["request"],"stage":stage,"instruction":node["instruction"],
                      "history":{k:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"]} for k,r in latest.items()},
                      "evidence":[e.copy() for e in evidence.values()]}
+            if checks_enabled:
+                self.installed_context(stage, history, latest, context, evidence)
+                if spec.get("rehearsal_case") and stage == "Tester":
+                    context["required_fixture_recipe"] = rehearsal.RECIPE
+                    context["instruction"] += " Use required_fixture_recipe for this disposable rehearsal."
+                if history and history[-1].get("handoff_failure"):
+                    context["handoff_failure"] = history[-1]["handoff_failure"]
             if scratch_case and stage == "Reviewer":
                 context["instruction"] += (" Verify the installed disposable probe wiring, case and host scope,"
                                            " and the Test Acceptor's receipt access.")
@@ -534,7 +558,15 @@ class Flow:
                     raise ValueError("handoff exceeds assignment context limit")
             if "operation" in node:
                 # Inputs are resolved only from exported receipts of this issue.
-                body={"job":node["job"],"tool":node["operation"],"input":resolve(node["input"],latest)}
+                if checks_enabled and stage in ("Deploy", "RehearsalTamper"):
+                    prepared = latest["Compile"]["observed"]["preparation"]
+                    inputs = {"publication_receipt": prepared["candidate"]["build"],
+                              "publication": {**prepared["candidate"], "installed_checks": prepared["checks"]}}
+                    if stage == "RehearsalTamper":
+                        inputs["publication"]["rehearsal_tamper"] = True
+                else:
+                    inputs = resolve(node["input"], latest)
+                body = {"job": node["job"], "tool": node["operation"], "input": inputs}
             else:
                 grants=resolve(node.get("required_grants",[]),latest)
                 body={"issue":issue["id"],"definition":issue["digest"],"parent":issue["parent"],
@@ -556,12 +588,37 @@ class Flow:
             expected=resolve(node.get("match",{}),{r["stage"]:r for r in history})
             passed=receipt["state"]=="succeeded" and all(isinstance(observed,dict) and observed.get(k)==v for k,v in expected.items())
             reason = receipt.get("detail")
+            if stage == "RehearsalTamper":
+                passed = receipt["state"] == "failed" and reason == rehearsal.DECLINE
+            if passed and checks_enabled and stage in ("Deploy", "Verify"):
+                prepared = next(r["observed"]["preparation"] for r in reversed(history) if r["stage"] == "Compile")
+                checks = prepared["checks"]
+                if stage == "Deploy":
+                    passed = (observed.get("installed_checks") == checks and observed.get("target_hub")
+                              and type(observed.get("generation")) is int and observed.get("release")
+                              and observed.get("publication_receipt") == checks["build"])
+                else:
+                    deployed = next(r["observed"] for r in reversed(history) if r["stage"] == "Deploy")
+                    passed = installed.operation_match(observed, deployed, checks) and observed["passed"]
+                    if passed and spec.get("rehearsal_case"):
+                        witness = observed.get("rehearsal") or {}
+                        challenge = next(r for r in reversed(history) if r["stage"] == "RehearsalTamper")
+                        passed = witness.get("challenge") == challenge["id"] and witness.get("decline") == rehearsal.DECLINE
+                if not passed:
+                    reason = ("Coder must resolve installed checks. Installed behavior differed from the reviewed recipe."
+                              if stage == "Verify" and observed.get("passed") is False
+                              else "Deployer must resolve installed checks. Evidence differs from the prepared build or serving target.")
             if passed and scratch_case and stage == "Verify" and not observed.get("scratch_probe"):
                 passed = False
                 reason = "installed disposable scratch probe receipt missing"
             detail=encode(observed) if passed else encode({"receipt":ident,"state":receipt["state"],"observed":observed,"expected":expected,"detail":reason})
             result={"id":ident,"stage":stage,"exports":[],"observed":observed,
                     "report":{"outcome":"passed" if passed else "failed","detail":detail}}
+            if stage == "RehearsalTamper":
+                result["decline"] = reason
+                result["receiver_state"] = receipt["state"]
+                if passed:
+                    result["report"]["detail"] = reason
             parent=issue["parent"]
         else:
             receipt=self.core.call("PUT","/occurrences/"+ident,body)
@@ -581,6 +638,21 @@ class Flow:
             result={**receipt,"stage":stage}
             parent=ident
         outcome=result["report"]["outcome"]
+        handoff_role = None
+        if checks_enabled and outcome == "failed" and stage in ("Deploy", "Verify", "RehearsalTamper"):
+            handoff_role = next((role for role in ("Tester", "Reviewer", "Coder", "Deployer")
+                                 if (reason or "").startswith(role + " must resolve installed checks.")), None)
+            if handoff_role:
+                result["handoff_failure"] = reason
+                if observed.get("probe_result"):
+                    result["handoff_failure"] += " Probe result " + encode(observed["probe_result"])
+        if checks_enabled and outcome == "passed" and stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor"):
+            try:
+                self.settle_installed_stage(stage, history, result)
+            except installed.HandoffError as error:
+                handoff_role = error.role
+                result["handoff_failure"] = str(error)
+                outcome = "failed"
         if outcome == "passed":
             if scratch_case and stage == "Acceptor":
                 verified = next(r for r in reversed(history) if r["stage"] == "Verify")
@@ -592,7 +664,10 @@ class Flow:
                     self.block(issue, "Test Acceptor did not export a read of the installed scratch probe receipt")
                     return
             present={e["tool"] for e in result.get("exports",[])}
-            if not set(node.get("requires",[])).issubset(present):
+            required = set(node.get("requires", []))
+            if checks_enabled and stage == "Tester":
+                required.discard("case.check.v1")  # The original failure may be from an earlier Tester occurrence.
+            if not required.issubset(present):
                 self.block(issue,"required evidence missing from "+stage)
                 return
         if stage == "Batcher" and outcome == "passed":
@@ -601,12 +676,14 @@ class Flow:
             result["report"]["detail"] = (
                 f"First flow complete - awaiting deployment. Batch {placement['batch']} revision {placement['revision']}."
             )
-        successor = stage if outcome in ("clarification","blocked") else node.get(outcome)
+        successor = handoff_role or (stage if outcome in ("clarification","blocked") else node.get(outcome))
         if (stage == "Deployer" and outcome == "passed" and successor == "Verify"
                 and spec.get("automatic_disposable")
                 and spec["steps"]["Deploy"].get("operation") == "maintenance.deploy.v1"):
-            deployment = next(r for r in reversed(history) if r["stage"] == "Deploy")
-            if deployment["report"]["outcome"] == "failed":
+            deployment = next((r for r in reversed(history) if r["stage"] == "Deploy"), None)
+            if deployment is None and spec.get("rehearsal_case"):
+                successor = "RehearsalTamper"
+            elif deployment and deployment["report"]["outcome"] == "failed":
                 successor = "Deploy"
         if (outcome == "mediate" and stage != mediator) or (outcome == "blocked" and mediate_blocked):
             successor = mediator
@@ -620,10 +697,105 @@ class Flow:
             state = "eligible"
         else:
             state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
+        detail = result.get("handoff_failure", result["report"]["detail"])
         with self.db:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",(encode(result),issue["id"],issue["position"]))
             self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
-                (successor or stage,state,result["report"]["detail"],parent,issue["id"],issue["position"]))
+                (successor or stage,state,detail,parent,issue["id"],issue["position"]))
+
+    @staticmethod
+    def installed_context(stage, history, latest, context, evidence):
+        if stage == "Tester":
+            context["instruction"] += (
+                " Export exactly one additional artifact with the case's installed check recipe."
+                ' The recipe has keys schema and steps. Use schema "ascin.installed-check-recipe.v1".'
+                " Include one to seven steps, each with id, operation, field and equals."
+                " Use a lowercase step ID with letters, digits or hyphens."
+                " Operations include hub.field.v1 with draining, generation, release or schema_version,"
+                " and fixture.job-open.v1 with receiver, job_type or commit. At most one fixture job is allowed."
+                ' An equality can use a bounded JSON scalar or {"bound":"commit"} with commit, generation,'
+                " release or artifact_sha256 bound to the serving build. Select checks that prove the scoped behavior."
+                " If behavior requires another receiver-enrolled operation, identify it and route the gap through mediation."
+                " Keep the recipe within 8192 UTF-8 bytes. When replacing a recipe, retain the original regression and baseline"
+                " and export only the replacement recipe.")
+        original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
+        if stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor") and original:
+            context["installed_baseline"] = original
+            baseline_tester = next(r for r in history if r["id"] == original["tester"]["occurrence"])
+            for entry in baseline_tester["exports"]:
+                if entry["id"] in (original["baseline"], original["regression"]["invocation"]) and entry["id"] not in evidence:
+                    evidence[entry["id"]] = entry
+                    context["evidence"].append(entry.copy())
+        if stage == "Reviewer":
+            context["installed_check_contract"] = installed.SCHEMA
+            context["installed_tester"] = latest["Tester"]["installed_tester"]
+            context["candidate_patch"] = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
+            context["instruction"] += (
+                " Read the installed recipe artifact from Tester and assess its scope and enrolled operations."
+                " Use the original regression in installed_baseline and the exact candidate_patch."
+                ' On pass, set detail to a JSON object with keys recipe_sha256, patch, check and reason.'
+                " Use the full patch artifact reference, the exported passing check invocation ID and a scope rationale."
+                " Preserve supplemental check receipts.")
+        if stage == "Acceptor":
+            verify = latest["Verify"]
+            deploy = latest["Deploy"]
+            context["installed_verification"] = {
+                "verification": verify["id"], "deployment": deploy["id"],
+                "result": verify["observed"], "deployed": deploy["observed"],
+            }
+            context["instruction"] += (
+                " Read the probe_result and Tester recipe via artifact.read.v1 and export both reads in your report."
+                " Independently compare its case, reviewer approval and recipe, passing check, build, delivery and"
+                " verification references, and serving generation, release and artifact digest with the deployed build."
+                " Read the Tester recipe and confirm every required observation meets its expectation before passing.")
+
+    @staticmethod
+    def settle_installed_stage(stage, history, result):
+        if stage == "Tester":
+            original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
+            if original is None:
+                original = result["installed_baseline"] = installed.baseline(result)
+            result["installed_tester"] = {
+                "original": original, "recipe": installed.recipe_reference(result, original),
+            }
+        if stage in ("Coder", "Repair"):
+            original = next(r["installed_baseline"] for r in history if r.get("installed_baseline"))
+            patches = [e["result"] for e in installed.exported(result, "artifact.put.v1",
+                       lambda e: installed.reference(e["result"]))]
+            candidates = [patch for patch in patches if installed.exported(result, "case.check.v1",
+                          lambda e: (e["result"] or {}).get("passed") is True
+                          and e["result"].get("regression") == original["regression"]
+                          and e["result"].get("patch") == patch)]
+            if len(candidates) != 1:
+                raise installed.HandoffError(stage, "Export the exact passing patch and its original regression check.")
+            result["installed_patch"] = candidates[0]
+        if stage == "Reviewer":
+            tester = next(r for r in reversed(history) if r.get("installed_tester"))
+            spec = tester["installed_tester"]
+            patch = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
+            checks, candidate = installed.reviewed(result, spec["original"], tester, spec["recipe"], patch)
+            result["installed_review"] = {"checks": checks, "candidate": candidate}
+        if stage == "Acceptor":
+            verify = next(r for r in reversed(history) if r["stage"] == "Verify")
+            deploy = next(r for r in reversed(history) if r["stage"] == "Deploy")
+            observed = verify["observed"]
+            ref = observed["probe_result"]
+            checks = observed["installed_checks"]
+            reads = {entry["result"]["reference"]["invocation"]: entry["result"] for entry in
+                     installed.exported(result, "artifact.read.v1",
+                         lambda e: installed.reference((e["result"] or {}).get("reference")))}
+            required_refs = (ref, checks["recipe"])
+            if any(reads.get(r["invocation"], {}).get("reference") != r for r in required_refs):
+                raise installed.HandoffError("Acceptor", "Export reads of the exact installed probe proof and Tester recipe.")
+            raw = [installed.artifact_bytes(r, reads[r["invocation"]].get("content"), "Acceptor")
+                   for r in required_refs]
+            try:
+                proof, recipe = map(json.loads, raw)
+            except (ValueError, RecursionError) as error:
+                raise installed.HandoffError("Deployer", "The retained probe proof or recipe is unreadable.") from error
+            if (not installed.proof_matches(proof, observed, deploy["observed"], checks, verify["id"], deploy["id"])
+                    or not installed.observations_match(recipe, observed)):
+                raise installed.HandoffError("Deployer", "The retained proof differs from the approved recipe or serving build.")
 
     def place_member(self, issue, assignment, detail):
         plan = json.loads(detail)
@@ -649,7 +821,10 @@ class Flow:
         if self.compiler is None:
             self.block(issue, "preflight compiler credential is unavailable")
             return
-        review = resolve(node["check"], {r["stage"]:r for r in history})
+        spec = json.loads(issue["definition"])
+        latest = {r["stage"]:r for r in history}
+        reviewed = latest["Reviewer"]["installed_review"] if spec.get("installed_checks") is True else None
+        review = reviewed["checks"]["check"] if reviewed else resolve(node["check"], latest)
         build_tool = node.get("build_tool", "coordination.compile.v1")
         body = {"job": "compile-" + ident, "tool": build_tool}
         with self.db:
@@ -675,6 +850,19 @@ class Flow:
         detail = result["diagnostic"] or "Exact reviewed candidate compiled."
         evidence = {"id":ident, "stage":issue["stage"], "exports":[], "observed":result | {"check":review, "artifact_sha256":artifact},
                     "report":{"outcome":outcome, "detail":detail}}
+        if passed and reviewed:
+            candidate = reviewed["candidate"]
+            if result["commit"] != candidate["commit"]:
+                self.block(issue, "Compile must resolve installed checks. The build differs from the reviewed commit.")
+                return
+            delivery_job = spec["steps"]["Deploy"]["job"]
+            target = self.delivery.call("GET", "/jobs/" + delivery_job)
+            evidence["observed"]["preparation"] = {
+                "candidate": {**candidate, "check": review, "build": ident, "artifact_sha256": artifact},
+                "checks": {**reviewed["checks"], "issue": issue["id"], "definition": issue["digest"],
+                           "target": {"kind": "disposable", "job": delivery_job, "receiver": target["receiver"]},
+                           "build": ident, "artifact_sha256": artifact},
+            }
         with self.db:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
                             (encode(evidence), issue["id"], issue["position"]))
@@ -718,6 +906,7 @@ def main():
     parser.add_argument("--once",action="store_true")
     parser.add_argument("--thread-public-key", type=Path, help="enable originating-thread opt-in on a disposable route")
     parser.add_argument("--automatic-disposable", action="store_true")
+    parser.add_argument("--handoff-rehearsal", action="store_true", help="enable the fixed disposable handoff rehearsal")
     parser.add_argument("--batch-delivery", action="store_true")
     args=parser.parse_args()
     thread_token = os.environ.get("ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
@@ -735,6 +924,10 @@ def main():
         if not approver_token or definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1":
             parser.error("automatic disposable requires a native maintenance route and its delegated approver")
         definition["automatic_disposable"] = True
+    if args.handoff_rehearsal:
+        if not args.automatic_disposable or args.batch_delivery or not definition.get("installed_checks"):
+            parser.error("--handoff-rehearsal requires a dedicated automatic disposable patch route")
+        definition["handoff_rehearsal"] = True
     import fcntl
     with open(str(args.state)+".lock","a") as lock, closing(open_store(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

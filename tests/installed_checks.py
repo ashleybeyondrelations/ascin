@@ -1,0 +1,385 @@
+"""Exercise the installed-check route with real Flow and receiver logic and local I/O doubles."""
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "flow"))
+from ascin_flow import Flow, encode, open_store
+import handoff_rehearsal as rehearsal
+import installed_checks as installed
+import native_receiver as native
+
+
+BASE = "a" * 40
+COMMIT = "b" * 40
+TREE = "c" * 40
+BINARY = b"disposable candidate"
+ARTIFACT = hashlib.sha256(BINARY).hexdigest()
+STEPS = [
+    {"id": "marker", "operation": "fixture.marker.v1", "field": "value", "equals": "candidate-marker"},
+    {"id": "fixture", "operation": "fixture.job-open.v1", "field": "commit",
+     "equals": {"bound": "commit"}},
+]
+
+
+def ref(ident, content):
+    data = content.encode()
+    return {"invocation": ident, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+def entry(ident, tool, data):
+    return {"id": ident, "tool": tool, "result": data}
+
+
+def missing(path):
+    return HTTPError(path, 404, "missing", {}, None)
+
+
+class InstalledChecks(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.host = self.root / "disposable"
+        self.host.mkdir()
+        self.local = self.root / "prepared"
+        self.db = open_store(self.root / "flow.sqlite")
+        self.addCleanup(self.db.close)
+        self.occurrences, self.receipts, self.assignments = {}, {}, {}
+        self.contents, self.jobs, self.fixture_jobs = {}, {}, {}
+        self.handoffs, self.work = [], {}
+        self.installs = self.opens = self.inspections = self.marker_reads = 0
+        self.marker = "candidate-marker"
+        self.lose_install = self.lose_fixture = self.omit_required_check = False
+        self.recipe_steps = deepcopy(STEPS)
+
+        definition_path = Path(__file__).resolve().parents[1] / "flow/patch-maintenance.json"
+        definition = json.loads(definition_path.read_text())
+        for node in definition["steps"].values():
+            node.pop("brief_revision", None)
+        self.flow = Flow(self.db, self, None, definition, self, self)
+        reads = {"fixture.marker.v1": {"path": "/fixture-marker", "fields": ["value"]}}
+        policy = SimpleNamespace(host=self.host, policy={"hub_id": "hub-fixture"}, installed_reads=reads,
+                                 package=self.package)
+        hosts = {"disposable": self.host, "production": self.root / "production"}
+        self.targets = native.NativeTargets(self, hosts, self.local, policy, receiver="native-disposable")
+        self.targets.inspect = self.inspect
+        prior = {"schema_version": 37, "generation": 8, "release_id": "release-old"}
+        self.journal(prior, {})
+        self.issue = "case-fresh"
+        self.flow.start_issue({"id": self.issue, "job": "intake",
+                               "input": {"request": "Prove the installed build opens a job on its own source pin."}})
+        replace = patch("native_receiver.subprocess.run", side_effect=self.activate)
+        replace.start()
+        self.addCleanup(replace.stop)
+        runner = patch("native_receiver.invoke", side_effect=self.invoke)
+        runner.start()
+        self.addCleanup(runner.stop)
+
+    def journal(self, selected, transactions):
+        (self.host / "journal.json").write_text(encode({"pending": None, "selected": selected,
+                                                       "transactions": transactions}))
+
+    def package(self, directory, publication, candidate, issue, *, attempt, checks, raw_recipe):
+        self.assertEqual(issue, self.issue)
+        self.assertEqual(candidate["artifact_sha256"], ARTIFACT)
+        directory.mkdir(parents=True)
+        stage = {"commit": COMMIT, "artifact_sha256": ARTIFACT, "schema_version": 37,
+                 "publication": "release-new", "manifest_sha256": "manifest",
+                 "release_evidence_sha256": "release-evidence"}
+        signed = {"transaction_id": "install-once", "release_id": "release-new", "expected_generation": 8,
+                  "manifest_sha256": "manifest", "release_evidence_sha256": "release-evidence"}
+        for name, value in (("stage", stage), ("disposable", signed), ("installed-checks", checks)):
+            (directory / (name + ".json")).write_text(encode(value))
+        (directory / "recipe.json").write_bytes(raw_recipe)
+
+    def activate(self, command, **_):
+        self.installs += 1
+        request = command[-2].read_bytes()
+        selected = {"schema_version": 37, "generation": 9, "release_id": "release-new"}
+        self.journal(selected, {"install-once": {"phase": "confirmed", "target": selected,
+                       "approval_sha256": hashlib.sha256(request).hexdigest()}})
+        if self.lose_install:
+            self.lose_install = False
+            raise TimeoutError("lost install reply before delivery was recorded")
+
+    def inspect(self, host, expected):
+        self.assertEqual(host, self.host)
+        self.assertEqual(expected["artifact_sha256"], ARTIFACT)
+        self.inspections += 1
+        state = {"generation": 9, "release": "release-new", "hub": "hub-fixture", "fixture_marker": self.marker,
+                 "schema_version": 37}
+        return SimpleNamespace(call=self.fixture_call), state
+
+    def fixture_call(self, method, path, inputs=None):
+        if path == "/fixture-marker":
+            self.assertEqual((method, inputs), ("GET", None))
+            self.marker_reads += 1
+            return {"value": self.marker}
+        self.assertTrue(path.startswith("/jobs/installed-fixture-"), path)
+        ident = path.split("/")[-1]
+        if method == "GET":
+            if ident not in self.fixture_jobs:
+                raise missing(path)
+            return deepcopy(self.fixture_jobs[ident])
+        self.opens += 1
+        self.assertEqual(inputs, {"receiver": "ascin.coordination", "job_type": "ascin.case.v1"})
+        job = {"id": ident, **inputs, "source_commits": {"coordination-source": COMMIT}}
+        self.fixture_jobs[ident] = job
+        if self.lose_fixture:
+            self.lose_fixture = False
+            raise ConnectionError("lost fixture reply before the observation was retained")
+        return deepcopy(job)
+
+    def invoke(self, client, ident, job, tool, inputs):
+        if tool == "artifact.read.v1":
+            return {"result": {"reference": inputs, "content": self.contents[inputs["invocation"]]}}
+        assert tool == "artifact.put.v1"
+        return {"result": self.put_artifact(job, ident, inputs["content"])}
+
+    def put_artifact(self, job, ident, content):
+        reference = ref(ident, content)
+        self.contents[ident] = content
+        self.save(job, ident, "artifact.put.v1", reference)
+        return reference
+
+    def save(self, job, ident, tool, value, **extra):
+        self.receipts[ident] = {"id": ident, "job": {"id": job}, "tool": tool, "state": "succeeded",
+                                "result": value, **extra}
+        return entry(ident, tool, value)
+
+    def occurrence(self, ident, body):
+        context = json.loads(body["instructions"])
+        stage = context["stage"]
+        job = "work-" + ident
+        report, exports = "passed", []
+        detail = stage + " complete"
+        if stage == "Tester":
+            recipe = encode({"schema": installed.SCHEMA, "steps": self.recipe_steps})
+            self.recipe = self.put_artifact(job, "tester-recipe", recipe)
+            self.regression = self.put_artifact(job, "tester-regression", "original baseline")
+            failure = {"passed": False, "patch": None, "base": BASE, "regression": self.regression}
+            exports = [entry(self.recipe["invocation"], "artifact.put.v1", self.recipe),
+                       entry(self.regression["invocation"], "artifact.put.v1", self.regression),
+                       self.save(job, "baseline-failure", "case.check.v1", failure)]
+        if stage == "Coder":
+            self.candidate_patch = self.put_artifact(job, "coder-patch", "candidate patch")
+            self.checked = {"passed": True, "base": BASE, "commit": COMMIT, "tree": TREE,
+                            "regression": self.regression, "patch": self.candidate_patch}
+            exports = [entry(self.candidate_patch["invocation"], "artifact.put.v1", self.candidate_patch),
+                       self.save(job, "coder-check", "case.check.v1", self.checked)]
+        if stage == "Reviewer":
+            self.assertEqual(context["candidate_patch"], self.candidate_patch)
+            detail = encode({"recipe_sha256": self.recipe["sha256"], "patch": self.candidate_patch,
+                             "check": "review-check", "reason": "Checks the fresh disposable job's source pin."})
+            exports = [self.save(job, "review-check", "case.check.v1", self.checked),
+                       self.save(job, "supplemental-check", "case.check.v1",
+                                 {**self.checked, "patch": None})]
+            if self.omit_required_check:
+                exports.pop(0)
+        if stage == "Acceptor":
+            observed = context["installed_verification"]["result"]
+            self.assertEqual(observed["generation"], 9)
+            self.assertEqual(observed["release"], "release-new")
+            self.assertEqual(observed["artifact_sha256"], ARTIFACT)
+            for reference in (observed["probe_result"], self.recipe):
+                exports.append(entry("read-" + reference["invocation"], "artifact.read.v1",
+                                     {"reference": reference, "content": self.contents[reference["invocation"]]}))
+        return {"id": ident, "report_id": "report-" + ident, "state": "succeeded",
+                "report": {"outcome": report, "detail": detail}, "exports": exports,
+                "role": body["role"], "issue": body["issue"], "definition": body["definition"],
+                "awaiting_owner": False, "continuation": None}
+
+    def call(self, method, path, body=None):
+        _, area, *parts = path.split("/")
+        ident = parts[0] if parts else None
+        if area == "assignments":
+            return deepcopy(self.assignments[ident])
+        if area == "occurrences" and method == "PUT":
+            self.assignments[ident] = body
+            result = self.occurrence(ident, body)
+            self.occurrences[ident] = result
+            return deepcopy(result)
+        if area == "occurrences":
+            return deepcopy(self.occurrences[ident])
+        if area == "handoffs":
+            self.handoffs.append(tuple(parts))
+            return None
+        if area == "jobs" and method == "PUT":
+            self.jobs[ident] = body
+            return {"source_commits": {"coordination-source": COMMIT}}
+        if area == "jobs" and ident == "flow-deployment":
+            return {"receiver": "native-disposable"}
+        if area == "invocations" and method == "GET":
+            if ident not in self.receipts:
+                raise missing(path)
+            return deepcopy(self.receipts[ident])
+        if area == "invocations" and body["tool"] == "coordination.preflight-build.v1":
+            job = body["job"]
+            self.assertEqual(self.jobs[job]["candidate"], "review-check")
+            self.save(job, ident, body["tool"], {"passed": True, "commit": COMMIT, "diagnostic": ""},
+                      artifact_sha256=ARTIFACT)
+            self.receipts[ident]["job"]["candidate"] = "review-check"
+            return deepcopy(self.receipts[ident])
+        if area == "invocations":
+            work = {"id": ident, "attempt": "attempt-" + ident, **body}
+            self.work[body["tool"]] = work
+            try:
+                outcome = self.targets.run(work)
+            except installed.HandoffError as error:
+                return {"state": "failed", "detail": str(error)}
+            self.save(body["job"], ident, body["tool"], outcome)
+            return deepcopy(self.receipts[ident])
+        raise AssertionError((method, path))
+
+    def current(self):
+        return self.db.execute("SELECT * FROM issues WHERE id=?", (self.issue,)).fetchone()
+
+    def advance_to(self, stage):
+        for _ in range(10):
+            if self.current()["stage"] == stage:
+                return
+            self.flow.advance(self.current())
+        self.fail("did not reach " + stage)
+
+    def test_fresh_handoff_and_interrupted_effects(self):
+        self.advance_to("Deploy")
+        compile_step = self.db.execute("SELECT result FROM steps WHERE stage='Compile'").fetchone()
+        prepared = json.loads(compile_step["result"])["observed"]["preparation"]
+        self.assertEqual(prepared["checks"]["original"]["baseline"], "baseline-failure")
+        self.assertEqual(prepared["checks"]["recipe"], self.recipe)
+        self.assertEqual(prepared["checks"]["artifact_sha256"], ARTIFACT)
+
+        self.lose_install = True
+        with self.assertRaises(TimeoutError):
+            self.flow.advance(self.current())
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Verify")
+        self.assertEqual(self.installs, 1)
+
+        self.lose_fixture = True
+        with self.assertRaises(ConnectionError):
+            self.flow.advance(self.current())
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Acceptor")
+        self.assertEqual(self.opens, 1)
+        verification = self.work["maintenance.observe.v1"]
+        settled = self.receipts[verification["id"]]["result"]
+        reads = self.marker_reads
+        self.assertEqual(self.targets.run(verification), settled)
+        self.assertEqual(self.marker_reads, reads)
+        self.assertEqual(self.opens, 1)
+        self.assertNotIn((settled["probe_result"]["invocation"], "flow-acceptor"), self.handoffs)
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["state"], "eligible")
+
+    def test_changed_package_declines_before_observation(self):
+        self.advance_to("Verify")
+        directory, = self.local.iterdir()
+        (directory / "recipe.json").write_text('{"changed":"after review"}')
+        before = self.inspections
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Reviewer")
+        self.assertIn("reviewed digest", self.current()["detail"])
+        self.assertEqual(self.inspections, before)
+        self.assertEqual(self.opens, 0)
+
+    def test_unenrolled_operation_prevents_install(self):
+        self.recipe_steps[-1]["operation"] = "fixture.unenrolled.v1"
+        self.advance_to("Deploy")
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Tester")
+        self.assertIn("unenrolled operation", self.current()["detail"])
+        self.assertEqual(self.installs, 0)
+        self.assertEqual(self.opens, 0)
+
+
+    def test_missing_required_review_check_returns_to_reviewer(self):
+        self.omit_required_check = True
+        self.advance_to("Reviewer")
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Reviewer")
+        self.assertIn("passing check for this exact patch", self.current()["detail"])
+        self.assertEqual(self.installs, 0)
+
+    def test_behavior_failure_keeps_probe_evidence_and_returns_to_coder(self):
+        self.advance_to("Verify")
+        self.marker = "wrong-marker"
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Coder")
+        self.assertIn("Installed behavior differed", self.current()["detail"])
+        recorded = self.receipts[self.work["maintenance.observe.v1"]["id"]]["result"]
+        self.assertFalse(recorded["passed"])
+        self.assertEqual(recorded["api_evidence"][0]["observed"], self.marker)
+        self.assertIn(recorded["probe_result"]["invocation"], self.contents)
+
+    def test_unsupported_contract_does_not_fall_back_to_local_policy(self):
+        self.advance_to("Deploy")
+        candidate = self.receipts["review-check"]
+        assignment = self.assignments[candidate["job"]["id"].removeprefix("work-")]
+        context = json.loads(assignment["instructions"])
+        context["installed_check_contract"] = "unsupported"
+        assignment["instructions"] = encode(context)
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Reviewer")
+        self.assertIn("unsupported installed-check contract", self.current()["detail"])
+        self.assertEqual(self.installs, 0)
+        self.assertEqual(self.marker_reads, 0)
+
+    def test_malformed_final_step_declines_before_install(self):
+        self.recipe_steps[-1]["path"] = "/jobs/arbitrary"
+        self.advance_to("Deploy")
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Tester")
+        self.assertIn("Each step needs", self.current()["detail"])
+        self.assertEqual(self.installs, 0)
+        self.assertEqual(self.opens, 0)
+
+
+    def enable_rehearsal(self, actor="participant:fixture-owner"):
+        self.issue = rehearsal.PREFIX + "0123456789abcdef"
+        self.marker = rehearsal.MARKER
+        self.recipe_steps = deepcopy(rehearsal.RECIPE["steps"])
+        self.flow.definition["handoff_rehearsal"] = True
+        self.targets.rehearsal = rehearsal.ReceiverRehearsal(self, self.db, "fixture-owner")
+        self.flow.start_issue({"id": self.issue, "job": "intake", "input": {"request": rehearsal.BRIEF}})
+        self.save("intake", self.issue, "flow.start.v1", {"issue": self.issue}, caller=actor)
+
+    def test_live_driver_protocol_uses_real_dispatch_paths_with_fixture_io(self):
+        self.enable_rehearsal()
+        self.advance_to("RehearsalTamper")
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Deploy")
+        self.assertEqual(self.installs, 0)
+        self.assertEqual(self.inspections, 0)
+        with self.assertRaisesRegex(TimeoutError, "install reply"):
+            self.flow.advance(self.current())
+        self.flow.advance(self.current())
+        with self.assertRaisesRegex(TimeoutError, "fixture reply"):
+            self.flow.advance(self.current())
+        self.flow.advance(self.current())
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["state"], "accepted")
+        proof = rehearsal.assert_completed(self.flow.describe(self.current()))
+        self.assertEqual(proof["artifact_sha256"], ARTIFACT)
+        self.assertEqual(self.installs, 1)
+        self.assertEqual(self.opens, 1)
+
+    def test_other_owner_cannot_run_fixture_challenge(self):
+        self.enable_rehearsal("participant:other-owner")
+        self.advance_to("RehearsalTamper")
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Deployer")
+        self.assertIn("enrolled fixture owner", self.current()["detail"])
+        self.assertEqual(self.installs, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

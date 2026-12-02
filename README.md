@@ -272,7 +272,24 @@ The planned individual route builds the reviewed patch on its pinned source and 
 
 For a dedicated disposable maintenance receiver, use `flow/enroll.py --native-receiver RECEIVER --automatic-disposable` with `--definition flow/patch-maintenance.json`. Run Flow with the same definition, `--automatic-disposable` and the enrolled `flow-disposable-approver` token in `ASCIN_DISPOSABLE_APPROVER_TOKEN`. New cases use the passing review and retained build to obtain an exact, single-use grant for disposable delivery. Cases pinned to `flow/native-maintenance.json` use their existing publication and delivery grants.
 
-Run the native receiver with `--disposable-policy POLICY.json`, its control token and the enrolled `ASCIN_NATIVE_BUILDER_TOKEN`, `ASCIN_NATIVE_TESTER_TOKEN` and `ASCIN_NATIVE_DEPLOYER_TOKEN`. The protected policy names `host_id`, `hub_id`, the disposable `approval_key`, the controller's release `staging_root` (the Core service's `ASCIN_HOST_ROOT`) and `cases`. Each case entry is keyed by issue ID and contains `schema_version` and `requests` for the installed probe. A `default` entry can supply a common recipe. Probe fields support `{run}`, `{commit}`, `{release}` and `{artifact}`. The control hub must already have a validated release record and executable for the disposable baseline so the existing migration rehearsal can verify compatibility. Automatic activation uses the current schema. Use a dedicated receiver for the single-case pilot. The next batch briefs add schema-changing disposable activation. P3-07D covers a receiver shared by the individual and batch flows.
+Run the native receiver with `--disposable-policy POLICY.json`, its control token and the enrolled `ASCIN_NATIVE_BUILDER_TOKEN`, `ASCIN_NATIVE_TESTER_TOKEN` and `ASCIN_NATIVE_DEPLOYER_TOKEN`. The protected policy names `host_id`, `hub_id`, the disposable `approval_key`, the controller's release `staging_root` (the Core service's `ASCIN_HOST_ROOT`) and `cases`. For cases pinned before installed-check recipes, each case entry is keyed by issue ID and contains `schema_version` and `requests` for the installed probe. A `default` entry can supply a common recipe. Probe fields support `{run}`, `{commit}`, `{release}` and `{artifact}`. The control hub must already have a validated release record and executable for the disposable baseline so the existing migration rehearsal can verify compatibility. Automatic activation uses the current schema. Use a dedicated receiver for the single-case pilot. The next batch briefs add schema-changing disposable activation. P3-07D covers a receiver shared by the individual and batch flows.
+
+New cases on `flow/patch-maintenance.json` carry a Tester recipe artifact and the Reviewer’s approval of its digest, exact patch and required regression check. A recipe is `{"schema":"ascin.installed-check-recipe.v1","steps":[...]}` with one to seven steps. Each step has `id`, `operation`, `field` and `equals`. `equals` is a scalar or a serving-identity reference such as `{"bound":"commit"}`. The dedicated disposable receiver enrolls `hub.field.v1` for `draining`, `generation`, `release` and `schema_version`, and `fixture.job-open.v1` for the `receiver`, `job_type` or `commit` of one isolated, receiver-named fixture job. A protected `installed_reads` map can enroll reusable operation names with a fixed local GET `path` and allowed `fields`. Recipes carry no paths, request bodies or credentials. The receiver validates the complete recipe before activation and again before observations, then retains a result that the Acceptor occurrence for that case can read through its settled verification receipt.
+
+On a dedicated disposable route, enable the fixed handoff rehearsal at route setup with Flow's
+`--handoff-rehearsal` and the native receiver's `--handoff-rehearsal-owner PARTICIPANT`.
+The participant must already have the normal intake and status grants. Keep both processes running
+with their usual credentials. Supply the owner token in `ASCIN_REHEARSAL_OWNER_TOKEN` to run
+`python3 flow/handoff_rehearsal.py CORE INTAKE_JOB RUN_ID`
+with a 16-digit lowercase hexadecimal run ID. The driver submits only the fixed English brief,
+then reads the same case's status. Tester exports the marker and disposable fixture job recipe
+printed in its assignment, and Reviewer approves its digest and independent check. The exact-grant
+tamper challenge changes one reviewed recipe value before target access and requires a settled
+decline. Delivery then installs the original build. The receiver drops the first acknowledged
+install and fixture-creation replies before recording each outcome, then reconciles the original
+attempts through the normal claim loop. The driver verifies the retained receipts and stops at the
+disposable Acceptor report.
+
 
 ## Run the Linux acceptance tests
 

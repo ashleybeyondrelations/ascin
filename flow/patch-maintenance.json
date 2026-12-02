@@ -1,5 +1,6 @@
 {
   "first": "Scoper",
+  "installed_checks": true,
   "steps": {
     "Scoper": {
       "role": "scoper.flow.v1",

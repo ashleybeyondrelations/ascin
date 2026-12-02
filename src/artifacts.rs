@@ -2,7 +2,7 @@ use crate::{
     capabilities, revisions,
     store::{Result, Tool, Work},
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -87,11 +87,75 @@ pub fn put(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     Ok(())
 }
 
+// Authorize receiver proof via the Acceptor occurrence's own settled Verify receipt.
+fn installed_probe_readable(db: &Connection, job: &str, reference: &Reference) -> Result<bool> {
+    let assignment: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT o.issue,o.definition,json_extract(a.input,'$.instructions')
+             FROM occurrences o JOIN calls a ON a.id=o.id
+             WHERE a.job=?1 AND json_extract(o.request,'$.role')='acceptor.flow.v1'",
+            [job],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((issue, definition, instructions)) = assignment else {
+        return Ok(false);
+    };
+    let Ok(context) = serde_json::from_str::<Value>(&instructions) else {
+        return Ok(false);
+    };
+    let verification = &context["installed_verification"];
+    let (Some(observation), Some(deployment)) = (
+        verification["verification"].as_str(),
+        verification["deployment"].as_str(),
+    ) else {
+        return Ok(false);
+    };
+    let Ok(size) = i64::try_from(reference.size) else {
+        return Ok(false);
+    };
+    let permitted = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM calls v
+             JOIN calls d ON d.id=json_extract(v.input,'$.deployment_receipt')
+             JOIN jobs j ON j.id=v.job
+             JOIN calls proof ON proof.id=?5 AND proof.tool='artifact.put.v1'
+                 AND proof.state='succeeded' AND proof.artifact_sha256=?6
+             WHERE v.id=?1 AND d.id=?2 AND v.job='flow-deployment' AND d.job=v.job
+               AND v.tool='maintenance.observe.v1' AND d.tool='maintenance.deploy.v1'
+               AND v.state='succeeded' AND d.state='succeeded'
+               AND v.caller='participant:flow-native-delivery' AND d.caller=v.caller
+               AND json_type(v.result,'$.passed')='true'
+               AND json_extract(v.result,'$.installed_checks.issue')=?3
+               AND json_extract(v.result,'$.installed_checks.definition')=?4
+               AND json_extract(v.result,'$.installed_checks.target.receiver')=j.receiver
+               AND json_extract(v.result,'$.installed_checks')=json_extract(d.result,'$.installed_checks')
+               AND json_extract(v.result,'$.publication_receipt')=json_extract(d.input,'$.publication_receipt')
+               AND json_extract(v.result,'$.publication_receipt')=json_extract(d.result,'$.publication_receipt')
+               AND json_extract(v.result,'$.commit')=json_extract(d.result,'$.commit')
+               AND json_extract(v.result,'$.artifact_sha256')=json_extract(d.result,'$.artifact_sha256')
+               AND json_extract(v.result,'$.generation')=json_extract(d.result,'$.generation')
+               AND json_extract(v.result,'$.release')=json_extract(d.result,'$.release')
+               AND json_extract(v.result,'$.target_hub')=json_extract(d.result,'$.target_hub')
+               AND json_extract(v.result,'$.probe_result.invocation')=proof.id
+               AND json_extract(v.result,'$.probe_result.sha256')=proof.artifact_sha256
+               AND json_extract(v.result,'$.probe_result.size')=?7
+         )",
+        params![observation, deployment, issue, definition, reference.invocation,
+            reference.sha256, size],
+        |row| row.get(0),
+    )?;
+    Ok(permitted)
+}
+
 pub fn read(db: &Connection, state: &Path, call: &str, reference: &Value) -> Result<String> {
     let r: Reference = serde_json::from_value(reference.clone())?;
     let job: String = db.query_row("SELECT job FROM calls WHERE id=?", [call], |r| r.get(0))?;
     let imported = crate::transfers::readable(db, &job, &r.invocation, &r.sha256)?;
-    if !imported && !capabilities::accessible(db, &job, &r.invocation)? {
+    if !imported
+        && !capabilities::accessible(db, &job, &r.invocation)?
+        && !installed_probe_readable(db, &job, &r)?
+    {
         return Err("artifact outside job authority".into());
     }
     let allowed: bool = db.query_row(

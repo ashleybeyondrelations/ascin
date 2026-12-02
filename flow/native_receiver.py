@@ -14,6 +14,8 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
+import handoff_rehearsal as rehearsal
+import installed_checks as installed
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
 from native_release import invoke, prepare, reviewed_candidate, snapshot_input
 
@@ -58,6 +60,16 @@ class DisposablePreparation:
         self.production = production
         self.staging = Path(policy["staging_root"]).resolve()
         self.key = Path(policy["approval_key"]).resolve()
+        self.installed_reads = policy.get("installed_reads", {})
+        for name, entry in self.installed_reads.items():
+            if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9.-]{0,63}", name)
+                    or name in ("hub.field.v1", "fixture.job-open.v1")
+                    or not isinstance(entry, dict) or set(entry) != {"path", "fields"}
+                    or not isinstance(entry["path"], str)
+                    or not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", entry["path"])
+                    or not isinstance(entry["fields"], list) or not entry["fields"]
+                    or not all(isinstance(field, str) and field for field in entry["fields"])):
+                raise ValueError("installed_reads must enroll fixed local GET paths and allowed result fields")
         config = read(host/"host.json")
         if (host == production or host.is_relative_to(production) or production.is_relative_to(host)
                 or self.staging.is_relative_to(production) or self.key.is_relative_to(production)
@@ -69,7 +81,7 @@ class DisposablePreparation:
                 production_key.exists() and public_key == production_key.read_bytes()):
             raise ValueError("automatic preparation requires the disposable-only signing key")
 
-    def package(self, directory, publication, receipt, issue, *, attempt=None):
+    def package(self, directory, publication, receipt, issue, *, attempt=None, checks=None, raw_recipe=None):
         config = self.policy
         journal = read(self.host/"journal.json")
         previous = journal["selected"]
@@ -77,19 +89,23 @@ class DisposablePreparation:
             raise TimeoutError("waiting for a confirmed disposable baseline")
         if (previous["host_id"], journal["hub_id"]) != (config["host_id"], config["hub_id"]):
             raise ValueError("disposable baseline differs from the enrolled policy")
-        recipe = config["cases"].get(issue, config.get("default"))
-        if not recipe:
-            raise ValueError("no enrolled disposable acceptance probe for this case")
-        schema = recipe["schema_version"]
-        if type(schema) is not int or schema < previous["schema_version"]:
-            raise ValueError("disposable policy requires a supported target schema")
-        changes_schema=schema!=previous["schema_version"]
-        migrations=recipe.get("migration_paths",{}).get(previous["release_id"]) if changes_schema else None
-        if changes_schema and not migrations:
-            raise ValueError("Migrator must enroll a path from the exact disposable release")
-        requests = recipe["requests"]
-        if not isinstance(requests, list) or not requests:
-            raise ValueError("automatic disposable activation requires a registered acceptance probe")
+        if checks:
+            schema = previous["schema_version"]
+            migrations = requests = None
+        else:
+            recipe = config["cases"].get(issue, config.get("default"))
+            if not recipe:
+                raise ValueError("no enrolled disposable acceptance probe for this case")
+            schema = recipe["schema_version"]
+            if type(schema) is not int or schema < previous["schema_version"]:
+                raise ValueError("disposable policy requires a supported target schema")
+            migrations = recipe.get("migration_paths", {}).get(previous["release_id"]) if schema != previous["schema_version"] else None
+            if schema != previous["schema_version"] and not migrations:
+                raise ValueError("Migrator must enroll a path from the exact disposable release")
+            requests = recipe["requests"]
+            if not isinstance(requests, list) or not requests:
+                raise ValueError("automatic disposable activation requires a registered acceptance probe")
+        changes_schema = schema != previous["schema_version"]
         artifact = receipt["artifact_sha256"]
         if not receipt.get("build") or not re.fullmatch(r"[0-9a-f]{64}", artifact):
             raise ValueError("expected the retained preflight artifact digest")
@@ -129,7 +145,11 @@ class DisposablePreparation:
             package = Path(scratch)/"package"
             package.mkdir()
             (package/"stage.json").write_text(encode(stage))
-            (package/"probe.json").write_text(encode({"artifact_sha256": artifact, "requests": requests}))
+            if checks:
+                (package/"installed-checks.json").write_text(encode(checks))
+                (package/"recipe.json").write_bytes(raw_recipe)
+            else:
+                (package/"probe.json").write_text(encode({"artifact_sha256": artifact, "requests": requests}))
             doc = package/"disposable.json"
             doc.write_text(encode(signed))
             subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key,
@@ -138,11 +158,13 @@ class DisposablePreparation:
 
 
 class NativeTargets:
-    def __init__(self, core, hosts, approvals, disposable=None):
+    def __init__(self, core, hosts, approvals, disposable=None, *, receiver=None):
         self.core = core
         self.hosts = hosts
         self.approvals = approvals
         self.disposable = disposable
+        self.receiver = receiver
+        self.rehearsal = None
         self.batch = None
 
     def record(self, ident, tool):
@@ -198,12 +220,34 @@ class NativeTargets:
         inputs=work["input"]
         publication_id=identifier(inputs["publication_receipt"])
         publication_record, publication = reviewed_candidate(self.core, publication_id, allow_preflight=target=="disposable")
-        if publication!=inputs["publication"]:
+        supplied = inputs["publication"]
+        checks = supplied.get("installed_checks")
+        tamper = supplied.get("rehearsal_tamper", False)
+        if publication != {key: value for key, value in supplied.items()
+                           if key not in ("installed_checks", "rehearsal_tamper")}:
             raise ValueError("publication differs from the reviewed case receipt")
-        directory=self.approvals/publication_id
-        if target == "disposable" and self.disposable and not directory.exists():
+        directory = self.approvals / publication_id
+        if target == "disposable":
             origin = self.occurrence(publication_record)
-            self.disposable.package(directory, publication_id, publication, origin["issue"], attempt=work["id"])
+            self.approved_checks(work, host, origin, publication, checks)
+            if tamper is not False:
+                if tamper is not True or not checks or self.rehearsal is None:
+                    raise installed.HandoffError("Deployer", "Tamper challenge requires the enrolled disposable rehearsal.")
+                raw = self.read_probe_artifact(self.probe_job(work), checks["recipe"], "recipe", "Reviewer")
+                installed.decode_recipe(raw, checks["recipe"], self.disposable.installed_reads)
+                self.rehearsal.tamper(work, checks, raw, self.disposable.installed_reads)
+            if self.disposable and not directory.exists():
+                raw = None
+                if checks:
+                    read_job = self.probe_job(work)
+                    raw = self.read_probe_artifact(read_job, checks["recipe"], "recipe", "Reviewer")
+                    installed.decode_recipe(raw, checks["recipe"], self.disposable.installed_reads)
+                self.disposable.package(directory, publication_id, publication, origin["issue"], attempt=work["id"],
+                                        checks=checks, raw_recipe=raw)
+            if checks:
+                self.packaged_checks(directory, checks)
+        elif checks is not None or tamper is not False:
+            raise ValueError("case recipes are limited to disposable delivery")
         stage=read(directory/"stage.json")
         if stage["commit"]!=publication["commit"]:
             raise ValueError("prepared release does not match the reviewed commit")
@@ -225,6 +269,8 @@ class NativeTargets:
         signed=read(request)
         if signed["release_id"]!=stage["publication"] or signed["manifest_sha256"]!=stage["manifest_sha256"] or signed["release_evidence_sha256"]!=stage["release_evidence_sha256"]:
             raise ValueError("signed activation differs from the prepared release")
+        if checks and ("drain_seconds" in signed or stage["schema_version"] != read(host/"journal.json")["selected"]["schema_version"]):
+            raise installed.HandoffError("Deployer", "Recipe delivery requires the same schema as the enrolled disposable target.")
         if target == "production" or "drain_seconds" in signed:
             tx=identifier(signed["transaction_id"])
             incoming=host/"approvals"
@@ -243,10 +289,14 @@ class NativeTargets:
                 port=read(host/"host.json")["port"]
                 api=Client("http://127.0.0.1:"+str(port),(host/"service.token").read_text().strip())
             self.activate_managed(api,signed)
-        else:
+        elif not checks or not self.confirmed_activation(host, request, signed):
+            if checks and self.rehearsal:
+                self.rehearsal.submitting(checks, "install")
             # The launcher verifies the signature, host, expected generation and staged evidence.
             subprocess.run(["/usr/bin/python3","-B",host/"bootstrap/launcher_bootstrap.py",host,"exec","submit",request,signature],
                            check=True,capture_output=True,timeout=90)
+            if checks and self.rehearsal:
+                self.rehearsal.lose_reply(checks, "install", work["attempt"], signed["transaction_id"])
         result={"release":stage["publication"],"commit":publication["commit"],"artifact_sha256":stage["artifact_sha256"],
                 "publication_receipt":publication_id}
         _, state=self.inspect(host,result)
@@ -258,7 +308,24 @@ class NativeTargets:
                 result["migration"]={"previous_release":transaction["previous"]["release_id"],
                                      "dataset_id":transaction["target"]["dataset_id"],
                                      **transaction["migration"]}
+        if checks:
+            if state["hub"] != self.disposable.policy["hub_id"] or state["generation"] != signed["expected_generation"] + 1:
+                raise installed.HandoffError("Deployer", "Serving hub or generation differs from the disposable activation.")
+            result.update(installed_checks=checks, target_hub=state["hub"])
+            if self.rehearsal and self.rehearsal.active(checks):
+                result.update(installation=signed["transaction_id"], schema_version=stage["schema_version"])
         return {**result,"generation":state["generation"]}
+
+    @staticmethod
+    def confirmed_activation(host, request, signed):
+        journal = read(host/"journal.json")
+        tx = journal["transactions"].get(signed["transaction_id"])
+        if not tx or tx["phase"] != "confirmed":
+            return False
+        if (tx["approval_sha256"] != hashlib.sha256(request.read_bytes()).hexdigest()
+                or tx["target"] != journal["selected"] or journal["pending"]):
+            raise installed.HandoffError("Deployer", "The original activation no longer matches the serving selection.")
+        return True
 
     def scratch_cleanup_probe(self, api, host, work, deployed, publication, case):
         if (case["issue"] != SCRATCH_CLEANUP_ISSUE or host != self.hosts["disposable"]
@@ -411,11 +478,193 @@ class NativeTargets:
         self.core.call("PUT", f"/handoffs/{identifier(proof['invocation'])}/flow-acceptor", {})
         return proof
 
+    def approved_checks(self, work, host, origin, publication, binding):
+        role = origin.get("role")
+        if role not in ("reviewer.flow.v1", "implementer.flow.v1") or origin.get("state") != "succeeded" or (
+                origin.get("report") or {}).get("outcome") != "passed":
+            raise installed.HandoffError("Reviewer", "Missing the settled review or publication occurrence.")
+        if role == "reviewer.flow.v1":
+            assignment = self.core.call("GET", "/assignments/" + identifier(origin["id"]))
+            try:
+                instructions = json.loads(assignment["instructions"])
+            except (TypeError, ValueError, RecursionError) as error:
+                raise installed.HandoffError("Reviewer", "Review assignment has malformed installed-check instructions.") from error
+            if not isinstance(instructions, dict):
+                raise installed.HandoffError("Reviewer", "Review assignment is missing a pinned case context.")
+            requires_recipe = "installed_check_contract" in instructions
+            if requires_recipe and instructions["installed_check_contract"] != installed.SCHEMA:
+                raise installed.HandoffError("Reviewer", "Review assignment names an unsupported installed-check contract.")
+        else:
+            requires_recipe = False
+        if not requires_recipe:
+            if binding is not None:
+                raise installed.HandoffError("Reviewer", "The recipe is outside the pinned case definition.")
+            return
+        if not isinstance(binding, dict):
+            raise installed.HandoffError("Reviewer", "Missing the approved installed recipe and passing check.")
+        if (self.disposable is None or host != self.disposable.host
+                or host != self.hosts["disposable"] or host == self.hosts["production"]
+                or not self.receiver or work.get("job") != "flow-deployment"):
+            raise installed.HandoffError("Deployer", "Recipe delivery needs the enrolled disposable host and receiver.")
+        recipe = binding.get("recipe")
+        if not installed.reference(recipe, installed.MAX_BYTES):
+            raise installed.HandoffError("Reviewer", "Missing or malformed approved recipe reference.")
+        try:
+            recipe_record = self.record(recipe["invocation"], "artifact.put.v1")
+            recipe_tester = self.occurrence(recipe_record)
+            original_tester = self.occurrence(self.record(publication["regression"]["invocation"], "artifact.put.v1"))
+        except ValueError as error:
+            raise installed.HandoffError("Tester", "Recipe and original regression need settled artifacts.") from error
+        for tester in (recipe_tester, original_tester):
+            if (tester.get("role") != "tester.flow.v1" or tester["issue"] != origin["issue"]
+                    or tester["definition"] != origin["definition"]
+                    or (tester.get("report") or {}).get("outcome") != "passed"):
+                raise installed.HandoffError("Tester", "Recipe and baseline must come from this case's settled Tester reports.")
+        original = installed.baseline(original_tester)
+        if installed.recipe_reference(recipe_tester, original) != recipe:
+            raise installed.HandoffError("Reviewer", "The supplied recipe differs from this Tester's exported artifact.")
+        reviewed, candidate = installed.reviewed(origin, original, recipe_tester, recipe, publication["patch"])
+        expected = {**reviewed, "issue": origin["issue"], "definition": origin["definition"],
+                    "target": {"kind": "disposable", "job": work["job"], "receiver": self.receiver},
+                    "build": publication["build"], "artifact_sha256": publication["artifact_sha256"]}
+        if (binding != expected or reviewed["check"] != publication["check"]
+                or any(publication[key] != value for key, value in candidate.items())):
+            raise installed.HandoffError("Reviewer", "Binding differs from the approved recipe, exact check, build or disposable target.")
+
+    def packaged_checks(self, directory, checks):
+        try:
+            if read(directory/"installed-checks.json") != checks:
+                raise installed.HandoffError("Reviewer", "The preparation differs from the reviewed check binding.")
+            with (directory/"recipe.json").open("rb") as recipe:
+                payload = recipe.read(installed.MAX_BYTES + 1)
+        except (FileNotFoundError, json.JSONDecodeError) as error:
+            raise installed.HandoffError("Reviewer", "The prepared recipe or approval binding is missing or malformed.") from error
+        return installed.decode_recipe(payload, checks["recipe"], self.disposable.installed_reads)
+
+    def probe_job(self, work):
+        job = "installed-check-" + digest(identifier(work["id"]))[:32]
+        self.core.call("PUT", "/jobs/" + job, {"receiver": "ascin.coordination", "job_type": "ascin.case.v1"})
+        return job
+
+    def read_probe_artifact(self, job, ref, label, role):
+        try:
+            receipt = invoke(self.core, job + "-" + label, job, "artifact.read.v1", ref)
+        except RuntimeError as error:
+            raise installed.HandoffError(role, f"The retained {label} artifact could not be read.") from error
+        result = receipt["result"]
+        if result["reference"] != ref:
+            raise installed.HandoffError(role, f"The retained {label} reference differs from its receipt.")
+        return installed.artifact_bytes(ref, result["content"], role)
+
+    def run_check(self, api, state, deployed, checks, step, attempt):
+        operation, field = step["operation"], step["field"]
+        fixture = None
+        if operation in ("hub.field.v1", "fixture.handoff-marker.v1"):
+            observed = state.get(field)
+        elif operation == "fixture.job-open.v1":
+            # Stable across receiver crashes and Verify retries for the same installation.
+            key = [checks["issue"], deployed["publication_receipt"], deployed["release"],
+                   deployed["generation"], checks["recipe"]["sha256"], step["id"]]
+            fixture = "installed-fixture-" + digest(key)[:32]
+            path = "/jobs/" + fixture
+            binding = {"receiver": "ascin.coordination", "job_type": "ascin.case.v1"}
+            try:
+                job = api.call("GET", path)
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+                if self.rehearsal:
+                    self.rehearsal.submitting(checks, "fixture")
+                job = api.call("PUT", path, binding)
+                if self.rehearsal:
+                    self.rehearsal.lose_reply(checks, "fixture", attempt, job["id"])
+            if job.get("id") != fixture or any(job.get(k) != v for k, v in binding.items()):
+                raise installed.HandoffError("Deployer", "The installed fixture job differs from its enrolled scope.")
+            observed = (job.get("source_commits", {}).get("coordination-source", []) if field == "commit" else job[field])
+        else:
+            path = self.disposable.installed_reads[operation]["path"]
+            reply = api.call("GET", path)
+            observed = reply.get(field) if isinstance(reply, dict) and field in reply else []
+        expected = deployed[step["equals"]["bound"]] if isinstance(step["equals"], dict) else step["equals"]
+        state_field = operation in ("hub.field.v1", "fixture.handoff-marker.v1")
+        bounded = installed.scalar(observed) and (not state_field or field in state)
+        result = {"id": step["id"], "operation": operation, "field": field, "expected": expected,
+                  "passed": bounded and type(observed) is type(expected) and observed == expected}
+        if bounded:
+            result["observed"] = observed
+        if fixture:
+            result["fixture_job"] = fixture
+        return result
+
+    def observe_checks(self, work, host, deployed, checks, steps):
+        job = self.probe_job(work)
+        proof_id = job + "-proof"
+        link = {"verification": work["id"], "deployment": work["input"]["deployment_receipt"],
+                "attempt": work["attempt"]}
+        try:
+            saved = self.core.call("GET", "/invocations/" + proof_id)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            saved = None
+        if saved and saved["state"] == "succeeded":
+            ref = saved["result"]
+            proof = json.loads(self.read_probe_artifact(job, ref, "proof-read", "Deployer"))
+            result = {key: proof[key] for key in (*deployed, "passed")}
+            result.update(probe_result=ref, api_evidence=proof["observations"])
+            if "rehearsal" in proof:
+                result["rehearsal"] = proof["rehearsal"]
+            if (any(proof[key] != value for key, value in link.items())
+                    or not installed.operation_match(result, deployed, checks)):
+                raise installed.HandoffError("Deployer", "Saved probe result differs from the original attempt and serving build.")
+        elif saved:
+            # A crash can leave the write admitted. Let Core settle that exact result.
+            if saved["state"] in ("queued", "running"):
+                raise TimeoutError("waiting for retained installed probe result")
+            raise installed.HandoffError("Deployer", "The original probe result could not be retained.")
+        else:
+            api, state = self.inspect(host, deployed)
+            if (state["generation"], state["release"], state["hub"]) != (
+                    deployed["generation"], deployed["release"], deployed["target_hub"]):
+                raise installed.HandoffError("Deployer", "Serving identity differs from the deployment receipt.")
+            if "schema_version" in deployed and state.get("schema_version") != deployed["schema_version"]:
+                raise installed.HandoffError("Deployer", "Rehearsal serving schema differs from the same-schema install.")
+            observations = [self.run_check(api, state, deployed, checks, step, work["attempt"]) for step in steps]
+            _, after = self.inspect(host, deployed)
+            if (state["generation"], state["release"], state["hub"]) != (after["generation"], after["release"], after["hub"]):
+                raise installed.HandoffError("Deployer", "The serving target changed while installed checks ran.")
+            result = {**deployed, "passed": all(step["passed"] for step in observations), "api_evidence": observations}
+            if self.rehearsal:
+                witness = self.rehearsal.finish(checks, observations, work["attempt"])
+                if witness:
+                    result["rehearsal"] = witness
+            identity = {key: value for key, value in result.items() if key != "api_evidence"}
+            content = encode({**identity, **link, "observations": observations})
+            checksum = hashlib.sha256(content.encode()).hexdigest()
+            try:
+                stored = invoke(self.core, proof_id, job, "artifact.put.v1", {"content": content, "sha256": checksum})
+            except RuntimeError as error:
+                raise installed.HandoffError("Deployer", "The installed observations could not be retained.") from error
+            result["probe_result"] = stored["result"]
+        return result
+
     def observe(self, work, target, host):
         tool="maintenance.promote.v1" if target=="production" else "maintenance.deploy.v1"
         deployed=self.receipt(work["input"]["deployment_receipt"],tool)
-        api,state=self.inspect(host,deployed)
-        probe=read(self.approvals/identifier(deployed["publication_receipt"])/"probe.json")
+        directory = self.approvals / identifier(deployed["publication_receipt"])
+        case = candidate = None
+        if target == "disposable":
+            record, candidate = reviewed_candidate(self.core, deployed["publication_receipt"], allow_preflight=True)
+            case = self.occurrence(record)
+            checks = deployed.get("installed_checks")
+            self.approved_checks(work, host, case, candidate, checks)
+            if checks:
+                if any(deployed.get(key) != candidate[key] for key in ("commit", "artifact_sha256")):
+                    raise installed.HandoffError("Deployer", "Deployment receipt differs from the reviewed build.")
+                steps = self.packaged_checks(directory, checks)
+                return self.observe_checks(work, host, deployed, checks, steps)
+        api, state = self.inspect(host, deployed)
+        probe = read(directory/"probe.json")
         if not probe or probe["artifact_sha256"]!=deployed["artifact_sha256"] or not probe["requests"]:
             raise ValueError("a reviewed API acceptance probe is required for the artifact")
         run=identifier(work["id"])
@@ -454,13 +703,10 @@ class NativeTargets:
                 raise ValueError("installed API failed acceptance at "+path)
             receipts.append({"path":path,"observed":value})
         result = {**deployed,"generation":state["generation"],"api_evidence":receipts}
-        if target == "disposable":
-            record, candidate = reviewed_candidate(self.core, deployed["publication_receipt"], allow_preflight=True)
-            case = self.occurrence(record)
-            if case["issue"] == SCRATCH_CLEANUP_ISSUE:
-                if state["generation"] != deployed["generation"]:
-                    raise ValueError("scratch acceptance requires the generation settled by Deploy")
-                result["scratch_probe"] = self.scratch_cleanup_probe(api, host, work, deployed, candidate, case)
+        if case and case["issue"] == SCRATCH_CLEANUP_ISSUE:
+            if state["generation"] != deployed["generation"]:
+                raise ValueError("scratch acceptance requires the generation settled by Deploy")
+            result["scratch_probe"] = self.scratch_cleanup_probe(api, host, work, deployed, candidate, case)
         return result
 
     def run(self, work):
@@ -509,12 +755,15 @@ def main():
     parser.add_argument("disposable",type=Path)
     parser.add_argument("production",type=Path)
     parser.add_argument("--disposable-policy", type=Path)
+    parser.add_argument("--handoff-rehearsal-owner", help="enrolled intake participant for the dedicated disposable rehearsal")
     parser.add_argument("--batch-side", choices=("disposable","production"))
     parser.add_argument("--batch-policy", type=Path)
     parser.add_argument("--batch-ledger", type=Path, help="shared protected directory for prepared batch plans")
     args=parser.parse_args()
     if bool(args.batch_side) != bool(args.batch_policy) or bool(args.batch_side) != bool(args.batch_ledger):
         parser.error("configure the batch side, policy and ledger together")
+    if args.handoff_rehearsal_owner and (not args.disposable_policy or args.batch_side):
+        parser.error("--handoff-rehearsal-owner requires a dedicated disposable policy")
     if args.batch_side=="production" and args.disposable_policy:
         parser.error("the production batch receiver cannot sign individual disposable releases")
     os.umask(0o077)
@@ -527,13 +776,15 @@ def main():
         clients = [core] + [Client(args.core, os.environ[name]) for name in
                            ("ASCIN_NATIVE_BUILDER_TOKEN", "ASCIN_NATIVE_TESTER_TOKEN", "ASCIN_NATIVE_DEPLOYER_TOKEN")]
         preparation = DisposablePreparation(read(args.disposable_policy), hosts["disposable"], hosts["production"], clients)
-    targets = NativeTargets(core, hosts, args.approvals, preparation)
+    targets = NativeTargets(core, hosts, args.approvals, preparation, receiver=args.receiver)
     if args.batch_side:
         from native_batch import BatchTargets
         targets.batch = BatchTargets(targets,args.batch_side,read(args.batch_policy),args.batch_ledger.resolve())
     with open(str(args.state)+".lock","a") as lock, closing(sqlite3.connect(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL)")
+        if args.handoff_rehearsal_owner:
+            targets.rehearsal = rehearsal.ReceiverRehearsal(core, db, identifier(args.handoff_rehearsal_owner))
         health_at=0
         while True:
             try:
@@ -544,7 +795,7 @@ def main():
                                           {"connected":True,"reported_site":args.receiver})
                     health_at=time.monotonic()+20
                 cycle(db,receiver,targets)
-            except (URLError,FileNotFoundError,TimeoutError,subprocess.TimeoutExpired):
+            except (URLError,ConnectionError,FileNotFoundError,TimeoutError,subprocess.TimeoutExpired):
                 time.sleep(2)
             time.sleep(.25)
 
