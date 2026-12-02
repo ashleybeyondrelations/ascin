@@ -269,8 +269,11 @@ class NativeTargets:
         signed=read(request)
         if signed["release_id"]!=stage["publication"] or signed["manifest_sha256"]!=stage["manifest_sha256"] or signed["release_evidence_sha256"]!=stage["release_evidence_sha256"]:
             raise ValueError("signed activation differs from the prepared release")
-        if checks and ("drain_seconds" in signed or stage["schema_version"] != read(host/"journal.json")["selected"]["schema_version"]):
-            raise installed.HandoffError("Deployer", "Recipe delivery requires the same schema as the enrolled disposable target.")
+        if checks:
+            if signed.get("hub_id") != self.disposable.policy["hub_id"]:
+                raise installed.HandoffError("Deployer", "Signed activation names a different disposable launcher hub.")
+            if "drain_seconds" in signed or stage["schema_version"] != read(host/"journal.json")["selected"]["schema_version"]:
+                raise installed.HandoffError("Deployer", "Recipe delivery requires the same schema as the enrolled disposable target.")
         if target == "production" or "drain_seconds" in signed:
             tx=identifier(signed["transaction_id"])
             incoming=host/"approvals"
@@ -309,8 +312,10 @@ class NativeTargets:
                                      "dataset_id":transaction["target"]["dataset_id"],
                                      **transaction["migration"]}
         if checks:
-            if state["hub"] != self.disposable.policy["hub_id"] or state["generation"] != signed["expected_generation"] + 1:
-                raise installed.HandoffError("Deployer", "Serving hub or generation differs from the disposable activation.")
+            # The signed launcher hub name and the serving database identity are separate.
+            # Verify uses the Core identity observed on this confirmed service.
+            if not state.get("hub") or state["generation"] != signed["expected_generation"] + 1:
+                raise installed.HandoffError("Deployer", "Serving Core identity is missing or its generation differs from activation.")
             result.update(installed_checks=checks, target_hub=state["hub"])
             if self.rehearsal and self.rehearsal.active(checks):
                 result.update(installation=signed["transaction_id"], schema_version=stage["schema_version"])

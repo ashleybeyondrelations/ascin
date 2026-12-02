@@ -66,7 +66,7 @@ class InstalledChecks(unittest.TestCase):
             node.pop("brief_revision", None)
         self.flow = Flow(self.db, self, None, definition, self, self)
         reads = {"fixture.marker.v1": {"path": "/fixture-marker", "fields": ["value"]}}
-        policy = SimpleNamespace(host=self.host, policy={"hub_id": "hub-fixture"}, installed_reads=reads,
+        policy = SimpleNamespace(host=self.host, policy={"hub_id": "launcher-fixture"}, installed_reads=reads,
                                  package=self.package)
         hosts = {"disposable": self.host, "production": self.root / "production"}
         self.targets = native.NativeTargets(self, hosts, self.local, policy, receiver="native-disposable")
@@ -95,7 +95,8 @@ class InstalledChecks(unittest.TestCase):
                  "publication": "release-new", "manifest_sha256": "manifest",
                  "release_evidence_sha256": "release-evidence"}
         signed = {"transaction_id": "install-once", "release_id": "release-new", "expected_generation": 8,
-                  "manifest_sha256": "manifest", "release_evidence_sha256": "release-evidence"}
+                  "manifest_sha256": "manifest", "release_evidence_sha256": "release-evidence",
+                  "hub_id": "launcher-fixture"}
         for name, value in (("stage", stage), ("disposable", signed), ("installed-checks", checks)):
             (directory / (name + ".json")).write_text(encode(value))
         (directory / "recipe.json").write_bytes(raw_recipe)
@@ -272,6 +273,7 @@ class InstalledChecks(unittest.TestCase):
         self.assertEqual(self.opens, 1)
         verification = self.work["maintenance.observe.v1"]
         settled = self.receipts[verification["id"]]["result"]
+        self.assertEqual(settled["target_hub"], "hub-fixture")
         reads = self.marker_reads
         self.assertEqual(self.targets.run(verification), settled)
         self.assertEqual(self.marker_reads, reads)
