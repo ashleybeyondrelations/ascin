@@ -116,6 +116,28 @@ struct Assignment {
     tool: Tool,
 }
 
+// Reserve the displayed number in the claim transaction. Historical chats have no
+// stored number. A retry reuses its reservation even if the provider has yet to start.
+fn number_new_role_thread(
+    db: &Connection,
+    assignment: &str,
+    project: &str,
+) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "UPDATE assignments AS current SET settings=json_set(settings,
+             '$.role_thread_project',?2,'$.role_thread_number',(
+                 SELECT coalesce(max(json_extract(prior.settings,'$.role_thread_number')),0)+1
+                 FROM assignments prior WHERE json_extract(prior.settings,'$.role_thread_project')=?2
+                 AND json_extract(prior.settings,'$.name')=json_extract(current.settings,'$.name')))
+         WHERE invocation=?1 AND session IS NULL AND json_type(settings,'$.role_thread_number') IS NULL
+         AND EXISTS(SELECT 1 FROM occurrences WHERE id=?1)
+         RETURNING settings",
+        params![assignment, project],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
     let tx = db.transaction()?;
     if crate::rollout::paused(&tx)? {
@@ -130,7 +152,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
             [],
             |r| {
                 Ok((
-                    r.get(0)?,
+                    r.get::<_, String>(0)?,
                     r.get(1)?,
                     r.get::<_, String>(2)?,
                     r.get(3)?,
@@ -143,6 +165,8 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
     let Some((id, job, settings, instructions, definition, completion_tool)) = row else {
         return Ok(None);
     };
+    let project = std::env::var("ASCIN_CODEX_PROJECT_ID").unwrap_or_default();
+    let settings = number_new_role_thread(&tx, &id, project.trim())?.unwrap_or(settings);
     tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
     tx.commit()?;
     Ok(Some(Assignment {
@@ -312,14 +336,19 @@ fn execute(
         if previous.is_some() && recovery.is_none() && continuation.is_none() {
             return Err("provider recovery lease ended".into());
         }
-        // Count admitted occurrences so concurrent starts and retries agree on the number.
-        let role_thread_number: Option<i64> = db.lock().unwrap().query_row(
-            "SELECT (SELECT count(*) FROM occurrences prior JOIN assignments a ON a.invocation=prior.id
-                     WHERE prior.rowid<=current.rowid AND json_extract(a.settings,'$.name')=?2)
-             FROM occurrences current WHERE current.id=?1",
-            params![a.id,a.settings["name"].as_str()],
-            |row| row.get(0),
-        ).optional()?;
+        let number = a.settings["role_thread_number"].as_i64();
+        // Keep the original numbering protocol when resuming a pre-upgrade chat.
+        let role_thread_number = if previous.is_some() && number.is_none() {
+            db.lock().unwrap().query_row(
+                "SELECT (SELECT count(*) FROM occurrences prior JOIN assignments a ON a.invocation=prior.id
+                         WHERE prior.rowid<=current.rowid AND json_extract(a.settings,'$.name')=?2)
+                 FROM occurrences current WHERE current.id=?1",
+                params![a.id,a.settings["name"].as_str()],
+                |row| row.get::<_, i64>(0),
+            ).optional()?
+        } else {
+            number
+        };
         send(
             &mut output,
             &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,"continuation":continuation,"limits":limits,"role_thread_number":role_thread_number}),
@@ -485,5 +514,50 @@ pub fn run(
         } else if rx.recv().is_err() {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_role_thread_numbers_start_per_project_and_survive_retries() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE assignments(invocation TEXT PRIMARY KEY, settings TEXT, session TEXT);
+             CREATE TABLE occurrences(id TEXT PRIMARY KEY);
+             INSERT INTO assignments VALUES
+                ('earlier',json_object('name','Coder'),'original-thread'),
+                ('first',json_object('name','Coder'),NULL),
+                ('second',json_object('name','Coder'),NULL),
+                ('scoper',json_object('name','Scoper'),NULL),
+                ('other',json_object('name','Coder'),NULL),
+                ('direct',json_object('name','Coder'),NULL);
+             INSERT INTO occurrences SELECT invocation FROM assignments WHERE invocation<>'direct';",
+        )?;
+        let reserve = |id, project| -> Result<Option<i64>> {
+            let Some(raw) = number_new_role_thread(&db, id, project)? else {
+                return Ok(None);
+            };
+            let settings: Value = serde_json::from_str(&raw)?;
+            assert_eq!(settings["role_thread_project"], project);
+            Ok(settings["role_thread_number"].as_i64())
+        };
+        assert_eq!(reserve("earlier", "ascin")?, None);
+        assert_eq!(reserve("direct", "ascin")?, None);
+        assert_eq!(reserve("first", "ascin")?, Some(1));
+        assert_eq!(reserve("first", "different")?, None);
+        assert_eq!(reserve("second", "ascin")?, Some(2));
+        assert_eq!(reserve("scoper", "ascin")?, Some(1));
+        assert_eq!(reserve("other", "different")?, Some(1));
+        let pinned = db.query_row(
+            "SELECT json_extract(settings,'$.role_thread_project'),json_extract(settings,'$.role_thread_number')
+             FROM assignments WHERE invocation='first'",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        assert_eq!(pinned, ("ascin".into(), 1));
+        Ok(())
     }
 }

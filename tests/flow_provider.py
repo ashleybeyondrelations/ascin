@@ -129,11 +129,10 @@ for line in sys.stdin:
         else:
             title=msg["params"]["name"]
             role={"Repair":"Implementer","AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer"}.get(context["stage"],context["stage"])
-            assert title.startswith(role+" "),title
-            number=int(title.removeprefix(role+" "))
             counts_path=Path("../role-thread-numbers.json")
             counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}
-            assert number==counts.get(role,0)+1,(role,number,counts)
+            number=counts.get(role,0)+1
+            assert title==f"{role} {number:02d}",(title,role,number)
             counts[role]=number
             counts_path.write_text(json.dumps(counts))
             emit(id=msg["id"],result={})
