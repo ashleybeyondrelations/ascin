@@ -276,6 +276,15 @@ Run the native receiver with `--disposable-policy POLICY.json`, its control toke
 
 New cases on `flow/patch-maintenance.json` carry a Tester recipe artifact and the Reviewer’s approval of its digest, exact patch and required regression check. A recipe is `{"schema":"ascin.installed-check-recipe.v1","steps":[...]}` with one to seven steps. Each step has `id`, `operation`, `field` and `equals`. `equals` is a scalar or a serving-identity reference such as `{"bound":"commit"}`. The dedicated disposable receiver enrolls `hub.field.v1` for `draining`, `generation`, `release` and `schema_version`, and `fixture.job-open.v1` for the `receiver`, `job_type` or `commit` of one isolated, receiver-named fixture job. A protected `installed_reads` map can enroll reusable operation names with a fixed local GET `path` and allowed `fields`. Recipes carry no paths, request bodies or credentials. The receiver validates the complete recipe before activation and again before observations, then retains a result that the Acceptor occurrence for that case can read through its settled verification receipt.
 
+Enable the reusable manifest history fixture on a disposable receiver with
+`"fixture.manifest-history.v1": {"prepare": true}` in its protected `installed_reads` map.
+Tester can request the boolean fields `history_matches_publications` and `empty_history`.
+The receiver opens fixture jobs on the serving source pin. It uses the normal check, build and
+publication tools to create two related release receipts, then compares their IDs, digests and
+source revisions with the installed job history. The empty-history check opens a separate job
+without publishing. The fixture uses stable IDs for the installed source so retries reuse the
+same jobs and receipts. It never requests release activation.
+
 On a dedicated disposable route, enable the fixed handoff rehearsal at route setup with Flow's
 `--handoff-rehearsal` and the native receiver's `--handoff-rehearsal-owner PARTICIPANT`.
 The participant must already have the normal intake and status grants. Keep both processes running

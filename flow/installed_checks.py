@@ -8,6 +8,8 @@ SCHEMA = "ascin.installed-check-recipe.v1"
 MAX_BYTES = 8192
 HUB_FIELDS = ("draining", "generation", "release", "schema_version")
 FIXTURE_FIELDS = ("receiver", "job_type", "commit")
+MANIFEST_HISTORY = "fixture.manifest-history.v1"
+MANIFEST_HISTORY_FIELDS = ("history_matches_publications", "empty_history")
 BOUND_FIELDS = ("generation", "release", "artifact_sha256", "commit")
 
 
@@ -99,6 +101,8 @@ def enrolled_fields(reads, operation):
     if operation == "fixture.handoff-marker.v1":
         return ("fixture_marker",)
     enrollment = reads.get(operation)
+    if operation == MANIFEST_HISTORY:
+        return MANIFEST_HISTORY_FIELDS if enrollment else ()
     if enrollment:
         return tuple(enrollment["fields"])
     return ()

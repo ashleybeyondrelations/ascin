@@ -62,6 +62,10 @@ class DisposablePreparation:
         self.key = Path(policy["approval_key"]).resolve()
         self.installed_reads = policy.get("installed_reads", {})
         for name, entry in self.installed_reads.items():
+            if name == installed.MANIFEST_HISTORY:
+                if entry != {"prepare": True} or type(entry.get("prepare")) is not bool:
+                    raise ValueError("manifest history fixture requires automatic preparation")
+                continue
             if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9.-]{0,63}", name)
                     or name in ("hub.field.v1", "fixture.job-open.v1")
                     or not isinstance(entry, dict) or set(entry) != {"path", "fields"}
@@ -561,9 +565,53 @@ class NativeTargets:
             raise installed.HandoffError(role, f"The retained {label} reference differs from its receipt.")
         return installed.artifact_bytes(ref, result["content"], role)
 
+    def manifest_history(self, api, state, deployed, field):
+        """Prepare real release receipts only for a receiver-owned disposable fixture."""
+        commit = deployed["commit"]
+        schema = state["schema_version"]
+        prefix = "installed-manifests-" + digest([state["hub"], commit, schema])[:24]
+        empty = field == "empty_history"
+        job_id = prefix + ("-empty" if empty else "-history")
+        binding = {"receiver": "ascin.coordination", "job_type": "ascin.build-release.v1"}
+        try:
+            job = api.call("PUT", f"/jobs/{job_id}", binding)
+            if (job["id"] != job_id or any(job.get(k) != value for k, value in binding.items())
+                    or job["source_commits"]["coordination-source"] != commit):
+                raise ValueError("fixture job selected an unexpected source or binding")
+            if empty:
+                return api.call("GET", f"/jobs/{job_id}/release-manifests") == [], job_id, []
+
+            check = invoke(api, prefix + "-check", job_id, "coordination.check.v1")
+            build = invoke(api, prefix + "-build", job_id, "coordination.build.v1")
+            inputs = {"check": check["id"], "build": build["id"],
+                      "target": "linux-x86_64", "schema_version": schema}
+            expected = []
+            for release_id in (prefix + "-first", prefix + "-second"):
+                receipt = invoke(api, release_id, job_id, "release.publish.v1", inputs)
+                result = receipt["result"]
+                sha = result["manifest_sha256"]
+                if (receipt["id"] != release_id or receipt["job"]["id"] != job_id
+                        or result["release_id"] != release_id
+                        or result["manifest"]["source"]["commit"] != commit
+                        or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)):
+                    raise ValueError("publication differs from the fixture job or source")
+                expected.append({"revision": commit, "release_id": release_id, "manifest_sha256": sha})
+                inputs = {**inputs, "previous_release": release_id}
+            observed = api.call("GET", f"/jobs/{job_id}/release-manifests")
+        except HTTPError as error:
+            if error.code not in (403, 404, 409):
+                raise
+            raise installed.HandoffError("Deployer", "The disposable manifest fixture could not be prepared.") from error
+        except (KeyError, TypeError, ValueError, RuntimeError) as error:
+            raise installed.HandoffError("Deployer", f"Manifest history fixture preparation failed. {error}") from error
+        matches = (isinstance(observed, list) and len(observed) == len(expected)
+                   and all(row in observed for row in expected))
+        return matches, job_id, expected
+
     def run_check(self, api, state, deployed, checks, step, attempt):
         operation, field = step["operation"], step["field"]
         fixture = None
+        publications = None
         if operation in ("hub.field.v1", "fixture.handoff-marker.v1"):
             observed = state.get(field)
         elif operation == "fixture.job-open.v1":
@@ -586,6 +634,8 @@ class NativeTargets:
             if job.get("id") != fixture or any(job.get(k) != v for k, v in binding.items()):
                 raise installed.HandoffError("Deployer", "The installed fixture job differs from its enrolled scope.")
             observed = (job.get("source_commits", {}).get("coordination-source", []) if field == "commit" else job[field])
+        elif operation == installed.MANIFEST_HISTORY:
+            observed, fixture, publications = self.manifest_history(api, state, deployed, field)
         else:
             path = self.disposable.installed_reads[operation]["path"]
             reply = api.call("GET", path)
@@ -599,6 +649,8 @@ class NativeTargets:
             result["observed"] = observed
         if fixture:
             result["fixture_job"] = fixture
+        if publications is not None:
+            result["fixture_publications"] = publications
         return result
 
     def observe_checks(self, work, host, deployed, checks, steps):

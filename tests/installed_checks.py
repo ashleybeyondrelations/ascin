@@ -54,6 +54,10 @@ class InstalledChecks(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.occurrences, self.receipts, self.assignments = {}, {}, {}
         self.contents, self.jobs, self.fixture_jobs = {}, {}, {}
+        self.manifest_jobs = {}
+        self.manifest_operations = {}
+        self.manifest_rows = None
+        self.lose_manifest_reply = False
         self.handoffs, self.work = [], {}
         self.installs = self.opens = self.inspections = self.marker_reads = 0
         self.marker = "candidate-marker"
@@ -120,6 +124,24 @@ class InstalledChecks(unittest.TestCase):
         return SimpleNamespace(call=self.fixture_call), state
 
     def fixture_call(self, method, path, inputs=None):
+        if path.startswith("/jobs/installed-manifests-"):
+            job = path.split("/")[2]
+            if method == "PUT":
+                expected = {"receiver": "ascin.coordination", "job_type": "ascin.build-release.v1"}
+                self.assertEqual(inputs, expected)
+                return deepcopy(self.manifest_jobs.setdefault(job, {
+                    "id": job, **expected, "source_commits": {"coordination-source": COMMIT},
+                }))
+            self.assertEqual((method, inputs), ("GET", None))
+            self.assertTrue(path.endswith("/release-manifests"))
+            if self.manifest_rows is not None and job.endswith("-history"):
+                return deepcopy(self.manifest_rows)
+            return [
+                {"revision": COMMIT, "release_id": receipt["id"],
+                 "manifest_sha256": receipt["result"]["manifest_sha256"]}
+                for receipt in self.manifest_operations.values()
+                if receipt["tool"] == "release.publish.v1" and receipt["job"]["id"] == job
+            ]
         if path == "/fixture-marker":
             self.assertEqual((method, inputs), ("GET", None))
             self.marker_reads += 1
@@ -139,7 +161,26 @@ class InstalledChecks(unittest.TestCase):
             raise ConnectionError("lost fixture reply before the observation was retained")
         return deepcopy(job)
 
-    def invoke(self, client, ident, job, tool, inputs):
+    def invoke(self, client, ident, job, tool, inputs=None):
+        if ident.startswith("installed-manifests-"):
+            if ident in self.manifest_operations:
+                saved = self.manifest_operations[ident]
+                self.assertEqual((saved["job"]["id"], saved["tool"], saved["input"]), (job, tool, inputs))
+                return deepcopy(saved)
+            result = None
+            if tool == "release.publish.v1":
+                self.assertEqual(inputs["check"], ident.rsplit("-", 1)[0] + "-check")
+                self.assertEqual(inputs["build"], ident.rsplit("-", 1)[0] + "-build")
+                previous = ident.removesuffix("-second") + "-first" if ident.endswith("-second") else None
+                self.assertEqual(inputs.get("previous_release"), previous)
+                result = {"release_id": ident, "manifest_sha256": hashlib.sha256(ident.encode()).hexdigest(),
+                          "manifest": {"source": {"commit": COMMIT}}}
+            saved = {"id": ident, "tool": tool, "job": {"id": job}, "input": inputs, "result": result}
+            self.manifest_operations[ident] = deepcopy(saved)
+            if ident.endswith("-second") and self.lose_manifest_reply:
+                self.lose_manifest_reply = False
+                raise ConnectionError("lost fixture publication reply after settlement")
+            return saved
         if tool == "artifact.read.v1":
             return {"result": {"reference": inputs, "content": self.contents[inputs["invocation"]]}}
         assert tool == "artifact.put.v1"
@@ -281,6 +322,55 @@ class InstalledChecks(unittest.TestCase):
         self.assertNotIn((settled["probe_result"]["invocation"], "flow-acceptor"), self.handoffs)
         self.flow.advance(self.current())
         self.assertEqual(self.current()["state"], "eligible")
+
+    def enable_manifest_history_fixture(self):
+        self.targets.disposable.installed_reads[installed.MANIFEST_HISTORY] = {"prepare": True}
+        self.recipe_steps = [
+            {"id": "history", "operation": installed.MANIFEST_HISTORY,
+             "field": "history_matches_publications", "equals": True},
+            {"id": "empty", "operation": installed.MANIFEST_HISTORY,
+             "field": "empty_history", "equals": True},
+        ]
+
+    def test_manifest_history_creates_and_reuses_its_own_receipts(self):
+        self.enable_manifest_history_fixture()
+        self.advance_to("Verify")
+        self.lose_manifest_reply = True
+        with self.assertRaises(ConnectionError):
+            self.flow.advance(self.current())
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Acceptor")
+        verification = self.work["maintenance.observe.v1"]
+        result = self.receipts[verification["id"]]["result"]
+        history, empty = result["api_evidence"]
+        self.assertEqual([history["observed"], empty["observed"]], [True, True])
+        self.assertEqual(len(history["fixture_publications"]), 2)
+        self.assertEqual(empty["fixture_publications"], [])
+        self.assertNotEqual(history["fixture_job"], empty["fixture_job"])
+        self.assertEqual(len(self.manifest_jobs), 2)
+        self.assertCountEqual([r["tool"] for r in self.manifest_operations.values()], [
+            "coordination.check.v1", "coordination.build.v1", "release.publish.v1", "release.publish.v1",
+        ])
+        self.assertEqual(self.targets.run(verification), result)
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["state"], "eligible")
+
+    def test_manifest_history_rejects_missing_duplicate_or_wrong_revision(self):
+        self.enable_manifest_history_fixture()
+        api = SimpleNamespace(call=self.fixture_call)
+        state = {"hub": "hub-fixture", "schema_version": 37}
+        deployment = {"commit": COMMIT}
+        field = "history_matches_publications"
+        matched, job_id, expected = self.targets.manifest_history(api, state, deployment, field)
+        self.assertTrue(matched)
+        for rows in ([], [expected[0]] * 2, [{**expected[0], "revision": BASE}, expected[1]]):
+            with self.subTest(rows=rows):
+                self.manifest_rows = rows
+                self.assertEqual(self.targets.manifest_history(api, state, deployment, field),
+                                 (False, job_id, expected))
+        self.manifest_operations[expected[0]["release_id"]]["result"]["manifest"]["source"]["commit"] = BASE
+        with self.assertRaisesRegex(installed.HandoffError, "Deployer.*fixture job or source"):
+            self.targets.manifest_history(api, state, deployment, field)
 
     def test_changed_package_declines_before_observation(self):
         self.advance_to("Verify")

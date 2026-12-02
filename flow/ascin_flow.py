@@ -713,6 +713,8 @@ class Flow:
                 " Use a lowercase step ID with letters, digits or hyphens."
                 " Operations include hub.field.v1 with draining, generation, release or schema_version,"
                 " and fixture.job-open.v1 with receiver, job_type or commit. At most one fixture job is allowed."
+                " Where enrolled, fixture.manifest-history.v1 checks history_matches_publications and empty_history"
+                " on reusable disposable fixtures. Both fields are booleans."
                 ' An equality can use a bounded JSON scalar or {"bound":"commit"} with commit, generation,'
                 " release or artifact_sha256 bound to the serving build. Select checks that prove the scoped behavior."
                 " If behavior requires another receiver-enrolled operation, identify it and route the gap through mediation."
