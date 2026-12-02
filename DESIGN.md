@@ -74,7 +74,7 @@ Use agent nouns ending in *-er* for inference roles such as Maintainer. **Agent 
 
 A local Maintainer receives a pinned maintenance job and can read source and propose a candidate. Coordination associates each tool receipt with the assignment. A tester can open a separate job from the candidate receipt. The initial adapter runs one assignment at a time and records the provider session identity before sending work.
 
-Flow uses the disposable Test Acceptor receipt to release settled role threads for reuse. Agent Provisioning selects an idle thread for the same project, role and compatible profile and history scope, and gives the new assignment its own brief, tools, source pins and evidence. The reused thread keeps its title and has one writer at a time. [Thread reuse brief](IMPLEMENTATION-BRIEFS.md#p3-05a1-reuse-role-threads-after-disposable-acceptance)
+Agent Provisioning gives each numbered role thread its own lifecycle. A settled case can release its lane after its tool calls and writer have settled. Case closure preserves the thread ID, title, number and transcript. Provisioning selects the lowest available compatible lane in the same project for that role, profile and history scope. The new assignment has its own brief, tools, source pins and evidence. The provider grants one writer at a time. [Thread reuse brief](IMPLEMENTATION-BRIEFS.md#p3-05a1-release-and-reuse-numbered-role-threads)
 
 ### Provisioning sources by task
 

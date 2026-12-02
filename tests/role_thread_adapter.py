@@ -63,6 +63,20 @@ class RoleThreadAdapter(TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.exercise(root, reuse=True)
 
+    def test_writer_rejection_happens_before_session_or_turn(self):
+        thread = "11111111-1111-4111-8111-111111111111"
+        settings = {"tools": [], "model": "test", "effort": "medium", "purpose": "Develop",
+                    "handoff": "Report", "role_thread_reuse": thread}
+        events = [{"id": 1, "result": {}}, {"id": 2, "error": {
+            "message": f"thread {thread} already has an active writer"}}]
+        provider = SimpleNamespace(stdin=StringIO(), stdout=StringIO("\n".join(map(json.dumps, events))))
+        with patch.object(codex_adapter, "exchange") as exchange:
+            with self.assertRaisesRegex(codex_adapter.WriterBusy, thread):
+                codex_adapter.run(provider, {"settings": settings, "instructions": "Check this lane"})
+        exchange.assert_not_called()
+        requests = [json.loads(line)["method"] for line in provider.stdin.getvalue().splitlines()]
+        self.assertEqual(requests, ["initialize", "initialized", "thread/resume"])
+
 
 if __name__ == "__main__":
     main()

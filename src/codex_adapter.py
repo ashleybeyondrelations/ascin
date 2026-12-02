@@ -40,6 +40,10 @@ class Yielded(Exception):
     pass
 
 
+class WriterBusy(Exception):
+    pass
+
+
 class Reconnect(Exception):
     def __init__(self, session, call_id, wait, receipt):
         self.session, self.call_id, self.wait, self.receipt = session, call_id, wait, receipt
@@ -163,24 +167,36 @@ def run(provider, request, recovery=None):
                    model=settings["model"], config={"model_reasoning_effort":settings["effort"]},
                    developerInstructions=settings["purpose"] + " " + settings["handoff"] +
                    " Use only the tools supplied with this assignment.")
+
+    def resume(thread_id):
+        try:
+            return rpc(2, "thread/resume", threadId=thread_id, **options)
+        except RuntimeError as error:
+            if str(error) == f"thread/resume: thread {thread_id} already has an active writer":
+                raise WriterBusy(thread_id) from None
+            raise
+
     instructions = request["instructions"]
     title = None
     if request.get("continuation"):
-        thread = rpc(2, "thread/resume", threadId=request["continuation"], **options)
+        thread = resume(request["continuation"])
         session = thread["thread"]["id"]
         if session != request["continuation"]:
             raise RuntimeError("allowance continuation selected a different provider thread")
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
         instructions = "Continue the interrupted assignment using your existing work and receipts. Original assignment follows.\n" + instructions
     elif recovery is None and reused:
-        thread = rpc(2, "thread/resume", threadId=reused, **options)
+        thread = resume(reused)
         identity = thread["thread"]
         if (identity["id"] != reused or identity.get("projectId") != settings["role_thread_project"]
                 or identity.get("parentThreadId")):
             raise RuntimeError("reused thread differs from the reserved project thread")
         session = reused
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
-        instructions = "New Ascin case. Use the brief, source and tools for this assignment.\n\n" + instructions
+        if settings.get("role_thread_same_case"):
+            instructions = "New assignment on the same Ascin case. Follow the current handoff.\n\n" + instructions
+        else:
+            instructions = "New Ascin case. Use the brief, source and tools for this assignment.\n\n" + instructions
     elif recovery is None:
         # Presentation is separate from the isolated working directory and tool authority.
         number = request.get("role_thread_number")
@@ -204,7 +220,7 @@ def run(provider, request, recovery=None):
             else:
                 title = f"{name} {number:02d}"
     else:
-        thread = rpc(2, "thread/resume", threadId=recovery.session, **options)
+        thread = resume(recovery.session)
         session = thread["thread"]["id"]
         if (session, thread["model"], thread.get("reasoningEffort")) != (recovery.session,settings["model"],settings["effort"]):
             raise RuntimeError("resumed provider thread differs from the enrolled session")
@@ -315,6 +331,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except WriterBusy as busy:
+        # The provider process has exited and no turn was submitted.
+        write(sys.stdout, {"event": "writer_busy", "session": str(busy)})
     except Exception as error:
         write(sys.stdout, {"event": "error", "detail": str(error)})
         sys.exit(1)

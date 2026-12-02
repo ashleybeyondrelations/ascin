@@ -130,15 +130,18 @@ for line in sys.stdin:
         title=None
         title_attempted=False
         creating=method=="thread/start"
+        released=Path("../released-threads")
         if creating:
             assert p["projectId"]==(configured_project or "ascin-flow-fixture") and not p["ephemeral"]
+            thread_id="fixture-"+Path.cwd().name
         else:
-            assert p["threadId"]=="fixture" and "projectId" not in p
-            assert Path("fixture-thread-released").read_text()=="fixture"
-        emit(id=msg["id"],result={"thread":{"id":"fixture","projectId":configured_project or "ascin-flow-fixture"},
+            thread_id=p["threadId"]
+            assert thread_id.startswith("fixture-") and "projectId" not in p
+            assert (released/thread_id).is_file()
+        emit(id=msg["id"],result={"thread":{"id":thread_id,"projectId":configured_project or "ascin-flow-fixture"},
                                 "model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
     elif method=="thread/name/set":
-        assert creating and msg["params"]["threadId"]=="fixture"
+        assert creating and msg["params"]["threadId"]==thread_id
         retry=title_attempted
         title_attempted=True
         if context["stage"]=="Scoper" and not retry:
@@ -158,17 +161,18 @@ for line in sys.stdin:
             if retry:
                 continue
     elif method=="thread/unsubscribe":
-        assert msg["params"]["threadId"]=="fixture"
-        Path("fixture-thread-released").write_text("fixture")
+        assert msg["params"]["threadId"]==thread_id
+        released.mkdir(exist_ok=True)
+        (released/thread_id).touch()
         emit(id=msg["id"],result={"status":"unsubscribed"})
     elif method=="turn/interrupt":
         emit(id=msg["id"],result={})
-        emit(method="turn/completed",params={"threadId":"fixture","turn":{"id":"turn","status":"interrupted"}})
+        emit(method="turn/completed",params={"threadId":thread_id,"turn":{"id":"turn","status":"interrupted"}})
     elif method=="turn/start":
         emit(id=msg["id"],result={"turn":{"id":"turn"}})
         context=msg["params"]["input"][0]["text"]
         resumed=context.startswith("Continue the interrupted assignment")
-        context=json.loads(context.split("\n",1)[-1] if resumed else context)
+        context=json.loads(context if creating else context.split("\n",1)[-1])
         assert title is None
         program=perform(context)
         pause_after_artifact=not resumed and context["stage"]=="Tester"
@@ -181,15 +185,15 @@ for line in sys.stdin:
         assert receipt["state"]=="succeeded",receipt
         if pause_after_artifact and count==100:
             for _ in range(2):
-                emit(method="thread/tokenUsage/updated",params={"threadId":"fixture","tokenUsage":{"total":{"totalTokens":8000000}}})
+                emit(method="thread/tokenUsage/updated",params={"threadId":thread_id,"turnId":"turn","tokenUsage":{"total":{"totalTokens":8000000},"last":{"totalTokens":8000000}}})
             continue
         try:
             step=program.send(receipt)
             count+=1
         except StopIteration:
-            emit(method="turn/completed",params={"threadId":"fixture","turn":{"id":"turn","status":"completed"}})
+            emit(method="turn/completed",params={"threadId":thread_id,"turn":{"id":"turn","status":"completed"}})
             continue
     else:
         continue
     if method in ("turn/start","thread/name/set") or "result" in msg:
-        emit(id=count,method="item/tool/call",params={"threadId":"fixture","turnId":"turn","tool":step[0],"arguments":step[1],"callId":str(count)})
+        emit(id=count,method="item/tool/call",params={"threadId":thread_id,"turnId":"turn","tool":step[0],"arguments":step[1],"callId":str(count)})
