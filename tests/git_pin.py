@@ -143,6 +143,27 @@ def exercise(root):
         git("commit", "--quiet", "-m", "Baseline")
         first = api("/jobs/first", OPEN)
         assert first["source_commits"] == {"coordination-source": git("rev-parse", "HEAD")}
+        assert "start_here" not in first
+        hint_open = {**OPEN, "job_type": "ascin.build-release.v1"}
+        hint_job = api("/jobs/hint-scope", hint_open)
+        hint = {"source_set": hint_job["source_set"], "role": "coordination-source",
+                "commit": first["source_commits"]["coordination-source"], "path": "src/main.rs",
+                "start_line": 1, "end_line": 1, "reason": "Read first"}
+        second_hint = {**hint, "reason": "Read second"}
+        request = {**hint_open, "start_here": [hint, second_hint]}
+        hinted = api("/jobs/hinted", request)
+        assert hinted["start_here"] == [hint, second_hint]
+        assert api("/jobs/hinted") == hinted
+        for change, status in (({"commit": "0" * 40}, 400), ({"start_line": 0}, 400),
+                               ({"end_line": 2}, 400), ({"path": "../Cargo.toml"}, 400),
+                               ({"source_set": "foreign-source"}, 403)):
+            try:
+                api("/jobs/invalid-hint", {**hint_open, "start_here": [{**hint, **change}]})
+            except HTTPError as error:
+                assert error.code == status
+            else:
+                raise AssertionError(f"invalid starting hint was accepted: {change}")
+        assert "start_here" not in api("/jobs/invalid-hint", hint_open)
         program.write_text('fn main() { println!("advanced"); }\n')
         git("commit", "--quiet", "-am", "Advance the fixture branch")
         second = api("/jobs/second", OPEN)
@@ -151,6 +172,14 @@ def exercise(root):
         program.write_text('compile_error!("the live checkout must never be compiled");\n')
     with hub(repo, state) as api:
         assert api("/jobs/first", OPEN) == first
+        assert api("/jobs/hinted", request) == hinted
+        assert api("/jobs/hinted") == hinted
+        try:
+            api("/jobs/hinted", {**request, "start_here": [second_hint, hint]})
+        except HTTPError as error:
+            assert error.code == 409
+        else:
+            raise AssertionError("a changed starting-hint retry was accepted")
         for job, expected in [(first, "baseline"), (second, "advanced")]:
             invoke(api, job, "check", state)
             receipt = invoke(api, job, "build", state)

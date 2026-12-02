@@ -21,6 +21,8 @@ On 2026-11-30 the standard suite passed again on this checkout (3 Rust tests and
 
 **Next milestone.** Prove one installed batch rollout. First give the Migrator case a single-job disposable route that uses the reviewed patch on its pinned source. Keep migration as the first feature proved through that route, then accept the first batch’s members sequentially. The [batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md) give the assignment boundaries, role inputs and evidence to hand off at each stop.
 
+**Current priority.** Verify and install P3-05 checkpoint one as an operator-led release. Preserve the managed attempts and record the direct disposable checks as operator evidence. Then make [the post-intake handoffs automatic](#p3-07a1b2-carry-acceptance-inputs-from-a-plain-english-brief) in individual checkpoints. Keep P3-07A.2a.1 as the next feature case. Start the next batch with fresh cases and separate Test Acceptor receipts.
+
 | Order | Brief and handoff | Depends on |
 | --- | --- | --- |
 | 1 | [P3-07A.1b.1](#p3-07a1b1-deploy-the-reviewed-patch-to-disposable) lets a single job reach Test Acceptor on its reviewed patch. [P3-07A.1c](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a1c-prepare-and-retain-migration-paths) prepares Git-tracked migration paths. [P3-07A.1d](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a1d-verify-a-schema-change-before-disposable-acceptance) has Verifier consume a matching path on a schema-changing disposable case. | Existing [single-case acceptance](#p3-07a-single-disposable-acceptance) and [automatic disposable release](#p3-07a1b-automate-reviewed-releases-to-disposable) |
@@ -36,7 +38,7 @@ On 2026-11-30 the standard suite passed again on this checkout (3 Rust tests and
 
 **Other Phase 3 evidence.** [P3-01](#p3-01-prove-standalone-coordination), [02](#p3-02-register-the-roles-and-worker-used-by-the-chain), [03](#p3-03-record-recoverable-handoffs-in-core) and [04](#p3-04-run-the-agent-chain-in-a-separate-flow-process) cover standalone Core, scoped roles, recoverable handoffs and the separate Flow process. Retain their receipts and the [P3-07 independent check and promotion contracts](#p3-07-pin-independent-checks-and-protect-promotion) as the route evolves. The [excerpt](#p3-05-have-the-flow-agents-build-start-here-excerpts), [visible role thread](#p3-05a-group-flow-role-threads-in-the-app) and [session-usage](#p3-06-use-excerpts-to-build-the-session-usage-connector) proofs keep their own acceptance criteria. [P3-09](#p3-09-build-on-a-leased-cargo-worker), [P3-10](#p3-10-verify-retention-drain-and-recovery) and [P3-11](#p3-11-prove-live-installed-self-maintenance) cover remote builds, recovery and two successive live installed changes.
 
-**Assignment rule.** Schedule one checkpoint at a time. Give the role the desired behavior, one acceptance target and the evidence it needs. Save and hand off the first candidate that passes that checkpoint. The next checkpoint gets its own assignment and the accepted receipts. If a required tool or environment is unavailable, record the blocker and the work already saved. Keep the full brief as the acceptance contract for the sequence. Record time to first pass and handoff for live authoring checkpoints.
+**Assignment rule.** Schedule one checkpoint at a time. The owner starts a case from the originating thread by submitting the agreed plain-English brief as written. Flow gives Scoper that text to plan the work. Coordination supplies the job identity, authorized source bindings and receipts separately. Give later roles the desired behavior, one acceptance target and the evidence they need. Save and hand off the first candidate that passes that checkpoint. The next checkpoint gets its own assignment and the accepted receipts. If a required tool or environment is unavailable, record the blocker and the work already saved. Keep the full brief as the acceptance contract for the sequence. Record time to first pass and handoff for live authoring checkpoints.
 
 ### P3-01 Prove standalone Coordination
 
@@ -160,6 +162,10 @@ Routine Ascin scoping can proceed under its existing grants. Untestable material
 2. Add managed job open and the bounded excerpt reader as versioned contracts. Hand off passing case checks for exact ranges, expansion and out-of-scope files.
 3. Carry the saved hints through one Flow handoff. Hand off matching and narrower scope evidence, with separate checks for stored excerpt text.
 4. Build and deploy the reviewed candidate to disposable. Stop after a fresh job discovers, reads and expands a hint through the installed API. Record production acceptance separately under the applicable promotion route.
+
+**Checkpoint one intake brief.**
+
+> When I open a job through the direct job interface, let me include an optional ordered list of starting lines. Each hint identifies a source binding the job can read, the exact pinned revision, the file, the first and last lines, and an optional reason. Save the hints with the job. When I read the job or open it again with the same request, return the same ordered hints even after the source branch moves. Reject a changed retry, a wrong revision, a file the job cannot read, or an invalid range. Allow up to 32 hints per job and up to 200 lines per hint within the existing byte limit. Old and new jobs without hints should still work. Tester should exercise the direct job interface for opening and reading jobs in the regression. Keep the managed job open interface and its existing input unchanged. The excerpt reader, passing hints between roles and handling revoked access are later work. Test Acceptor should open a job with a valid hint on the installed disposable build, read it back, open it again and see the same hint, then confirm a job without hints still opens. Stop after disposable acceptance and normal batch placement.
 
 **First live Flow issue.** Submit the outcome once to the rehearsed maintenance pattern. “When the Scoper opens a job, it can point the Reviewer to useful lines in the job’s pinned sources. The Reviewer can read them and expand within its existing access after the branch advances.” Flow provisions its agents and advances their handoffs. The first Scoper and Coder use existing pinned whole-file reads and source tools to build the feature. The issue supplies criteria and authorized sources. The agents discover the implementation and author the change and regression themselves.
 
@@ -308,6 +314,42 @@ The status-message pilot stopped before publication. Reviewer and preflight pass
 **Blocked handoffs.** A patch, source or evidence mismatch holds disposable preparation and identifies the required correction. Resume a stage after the prerequisite changes or an authorized decision supplies a different action. If the same blocker returns, apply [P3-08.6](#p3-086-escalate-repeated-blockers). Exercise a blocker that Mediator can resolve by assigning a check to a later authorized stage.
 
 **Stop point.** Rehearse with the Migrator candidate pinned to a different tree from `main` and advance `main` after review. Verify the reviewed patch reaches disposable Test Acceptor on its original pin, deployment reuses the compiled artifact, and the integration branch head stays at the separately advanced commit. Reject an altered patch or a substituted build. Repeat across a Flow restart and verify one disposable installation and acceptance lineage. A paused case keeps its saved evidence. Use an explicitly recorded successor if it moves to the new route.
+
+#### P3-07A.1b.2 Carry acceptance inputs from a plain-English brief
+
+The owner manually starts the case with the agreed brief. Reuse a thin authenticated intake command if the thread needs one. It passes the text verbatim and lets the existing intake resolve identity, route and grants. Scoper records the plan. Flow and registered tools handle the handoffs after intake. Specific scope or authority decisions and the explicit production batch request still go to the owner.
+
+##### Carry the installed check from Tester to Test Acceptor
+
+> When a maintenance case reaches disposable deployment, it should already carry the checks that prove its requested behavior on the installed build. Tester should prepare those checks alongside the regression, Reviewer should confirm that they cover the agreed scope, and Test Acceptor should receive the results for exactly the build it is accepting.
+
+Tester produces a bounded, declarative recipe and an independent baseline regression. Reviewer approves the recipe digest alongside the exact reviewed patch and required check. Flow binds those references to the retained build and disposable target. A registered receiver validates the recipe and runs only enrolled operations on that target. A behavioral check that creates jobs uses disposable fixtures and preauthorized fixture operations. The receiver keeps the target policy and signing credentials. Store the probe results with the actual serving generation, release and artifact so Test Acceptor can judge them independently. Missing or out-of-scope checks go to the responsible role with a specific reason.
+
+**Stop point.** Start a fresh same-schema case with only the English brief. Observe Test Acceptor pass on the exact deployed artifact. Change the recipe after review and verify delivery declines it. Reconcile a restart or lost reply without repeating the install or a non-idempotent check. No per-case policy edit or receiver restart should be required.
+
+##### Select the rehearsed migration and retain the baseline
+
+> When a reviewed change affects stored data, carry its migration and preservation requirements with the release. Rehearse the change against the version actually running and keep the proof with the package so another person can verify what happened.
+
+Migrator attaches the Git-pinned path, applicable starting releases, schema, data intent and recovery requirements to the case. Verifier observes the actual starting release and selects and rehearses the matching path. An unknown start returns to Migrator. Make signed activation retain or reconcile the exact publication and validation receipts in the serving hub, including when an operator uses a separate builder. Verify the signed export, artifact and serving identity before reconciling that baseline. Surface missing launcher compatibility before installation and route any required launcher update through its enrolled authority.
+
+**Stop point.** Exercise a schema-changing case from the signed baseline, then open the following case without importing a receipt, editing a case-specific migration policy or resetting a service. Confirm the observed migration and original records survive replay.
+
+##### Make routine failures and case status visible
+
+> When a release attempt stops, show the next worker what reached the target and what needs to happen next. Ask the owner only for a decision the flow cannot make under its existing authority.
+
+Give Deployer and Test Acceptor case-scoped results and lineage they can inspect. The receiver reports whether an attempt stopped before installation, completed on the target, or needs reconciliation. Flow sends routine retry, observation or rework to the appropriate stage. Use [P3-08.3](#p3-083-route-callbacks-to-the-job-owner) for owner decisions and acceptance outcomes and [P3-08.6](#p3-086-escalate-repeated-blockers) for repeated failures. When an already deployed change must be retired from a draft, record the link to the signed release and settle the case and membership through supported operations. Preserve the original acceptance evidence.
+
+**Stop point.** A missing recipe before deployment routes back with its precise prerequisite. A disrupted installation reconciles its original attempt. An actual owner question and the final Test Acceptor result reach the originating thread with the relevant evidence. A superseded case leaves batch selection without a direct database edit.
+
+##### Reuse accepted evidence in batch delivery
+
+> When two independently accepted jobs go into one batch, carry forward their behavior checks and verify them on the exact combined release before asking production to install it.
+
+Batcher uses the accepted case and recipe references for placement. Implementer and Batch Test Acceptor select the applicable member and interaction checks for the exact combined candidate. Migrator supplies any combined migration path. The batch receiver validates and runs these inputs under the enrolled target policy. The existing batch route handles composition, combined acceptance, guarded publication, signed install, per-member acceptance and cleanup. Preserve the owner’s explicit authorization for the frozen batch revision.
+
+**Stop point.** After the operator-led P3-05 release, prove the automatic path with manifest history under P3-07A.2a.1 and another fresh feature case. Both reach normal Test Acceptor on disposable. Batcher places both, and the combined build passes on disposable without a policy edit, pipeline restart, or manual receipt transfer. Record operator bootstrap evidence separately and hold the batch for its explicit production authorization.
 
 #### Production batch follow-on
 

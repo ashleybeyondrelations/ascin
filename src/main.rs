@@ -183,8 +183,8 @@ async fn open_job(
     Extension(actor): Extension<Actor>,
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
-    Json(request): Json<jobs::OpenJob>,
-) -> Result<Json<jobs::Job>, HttpError> {
+    Json(request): Json<jobs::DirectOpenJob>,
+) -> Result<Json<jobs::JobReadback>, HttpError> {
     validate_id(&id)?;
     let mut db = hub.db.lock().expect("database lock");
     if rollout::paused(&db).map_err(internal)?
@@ -192,18 +192,14 @@ async fn open_job(
     {
         return Err(draining());
     }
-    match jobs::open_as(
-        &mut db,
-        &id,
-        &request,
-        match &actor {
-            Actor::Participant(p) => Some(p),
-            _ => None,
-        },
-    )
-    .map_err(internal)?
-    {
-        jobs::Opening::Open(job) => Ok(Json(job)),
+    let opening = jobs::open_direct(&mut db, &id, request, &actor).map_err(|error| match error {
+        jobs::HintError::Conflict => (StatusCode::CONFLICT, "job ID already used with different starting hints".into()),
+        jobs::HintError::Forbidden => participants::forbidden(),
+        jobs::HintError::Invalid(reason) => (StatusCode::BAD_REQUEST, reason.into()),
+        jobs::HintError::Database(error) => internal(error),
+    })?;
+    match opening {
+        jobs::Opening::Open(job) => jobs::readback(&db, &actor, job).map(Json).map_err(internal),
         jobs::Opening::Conflict => Err((
             StatusCode::CONFLICT,
             "job ID already used with another receiver or job type".into(),
@@ -220,15 +216,15 @@ async fn get_job(
     Extension(actor): Extension<Actor>,
     State(hub): State<Hub>,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<jobs::Job>, HttpError> {
+) -> Result<Json<jobs::JobReadback>, HttpError> {
     let db = hub.db.lock().expect("database lock");
     if !actor.job(&db, &id).map_err(internal)? {
         return Err(participants::forbidden());
     }
-    jobs::lookup(&db, &id)
+    let job = jobs::lookup(&db, &id)
         .map_err(internal)?
-        .map(Json)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown job".into()))
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown job".into()))?;
+    jobs::readback(&db, &actor, job).map(Json).map_err(internal)
 }
 
 async fn assignment(

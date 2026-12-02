@@ -1,3 +1,4 @@
+use crate::participants::Actor;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +49,159 @@ pub struct OpenJob {
     pub job_type: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectOpenJob {
+    candidate: Option<String>,
+    receiver: String,
+    job_type: String,
+    #[serde(default)]
+    start_here: Vec<StartingHint>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StartingHint {
+    source_set: String,
+    role: String,
+    commit: String,
+    path: String,
+    start_line: u32,
+    end_line: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct JobReadback {
+    #[serde(flatten)]
+    job: Job,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    start_here: Vec<StartingHint>,
+}
+
+#[derive(Debug)]
+pub enum HintError {
+    Conflict,
+    Forbidden,
+    Invalid(&'static str),
+    Database(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for HintError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+pub fn open_direct(
+    db: &mut Connection,
+    id: &str,
+    request: DirectOpenJob,
+    actor: &Actor,
+) -> Result<Opening, HintError> {
+    let DirectOpenJob { candidate, receiver, job_type, start_here } = request;
+    let tx = db.transaction()?;
+    let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)", [id], |r| r.get(0))?;
+    let owner = match actor {
+        Actor::Participant(owner) => Some(owner.as_str()),
+        _ => None,
+    };
+    let outcome = open_in(&tx, id, &OpenJob { candidate, receiver, job_type }, owner)?;
+    if let Opening::Open(job) = &outcome {
+        if existing {
+            if stored_hints(&tx, id)? != start_here {
+                return Err(HintError::Conflict);
+            }
+        } else if !start_here.is_empty() {
+            save_hints(&tx, actor, job, &start_here)?;
+        }
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+fn stored_hints(db: &Connection, job: &str) -> rusqlite::Result<Vec<StartingHint>> {
+    db.query_row("SELECT hints FROM job_start_here WHERE job=?", [job], |row| {
+        serde_json::from_str(&row.get::<_, String>(0)?).map_err(|error|
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+    }).optional().map(Option::unwrap_or_default)
+}
+
+fn readable_pin(
+    db: &Connection,
+    actor: &Actor,
+    job: &Job,
+    hint: &StartingHint,
+) -> rusqlite::Result<Option<(String, String)>> {
+    if job.source_set == hint.source_set {
+        if !actor.action(db, &job.id, "source.read.v1", &json!({}))? {
+            return Ok(None);
+        }
+        db.query_row(
+            "SELECT m.path,p.commit_id FROM job_source_commits p
+             JOIN source_members m ON m.source_set=?2 AND m.role=p.role AND m.operation='read'
+             JOIN job_actions a ON a.job_type=?4 AND a.role=p.role
+                AND a.operation='read' AND a.tool='source.read.v1'
+             WHERE p.job=?1 AND p.role=?3",
+            params![job.id, hint.source_set, hint.role, job.job_type],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()
+    } else {
+        if !actor.action(db, &job.id, "source.query.v1", &json!({}))? {
+            return Ok(None);
+        }
+        db.query_row(
+            "SELECT m.path,p.commit_id FROM shared_git_pins p
+             JOIN job_shared_sources s USING(job,source_set)
+             JOIN source_members m USING(source_set,role)
+             WHERE p.job=?1 AND p.source_set=?2 AND p.role=?3 AND m.operation='read'",
+            params![job.id, hint.source_set, hint.role],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()
+    }
+}
+
+fn save_hints(db: &Connection, actor: &Actor, job: &Job, hints: &[StartingHint]) -> Result<(), HintError> {
+    if hints.len() > 32 {
+        return Err(HintError::Invalid("at most 32 starting hints are allowed"));
+    }
+    let encoded = serde_json::to_string(hints)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    if encoded.len() > crate::authoring::MAX_BYTES {
+        return Err(HintError::Invalid("starting hints exceed the source read byte limit"));
+    }
+    for hint in hints {
+        if hint.start_line == 0
+            || hint.end_line < hint.start_line
+            || hint.end_line - hint.start_line >= 200
+        {
+            return Err(HintError::Invalid("expected an inclusive range of 1 to 200 lines"));
+        }
+        let (repository, pin) = readable_pin(db, actor, job, hint)?.ok_or(HintError::Forbidden)?;
+        if hint.commit != pin {
+            return Err(HintError::Invalid("starting hint revision differs from the job pin"));
+        }
+        let content = crate::authoring::read_file(std::path::Path::new(&repository), &pin, &hint.path)
+            .map_err(|_| HintError::Invalid("expected a tracked UTF-8 file within the source read byte limit"))?;
+        if content.lines().nth((hint.end_line - 1) as usize).is_none() {
+            return Err(HintError::Invalid("starting hint range exceeds the pinned file"));
+        }
+    }
+    db.execute("INSERT INTO job_start_here(job,hints) VALUES(?,?)", params![job.id, encoded])?;
+    Ok(())
+}
+
+pub fn readback(db: &Connection, actor: &Actor, job: Job) -> rusqlite::Result<JobReadback> {
+    let mut start_here = Vec::new();
+    for hint in stored_hints(db, &job.id)? {
+        if readable_pin(db, actor, &job, &hint)?.is_some_and(|(_, pin)| pin == hint.commit) {
+            start_here.push(hint);
+        }
+    }
+    Ok(JobReadback { job, start_here })
+}
+
 pub enum Opening {
     Open(Job),
     Conflict,
@@ -66,17 +220,8 @@ pub fn lookup(db: &Connection, id: &str) -> rusqlite::Result<Option<Job>> {
 
 #[cfg(test)]
 pub fn open(db: &mut Connection, id: &str, request: &OpenJob) -> rusqlite::Result<Opening> {
-    open_as(db, id, request, None)
-}
-
-pub fn open_as(
-    db: &mut Connection,
-    id: &str,
-    request: &OpenJob,
-    owner: Option<&str>,
-) -> rusqlite::Result<Opening> {
     let tx = db.transaction()?;
-    let outcome = open_in(&tx, id, request, owner)?;
+    let outcome = open_in(&tx, id, request, None)?;
     if matches!(outcome, Opening::Open(_)) {
         tx.commit()?
     }

@@ -15,7 +15,7 @@ pub struct ToolRequest {
     pub input: Value,
 }
 
-const MAX_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +32,11 @@ pub(crate) fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
         }
         return Ok(json!({"commit":base,"files":raw.split_terminator('\0').collect::<Vec<_>>()}));
     };
+    let content = read_file(tree, base, &path)?;
+    Ok(json!({"commit":base,"path":path,"content":content}))
+}
+
+pub(crate) fn read_file(tree: &Path, base: &str, path: &str) -> Result<String> {
     if path
         .split('/')
         .any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git"))
@@ -47,8 +52,7 @@ pub(crate) fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
         return Err("file exceeds 512 KiB".into());
     }
     // Reading the Git blob also prevents a tracked symlink from following a host path.
-    let content = git::text(tree, &["cat-file", "blob", &blob])?;
-    Ok(json!({"commit":base,"path":path,"content":content}))
+    git::text(tree, &["cat-file", "blob", &blob])
 }
 
 #[derive(Deserialize)]

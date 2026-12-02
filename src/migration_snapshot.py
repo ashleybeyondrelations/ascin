@@ -14,6 +14,7 @@ import sqlite3
 # Queries and identities are fixed; none comes from a database or caller.
 # The version is when a category first became part of the coordination schema.
 _CATEGORIES = (
+    ("job_start_here", "SELECT * FROM job_start_here ORDER BY job", ("job",), 37),
     ("assignment_usage", "SELECT * FROM assignment_usage ORDER BY assignment", ("assignment",), 30),
     ("office_usage", "SELECT * FROM office_usage ORDER BY day", ("day",), 30),
     ("allowance_extensions", "SELECT * FROM allowance_extensions ORDER BY assignment,request", ("assignment","request"), 30),
