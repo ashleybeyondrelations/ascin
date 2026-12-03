@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from git_pin import hub, PROJECT, HUB
+from git_pin import fixture_repository, hub, PROJECT, HUB
 sys.path.insert(0,str(PROJECT/"flow"))
 from acceptance_program import check_fixture_readiness, checked_fixture_policy, FixtureBroker
 from ascin_flow import Client, digest
@@ -30,7 +30,7 @@ class InboxReadiness(unittest.TestCase):
                 return self.api(path,(body if body is not None else {}) if method == "PUT" else None)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with hub(PROJECT,root/"core") as api:
+            with hub(fixture_repository(root/"repo"),root/"core") as api:
                 enroll(api.url,root/"keys",json.loads((PROJECT/"flow/patch-maintenance.json").read_text()),admin=Admin(api))
                 for name in ("acceptance-reader","scope-reader","unrelated-reader"):
                     token = name+"-private-token"
@@ -128,7 +128,7 @@ class InboxReadiness(unittest.TestCase):
                 return self.api(path,(body if body is not None else {}) if method == "PUT" else None)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with hub(PROJECT,root/"core") as api:
+            with hub(fixture_repository(root/"repo"),root/"core") as api:
                 keys = root/"keys"
                 enroll(api.url,keys,json.loads((PROJECT/"flow/patch-maintenance.json").read_text()),admin=Admin(api))
                 selected = api("/hub")
@@ -180,7 +180,7 @@ class InboxReadiness(unittest.TestCase):
         for kind in ("acceptance", "scope"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                with hub(PROJECT,root/"core") as api:
+                with hub(fixture_repository(root/"repo"),root/"core") as api:
                     target_token = "private-notice-receiver"*2
                     api("/connectors/notice-target/1",{"endpoint":"https://notice-fixture.invalid", "credential_ref":"fixture", "expected_site":"notice-test"})
                     api("/receivers/notice-target/credential",{"token_sha256":hashlib.sha256(target_token.encode()).hexdigest()})
@@ -272,7 +272,7 @@ class InboxReadiness(unittest.TestCase):
                 return self.api(path,(body if body is not None else {}) if method == "PUT" else None)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with hub(PROJECT,root/"core") as api:
+            with hub(fixture_repository(root/"repo"),root/"core") as api:
                 enroll(api.url,root/"keys",json.loads((PROJECT/"flow/patch-maintenance.json").read_text()),admin=Admin(api))
                 token = "status-only-owner"
                 (root/"owner").write_text(token)

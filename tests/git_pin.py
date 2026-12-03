@@ -17,6 +17,15 @@ HUB = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else PROJECT / "target" /
 OPEN = {"receiver": "ascin.coordination", "job_type": "ascin.maintenance.v1"}
 
 
+def fixture_repository(path):
+    """Provide a local main branch even when the release checkout is detached."""
+    subprocess.run(["git", "init", "--quiet", "--initial-branch=main", path], check=True)
+    subprocess.run(["git", "-C", path, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                    "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                    "commit", "--quiet", "--allow-empty", "-m", "Fixture"], check=True)
+    return path
+
+
 @contextmanager
 def hub(repo, state):
     token = secrets.token_hex(32)

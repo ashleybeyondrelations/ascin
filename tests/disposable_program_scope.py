@@ -72,7 +72,7 @@ class DisposablePrograms(unittest.TestCase):
                 self.assertEqual(broker.execute("r",request)["body"],[{"body":{"issue":self.issue}}])
 
     def test_real_core_inbox_scopes_case_and_rejects_unrelated_identity(self):
-        from git_pin import hub, PROJECT, HUB
+        from git_pin import fixture_repository, hub, PROJECT, HUB
         from ascin_flow import Client
         from enroll import enroll
         import hashlib
@@ -85,7 +85,7 @@ class DisposablePrograms(unittest.TestCase):
                 return self.api(path, (body if body is not None else {}) if method == "PUT" else None)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with hub(PROJECT, root/"core") as api:
+            with hub(fixture_repository(root/"repo"), root/"core") as api:
                 keys = root/"keys"
                 enroll(api.url, keys, json.loads((PROJECT/"flow/patch-maintenance.json").read_text()), admin=Admin(api))
                 owner = Client(api.url, (keys/"flow-route").read_text().strip())
