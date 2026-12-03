@@ -1,8 +1,10 @@
 """Exercise the installed-check route with real Flow and receiver logic and local I/O doubles."""
+from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -589,6 +591,46 @@ class InstalledChecks(unittest.TestCase):
         self.assertEqual(proof["artifact_sha256"], ARTIFACT)
         self.assertEqual(self.installs, 1)
         self.assertEqual(self.opens, 1)
+
+    def test_receiver_retains_the_original_target_observation_after_failure(self):
+        self.advance_to("Deploy")
+        self.flow.advance(self.current())
+        work = self.work["maintenance.deploy.v1"]
+        baseline = {"schema_version": 37, "generation": 8, "release_id": "release-old"}
+        self.journal(baseline, {})
+        self.installs = 0
+        (self.host / "host.json").write_text(encode({"port": 12345, "host_id": "fixture-disposable"}))
+        (self.host / "service.token").write_text("fixture")
+        calls = []
+
+        def claim(method, path, body=None):
+            if method == "POST":
+                return work
+            self.assertEqual(path, "/outcomes/" + work["id"])
+            calls.append(body)
+
+        def hub(*_):
+            selected = native.read(self.host / "journal.json")["selected"]
+            return {"hub": "fixture-hub", "release": selected["release_id"],
+                    "generation": selected["generation"], "schema_version": selected["schema_version"],
+                    "draining": False}
+
+        receiver = SimpleNamespace(call=claim)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE deliveries(id TEXT PRIMARY KEY, attempt TEXT, outcome TEXT)")
+            with patch.object(native, "Client", return_value=SimpleNamespace(call=hub)), patch.object(
+                    self.targets, "inspect", side_effect=ValueError("Installed observation unavailable.")):
+                native.cycle(db, receiver, self.targets)
+                native.cycle(db, receiver, self.targets)
+
+        self.assertEqual(self.installs, 1)
+        self.assertEqual(calls[0], calls[1])
+        evidence = calls[0]["outcome"]["target_evidence"]
+        self.assertEqual(calls[0]["outcome"]["error"], "Installed observation unavailable.")
+        self.assertEqual(evidence["phase"], "observation")
+        self.assertEqual(evidence["before"]["serving"]["generation"], 8)
+        self.assertEqual(evidence["after"]["serving"]["generation"], 9)
+        self.assertEqual(evidence["after"]["transaction"]["phase"], "confirmed")
 
     def test_other_owner_cannot_run_fixture_challenge(self):
         self.enable_rehearsal("participant:other-owner")

@@ -205,6 +205,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
         artifact=None
         advanced_main=None
         state={}
+        recovery = {}
+        exercise_recovery = not batching and not relay
         deadline=time.monotonic()+75
         while time.monotonic()<deadline:
             assert flow.poll() is None,flow.returncode
@@ -351,6 +353,15 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             if attempt:
                 verb=attempt["tool"]
                 inputs=attempt["input"]
+                if exercise_recovery and verb not in recovery:
+                    recovery[verb] = attempt
+                    observing = verb == "maintenance.observe.v1"
+                    state = {"generation": 2 if observing else 1, "schema_version": 37}
+                    result = {"error": "Fixture prerequisite unavailable.",
+                              "target_evidence": {"phase": "observation" if observing else "preparation",
+                                                  "before": {"serving": state}, "after": {"serving": state}}}
+                    target.call("PUT","/outcomes/"+attempt["id"],{"attempt":attempt["attempt"],"outcome":result})
+                    continue
                 if verb=="maintenance.deploy.v1":
                     record=inputs["publication"]
                     if patch_only:
@@ -392,7 +403,16 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
         expected=["Scoper","Mediator","Scoper","Scoper","Tester","Coder","Reviewer","Coder","Reviewer","Coder","Reviewer","Compile","Repair","Reviewer","Compile"]
         if not patch_only:
             expected.append("Implementer")
-        assert [r["stage"] for r in history]==expected+["Deploy","Verify","Acceptor","Mediator","Acceptor"]+(["Acceptor"] if patch_only else [])+(["Batcher"] if batching else [])
+        delivery_stages = (["Deploy","Deployer"] if exercise_recovery else []) + ["Deploy"]
+        delivery_stages += (["Verify","Deployer"] if exercise_recovery else []) + ["Verify"]
+        assert [r["stage"] for r in history]==expected+delivery_stages+["Acceptor","Mediator","Acceptor"]+(["Acceptor"] if patch_only else [])+(["Batcher"] if batching else [])
+        if exercise_recovery:
+            recovered = [r for r in history if r["stage"] == "Deployer"]
+            assert len(recovered) == 2
+            for report, attempt in zip(recovered, recovery.values()):
+                assert report["report"]["outcome"] == "passed" and not report["awaiting_owner"]
+                assert report["exports"][0]["result"]["id"] == attempt["id"]
+                reject(403, lambda: member("flow-deployer").call("GET","/invocations/"+attempt["id"]))
         assert len({r["id"] for r in history})==len(history)
         acceptor_mediation = next(i for i in range(1,len(history)) if history[i-1]["stage"] == "Acceptor" and history[i]["stage"] == "Mediator")
         for blocked, mediation in (history[:2], history[acceptor_mediation-1:acceptor_mediation+1]):
@@ -404,7 +424,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             grants = [g for g in admin.call("GET", "/grants") if g["issued_by"] == "participant:flow-disposable-approver"]
             tools = {"maintenance.deploy.v1"} if patch_only else {"case.publish.v1", "maintenance.deploy.v1"}
             assert {g["tool"] for g in grants} == tools, grants
-            assert len(grants) == len(tools) and all(g["single_use"] and g["used_by"] for g in grants), grants
+            assert len(grants) == len(tools) + int(exercise_recovery) and all(g["single_use"] and g["used_by"] for g in grants), grants
             if not patch_only:
                 approval = next(g for g in grants if g["tool"] == "case.publish.v1")
                 compile_receipt = [r for r in history if r["stage"] == "Compile"][-1]

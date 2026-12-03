@@ -722,6 +722,28 @@ class Flow:
                                      **({"receipt":r["report_id"]} if r.get("report_id") else {})}
                                 for key,r in latest.items()},
                      "evidence":[e.copy() for e in evidence.values()]}
+            deployment_failure = None
+            if stage == "Deployer":
+                attempt = next((entry for entry in reversed(history)
+                                if entry["stage"] in ("Deploy", "Verify", "RehearsalTamper")), None)
+                if (attempt and attempt["report"]["outcome"] == "failed"
+                        and (checks_enabled or "publication_receipt" in spec["steps"]["Deploy"].get("input", {}))):
+                    deployment_failure = attempt["id"]
+                    context["deployment_recovery"] = {
+                        "receipt": deployment_failure,
+                        "tool": spec["steps"][attempt["stage"]]["operation"],
+                    }
+                    if attempt["stage"] == "Verify":
+                        context["deployment_recovery"]["deployment"] = latest["Deploy"]["id"]
+                    if attempt.get("deployment_failure"):
+                        context["deployment_recovery"]["target_evidence"] = True
+                    context["instruction"] += (
+                        " Inspect deployment_recovery.receipt with receipt.inspect.v1 and include that inspection"
+                        " in your report evidence. For a failed Verify also inspect deployment_recovery.deployment."
+                        " Use the target evidence and the resolved prerequisite to decide whether the same build"
+                        " can proceed. If activation is uncertain, request reconciliation or a specific owner"
+                        " decision when it requires additional authority. Flow owns dispatch."
+                    )
             routing = history[-1].get("mediation_route") if history else None
             if routing and routing["next_stage"] == stage:
                 context["mediation_route"] = routing
@@ -820,6 +842,8 @@ class Flow:
                 body={"issue":issue["id"],"definition":issue["digest"],"parent":issue["parent"],
                       "role":node["role"],"worker":node["worker"],"instructions":encode(context),
                       "evidence":list(evidence),"required_grants":grants}
+                if deployment_failure:
+                    body["deployment_failure"] = deployment_failure
                 if overflow:
                     body["handoff_overflow"] = overflow
                 if "brief_revision" in node:
@@ -866,6 +890,8 @@ class Flow:
             detail=encode(observed) if passed else encode({"receipt":ident,"state":receipt["state"],"observed":observed,"expected":expected,"detail":reason})
             result={"id":ident,"stage":stage,"exports":[],"observed":observed,
                     "report":{"outcome":"passed" if passed else "failed","detail":detail}}
+            if not passed and receipt.get("deployment_failure"):
+                result["deployment_failure"] = receipt["deployment_failure"]
             if stage == "RehearsalTamper":
                 result["decline"] = reason
                 result["receiver_state"] = receipt["state"]
@@ -912,6 +938,17 @@ class Flow:
                 result["handoff_failure"] = str(error)
                 outcome = "failed"
         if outcome == "passed":
+            if stage == "Deployer" and body.get("deployment_failure"):
+                references = json.loads(body["instructions"])["deployment_recovery"]
+                required = {references["receipt"]}
+                if "deployment" in references:
+                    required.add(references["deployment"])
+                inspected = {entry["result"]["id"]
+                             for entry in result.get("exports", [])
+                             if entry["tool"] == "receipt.inspect.v1" and entry.get("result")}
+                if not required.issubset(inspected):
+                    self.block(issue, "Deployer did not inspect the required deployment receipts")
+                    return
             if scratch_case and stage == "Acceptor":
                 verified = next(r for r in reversed(history) if r["stage"] == "Verify")
                 reference = verified["observed"].get("scratch_probe")
@@ -954,7 +991,7 @@ class Flow:
                     f"First flow complete - awaiting deployment. Batch {placement['batch']} revision {placement['revision']}."
                 )
         if (stage == "Deployer" and outcome == "passed" and successor == "Verify"
-                and spec.get("automatic_disposable")
+                and (body.get("deployment_failure") or spec.get("automatic_disposable"))
                 and spec["steps"]["Deploy"].get("operation") == "maintenance.deploy.v1"):
             deployment = next((r for r in reversed(history) if r["stage"] == "Deploy"), None)
             if deployment is None and spec.get("rehearsal_case"):

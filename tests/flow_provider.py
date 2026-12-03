@@ -110,6 +110,25 @@ def perform(context):
             detail=json.dumps({"schema_version":context["previous"]["schema_version"],
                                "paths":{},"intent":"This is a same-schema fixture."})
         yield report("passed",detail,receipts)
+    elif stage == "Deployer":
+        blocked = yield task("receipt.inspect.v1", {"invocation": "manual-observe"})
+        assert blocked["state"] == "failed" and "outside job authority" in blocked["detail"]
+        recovery = context["deployment_recovery"]
+        receipt = yield task("receipt.inspect.v1", {"invocation": recovery["receipt"]})
+        failed = receipt["result"]
+        assert failed["state"] == "failed" and failed["tool"] == recovery["tool"]
+        evidence = failed["deployment_failure"]
+        assert evidence["before"] == evidence["after"]
+        citations = [receipt]
+        if "deployment" in recovery:
+            deployed = yield task("receipt.inspect.v1", {"invocation": recovery["deployment"]})
+            assert deployed["result"]["state"] == "succeeded"
+            assert deployed["result"]["tool"] == "maintenance.deploy.v1"
+            assert evidence["phase"] == "observation"
+            citations.append(deployed)
+        else:
+            assert evidence["phase"] == "preparation"
+        yield report("passed", "The fixture is ready and the exact operation can be retried.", citations)
     elif stage=="Batcher":
         assert context["accepted_member"]["disposable_acceptance"]
         assert context["open_batches"]==[]
@@ -205,7 +224,8 @@ for line in sys.stdin:
             continue
     elif "result" in msg and msg.get("id",0)>=100:
         receipt=json.loads(msg["result"]["contentItems"][0]["text"])
-        assert receipt["state"]=="succeeded",receipt
+        assert (receipt["state"]=="succeeded"
+                or (context["stage"] == "Deployer" and count == 100 and receipt["state"] == "failed")), receipt
         if pause_after_artifact and count==100:
             for _ in range(2):
                 emit(method="thread/tokenUsage/updated",params={"threadId":thread_id,"turnId":"turn","tokenUsage":{"total":{"totalTokens":8000000},"last":{"totalTokens":8000000}}})

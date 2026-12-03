@@ -41,6 +41,8 @@ pub struct Receipt {
     pub tool_set: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_failure: Option<serde_json::Value>,
 }
 
 const MIGRATIONS: [(&str, &str); 41] = [
@@ -191,7 +193,10 @@ pub fn list(db: &Connection) -> Result<Vec<Tool>> {
 
 pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
     db.query_row(
-        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id,coalesce(c.tool_set,c.composition),c.caller,(SELECT digest FROM native_pins WHERE invocation=c.id)
+        "SELECT c.id,c.tool,c.state,c.detail,c.artifact_sha256,j.id,j.receiver,j.job_type,j.source_set,j.candidate,c.result,r.id,r.commit_id,coalesce(c.tool_set,c.composition),c.caller,(SELECT digest FROM native_pins WHERE invocation=c.id),
+          CASE WHEN c.state='failed' AND c.tool IN ('maintenance.deploy.v1','maintenance.observe.v1')
+            THEN (SELECT CASE WHEN json_type(outcome,'$.target_evidence')='object'
+                THEN json_extract(outcome,'$.target_evidence') END FROM receiver_attempts WHERE invocation=c.id) END
          FROM calls c LEFT JOIN jobs j ON j.id=c.job LEFT JOIN tool_revisions r ON r.id=c.tool_revision WHERE c.id=?",
         [id],
         |row| {
@@ -204,6 +209,8 @@ pub fn receipt(db: &Connection, id: &str) -> rusqlite::Result<Option<Receipt>> {
                 } else {None},
                 result: row.get::<_,Option<String>>(10)?.map(|s| serde_json::from_str(&s)
                       .map_err(|e|rusqlite::Error::FromSqlConversionFailure(10,rusqlite::types::Type::Text,Box::new(e)))).transpose()?,
+                deployment_failure: row.get::<_,Option<String>>(16)?.map(|s| serde_json::from_str(&s)
+                      .map_err(|e|rusqlite::Error::FromSqlConversionFailure(16,rusqlite::types::Type::Text,Box::new(e)))).transpose()?,
                 state: row.get(2)?,
                 detail: row.get(3)?,
                 artifact_sha256: row.get(4)?,

@@ -93,7 +93,9 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         } else {
             false
         };
-        if !shared && !actor.receipt(&tx, id)? {
+        let deployment = assignment.map(|a| crate::occurrences::has_deployment_receipt(&tx, a, id))
+            .transpose()?.unwrap_or(false);
+        if !deployment && !shared && !actor.receipt(&tx, id)? {
             return Err("receipt outside job authority".into());
         }
         let mut receipt = json!(store::receipt(&tx, id)?.ok_or("receipt unavailable")?);

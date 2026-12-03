@@ -87,6 +87,7 @@ struct Start {
     brief_revision: Option<String>,
     instructions: String,
     handoff_overflow: Option<Value>,
+    deployment_failure: Option<String>,
     #[serde(default)]
     evidence: Vec<String>,
     #[serde(default)]
@@ -203,6 +204,55 @@ pub async fn resume(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+/// Resolve a disposable failure back to the reviewed publication that authorized it.
+/// An observation may also read the successful deployment it actually observed.
+fn deployment_recovery(
+    db: &Connection,
+    attempt: &str,
+    issue: &str,
+    definition: &str,
+    dispatcher: &str,
+) -> Result<bool, HttpError> {
+    let publication: Option<String> = db.query_row(
+        "SELECT json_extract(d.input,'$.publication_receipt') FROM calls a
+         JOIN calls d ON d.id=CASE a.tool WHEN 'maintenance.deploy.v1' THEN a.id
+                         ELSE json_extract(a.input,'$.deployment_receipt') END
+         WHERE a.id=?1 AND a.job='flow-deployment' AND a.job=d.job
+           AND d.tool='maintenance.deploy.v1'
+           AND a.caller='participant:flow-native-delivery' AND d.caller=a.caller
+           AND a.state IN ('failed','succeeded')
+           AND (a.id=d.id OR (a.tool='maintenance.observe.v1' AND d.state='succeeded'))",
+        [attempt], |row| row.get::<_, Option<String>>(0),
+    ).optional().map_err(internal)?.flatten();
+    let Some(publication) = publication else { return Ok(false); };
+    let (reference, role) = match crate::case_check::disposable_build(db, &publication).map_err(internal)? {
+        Some((case, candidate)) if case == issue => (candidate["check"].as_str()
+            .ok_or_else(forbidden)?.to_owned(), "reviewer.flow.v1"),
+        Some(_) => return Ok(false),
+        None => (publication, "implementer.flow.v1"),
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls r ON r.id=o.report
+           JOIN assignment_calls link ON link.assignment=o.id
+           JOIN calls c ON c.id=link.invocation
+         WHERE o.issue=?1 AND o.definition=?2 AND o.dispatcher=?3
+           AND json_extract(o.request,'$.role')=?4 AND c.id=?5 AND c.state='succeeded'
+           AND c.tool=CASE ?4 WHEN 'reviewer.flow.v1' THEN 'case.check.v1' ELSE 'case.publish.v1' END
+           AND r.state='succeeded' AND json_extract(r.result,'$.outcome')='passed'
+           AND EXISTS(SELECT 1 FROM json_each(r.result,'$.evidence') WHERE value=c.id))",
+        params![issue, definition, dispatcher, role, reference], |row| row.get(0),
+    ).map_err(internal)
+}
+
+pub(crate) fn has_deployment_receipt(db: &Connection, assignment: &str, receipt: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls a ON a.id=json_extract(o.request,'$.deployment_failure')
+         WHERE o.id=?1 AND json_extract(o.request,'$.role')='deployer.flow.v1'
+           AND (a.id=?2 OR (a.tool='maintenance.observe.v1' AND json_extract(a.input,'$.deployment_receipt')=?2)))",
+        params![assignment, receipt], |row| row.get(0),
+    )
+}
+
 pub async fn start(
     State(h): State<Hub>,
     Extension(actor): Extension<Actor>,
@@ -289,6 +339,13 @@ pub async fn start(
         }
         if parent["awaiting_mediator"] == true && req.role != MEDIATOR_ROLE {
             return Err(conflict("blocked occurrence requires mediation"));
+        }
+    }
+    if let Some(attempt) = &req.deployment_failure {
+        if req.role != "deployer.flow.v1"
+            || !deployment_recovery(&tx, attempt, &req.issue, &req.definition, &dispatcher)?
+        {
+            return Err(forbidden());
         }
     }
     let batch_source = if crate::production_batch::is_batch_role(&req.role) {

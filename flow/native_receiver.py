@@ -429,7 +429,37 @@ class NativeTargets:
         if receipt["state"]!="succeeded":
             raise ValueError("native activation "+receipt["state"]+": "+str(receipt.get("detail")))
 
-    def deploy(self, work, target, host):
+    @staticmethod
+    def deployment_snapshot(host, transaction=None):
+        def selection(value):
+            return {key: value[key] for key in ("release_id", "schema_version", "generation", "artifact_sha256")
+                    if key in value} if isinstance(value, dict) else None
+
+        snapshot = {"host": host.name, "serving": None, "selected": None}
+        try:
+            config = read(host/"host.json")
+            snapshot["host"] = config["host_id"]
+            api = Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
+            value = api.call("GET", "/hub")
+            snapshot["serving"] = {key: value[key] for key in ("hub","release","schema_version","generation","draining")}
+        except (OSError, ValueError, KeyError):
+            pass  # A journal selection alone cannot confirm the currently serving instance.
+        try:
+            journal = read(host/"journal.json")
+            snapshot.update(selected=selection(journal["selected"]), pending=bool(journal["pending"]))
+            if transaction:
+                recorded = journal["transactions"].get(transaction, {})
+                snapshot["transaction"] = {"id": transaction, "phase": recorded.get("phase"),
+                                           "previous": selection(recorded.get("previous"))}
+        except (OSError, ValueError, KeyError):
+            pass
+        return snapshot
+
+    def track_target(self, recovery, host):
+        if recovery is not None and recovery.get("host") != host:
+            recovery.update(host=host, before=self.deployment_snapshot(host))
+
+    def deploy(self, work, target, host, recovery=None):
         inputs=work["input"]
         publication_id=identifier(inputs["publication_receipt"])
         publication_record, publication = reviewed_candidate(self.core, publication_id, allow_preflight=target=="disposable")
@@ -466,6 +496,7 @@ class NativeTargets:
             if target != "disposable" or not checks or not self.disposable.pool:
                 raise ValueError("fresh targets are restricted to reviewed disposable checks")
             host = self.disposable.fresh_host(origin["issue"],publication_id,stage["fresh_target"])
+            self.track_target(recovery, host)
         if stage["commit"]!=publication["commit"]:
             raise ValueError("prepared release does not match the reviewed commit")
         if "artifact_sha256" in publication and stage["artifact_sha256"]!=publication["artifact_sha256"]:
@@ -486,6 +517,8 @@ class NativeTargets:
         request=directory/(target+".json")
         signature=directory/(target+".sig")
         signed=read(request)
+        if recovery is not None:
+            recovery["transaction"] = identifier(signed["transaction_id"])
         if signed["release_id"]!=stage["publication"] or signed["manifest_sha256"]!=stage["manifest_sha256"] or signed["release_evidence_sha256"]!=stage["release_evidence_sha256"]:
             raise ValueError("signed activation differs from the prepared release")
         if checks:
@@ -494,6 +527,8 @@ class NativeTargets:
             if not stage.get("schema_observation") and ("drain_seconds" in signed
                     or stage["schema_version"] != read(host/"journal.json")["selected"]["schema_version"]):
                 raise installed.HandoffError("Deployer", "Schema-changing recipe delivery requires a reviewed schema observation.")
+        if recovery is not None:
+            recovery["phase"] = "activation"
         if target == "production" or "drain_seconds" in signed:
             tx=identifier(signed["transaction_id"])
             incoming=host/"approvals"
@@ -522,6 +557,8 @@ class NativeTargets:
                 self.rehearsal.lose_reply(checks, "install", work["attempt"], signed["transaction_id"])
         result={"release":stage["publication"],"commit":publication["commit"],"artifact_sha256":stage["artifact_sha256"],
                 "publication_receipt":publication_id}
+        if recovery is not None:
+            recovery["phase"] = "observation"
         _, state=self.inspect(host,result)
         if "drain_seconds" in signed:
             transaction=read(host/"journal.json")["transactions"][signed["transaction_id"]]
@@ -971,7 +1008,7 @@ class NativeTargets:
             result["probe_result"] = stored["result"]
         return result
 
-    def observe(self, work, target, host):
+    def observe(self, work, target, host, recovery=None):
         tool="maintenance.promote.v1" if target=="production" else "maintenance.deploy.v1"
         deployed=self.receipt(work["input"]["deployment_receipt"],tool)
         directory = self.approvals / identifier(deployed["publication_receipt"])
@@ -986,6 +1023,7 @@ class NativeTargets:
                     raise installed.HandoffError("Deployer", "Deployment receipt differs from the reviewed build.")
                 if deployed.get("fresh_target"):
                     host = self.disposable.fresh_host(case["issue"],deployed["publication_receipt"],deployed["fresh_target"])
+                    self.track_target(recovery, host)
                 steps = self.packaged_checks(directory, checks)
                 return self.observe_checks(work, host, deployed, checks, steps)
         api, state = self.inspect(host, deployed)
@@ -1081,7 +1119,7 @@ class NativeTargets:
         self.disposable.pool.release(checks["issue"],deployment["publication_receipt"])
         return {"issue":checks["issue"],"slot":deployment["fresh_target"],"released":True}
 
-    def run(self, work):
+    def run(self, work, recovery=None):
         if work["tool"] == "maintenance.release-disposable.v1":
             return self.release_fresh(work)
         if work["tool"].startswith("maintenance.batch-"):
@@ -1092,7 +1130,10 @@ class NativeTargets:
             raise ValueError("production batch receiver cannot run individual deployments")
         target,mutating=OPERATIONS[work["tool"]]
         host=self.hosts[target]
-        return self.deploy(work,target,host) if mutating else self.observe(work,target,host)
+        self.track_target(recovery, host)
+        if mutating:
+            return self.deploy(work,target,host,recovery)
+        return self.observe(work,target,host,recovery)
 
 
 def cycle(db, receiver, targets):
@@ -1106,14 +1147,21 @@ def cycle(db, receiver, targets):
             raise ValueError("native receiver attempt changed")
     else:
         attempt=work["attempt"]
+        recovery = None
+        if work["tool"] in ("maintenance.deploy.v1", "maintenance.observe.v1"):
+            recovery = {"phase": "preparation" if work["tool"] == "maintenance.deploy.v1" else "observation"}
         try:
-            outcome=encode(targets.run(work))
+            result = targets.run(work, recovery) if recovery is not None else targets.run(work)
         except HTTPError as error:
             if error.code>=500:
                 raise
-            outcome=encode({"error":error.read(512).decode(errors="replace")})
+            result = {"error": error.read(512).decode(errors="replace") or f"HTTP {error.code}"}
         except (KeyError,ValueError,subprocess.CalledProcessError) as error:
-            outcome=encode({"error":str(error)[:512]})
+            result = {"error": str(error).encode()[:512].decode(errors="ignore") or type(error).__name__}
+        if recovery and "host" in recovery and "error" in result:
+            after = targets.deployment_snapshot(recovery["host"], recovery.get("transaction"))
+            result["target_evidence"] = {"before":recovery["before"], "after":after, "phase":recovery["phase"]}
+        outcome = encode(result)
         # Missing staging files and service interruptions leave the attempt open.
         with db:
             db.execute("INSERT INTO deliveries VALUES(?,?,?)",(work["id"],attempt,outcome))
