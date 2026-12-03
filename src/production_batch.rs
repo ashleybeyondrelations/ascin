@@ -666,7 +666,14 @@ struct MissingUtility {
 }
 
 fn requested_utility(batch: &Value, outcome: &Value) -> Option<MissingUtility> {
-    let request: MissingUtility = serde_json::from_str(outcome["detail"].as_str()?).ok()?;
+    let detail: Value = serde_json::from_str(outcome["detail"].as_str()?).ok()?;
+    let request = match detail.get("utility_requests") {
+        Some(requests) => {
+            let [request] = requests.as_array()?.as_slice() else { return None };
+            serde_json::from_value::<MissingUtility>(request.clone()).ok()?
+        }
+        None => serde_json::from_value::<MissingUtility>(detail).ok()?,
+    };
     let needs_check = batch["members"].as_array()?.iter().any(|member|
         member["issue"] == request.issue
             && member["batch_acceptance"]["plan"]["assertions"].as_array()
@@ -932,6 +939,11 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
     if batch["stage"] == "combined-accepting" && batch["proof"]["verify"]["result"]["deferred_programs"].is_object() {
         evidence["programs"] = batch["proof"]["verify"]["result"]["deferred_programs"].clone();
         evidence["program_results"] = batch["proof"]["program_results"].clone();
+        for capability in ["program_actions", "program_utilities"] {
+            if let Some(enrolled) = batch["proof"]["verify"]["result"].get(capability) {
+                evidence[capability] = enrolled.clone();
+            }
+        }
     }
     Ok(evidence)
 }
@@ -1802,6 +1814,27 @@ mod tests {
         ).unwrap();
         db.execute_batch(include_str!("production_batch.sql")).unwrap();
         db
+    }
+
+    #[test]
+    fn planner_utility_request_survives_batched_diagnostic_details() {
+        let batch = json!({"members":[{
+            "issue":"status",
+            "batch_acceptance":{"plan":{"assertions":["receipt-comparison"]}}
+        }]});
+        let request = json!({"utility":"utility.compare-status.v1","issue":"status",
+            "assertion":"receipt-comparison","purpose":"Compare observed receipt IDs."});
+        let blocked = |detail: Value| json!({"outcome":"blocked","detail":detail.to_string()});
+        assert!(requested_utility(&batch,&blocked(request.clone())).is_some());
+        let diagnostic = json!({"decision":"Need a reusable comparison.",
+            "utility_requests":[request.clone()],"open_assertions":["receipt-comparison"]});
+        assert!(requested_utility(&batch,&blocked(diagnostic.clone())).is_some());
+        let mut invalid = diagnostic;
+        invalid["utility_requests"] = json!([request.clone(), request.clone()]);
+        assert!(requested_utility(&batch,&blocked(invalid.clone())).is_none());
+        invalid["utility_requests"] = json!([request]);
+        invalid["utility_requests"][0]["assertion"] = json!("not-approved");
+        assert!(requested_utility(&batch,&blocked(invalid)).is_none());
     }
 
     fn eligible_issue(db: &Connection, issue: &str, publication: &str) {

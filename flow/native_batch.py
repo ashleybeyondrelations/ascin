@@ -302,6 +302,12 @@ class BatchTargets:
                 catalog[name] = {key:action[key] for key in ("inputs", "fields")}
             catalog.update(self.scenario_utilities())
             composition["scenario_actions"] = catalog
+            if program_policy := self.program_policy():
+                composition["program_capabilities"] = {
+                    "identities":{name:scope["routes"] for name,scope in program_policy["identities"].items()},
+                    "fixture_actions":program_policy.get("fixture", {}).get("actions", []),
+                    "restart":bool(program_policy.get("restart")),
+                }
         return {**composition,"main":input["main"],"membership_sha256":input["membership_sha256"]}
 
     def scenario_utilities(self):
@@ -563,9 +569,10 @@ class BatchTargets:
             steps = decoded["steps"]
             if any(step["operation"] == "fixture.handoff-marker.v1" for step in steps):
                 raise ValueError("the individual handoff rehearsal marker cannot prove batch behavior")
-            return {"recipe":ref, "steps":steps}, decoded.get("scenarios", {}), decoded.get("programs", [])
+            return {"recipe":ref, "steps":steps}, decoded
 
-        combined_recipe, scenarios, programs = recipe(combined, "combined", combined=True)
+        combined_recipe, decoded = recipe(combined, "combined", combined=True)
+        scenarios, programs = decoded.get("scenarios", {}), decoded.get("programs", [])
         recipes = {"members":{}, "combined":combined_recipe}
         obligations = {member["issue"]:member["batch_acceptance"] for member in input["members"]
                        if member.get("batch_acceptance")}
@@ -574,6 +581,14 @@ class BatchTargets:
         if programs and not self.program_policy():
             raise ValueError("disposable test programs require an enrolled fixture policy")
         utilities = self.scenario_utilities() if obligations else {}
+        if names := decoded.get("program_actions"):
+            actions = self.policy.get("batch_scenario_actions", {})
+            recipes["program_actions"] = {name:batch_scenario.checked_action(actions, name) for name in names}
+        selected_utilities = decoded.get("program_utilities", [])
+        if not set(selected_utilities) <= utilities.keys():
+            raise ValueError("register the selected Batch Test Acceptor utilities before review")
+        if selected_utilities:
+            recipes["program_utilities"] = {name:utilities[name] for name in selected_utilities}
         for member in input["members"]:
             issue = member["issue"]
             verify = self.core.call("GET","/invocations/"+member["disposable_verification"])
@@ -854,6 +869,10 @@ class BatchTargets:
             verified["flow_runtime"] = self.verify_runtime(api,plan["flow_runtime"],selected,batch)
         if deferred:
             verified["deferred_programs"] = deferred
+            for capability in ("program_actions", "program_utilities"):
+                if enrolled := recipes.get(capability):
+                    verified[capability] = {name:{key:entry[key] for key in ("inputs", "fields")}
+                                            for name,entry in enrolled.items()}
         write_once(self.plan_path(batch).with_name("verified.json"),verified)
         return verified
 
@@ -885,9 +904,14 @@ class BatchTargets:
         binding = {"issue":issue,"batch":batch["id"],"hub":observed["hub"],"target":selection,"recipe":ref}
         ledger = self.plan_path(batch).parent/"programs"/ident
         broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
-                                      restart_unit=self.runtime_policy()["unit"] if policy.get("restart") else None)
+                                      restart_unit=self.runtime_policy()["unit"] if policy.get("restart") else None,
+                                      actions=plan["recipes"].get("program_actions"))
+        utilities = plan["recipes"].get("program_utilities", {})
+        def utility(ident, request, completed):
+            return acceptance_program.use_utility(self.core, utilities, binding, ident, request, completed)
         steps = acceptance_program.run(source,binding,member["batch_acceptance"]["plan"]["assertions"],
-                                       execute=broker.execute,retain=write_once,directory=ledger)
+                                       execute=broker.execute,retain=write_once,directory=ledger,
+                                       **({"utility":utility} if utilities else {}))
         if self.current(self.host,selection_id)[1] != selection:
             raise ValueError("disposable changed while the test program ran")
         return {"member":issue,"verification":verified["id"],"passed":True,

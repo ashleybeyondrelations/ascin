@@ -27,7 +27,9 @@ PROGRAM_ACCEPTOR = {
                   "test programs from batch_evidence.programs. To run one, report blocked with JSON "
                   '{"test_member":"member issue","recipe":{"invocation":"...","sha256":"...","size":123}}. '
                   "Use the reviewed Tester program, or write the case-specific Python program and export it "
-                  "with artifact.put.v1. Read flow/acceptance_program.py for the protocol. Inspect the "
+                  "with artifact.put.v1. Read flow/acceptance_program.py for the protocol. The reviewed "
+                  "actions in batch_evidence.program_actions collect observations. The reviewed utilities in "
+                  "batch_evidence.program_utilities compare earlier disposable outputs. Inspect the "
                   "receiver receipt for every installed test before passing."
 }
 
@@ -565,25 +567,27 @@ class Flow:
                 if any(member.get("batch_acceptance") for member in batch["members"]):
                     if decision["step"] == "plan_checks":
                         context["instruction"] += (
-                            " List members whose acceptance will use Tester-authored programs in the programs "
-                            "array of the combined recipe. If a member already has a runnable declarative "
-                            "scenario, add a scenarios object keyed by issue ID for those members. The "
-                            "batch_acceptance plans. For each, supply ordered steps with id (exact assertion ID), "
-                            "action (an enrolled alias from the composition receipt's scenario_actions or an "
-                            "approved utility in batch_evidence.utility_requests), arguments "
-                            "object, field and equals. Arguments can be scalars or a reference to an enrolled earlier output "
-                            'like {"from":"scope-gate","field":"gate"}. '
-                            "Keep the ordinary combined interaction steps. If an approved assertion needs a reusable "
-                            "comparison or transformation of existing observations, report blocked with JSON detail "
-                            "containing utility (a stable tool ID like utility.compare-notice.v1), issue (member ID), "
-                            "assertion (the exact approved assertion ID), and purpose (the expected computation and "
-                            "inputs). Inspect composition and include any partial recipe artifact. Flow will open "
-                            "the utility case and return to this same candidate after enrollment. An operation that "
-                            "needs new host access goes through the relevant disposable runner's normal approval. "
-                            "For a callback plan, start the fixture once, wait for the required gate using flow-stage, "
-                            "check owner-notice with kind scope and the gate output, call continue-owner with that same "
-                            "gate, then wait for the passing Acceptor report and check owner-notice with kind acceptance "
-                            "and that report if the plan requires the final notice.")
+                            " Use the combined recipe's programs array for every member whose approved "
+                            "assertions need to run as a program. Include a member there even when Tester "
+                            "left its program to Batch Test Acceptor. The installed runner will bind it to "
+                            "the reviewed target; the assertions must still pass before publication. "
+                            "Use scenarios instead only for members with runnable declarative steps. "
+                            "Each scenario supplies the exact assertion IDs and enrolled actions from the "
+                            "composition receipt, with arguments, field and equals. Arguments may refer "
+                            'to an earlier enrolled output using {"from":"earlier-step","field":"value"}. '
+                            "List any enrolled observation actions and utilities needed by programs in "
+                            "program_actions and program_utilities, respectively. "
+                            "Keep the deterministic combined steps. For a one-member batch these can "
+                            "bind the serving release with hub.field.v1; the member's behavior still "
+                            "needs its installed acceptance receipts. "
+                            "If an approved assertion needs an unregistered comparison of observations "
+                            "the runner can already collect, report blocked with this JSON detail shape: "
+                            '{"utility":"utility.compare-observation.v1","issue":"member issue",'
+                            '"assertion":"approved assertion ID","purpose":"inputs and expected comparison"}. '
+                            "Use exactly one request and cite the composition inspection and any partial "
+                            "recipe artifact. Flow will open the utility case and resume this plan after "
+                            "enrollment. Missing authority or data collection belongs to the disposable "
+                            "runner. Preserve that prerequisite and the affected assertion in the report.")
                     elif decision["step"] == "review":
                         context["instruction"] += " Check the deferred plans and enrolled scenario actions against the exact combined recipe."
                     elif decision["step"] == "accept_combined":

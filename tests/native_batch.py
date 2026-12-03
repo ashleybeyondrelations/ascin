@@ -46,6 +46,74 @@ class BatchNative(unittest.TestCase):
                     self.assertEqual(len(results[0]["receipts"]),len(operations))
                 self.assertEqual(len(recorded),len(operations))
 
+    def test_deferred_program_uses_reviewed_utility_and_carries_both_observations(self):
+        from acceptance_program import FixtureBroker, run, use_utility
+        from batch_scenario import checked_action
+
+        tool = "utility.match-observation.v1"
+        implementation = {"tool":tool, "activation":"evidence", "revision":"approved", "commit":"b"*40}
+        utilities = {tool:{
+            "inputs":["left","right"], "required":["left","right"], "fields":["matches"],
+            "implementation":implementation,
+        }}
+        source = """
+import json
+import sys
+
+def call(message):
+    print(json.dumps(message))
+    return json.loads(sys.stdin.readline())
+
+json.loads(sys.stdin.readline())
+for name in ("left", "right"):
+    call({"id":name, "operation":"action", "action":"observe", "arguments":{}})
+result = call({"id":"compare", "operation":"utility", "tool":"utility.match-observation.v1", "arguments":{
+    "left":{"from":"left","field":"revision"}, "right":{"from":"right","field":"revision"}
+}})
+assert result["fields"]["matches"] is True
+print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":["compare"]}]}))
+"""
+        registry = Mock()
+
+        def core(method, path, body):
+            if path.startswith("/jobs/"):
+                return {}
+            self.assertEqual(body["input"], {"left":10,"right":10})
+            self.assertEqual(body["expected_tool_revision"], "approved")
+            return {"id":path.rsplit("/",1)[1], "tool":tool, "job":{"id":body["job"]},
+                    "state":"succeeded", "implementation":{"revision":"approved","commit":"b"*40},
+                    "result":{"matches":True}}
+
+        registry.call.side_effect = core
+        binding = {"target":{"generation":1},"issue":"member","recipe":"reviewed-recipe"}
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            fixture = target/"observe"
+            fixture.write_text("#!/usr/bin/python3\nimport json, sys\nresult = json.load(sys.stdin)\n"
+                "print(json.dumps({'request_id':result['request_id'], 'fields':{'revision':10},"
+                "'receipts':['test-receipt']}))\n")
+            fixture.chmod(0o700)
+            policy = {"observe":{"program":str(fixture),"inputs":[],"fields":["revision"],
+                                 "receipt_tools":["flow.status.v1"]}}
+            api = Mock()
+            api.call.return_value = {"id":"test-receipt","tool":"flow.status.v1","state":"succeeded"}
+            broker = FixtureBroker(api,{},binding,target,write_once,
+                                   actions={"observe":checked_action(policy,"observe")})
+            with self.assertRaisesRegex(ValueError, "outside the reviewed"):
+                broker.execute("test",{"id":"deny","operation":"action","action":"unreviewed","arguments":{}})
+            for _ in range(2):
+                steps = run(source,binding,["receipts-agree"],execute=broker.execute,
+                            retain=write_once,directory=target,
+                            utility=lambda *args:use_utility(registry,utilities,binding,*args))
+                receipts = steps[0]["receipts"]
+                self.assertEqual([r["request"]["id"] for r in receipts],["left","right","compare"])
+                self.assertEqual(receipts[-1]["result"]["utility"]["revision"],"approved")
+        self.assertEqual(registry.call.call_count,2)
+        with self.assertRaisesRegex(ValueError,"must consume"):
+            use_utility(registry,utilities,binding,"test-step",{
+                "id":"compare", "operation":"utility", "tool":tool, "arguments":{"left":10,"right":10},
+            },{})
+
     def test_release_receipt_delivers_without_the_stage_watcher(self):
         from native_receiver import DisposablePreparation
 
@@ -476,6 +544,19 @@ class BatchNative(unittest.TestCase):
             combined_artifact(combined)
             with self.assertRaisesRegex(ValueError,"exactly the members"):
                 runtime.readiness("ready", inputs, batch)
+            tool = "utility.match-observation.v1"
+            utility = {"inputs":["left", "right"], "required":["left", "right"], "fields":["matches"],
+                       "implementation":{"tool":tool, "revision":"checked", "commit":"b"*40}}
+            runtime.policy["test_programs"] = {"hub":"scratch", "identities":{}}
+            combined_artifact({**combined, "programs":["member"], "program_actions":["observe"],
+                               "program_utilities":[tool]})
+            with self.assertRaisesRegex(ValueError, "register the selected"):
+                runtime.readiness("ready", inputs, batch)
+            runtime.scenario_utilities = Mock(return_value={tool:utility})
+            deferred = runtime.readiness("ready", inputs, batch)
+            self.assertEqual(deferred["recipes"]["members"]["member"], {"batch_acceptance":plan,"program":None})
+            self.assertEqual(deferred["recipes"]["program_utilities"], {tool:utility})
+            self.assertEqual(deferred["recipes"]["program_actions"]["observe"]["receipt_tools"], ["flow.notice.v1"])
             combined_artifact({**combined, "scenarios":{"member":steps}})
             with self.assertRaisesRegex(ValueError,"outside the action policy"):
                 batch_scenario.prepare([{**steps[0],"arguments":{"url":"https://invalid"}}, steps[1]],

@@ -75,6 +75,68 @@ def prepare(spec, assertions, actions, utilities=None):
     return {"steps":spec, "actions":bound}
 
 
+def run_utility(registry, action, request, arguments):
+    implementation = action["implementation"]
+    if (not set(action["required"]) <= arguments.keys() <= set(action["inputs"])
+            or not all(scalar(value) for value in arguments.values())):
+        raise ValueError("utility arguments are outside its enrolled schema")
+    run_id = "batch-utility-" + digest([request, implementation])[:40]
+    job = run_id + "-job"
+    registry.call("PUT", "/jobs/" + job, {"receiver":"ascin.coordination",
+                  "job_type":"use." + implementation["tool"]})
+    receipt = registry.call("PUT", "/invocations/" + run_id,
+                            {"job":job, "tool":implementation["tool"], "input":arguments,
+                             "expected_tool_revision":implementation["revision"]})
+    if receipt["state"] in ("queued", "running", "remote-queued", "remote-running"):
+        raise TimeoutError("waiting for the approved batch utility")
+    if (receipt.get("id") != run_id or receipt.get("tool") != implementation["tool"]
+            or receipt.get("job", {}).get("id") != job or receipt["state"] != "succeeded"
+            or receipt.get("implementation") != {key:implementation[key] for key in ("revision", "commit")}):
+        raise ValueError("batch utility did not settle on the reviewed revision")
+    fields = receipt.get("result")
+    if (not isinstance(fields, dict) or not set(fields).issubset(action["fields"])
+            or not all(scalar(value) for value in fields.values())):
+        raise ValueError("batch utility returned invalid evidence")
+    return fields, {"receipt":run_id, **implementation}
+
+
+def observe(api, action, request, saved=None):
+    ident = request["step"]
+    if saved is None:
+        command = [action["program"]]
+        for field in ("program", "config"):
+            if field in action and file_digest(Path(action[field]).read_bytes()) != action[field+"_sha256"]:
+                raise ValueError("an enrolled scenario action changed after batch review")
+        if "config" in action:
+            command.append(action["config"])
+        reply = subprocess.run(command, input=encode(request), text=True, capture_output=True,
+                               timeout=40, env={"PATH":"/usr/bin:/bin"})
+        if reply.returncode == 75:
+            raise TimeoutError(f"waiting for batch scenario assertion {ident}")
+        if reply.returncode or len(reply.stdout.encode()) > 16384:
+            raise ValueError(f"enrolled scenario action failed at {ident}")
+        result = json.loads(reply.stdout)
+    else:
+        result = saved
+    if (not isinstance(result, dict) or set(result) != {"request_id", "fields", "receipts"}
+            or result["request_id"] != request["request_id"] or not isinstance(result["fields"], dict)
+            or not set(result["fields"]).issubset(action["fields"])
+            or not all(scalar(value) for value in result["fields"].values())
+            or not isinstance(result["receipts"], list)
+            or not 1 <= len(result["receipts"]) <= 16
+            or not all(isinstance(ref, str) and re.fullmatch(r"[A-Za-z0-9-]{1,96}", ref)
+                       for ref in result["receipts"])):
+        raise ValueError(f"batch scenario assertion {ident} has no bounded evidence")
+    receipts = []
+    for ref in result["receipts"]:
+        receipt = api.call("GET", "/invocations/"+ref)
+        if (receipt.get("id") != ref or receipt.get("state") != "succeeded"
+                or receipt.get("tool") not in action["receipt_tools"]):
+            raise ValueError(f"batch scenario assertion {ident} lacks a settled enrolled receipt")
+        receipts.append({"id":ref,"tool":receipt["tool"]})
+    return result, receipts
+
+
 def run(api, prepared, identity, ledger, *, read, retain, registry=None):
     observations = []
     values, fields = {}, {}
@@ -104,66 +166,27 @@ def run(api, prepared, identity, ledger, *, read, retain, registry=None):
                          for receipt in observation["receipts"]]
             if not inherited:
                 raise ValueError(f"utility {ident} has no installed source evidence")
-            run_id = "batch-utility-" + digest([request, implementation])[:40]
-            job = run_id + "-job"
-            registry.call("PUT", "/jobs/"+job, {"receiver":"ascin.coordination",
-                          "job_type":"use."+implementation["tool"]})
-            receipt = registry.call("PUT", "/invocations/"+run_id,
-                                    {"job":job, "tool":implementation["tool"], "input":arguments,
-                                     "expected_tool_revision":implementation["revision"]})
-            if receipt["state"] in ("queued", "running", "remote-queued", "remote-running"):
-                raise TimeoutError(f"waiting for batch scenario utility {ident}")
-            if (receipt.get("id") != run_id or receipt.get("tool") != implementation["tool"]
-                    or receipt.get("job", {}).get("id") != job or receipt["state"] != "succeeded"
-                    or receipt.get("implementation") != {k:implementation[k] for k in ("revision", "commit")}):
-                raise ValueError(f"scenario utility {ident} did not settle on the reviewed revision")
-            fields_result = receipt.get("result")
-            if (not isinstance(fields_result, dict) or not set(fields_result).issubset(action["fields"])
-                    or not all(scalar(value) for value in fields_result.values()) or step["field"] not in fields_result):
+            fields_result, utility = run_utility(registry, action, request, arguments)
+            if step["field"] not in fields_result:
                 raise ValueError(f"scenario utility {ident} returned invalid evidence")
             actual, expected = fields_result[step["field"]], step["equals"]
             if type(actual) is not type(expected) or actual != expected:
                 raise ValueError(f"installed batch behavior failed assertion {ident}")
             observations.append({"id":ident, "action":step["action"], "field":step["field"],
                                  "observed":actual, "passed":True, "receipts":inherited,
-                                 "utility":{"receipt":run_id, **implementation}})
+                                 "utility":utility})
             values[ident], fields[ident] = actual, fields_result
             continue
         if path.exists():
             saved = read(path)
             if saved["request"] != request:
                 raise ValueError("saved scenario operation has a different binding")
-            result = saved["result"]
+            saved = saved["result"]
         else:
-            command = [action["program"]]
-            for field in ("program", "config"):
-                if field in action and file_digest(Path(action[field]).read_bytes()) != action[field+"_sha256"]:
-                    raise ValueError("an enrolled scenario action changed after batch review")
-            if "config" in action:
-                command.append(action["config"])
-            reply = subprocess.run(command, input=encode(request), text=True, capture_output=True,
-                                   timeout=40, env={"PATH":"/usr/bin:/bin"})
-            if reply.returncode == 75:
-                raise TimeoutError(f"waiting for batch scenario assertion {ident}")
-            if reply.returncode or len(reply.stdout.encode()) > 16384:
-                raise ValueError(f"enrolled scenario action failed at {ident}")
-            result = json.loads(reply.stdout)
-        if (not isinstance(result, dict) or set(result) != {"request_id", "fields", "receipts"}
-                or result["request_id"] != request["request_id"] or not isinstance(result["fields"], dict)
-                or not set(result["fields"]).issubset(action["fields"])
-                or not all(scalar(value) for value in result["fields"].values())
-                or step["field"] not in result["fields"] or not isinstance(result["receipts"], list)
-                or not 1 <= len(result["receipts"]) <= 16
-                or not all(isinstance(ref, str) and re.fullmatch(r"[A-Za-z0-9-]{1,96}", ref)
-                           for ref in result["receipts"])):
-            raise ValueError(f"batch scenario assertion {ident} has no bounded evidence")
-        receipts = []
-        for ref in result["receipts"]:
-            receipt = api.call("GET", "/invocations/"+ref)
-            if (receipt.get("id") != ref or receipt.get("state") != "succeeded"
-                    or receipt.get("tool") not in action["receipt_tools"]):
-                raise ValueError(f"batch scenario assertion {ident} lacks a settled enrolled receipt")
-            receipts.append({"id":ref,"tool":receipt["tool"]})
+            saved = None
+        result, receipts = observe(api, action, request, saved)
+        if step["field"] not in result["fields"]:
+            raise ValueError(f"batch scenario assertion {ident} lacks the enrolled field")
         actual, expected = result["fields"][step["field"]], step["equals"]
         if type(actual) is not type(expected) or actual != expected:
             raise ValueError(f"installed batch behavior failed assertion {ident}")

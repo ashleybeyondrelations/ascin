@@ -11,6 +11,8 @@ import time
 from urllib.error import HTTPError
 
 from ascin_flow import Client, digest, encode
+from batch_scenario import observe, run_utility
+from installed_checks import scalar
 
 
 MAX_MESSAGE = 32768
@@ -19,10 +21,11 @@ HTTP_PATH = re.compile(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
 
 
 class FixtureBroker:
-    def __init__(self, api, policy, binding, directory, retain, *, restart_unit=None):
+    def __init__(self, api, policy, binding, directory, retain, *, restart_unit=None, actions=None):
         self.api, self.policy, self.directory = api, policy, directory
         self.binding = binding
         self.retain, self.restart_unit = retain, restart_unit
+        self.actions = actions or {}
 
     def execute(self, ident, request):
         operation = request.get("operation")
@@ -32,6 +35,16 @@ class FixtureBroker:
             return self.restart(ident)
         if operation == "fixture" and set(request) == {"id","operation","action","arguments"}:
             return self.fixture(ident, request)
+        if operation == "action" and set(request) == {"id","operation","action","arguments"}:
+            name, arguments = request["action"], request["arguments"]
+            action = self.actions.get(name) if isinstance(name, str) else None
+            if (not action or not isinstance(arguments, dict) or not arguments.keys() <= set(action["inputs"])
+                    or not all(scalar(value) for value in arguments.values())):
+                raise ValueError("action is outside the reviewed disposable program")
+            result, receipts = observe(self.api, action,
+                {**self.binding, "combined_recipe":self.binding["recipe"], "request_id":ident,
+                 "step":request["id"], "operation":name, "arguments":arguments})
+            return {"fields":result["fields"], "receipts":receipts}
         raise ValueError("test operation is outside the enrolled disposable policy")
 
     def request(self, request):
@@ -91,6 +104,37 @@ class FixtureBroker:
         return {"fields":fields,"receipts":receipts}
 
 
+def use_utility(registry, utilities, binding, ident, request, completed):
+    if set(request) != {"id", "operation", "tool", "arguments"}:
+        raise ValueError("invalid disposable utility call")
+    tool, inputs = request["tool"], request["arguments"]
+    if not isinstance(tool, str) or tool not in utilities or not isinstance(inputs, dict):
+        raise ValueError("utility is outside the reviewed program")
+    arguments, sources = {}, {}
+    for key, value in inputs.items():
+        if scalar(value):
+            arguments[key] = value
+            continue
+        if (not isinstance(value, dict) or set(value) != {"from", "field"}
+                or not all(isinstance(item, str) for item in value.values())
+                or value["from"] not in completed):
+            raise ValueError("utility inputs must reference an earlier observation field")
+        source = completed[value["from"]]
+        if source["request"]["operation"] not in ("request", "fixture", "action"):
+            raise ValueError("utility inputs must cite disposable observations")
+        observed = source["result"]
+        fields = observed.get("fields", observed.get("body")) if isinstance(observed, dict) else None
+        if not isinstance(fields, dict) or value["field"] not in fields:
+            raise ValueError("utility input field was not observed")
+        arguments[key] = fields[value["field"]]
+        sources[value["from"]] = source["id"]
+    if not sources:
+        raise ValueError("a disposable utility must consume an earlier observation")
+    fields, receipt = run_utility(registry, utilities[tool], {"binding":binding, "id":ident,
+                                  "sources":sources, "arguments":inputs}, arguments)
+    return {"fields":fields, "utility":receipt, "observations":list(sources.values())}
+
+
 def limits():
     resource.setrlimit(resource.RLIMIT_AS, (256 << 20, 256 << 20))
     resource.setrlimit(resource.RLIMIT_CPU, (20, 21))
@@ -98,7 +142,7 @@ def limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def run(source, binding, assertions, *, execute, retain, directory):
+def run(source, binding, assertions, *, execute, retain, directory, utility=None):
     """The program sees a private protocol, never the target token or host filesystem."""
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as files:
@@ -113,13 +157,13 @@ def run(source, binding, assertions, *, execute, retain, directory):
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                 preexec_fn=limits) as process:
             try:
-                return exchange(process, binding, assertions, execute, retain, directory)
+                return exchange(process, binding, assertions, execute, retain, directory, utility)
             finally:
                 if process.poll() is None:
                     process.kill()
 
 
-def exchange(process, binding, assertions, execute, retain, directory):
+def exchange(process, binding, assertions, execute, retain, directory, utility=None):
     deadline = time.monotonic() + 50
     completed = {}
     buffer = b""
@@ -166,8 +210,18 @@ def exchange(process, binding, assertions, execute, retain, directory):
                     raise ValueError("disposable test program did not exit successfully")
             except subprocess.TimeoutExpired as error:
                 raise ValueError("disposable test program exceeded its deadline") from error
-            return [{"id":step["id"],"passed":True,
-                     "receipts":[completed[ref] for ref in dict.fromkeys(step["evidence"])]} for step in results]
+            evidence = {receipt["id"]:receipt for receipt in completed.values()}
+            verified = []
+            for step in results:
+                receipts = {}
+                for ref in step["evidence"]:
+                    receipt = completed[ref]
+                    if receipt["request"]["operation"] == "utility":
+                        for observed in receipt["result"]["observations"]:
+                            receipts[observed] = evidence[observed]
+                    receipts[receipt["id"]] = receipt
+                verified.append({"id":step["id"],"passed":True,"receipts":list(receipts.values())})
+            return verified
         step = request.get("id")
         if (not isinstance(step,str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}",step)
                 or step in completed or len(completed) >= MAX_OPERATIONS):
@@ -180,7 +234,12 @@ def exchange(process, binding, assertions, execute, retain, directory):
                 raise ValueError("a retry changed the disposable test operation")
             result = saved["result"]
         else:
-            result = execute(invocation,request)
+            if request.get("operation") == "utility":
+                if utility is None:
+                    raise ValueError("this disposable program has no reviewed utilities")
+                result = utility(invocation, request, completed)
+            else:
+                result = execute(invocation,request)
             retain(path,{"request":request, "result":result})
         completed[step] = {"id":invocation,"tool":"disposable.test-operation","request":request,"result":result}
         reply(result)

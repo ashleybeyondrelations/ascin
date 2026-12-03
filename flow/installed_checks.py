@@ -179,7 +179,7 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
         recipe = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     except (ValueError, RecursionError) as error:
         raise HandoffError("Tester", "Recipe must contain valid UTF-8 JSON with unique fields.") from error
-    optional = {"scenarios", "programs"} if combined else set()
+    optional = {"scenarios", "programs", "program_utilities", "program_actions"} if combined else set()
     if (not isinstance(recipe, dict) or not {"schema", "steps"} <= set(recipe)
             or set(recipe)-{"schema", "steps"}-optional or recipe["schema"] != SCHEMA
             or ("scenarios" in recipe and not isinstance(recipe["scenarios"], dict))
@@ -188,6 +188,14 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
                 or len(set(recipe["programs"])) != len(recipe["programs"])))
             or not isinstance(recipe["steps"], list) or not 1 <= len(recipe["steps"]) <= 7):
         raise HandoffError("Tester", "Recipe needs the installed-check schema and one to seven steps.")
+    for field, pattern in (("program_actions", STEP_ID), ("program_utilities", r"utility\.[a-z0-9.-]+")):
+        if field not in recipe:
+            continue
+        names = recipe[field]
+        if (not recipe.get("programs") or not isinstance(names, list) or not 1 <= len(names) <= 16
+                or not all(isinstance(name, str) and len(name) <= 80 and re.fullmatch(pattern, name)
+                           for name in names) or len(set(names)) != len(names)):
+            raise HandoffError("Tester", f"{field} must list distinct reviewed program capabilities.")
     ids, fixtures = set(), 0
     for step in recipe["steps"]:
         if (not isinstance(step, dict) or set(step) != {"id", "operation", "field", "equals"}
