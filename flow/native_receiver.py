@@ -953,6 +953,8 @@ class NativeTargets:
         if not batch and installed.recipe_reference(recipe_tester, original) != recipe:
             raise installed.HandoffError("Reviewer", "The supplied recipe differs from this Tester's exported artifact.")
         reviewed, candidate = installed.reviewed(origin, original, recipe_tester, recipe, publication["patch"], batch)
+        if "source_regressions" not in binding:
+            reviewed.pop("source_regressions", None)
         expected = {**reviewed, "issue": origin["issue"], "definition": origin["definition"],
                     "target": {"kind": "disposable", "job": work["job"], "receiver": self.receiver},
                     "build": publication["build"], "artifact_sha256": publication["artifact_sha256"]}

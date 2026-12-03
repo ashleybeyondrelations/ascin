@@ -34,7 +34,8 @@ MIGRATION_MEDIATOR = {
 PROGRAM_ACCEPTOR = {
     "role":"batch-test-acceptor.flow.v2", "worker":"flow-batch-test-acceptor-v2",
     "profile":"terra-6.1-high.v1",
-    "instruction":"Independently inspect Verify and the member regressions. Run any outstanding approved "
+    "instruction":"Independently inspect Verify and every member source_regressions rerun receipt. "
+                  "Compare each digest to the exact Reviewer ledger. Run any outstanding approved "
                   "test programs from batch_evidence.programs. To run one, report blocked with JSON "
                   '{"test_member":"member issue","recipe":{"invocation":"...","sha256":"...","size":123}}. '
                   "Use the reviewed Tester program, or write the case-specific Python program and export it "

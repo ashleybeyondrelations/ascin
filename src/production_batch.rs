@@ -345,6 +345,16 @@ pub async fn eligible(
         "disposable_acceptance": input.acceptance, "disposable_occurrence": acceptor,
         "artifact_sha256": verification["artifact_sha256"],
     });
+    let approved_regressions = reviewed_regression_ledger(&tx,&publication)?;
+    if let Some(ledger) = deployment["installed_checks"].get("source_regressions") {
+        if verification["installed_checks"]["source_regressions"] != *ledger
+            || *ledger != approved_regressions || ledger.as_array().is_none_or(|items| items.is_empty()) {
+            return Err(conflict("reviewed source regression ledger differs from individual verification"));
+        }
+        member["source_regressions"] = ledger.clone();
+    } else if approved_regressions.as_array().is_some_and(|items| !items.is_empty()) {
+        member["source_regressions"] = approved_regressions;
+    }
     let obligation = &deployment["installed_checks"]["batch_acceptance"];
     if !obligation.is_null() || !verification["installed_checks"]["batch_acceptance"].is_null() {
         let checks = &deployment["installed_checks"];
@@ -505,7 +515,13 @@ fn admit_in(db: &Connection, actor: &Actor, id: &str, input: Trigger) -> Result<
             [issue], |r| r.get(0),
         ).optional().map_err(internal)?
             .ok_or_else(|| conflict("every selected issue must be eligible and available"))?;
-        let member = decode(&member)?;
+        let mut member = decode(&member)?;
+        if request["workflow_version"] == 4 && member.get("source_regressions").is_none() {
+            let ledger = reviewed_regression_ledger(db,&member["publication"])?;
+            if ledger.as_array().is_some_and(|items| !items.is_empty()) {
+                member["source_regressions"] = ledger;
+            }
+        }
         if !member["batch_acceptance"].is_null() && request["workflow_version"] != 4 {
             return Err(conflict("use a batch definition that enforces deferred installed checks"));
         }
@@ -981,6 +997,7 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
             "acceptance":member["disposable_acceptance"],"verification":observation,
             "regression":member["publication"]["regression"],"review_check":member["publication"]["check"],
             "recipe":verified["installed_checks"]["recipe"],"probe_result":verified["probe_result"],
+            "source_regressions":member["source_regressions"],
         });
         if !member["batch_acceptance"].is_null() {
             evidence["batch_acceptance"] = member["batch_acceptance"].clone();
@@ -1044,12 +1061,51 @@ fn required_inspections(batch: &Value, step: &str) -> Vec<String> {
             for member in members {
                 if let Some(issue) = member["issue"].as_str() {
                     required.push(&results[issue]["regression"]);
+                    if let Some(ledger) = results[issue]["source_regressions"].as_array() {
+                        for entry in ledger { required.push(&entry["rerun"]); }
+                    }
                 }
             }
         }
         _ => {}
     }
     required.into_iter().filter_map(|id| id.as_str().map(str::to_owned)).collect()
+}
+
+fn reviewed_regression_ledger(db: &Connection, publication: &Value) -> Result<Value, HttpError> {
+    let Some(check) = publication["check"].as_str() else { return Ok(json!([])); };
+    let mut query = db.prepare("SELECT c.id,c.result FROM assignment_calls origin
+        JOIN occurrences reviewer ON reviewer.id=origin.assignment
+        JOIN calls report ON report.id=reviewer.report AND report.state='succeeded'
+        JOIN json_each(report.result,'$.evidence') evidence
+        JOIN assignment_calls owned ON owned.assignment=reviewer.id AND owned.invocation=evidence.value
+        JOIN calls c ON c.id=owned.invocation AND c.tool='case.check.v1' AND c.state='succeeded'
+        WHERE origin.invocation=?1 AND json_extract(reviewer.request,'$.role')='reviewer.flow.v1' ORDER BY c.id").map_err(internal)?;
+    let rows = query.query_map([check], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
+        .map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+    let mut expected = Vec::new();
+    for (id, raw) in rows {
+        let result: Value = decode(&raw)?;
+        if result["passed"] == true && result["tree"] == publication["tree"]
+            && ((result["patch"] == publication["patch"] && result["base"] == publication["base"])
+                || (result["patch"].is_null() && result["base"] == publication["commit"]))
+            && hex(&result["regression"]["sha256"], &[64]) {
+            expected.push(json!({"check":id,"regression":result["regression"]}));
+        }
+    }
+    Ok(json!(expected))
+}
+
+fn source_regressions_match(db: &Connection, member: &Value, check: &Value, source: &Value) -> bool {
+    let Some(expected) = member.get("source_regressions") else { return true; };
+    let Some(ledger) = expected.as_array() else { return false; };
+    let Some(actual) = check["source_regressions"].as_array() else { return false; };
+    !ledger.is_empty() && actual.len() == ledger.len() && ledger.iter().zip(actual).all(|(approved, rerun)| {
+        approved["check"] == rerun["check"] && approved["regression"] == rerun["regression"]
+            && rerun["rerun"].as_str().and_then(|id| settled(db,id,"case.check.v1").ok())
+                .is_some_and(|result| result["passed"] == true && result["base"] == *source
+                    && result["regression"] == approved["regression"] && result["patch"].is_null())
+    })
 }
 
 fn checks_cover_members(batch: &Value, results: &Value, expected: impl Fn(&Value) -> bool) -> bool {
@@ -1616,7 +1672,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                                     let issue = member["issue"].as_str().unwrap_or_default();
                                     let binding = &readiness["recipes"]["members"][issue];
                                     let deferred = &result["deferred_programs"][issue];
-                                    check["passed"]!=true || if binding.get("program").is_some() {
+                                    check["passed"]!=true || !source_regressions_match(db,member,check,&source) || if binding.get("program").is_some() {
                                         check["deferred"] != true || deferred != binding
                                             || binding["batch_acceptance"] != member["batch_acceptance"]
                                     } else {
@@ -1922,6 +1978,15 @@ pub(crate) fn decision_context(
             }
         }
     }
+    for member in evidence["members"].as_array().ok_or_else(missing)? {
+        if let Some(ledger) = member["source_regressions"].as_array() {
+            for entry in ledger {
+                for field in [&entry["check"], &entry["regression"]["invocation"]] {
+                    if let Some(id) = field.as_str() { references.push(id.to_owned()); }
+                }
+            }
+        }
+    }
     for reference in [&evidence["compose"], &evidence["recipe"]["invocation"], &evidence["migration"],
         &evidence["migration_source"], &evidence["migration_artifact"]["invocation"],
         &evidence["migration_hold"]["readiness"]["id"],
@@ -2013,6 +2078,20 @@ pub(crate) fn acceptance_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_regression_gate_rejects_missing_or_mismatched_modern_proof() {
+        let db = Connection::open_in_memory().unwrap();
+        let member = json!({"source_regressions":[{"check":"approved","regression":{"sha256":"digest"}}]});
+        assert!(source_regressions_match(&db,&json!({}),&json!({}),&json!("source")));
+        assert!(!source_regressions_match(&db,&member,&json!({}),&json!("source")));
+        assert!(!source_regressions_match(&db,&member,&json!({"source_regressions":[]}),&json!("source")));
+        let check = json!({"source_regressions":[{"check":"other","regression":{"sha256":"digest"},"rerun":"check"}]});
+        assert!(!source_regressions_match(&db,&member,&check,&json!("source")));
+        let batch = json!({"members":[{"issue":"member"}],"proof":{"verify":{"result":{"member_results":{
+            "member":{"regression":"original","source_regressions":[{"rerun":"supplemental"}]}}}}}});
+        assert_eq!(required_inspections(&batch,"accept_combined"),vec!["original","supplemental"]);
+    }
 
     #[test]
     fn migration_collision_uses_migrator_and_a_distinct_mediated_retry() {

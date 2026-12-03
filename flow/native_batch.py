@@ -749,6 +749,7 @@ class BatchTargets:
                     raise ValueError("batch work opened on a different source pin")
             self.open(stage_job,"ascin.deployment.v1")
             checks={}
+            source_regressions={}
             for member in input["members"]:
                 issue=member["issue"]
                 review=self.core.call("GET","/invocations/"+member["publication"]["check"])
@@ -758,6 +759,21 @@ class BatchTargets:
                 if check["result"]["passed"] is not True or check["result"]["base"] != input["source"]:
                     raise ValueError("combined candidate failed the independent regression for "+issue)
                 checks[issue]=check["id"]
+                ledger = member.get("source_regressions")
+                if ledger is not None:
+                    if not isinstance(ledger, list) or not ledger:
+                        raise ValueError("missing reviewed source regressions for " + issue)
+                    reruns = []
+                    for position, approved in enumerate(ledger):
+                        regression = approved["regression"]
+                        rerun = self.reusable(prefix+"-r-"+digest([issue,position,approved])[:20],
+                                              test_job,"case.check.v1",{"regression":regression})
+                        result = rerun["result"]
+                        if (result.get("passed") is not True or result.get("base") != input["source"]
+                                or result.get("regression") != regression):
+                            raise ValueError("combined candidate failed reviewed regression for " + issue)
+                        reruns.append({**approved, "rerun":rerun["id"]})
+                    source_regressions[issue] = reruns
             checked=self.reusable(prefix+"-suite",build_job,"coordination.check.v1")
             built=self.reusable(prefix+"-binary",build_job,"coordination.build.v1")
             stages={}
@@ -801,7 +817,7 @@ class BatchTargets:
                                 "baseline":baseline,"rehearsal":rehearsal["id"]}
             build_dataset=read(self.coordinator/"journal.json")["selected"]["dataset_id"]
             plan={"source":input["source"],"build":built["id"],"build_dataset":build_dataset,"membership_sha256":input["membership_sha256"],
-                  "targets":stages,"artifact_sha256":built["artifact_sha256"],"regressions":checks}
+                  "targets":stages,"artifact_sha256":built["artifact_sha256"],"regressions":checks,"source_regressions":source_regressions}
             if batch.get("request",{}).get("workflow_version") in (3,4):
                 plan["activation"] = ident
             if component:
@@ -961,6 +977,8 @@ class BatchTargets:
                             self.acceptance(api,self.policy["probes"][issue],values))
             results[issue]={"passed":True,"regression":plan["regressions"][issue],
                             "observations":observations}
+        for issue, ledger in plan.get("source_regressions", {}).items():
+            results[issue]["source_regressions"] = ledger
         if self.current(self.host,selection_id)[1]!=selected:
             raise ValueError("disposable changed during batch acceptance")
         stage=plan["targets"]["production"]["stage"]

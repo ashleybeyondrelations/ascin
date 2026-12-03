@@ -193,8 +193,18 @@ def reviewed(reviewer, original, tester, recipe, patch, batch=None):
             or checked.get("base") != original["base"] or checked.get("patch") != patch
             or checked.get("regression") != original["regression"]):
         raise HandoffError("Reviewer", "Export the passing check for this exact patch on Tester's original failing regression.")
+    ledger = []
+    for entry in exported(reviewer, "case.check.v1", lambda e: e.get("result")):
+        result = entry["result"]
+        if (result.get("passed") is True and reference(result.get("regression"))
+                and result.get("tree") == checked.get("tree")
+                and ((result.get("patch") == patch and result.get("base") == checked.get("base"))
+                     or (result.get("patch") is None and result.get("base") == checked.get("commit")))):
+            ledger.append({"check": entry["id"], "regression": result["regression"]})
+    ledger.sort(key=lambda item: item["check"])
     bindings = {"original": original, "tester": receipt(tester), "recipe": recipe,
-                "reviewer": receipt(reviewer), "check": approval["check"], "patch": patch}
+                "reviewer": receipt(reviewer), "check": approval["check"], "patch": patch,
+                "source_regressions": ledger}
     if batch:
         bindings["batch_acceptance"] = batch
     return bindings, {key: checked[key] for key in ("base", "commit", "tree", "patch", "regression")}

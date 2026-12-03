@@ -884,6 +884,9 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             runtime.native.hosts={"disposable":runtime.host,"production":runtime.coordinator}
             artifact,source,membership="a"*64,"b"*40,"c"*64
             members=[{"issue":name,"publication":{"check":name+"-review"}} for name in ("first","second")]
+            approved = [{"check":"first-original","regression":{"invocation":"original","sha256":"1"*64,"size":10}},
+                        {"check":"first-supplemental","regression":{"invocation":"supplemental","sha256":"2"*64,"size":12}}]
+            members[0]["source_regressions"] = approved
             probes=[{"path":"/hub","method":"GET","field":["release"],"equals":"{release}"}]
             runtime.policy={"probes":{"first":probes,"second":probes},"combined_probes":probes}
             previous={"release":"production-base","schema_version":35}
@@ -904,6 +907,8 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
                 calls.append((name,inputs))
                 result={"id":ident,"artifact_sha256":artifact,"result":{
                     "passed":True,"base":source,"artifact_sha256":artifact}}
+                if name=="case.check.v1":
+                    result["result"]["regression"] = inputs["regression"]
                 if name=="migration.rehearse.v1":
                     result["result"]["migration"]={"from_schema":35,"to_schema":35,"applied_migrations":[]}
                 if name=="release.stage.v1":
@@ -916,7 +921,7 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             prepared=runtime.prepare("prepare",inputs,batch)
             self.assertEqual(runtime.prepare("prepare",inputs,batch),prepared)
             self.assertEqual(sum(tool=="coordination.build.v1" for tool, _ in calls),1)
-            self.assertEqual(sum(tool=="case.check.v1" for tool, _ in calls),2)
+            self.assertEqual(sum(tool=="case.check.v1" for tool, _ in calls),4)
             releases=[data for tool,data in calls if tool=="release.publish.v1"]
             self.assertEqual([release["previous_release"] for release in releases],
                              ["production-base","disposable-base"])
@@ -927,6 +932,9 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             verified=runtime.verify("verify",arguments,batch)
             self.assertEqual(verified["artifact_sha256"],artifact)
             self.assertTrue(all(status["passed"] for status in verified["member_results"].values()))
+            reruns = verified["member_results"]["first"]["source_regressions"]
+            self.assertEqual([{key:value for key,value in item.items() if key != "rerun"} for item in reruns], approved)
+            self.assertTrue(all(item["rerun"] for item in reruns))
             self.assertEqual(api.call.call_count,3)
             runtime.current.return_value=(api,{**installed,"generation":5})
             with self.assertRaises(ValueError):

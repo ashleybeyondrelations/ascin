@@ -658,5 +658,29 @@ class InstalledChecks(unittest.TestCase):
         self.assertEqual(self.installs, 0)
 
 
+class SourceRegressionLedger(unittest.TestCase):
+    def test_exact_reviewed_candidate_retains_original_and_supplemental_checks(self):
+        original = {"base": BASE, "regression": ref("original", "original")}
+        patch_ref = ref("patch", "patch")
+        recipe = ref("recipe", "recipe")
+        checked = {"base": BASE, "commit": COMMIT, "tree": TREE, "patch": patch_ref,
+                   "passed": True, "regression": original["regression"]}
+        supplemental = ref("supplemental", "supplemental")
+        reviewer = {"id":"reviewer", "report_id":"review-report", "report":{"detail":encode({
+            "recipe_sha256":recipe["sha256"], "patch":patch_ref, "check":"original-check", "reason":"scope"})},
+            "exports":[entry("original-check", "case.check.v1", checked),
+                       entry("supplemental-check", "case.check.v1", {**checked,"regression":supplemental}),
+                       entry("candidate-check", "case.check.v1", {**checked,"patch":None,"base":COMMIT, "regression":supplemental}),
+                       entry("other-patch", "case.check.v1", {**checked,"patch":ref("other", "other")}),
+                       entry("failed", "case.check.v1", {**checked,"passed":False})]}
+        checks, candidate = installed.reviewed(reviewer, original,
+            {"id":"tester", "report_id":"tester-report"},recipe,patch_ref)
+        self.assertEqual(checks["source_regressions"], [
+            {"check":"candidate-check", "regression":supplemental},
+            {"check":"original-check", "regression":original["regression"]},
+            {"check":"supplemental-check", "regression":supplemental}])
+        self.assertEqual(candidate["commit"], COMMIT)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
