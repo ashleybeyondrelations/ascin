@@ -2489,10 +2489,21 @@ mod tests {
     #[test]
     fn failed_combined_suite_opens_one_pinned_reviewed_successor_on_replay() {
         let mut db=Connection::open_in_memory().unwrap();
-        let repository=std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        let pin=String::from_utf8(std::process::Command::new("git").args(["-C",&repository,"rev-parse","HEAD"])
-            .output().unwrap().stdout).unwrap().trim().to_owned();
-        store::initialize(&mut db,&repository).unwrap();
+        let repository = std::env::temp_dir().join(format!("ascin-repair-source-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&repository).unwrap();
+        for arguments in [
+            &["init", "-q", "-b", "main"][..],
+            &["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c",
+              "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture", "--allow-empty"][..],
+        ] {
+            let output = std::process::Command::new("git").arg("-C").arg(&repository)
+                .args(arguments).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let pin = crate::git::retain(&repository, "refs/heads/main").unwrap();
+        store::initialize(&mut db, repository.to_str().unwrap()).unwrap();
         db.execute("INSERT INTO tools VALUES('flow.start.v1',?1)",
             [json!({"id":"flow.start.v1","description":"fixture managed intake","program":"fixture",
                 "args":[],"protocol":"fixture.v1"}).to_string()]).unwrap();
@@ -2549,6 +2560,7 @@ mod tests {
         assert!(!disposable_repair_case(&db,&mut batch,"finding",&wrong).unwrap());
         wrong=finding; wrong["suite"]=json!("compose");
         assert!(!disposable_repair_case(&db,&mut batch,"finding",&wrong).unwrap());
+        std::fs::remove_dir_all(repository).unwrap();
     }
 
     #[test]

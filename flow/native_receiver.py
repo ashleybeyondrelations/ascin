@@ -1452,6 +1452,8 @@ def cycle(db, receiver, targets):
         # Missing staging files and service interruptions leave the attempt open.
         with db:
             db.execute("INSERT INTO deliveries VALUES(?,?,?)",(work["id"],attempt,outcome))
+            if targets.batch and targets.batch.side == "production":
+                targets.batch.observations.retire(work["id"])
     receiver.call("PUT","/outcomes/"+work["id"],{"attempt":attempt,"outcome":json.loads(outcome)})
 
 
@@ -1511,6 +1513,9 @@ def main():
     with open(str(args.state)+".lock","a") as lock, closing(sqlite3.connect(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL)")
+        if targets.batch and targets.batch.side == "production":
+            from native_batch import ProductionObservations
+            targets.batch.observations = ProductionObservations(db)
         if args.handoff_rehearsal_owner:
             targets.rehearsal = rehearsal.ReceiverRehearsal(core, db, identifier(args.handoff_rehearsal_owner))
         health_at=0
@@ -1529,6 +1534,8 @@ def main():
                             receiver.call("PUT",f"/connectors/{binding['revision']}/health",
                                           {"connected":True,"reported_site":args.receiver})
                     targets.reclaim_cancelled()
+                    if targets.batch and targets.batch.side == "production":
+                        targets.batch.observations.reclaim(core)
                     health_at=time.monotonic()+20
                 cycle(db,receiver,targets)
             except (URLError,ConnectionError,FileNotFoundError,TimeoutError,subprocess.TimeoutExpired):

@@ -1,7 +1,9 @@
 """Reviewed production observations remain bounded and release-scoped."""
 import copy
+from contextlib import closing
 import hashlib
 import json
+import sqlite3
 import tempfile
 from pathlib import Path
 import sys
@@ -9,10 +11,11 @@ import unittest
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"flow"))
-from native_batch import BatchTargets
+from native_batch import BatchTargets, ProductionObservations
+from native_receiver import NativeTargets, cycle
 
 
-class ProductionObservations(unittest.TestCase):
+class TestProductionObservations(unittest.TestCase):
     def setUp(self):
         self.target = object.__new__(BatchTargets)
         self.target.policy = {"production_observation_reads":{"/usage":[["paused"]]}}
@@ -76,15 +79,20 @@ class ProductionObservations(unittest.TestCase):
             disposable = {"release":"scratch","schema_version":42}
             target.target_inputs = Mock(return_value=(disposable,42,{}))
             member = {"issue":"arbitrary-issue","disposable_verification":"individual", "publication":{"check":"review"}}
-            target.policy["probes"] = {member["issue"]:self.declarations[member["issue"]]}
+            neighbor = {**member,"issue":"neighbor-issue","disposable_verification":"neighbor-verification"}
+            members = [member,neighbor]
+            other_read = {**self.declarations[member["issue"]][0],"path":"/neighbor-usage","equals":False}
+            declarations = {**self.declarations,neighbor["issue"]:[other_read]}
+            target.policy["probes"] = declarations
+            target.policy["production_observation_reads"]["/neighbor-usage"] = [["paused"]]
             recipe = {"schema":installed_checks.SCHEMA,"steps":[{"id":"identity","operation":"hub.field.v1","field":"generation","equals":4}],
-                      "production_observations":self.declarations}
+                      "production_observations":declarations}
             raw = encode(recipe).encode()
             target.native.read_probe_artifact.return_value = raw
-            batch = {"id":"arbitrary-batch","members":[member],"request":{"workflow_version":2},"proof":{
+            batch = {"id":"arbitrary-batch","members":members,"request":{"workflow_version":2,"batch_job":"job"},"proof":{
                 "previous":previous,"compose":{"id":"compose"},"plan_checks":{"recipe":{
                     "invocation":"recipe","sha256":hashlib.sha256(raw).hexdigest(),"size":len(raw)}}}}
-            inputs = {"source":"candidate","membership_sha256":"membership","members":[member]}
+            inputs = {"source":"candidate","membership_sha256":"membership","members":members}
             ready = target.readiness("readiness",inputs,batch)
             batch["proof"]["disposable-readiness"] = {"id":"readiness","result":{**ready,"batch":batch["id"]}}
             artifact = "a"*64
@@ -109,14 +117,95 @@ class ProductionObservations(unittest.TestCase):
             target.git.head.return_value = "main"
             target.git.git.return_value = ""
             api = Mock()
-            api.call.return_value = {"paused":True}
+            api.call.side_effect = lambda method,path: {"paused":path == "/usage"}
             target.current = Mock(return_value=(api,previous))
             stage = stored["targets"]["production"]["stage"]
             batch["proof"]["verify"] = {"id":"verify","result":{"artifact_sha256":artifact,"release":{"release_id":stage["publication"]}}}
             publication = target.generation("publication",{"phase":"publication-readiness","expected_main":"main"},batch)
             self.assertTrue(publication["member_checks"][member["issue"]]["passed"])
-            result = target.production_checks(api,[member],selected,target.production_requests(stored,batch),approved=True)
-            self.assertEqual(result[member["issue"]]["selected"],selected)
+            batch.update(stage="observe")
+            batch["proof"]["promote"] = {"id":"promote","result":{"selected":selected}}
+            batch["proof"]["publication-readiness"] = {"result":publication}
+            target.current.return_value = (api,selected)
+            target.confirmed = Mock(return_value={})
+            target.core.call.return_value = batch
+            work = {"id":"observe","attempt":"claim","tool":"maintenance.batch-generation.v1",
+                    "input":{"batch":"arbitrary-batch","phase":"observe"}}
+            receiver = Mock()
+            receiver.call.side_effect = [work, TimeoutError("lost outcome reply"), work, None]
+            native = object.__new__(NativeTargets)
+            native.batch = target
+            with closing(sqlite3.connect(":memory:")) as db:
+                db.execute("CREATE TABLE deliveries(id TEXT,attempt TEXT,outcome TEXT)")
+                target.observations = ProductionObservations(db)
+                with self.assertRaises(TimeoutError):
+                    cycle(db,receiver,native)
+                outcome = receiver.call.call_args.args[-1]["outcome"]
+                self.assertNotIn("error",outcome,outcome)
+                result = outcome["member_checks"][member["issue"]]
+                self.assertEqual(result["selected"],selected)
+                self.assertEqual(result["observations"][0]["observed"],True)
+                self.assertIn("registration",result["observations"][0])
+                other_result = outcome["member_checks"][neighbor["issue"]]
+                self.assertIs(other_result["observations"][0]["observed"],False)
+                self.assertNotEqual(other_result["observations"][0]["registration"],
+                                    result["observations"][0]["registration"])
+                self.assertEqual(db.execute("SELECT count(*) FROM production_observations").fetchone()[0],0)
+                cycle(db,receiver,native)
+                self.assertEqual(receiver.call.call_args.args[-1]["outcome"],outcome)
+                self.assertEqual([call.args for call in api.call.call_args_list],
+                                 [("GET","/usage"),("GET","/neighbor-usage")])
+
+    def test_receipt_survives_receiver_restart_and_expires_abandoned_registrations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)/"receiver.sqlite"
+            probe = self.declarations["arbitrary-issue"][0]
+            selected = {"release":"promoted","generation":5}
+            with closing(sqlite3.connect(store)) as db:
+                registry = ProductionObservations(db)
+                api = Mock()
+                def answer(method, path):
+                    live = db.execute("SELECT count(*) FROM production_observations WHERE receipt IS NULL").fetchone()
+                    self.assertEqual(live,(1,))
+                    self.assertEqual((method,path),("GET","/usage"))
+                    return {"paused":True,"unrelated":"private"}
+                api.call.side_effect = answer
+                saved = registry.observe(api,"observe","batch","arbitrary-issue",0,selected,probe,True)
+                self.assertNotIn("unrelated",json.dumps(saved))
+                self.assertEqual(db.execute("SELECT count(*) FROM production_observations WHERE receipt IS NULL").fetchone(),(0,))
+                with db:
+                    db.execute("UPDATE production_observations SET expires=0")
+                    db.execute("INSERT INTO production_observations VALUES ('lost','other','abandoned','{}',0,NULL)")
+            with closing(sqlite3.connect(store)) as db:
+                registry = ProductionObservations(db)
+                core = Mock()
+                core.call.return_value = {"stage":"observe"}
+                registry.reclaim(core)
+                self.assertEqual(db.execute("SELECT count(*) FROM production_observations").fetchone(),(1,))
+                self.assertEqual(registry.observe(api,"observe","batch","arbitrary-issue",0,selected,probe,True),saved)
+                with self.assertRaisesRegex(ValueError,"differs from its retained registration"):
+                    registry.observe(api,"observe","batch","arbitrary-issue",0,{**selected,"generation":6},probe,True)
+                api.call.assert_called_once()
+                core.call.return_value = {"stage":"recovered"}
+                registry.reclaim(core)
+                self.assertEqual(db.execute("SELECT count(*) FROM production_observations").fetchone(),(0,))
+
+    def test_failed_read_releases_registration_and_failed_assertion_keeps_receipt(self):
+        read = self.declarations["arbitrary-issue"][0]
+        selected = {"release":"promoted","generation":5}
+        with closing(sqlite3.connect(":memory:")) as db:
+            registry = ProductionObservations(db)
+            api = Mock()
+            api.call.side_effect = TimeoutError("request timed out")
+            with self.assertRaises(TimeoutError):
+                registry.observe(api,"observe","batch","arbitrary-issue",0,selected,read,True)
+            self.assertEqual(db.execute("SELECT count(*) FROM production_observations").fetchone(),(0,))
+            api.call.side_effect = None
+            api.call.return_value = {"paused":1}
+            observed = registry.observe(api,"observe","batch","arbitrary-issue",0,selected,read,True)
+            self.assertIs(observed["passed"],False)
+            self.assertEqual(registry.observe(api,"observe","batch","arbitrary-issue",0,selected,read,True),observed)
+            self.assertEqual(api.call.call_count,2)
 
     def test_rehearsal_enrolls_one_shared_read_catalog_on_both_receivers(self):
         from rehearsal_setup import Rehearsal, RECEIVERS

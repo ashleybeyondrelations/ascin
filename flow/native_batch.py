@@ -31,6 +31,71 @@ class ProbeMismatch(ValueError):
     pass
 
 
+class ProductionObservations:
+    """Receiver-local read registrations and receipts pending delivery to Core."""
+
+    def __init__(self, db):
+        self.db = db
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS production_observations (
+                id TEXT PRIMARY KEY, operation TEXT NOT NULL, batch TEXT NOT NULL,
+                binding TEXT NOT NULL, expires INTEGER NOT NULL, receipt TEXT
+            )""")
+
+    def observe(self, api, operation, batch, issue, position, selected, request, expected):
+        registration = digest([operation, batch, issue, position])
+        binding = encode({"selected": selected, "member": issue, "request": request, "expected": expected})
+        deadline = int(time.time()) + 60
+        with self.db:
+            row = self.db.execute("SELECT binding,receipt FROM production_observations WHERE id=?",
+                                  (registration,)).fetchone()
+            if row is not None and row[0] != binding:
+                raise ValueError("production observation differs from its retained registration")
+            if row is not None and row[1] is not None:
+                return json.loads(row[1])
+            self.db.execute("""INSERT INTO production_observations VALUES(?,?,?,?,?,NULL)
+                ON CONFLICT(id) DO UPDATE SET expires=excluded.expires""",
+                (registration, operation, batch, binding, deadline))
+        try:
+            value = api.call("GET", request["path"])
+            for field in request["field"]:
+                value = value[field]
+            receipt = {"registration": registration, "path": request["path"], "field": request["field"],
+                       "observed": value, "passed": encode(value) == encode(expected)}
+            with self.db:
+                stored = self.db.execute("""UPDATE production_observations SET receipt=?
+                    WHERE id=? AND receipt IS NULL AND expires > unixepoch()""",
+                    (encode(receipt), registration))
+                if stored.rowcount != 1:
+                    raise ValueError("production observation registration expired")
+            return receipt
+        finally:
+            with self.db:
+                self.db.execute("DELETE FROM production_observations WHERE id=? AND receipt IS NULL",
+                                (registration,))
+
+    def retire(self, operation):
+        # The caller commits this with the receiver outcome. Core can replay
+        # that outcome after a lost reply without reopening any reads.
+        self.db.execute("DELETE FROM production_observations WHERE operation=?", (operation,))
+
+    def reclaim(self, core):
+        with self.db:
+            self.db.execute("DELETE FROM production_observations WHERE receipt IS NULL AND expires<=unixepoch()")
+        abandoned = self.db.execute("""SELECT DISTINCT batch FROM production_observations
+            WHERE expires<=unixepoch()""").fetchall()
+        for (batch,) in abandoned:
+            try:
+                current = core.call("GET", "/production-batches/"+identifier(batch))
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+                current = None
+            if current is None or current["stage"] != "observe":
+                with self.db:
+                    self.db.execute("DELETE FROM production_observations WHERE batch=?", (batch,))
+
+
 def oid(value):
     if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value):
         raise ValueError("expected an exact Git commit")
@@ -209,10 +274,18 @@ class BatchTargets:
             if batch.get("request", {}).get("workflow_version") in (2,3,4):
                 readiness = batch["proof"]["publication-readiness"]["result"]
                 probes = self.production_requests(plan, batch)
-                api, _ = self.current(self.host,promoted["id"])
+                api, current = self.current(self.host,promoted["id"])
+                if current != selected:
+                    raise ValueError("production changed before member checks")
+                registration = None
+                if "production_observations" in plan:
+                    if batch["stage"] != "observe" or selected != promoted["result"]["selected"]:
+                        raise ValueError("production observation requires the active batch and exact promoted release")
+                    registration = (ident, batch["id"])
                 result["member_checks"] = self.production_checks(
                     api, batch["members"], selected, probes,
-                    approved=readiness["probe_policy_sha256"] == self.production_policy_digest())
+                    approved=readiness["probe_policy_sha256"] == self.production_policy_digest(),
+                    registration=registration)
                 if self.current(self.host,promoted["id"])[1] != selected:
                     raise ValueError("production changed during member checks")
             return result
@@ -986,7 +1059,7 @@ class BatchTargets:
             policy = {"legacy":policy,"production_observation_reads":self.policy["production_observation_reads"]}
         return digest(policy)
 
-    def production_checks(self, api, members, selected, probes, *, approved):
+    def production_checks(self, api, members, selected, probes, *, approved, registration=None):
         results = {}
         values = self.serving_values(selected)
         for member in members:
@@ -997,8 +1070,16 @@ class BatchTargets:
                 continue
             try:
                 observations = []
-                for request in requests:
-                    if request == {"operation":installed.MANAGED_HINTS}:
+                for position, request in enumerate(requests):
+                    if registration is not None:
+                        expected = request["equals"]
+                        if isinstance(expected, str):
+                            expected = values.get(expected, expected)
+                        receipt = self.observations.observe(api, *registration, issue, position, selected, request, expected)
+                        observations.append(receipt)
+                        if not receipt["passed"]:
+                            raise ProbeMismatch("installed batch acceptance failed at "+request["path"])
+                    elif request == {"operation":installed.MANAGED_HINTS}:
                         flags, evidence = managed_hints(api, self.policy.get("managed_hints_fixture"), selected, issue)
                         if not all(flags.values()):
                             raise ProbeMismatch("managed job-open behavior differed from the approved check")
@@ -1006,7 +1087,8 @@ class BatchTargets:
                     else:
                         observations.extend(self.acceptance(api, [request], values))
             except ProbeMismatch as error:
-                results[issue] = {"passed":False,"status":"failed","detail":str(error)}
+                results[issue] = {"passed":False,"status":"failed","detail":str(error),
+                                  **({"observations":observations,"selected":selected} if registration else {})}
             except (HTTPError, ConnectionError, TimeoutError, KeyError, ValueError, TypeError, OSError, RuntimeError) as error:
                 results[issue] = {"passed":False,"status":"blocked","detail":str(error)[:512]}
             else:
