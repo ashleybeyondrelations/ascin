@@ -94,6 +94,20 @@ pub async fn cancel_call(
     tx.commit().map_err(internal)?;
     Ok(Json(receipt))
 }
+pub async fn job_cancellation(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>,HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    if !actor.job(&db,&id).map_err(internal)? || crate::jobs::lookup(&db,&id).map_err(internal)?.is_none() {
+        return Err(forbidden());
+    }
+    let cancelled: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?)",
+        [&id],|row| row.get(0)).map_err(internal)?;
+    Ok(Json(json!({"job":id,"cancelled":cancelled})))
+}
+
 pub async fn cancel_job(
     State(hub): State<Hub>,
     Extension(actor): Extension<Actor>,

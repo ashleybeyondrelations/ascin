@@ -449,6 +449,28 @@ fn main() -> store::Result<()> {
     if args.first().is_some_and(|arg| arg == "compose-batch-source") {
         return git::compose_command(&args[1..]);
     }
+    if args.first().is_some_and(|arg| arg == "append-batch-migration") {
+        return git::append_migration(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "initialize-disposable") {
+        let [_, repository, directory] = args.as_slice() else {
+            return Err("expected repository and empty disposable dataset directory".into());
+        };
+        let repository = fs::canonicalize(repository)?;
+        let directory = fs::canonicalize(directory)?;
+        let path = directory.join("coordination.sqlite");
+        OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let result = (|| -> store::Result<()> {
+            let mut db = Connection::open(&path)?;
+            store::initialize(&mut db, repository.to_str().ok_or("repository path must be UTF-8")?)?;
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            fs::remove_file(path)?;
+        }
+        return result;
+    }
     if args.len() == 1 && args[0] == "agent-provision" {
         return provision::adapter();
     }
@@ -630,6 +652,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/batch-placements/{issue}", put(batch_jobs::place).get(batch_jobs::choices))
         .route("/batch-jobs/{id}", get(batch_jobs::inspect))
         .route("/batch-splits/{issue}", put(batch_jobs::split))
+        .route("/batch-followups/{issue}", put(batch_jobs::propose_split))
+        .route("/batch-followup-child/{id}", get(batch_jobs::followup_child))
+        .route("/batch-followup-queue", put(batch_jobs::advance_followup))
         .route("/batch-jobs/{id}/revise", put(batch_jobs::revise))
         .route("/jobs/{id}/release-manifests", get(batch_jobs::job_manifests))
         .route("/production-batch-queue", put(production_batch::advance))
@@ -647,7 +672,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/handoffs/{call}/{recipient}", put(participants::handoff))
         .route("/invocations/{id}/timing", get(lifetime::timing))
         .route("/invocations/{id}/cancel", put(lifetime::cancel_call))
-        .route("/jobs/{id}/cancel", put(lifetime::cancel_job))
+        .route("/jobs/{id}/cancel", put(lifetime::cancel_job).get(lifetime::job_cancellation))
         .route("/jobs/{id}", put(open_job).get(get_job))
         .route("/invocations/{id}", put(submit).get(lookup))
         .layer(middleware::from_fn_with_state(hub.clone(), identify))

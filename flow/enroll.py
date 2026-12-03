@@ -29,11 +29,15 @@ ROLES={
 NATIVE_OPERATIONS = {
     "deploy": {"publication": "object", "publication_receipt": "string"},
     "observe": {"deployment_receipt": "string"},
+    "release-disposable": {"deployment":"string", "acceptance":"string"},
 }
+RUNTIME_OPERATION = {"batch":"string","side":"string","selection":"object","component":"object"}
 DISPOSABLE_BATCH_OPERATIONS = {
+    "batch-runtime": RUNTIME_OPERATION,
     "batch-compose": {"batch":"string","main":"string","previous":"object","membership_sha256":"string","members":"array"},
     "batch-compose.v2": {"batch":"string","main":"string","previous":"object","membership_sha256":"string",
                          "members":"array","repairs":"array"},
+    "batch-migration-source": {"batch":"string", "source":"string"},
     "batch-baselines": {"batch": "string", "source": "string"},
     "batch-readiness": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
     "batch-prepare": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
@@ -41,6 +45,7 @@ DISPOSABLE_BATCH_OPERATIONS = {
                      "artifact_sha256": "string", "membership_sha256": "string", "members": "array"},
 }
 PRODUCTION_BATCH_OPERATIONS = {
+    "batch-runtime": RUNTIME_OPERATION,
     "batch-generation": {"batch": "string", "phase": "string"},
     "batch-publish": {"batch":"string", "source":"string", "expected_main":"string",
                       "artifact_sha256":"string", "disposable_verification":"string", "release":"object",
@@ -86,6 +91,8 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
                                NATIVE_OPERATIONS | DISPOSABLE_BATCH_OPERATIONS)
     admin.call("PUT", "/grants/flow-native-observe", {
         "recipient": "flow-native-delivery", "job": "flow-deployment", "tool": "maintenance.observe.v1"})
+    admin.call("PUT", "/grants/flow-native-release-disposable", {
+        "recipient":"flow-native-delivery","job":"flow-deployment","tool":"maintenance.release-disposable.v1"})
     # Individual disposable deploy still needs a single-use exact grant.
     if production_receiver:
         delivery_target("flow-native-production", production_receiver, "flow-production-batch-deployment",
@@ -208,7 +215,7 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False):
                     continue
                 role = node["role"]
                 actions = ["source.read.v1", "receipt.inspect.v1", "artifact.read.v1", "case.report.v1"]
-                if role == "batch-implementer.flow.v2":
+                if role in ("batch-implementer.flow.v2","batch-migrator.flow.v2"):
                     actions.append("artifact.put.v1")
                 register({"kind": "scoped-role", "id": role, "definition": {
                     "name": name, "purpose": node["instruction"],

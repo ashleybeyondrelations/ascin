@@ -9,14 +9,15 @@ import time
 from urllib.error import HTTPError
 
 import installed_checks as installed
+import runtime_install as runtime
 from ascin_flow import Client, digest, encode
 from native_release import invoke, snapshot_input
 from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read
 
 
 OPERATIONS = {
-    "disposable": {"batch-compose", "batch-baselines", "batch-readiness", "batch-prepare", "batch-verify"},
-    "production": {"batch-generation", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
+    "disposable": {"batch-compose", "batch-migration-source", "batch-baselines", "batch-runtime", "batch-readiness", "batch-prepare", "batch-verify"},
+    "production": {"batch-generation", "batch-runtime", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
 }
 MAIN = "refs/heads/main"
 
@@ -138,10 +139,11 @@ class BatchTargets:
         if not batch["request"].get("batch_job"):
             raise ValueError("native delivery requires an explicit batch job revision")
         if operation == "batch-compose" and work["tool"].endswith(".v2") != (
-                batch["request"].get("workflow_version") in (2,3)):
+                batch["request"].get("workflow_version") in (2,3,4)):
             raise ValueError("composition operation does not match the frozen workflow version")
         action = {
-            "batch-generation": self.generation, "batch-compose": self.compose, "batch-baselines": self.baselines,
+            "batch-generation": self.generation, "batch-compose": self.compose, "batch-migration-source":self.migration_source,
+            "batch-baselines": self.baselines, "batch-runtime":self.activate_runtime,
             "batch-readiness": self.readiness,
             "batch-prepare": self.prepare,
             "batch-verify": self.verify, "batch-publish": self.publish,
@@ -171,7 +173,15 @@ class BatchTargets:
             switch=self.confirmed(self.host,self.transaction(promoted["id"]),promoted["result"]["selected"]["release"])
             _, selected = self.current(self.host,promoted["id"])
             result = {"selected":selected,"migration":switch.get("migration")}
-            if batch.get("request", {}).get("workflow_version") in (2,3):
+            plan = read(self.plan_path(batch))
+            if plan.get("flow_runtime"):
+                config = self.runtime_policy()
+                installer = runtime.Installer(config["root"],config["unit"],config["hub"])
+                evidence = installer.observe(plan["flow_runtime"]["sha256"],selected["generation"])
+                if evidence is None:
+                    raise ValueError("production Flow runtime does not match the installed release")
+                result["flow_runtime"] = evidence
+            if batch.get("request", {}).get("workflow_version") in (2,3,4):
                 readiness = batch["proof"]["publication-readiness"]["result"]
                 probes = self.policy.get("production_probes", {})
                 api, _ = self.current(self.host,promoted["id"])
@@ -195,9 +205,12 @@ class BatchTargets:
                 raise ValueError("retained production release differs from disposable verification")
             if self.launcher_for(self.host, previous["schema_version"], target["schema_version"]) != plan["launchers"]["production"]:
                 raise ValueError("production launcher changed after disposable review")
-            runtime = self.git.git("diff", "--name-only", input["expected_main"], plan["source"], "--", "flow/")
+            runtime = self.git.git("diff", "--name-only", input["expected_main"], plan["source"], "--", ":(glob)flow/*.py", ":(glob)flow/*.json")
             if runtime:
-                raise ValueError("production publication requires installed disposable proof for the changed Flow runtime")
+                proof = verified["result"].get("flow_runtime",{})
+                if not plan.get("flow_runtime") or proof.get("component") != plan["flow_runtime"]["sha256"] or proof.get("passed") is not True:
+                    raise ValueError("production publication requires installed disposable proof for the changed Flow runtime")
+                self.runtime_policy()
             probes = self.policy.get("production_probes", {})
             readiness = {}
             for member in batch["members"]:
@@ -234,7 +247,7 @@ class BatchTargets:
             raise ValueError("canonical main moved before batch composition")
         pairs=[(m["publication"]["base"],m["publication"]["commit"]) for m in input["members"]]
         payload = {"head":input["main"], "serving":input["previous"]["commit"], "members":pairs}
-        managed = batch.get("request", {}).get("workflow_version") in (2,3)
+        managed = batch.get("request", {}).get("workflow_version") in (2,3,4)
         if managed:
             records = batch["proof"].get("repairs") or []
             if input["repairs"] != records:
@@ -259,6 +272,36 @@ class BatchTargets:
         composition = json.loads(result.stdout) if managed else {"commit":result.stdout.strip()}
         oid(composition.get("commit", composition.get("checkpoint")))
         return {**composition,"main":input["main"],"membership_sha256":input["membership_sha256"]}
+
+    def migration_source(self, ident, input, batch):
+        if not self.policy.get("allow_authored_migration"):
+            raise ValueError("the disposable receiver does not allow managed SQL authoring")
+        plan = json.loads(batch["proof"]["migrator"]["outcome"]["detail"])
+        package = plan["migration_package"]
+        reference = batch["proof"]["migrator"]["artifact"]
+        if (not isinstance(package,dict) or set(package) != {"id","from_schema"}
+                or not isinstance(package["id"],str) or type(package["from_schema"]) is not int
+                or plan["schema_version"] != package["from_schema"]+1):
+            raise ValueError("the authored package must append one catalog version")
+        expected = package["id"] + ".v" + str(plan["schema_version"])
+        if any(not path or path[-1] != expected for path in plan["paths"].values()):
+            raise ValueError("authored migration must be the last step in every declared path")
+        job = "batch-migration-" + digest(batch["id"])[:23]
+        self.open(job,"ascin.case.v1")
+        sql = self.native.read_probe_artifact(job,reference,"authored-sql","Migrator").decode()
+        # Run the installed implementation with a private alternate index. The SQL is retained, not executed here.
+        journal = read(self.coordinator/"journal.json")
+        binary = self.coordinator/"artifacts"/journal["selected"]["artifact_sha256"]
+        self.ledger.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.ledger,prefix="migration-source-") as directory:
+            completed = subprocess.run([binary,"append-batch-migration",self.git.repository,Path(directory)/"index"],
+                input=encode({"base":input["source"],**package,"sql":sql}),text=True,capture_output=True,timeout=60)
+        if completed.returncode:
+            raise ValueError(completed.stderr.strip()[-512:])
+        result = json.loads(completed.stdout)
+        if result["migration"] != expected or result["base"] != input["source"]:
+            raise ValueError("appended migration differs from the reported package")
+        return {**result,"artifact":reference}
 
     def plan_path(self, batch):
         return self.ledger/identifier(batch["id"])/"plan.json"
@@ -314,16 +357,23 @@ class BatchTargets:
         _, disposable = self.current(self.host,ident)
         production = batch["proof"]["previous"]
         migration = json.loads(batch["proof"]["migrator"]["outcome"]["detail"])
-        if (not isinstance(migration,dict) or set(migration)!={"schema_version","paths","intent"}
+        if (not isinstance(migration,dict) or not {"schema_version","paths","intent"} <= set(migration) <= {"schema_version","paths","intent","migration_package"}
                 or not isinstance(migration["intent"],str) or not migration["intent"].strip()
                 or type(migration["schema_version"]) is not int or not isinstance(migration["paths"],dict)):
             raise ValueError("Migrator must report the target schema, paths and data intent")
-        managed = batch.get("request", {}).get("workflow_version") in (2,3)
+        managed = batch.get("request", {}).get("workflow_version") in (2,3,4)
         if managed:
             observed = batch["proof"]["migration-baselines"]["result"]["disposable"]
             if self.current(self.host,observed["deployment"])[1] != observed:
                 raise ValueError("disposable changed after Migrator received its baseline")
         allowed = self.policy.get("allowed_migrations") if managed else None
+        authored = batch["proof"].get("migration-source",{}).get("result",{}).get("migration")
+        if authored:
+            if not self.policy.get("allow_authored_migration"):
+                raise ValueError("permission to use the authored migration changed before preparation")
+            if allowed is not None and not isinstance(allowed,list):
+                raise ValueError("allowed_migrations must contain exact migration IDs")
+            allowed = [*(allowed or []),authored]
         if allowed is not None:
             if not isinstance(allowed, list) or any(not isinstance(item, str) for item in allowed):
                 raise ValueError("allowed_migrations must contain exact migration IDs")
@@ -353,6 +403,71 @@ class BatchTargets:
                 raise ValueError("every legacy batch member needs an enrolled installed acceptance probe")
         if not self.policy.get("combined_probes"):
             raise ValueError("enroll a combined installed acceptance probe")
+
+    def runtime_policy(self):
+        config = self.policy.get("flow_runtime")
+        if (not isinstance(config,dict) or not Path(config["root"]).is_absolute()
+                or not isinstance(config["unit"],str) or not isinstance(config["hub"],str)):
+            raise ValueError("changed Flow runtime requires an enrolled component installer")
+        return config
+
+    def activate_runtime(self, request, input, batch):
+        if input["side"] != self.side:
+            raise ValueError("Flow installer operation was assigned to a different target")
+        plan = read(self.plan_path(batch))
+        selection = input["selection"]
+        component = input["component"]
+        if (component != plan.get("flow_runtime") or selection != batch["proof"][
+                "prepare" if self.side=="disposable" else "promote"]["result"]["selected"]):
+            raise ValueError("Flow installer must use the confirmed Core selection and retained component")
+        release = self.core.call("GET","/releases/"+identifier(selection["release"]))
+        if release["manifest"].get("components",{}).get("flow") != component:
+            raise ValueError("serving release did not authorize this Flow component")
+        activated = self.install_runtime(request,component,selection)
+        return {"selection":selection,"component":component,"activation":activated}
+
+    def install_runtime(self, request, component, selected):
+        policy = self.runtime_policy()
+        installer = runtime.Installer(policy["root"],policy["unit"],policy["hub"])
+        _, state = self.native.inspect(self.host,selected)
+        if state["hub"] != policy["hub"]:
+            raise ValueError("Flow installer is enrolled to a different serving hub")
+        built = runtime.package(self.git.repository,component["source"],installer.versions)
+        if built != component:
+            raise ValueError("Flow component bytes differ after review")
+        return installer.activate(request,component["sha256"],selected["generation"])
+
+    def verify_runtime(self, api, component, selected, batch):
+        policy = self.runtime_policy()
+        installer = runtime.Installer(policy["root"],policy["unit"],policy["hub"])
+        installed = installer.observe(component["sha256"], selected["generation"])
+        if installed is None:
+            raise TimeoutError("waiting for the approved Flow runtime")
+        probe = policy.get("verification_program")
+        if not isinstance(probe,str) or not Path(probe).is_absolute():
+            raise ValueError("enroll an installed Flow behavior verifier")
+        inputs = {"batch":batch["id"],"component":component["sha256"],"source":component["source"],
+                  "hub":policy["hub"],"generation":selected["generation"],"members":[m["issue"] for m in batch["members"]]}
+        command = [probe]
+        if config_file := policy.get("verification_config"):
+            if not Path(config_file).is_absolute():
+                raise ValueError("Flow verifier configuration must be an enrolled absolute path")
+            command.append(config_file)
+        reply = subprocess.run(command,input=encode(inputs),text=True,capture_output=True,timeout=90,
+                               env={"PATH":"/usr/bin:/bin"})
+        if reply.returncode == 75:
+            raise TimeoutError("waiting for installed Flow behavioral evidence")
+        if reply.returncode != 0:
+            raise ValueError("installed Flow behavioral verification failed")
+        evidence = json.loads(reply.stdout)
+        if (any(evidence.get(key) != value for key,value in inputs.items()) or evidence.get("passed") is not True
+                or not isinstance(evidence.get("receipts"),list) or not evidence["receipts"]):
+            raise ValueError("Flow behavior evidence must match this installed runtime and member set")
+        for reference in evidence["receipts"]:
+            receipt = api.call("GET","/invocations/"+identifier(reference))
+            if receipt["state"] != "succeeded" or receipt["tool"] != "case.report.v1":
+                raise ValueError("Flow behavior proof must reference a settled case report on the installed hub")
+        return evidence
 
     def readiness(self, ident, input, batch):
         disposable, schema, paths = self.target_inputs(ident, batch)
@@ -392,7 +507,15 @@ class BatchTargets:
             recipes["members"][issue] = recipe(checks["recipe"], "m-"+digest(issue)[:20])
         launchers = {side:self.launcher_for(self.native.hosts[side], baseline["schema_version"], schema)
                      for side, baseline in (("disposable",disposable),("production",batch["proof"]["previous"]))}
+        component = None
+        if batch["request"].get("workflow_version") == 4 and self.git.git("diff","--name-only",batch["request"]["expected_main"],input["source"],
+                        "--",":(glob)flow/*.py",":(glob)flow/*.json"):
+            policy = self.runtime_policy()
+            if not policy.get("verification_program"):
+                raise ValueError("Flow changes require an enrolled disposable behavior verifier")
+            component = runtime.package(self.git.repository,input["source"],self.ledger/"runtime")
         return {"commit":input["source"],"membership_sha256":input["membership_sha256"],"launchers":launchers,
+                "flow_runtime":component,
                 "combined_recipe":combined,"recipes":recipes,"disposable":disposable,
                 "schema_version":schema,"migration_paths":paths,"runner_policy_sha256":digest(reads)}
 
@@ -402,7 +525,7 @@ class BatchTargets:
             plan = read(folder)
         else:
             proof = batch["proof"]
-            if batch.get("request", {}).get("workflow_version") in (2,3):
+            if batch.get("request", {}).get("workflow_version") in (2,3,4):
                 readiness = proof["disposable-readiness"]
                 approved = self.readiness(readiness["id"], input, batch)
                 if {**approved, "batch":batch["id"]} != readiness["result"]:
@@ -410,10 +533,12 @@ class BatchTargets:
                 disposable = approved["disposable"]
                 schema, paths = approved["schema_version"], approved["migration_paths"]
                 recipes = approved["recipes"]
+                component = approved["flow_runtime"]
             else:
                 disposable, schema, paths = self.target_inputs(ident, batch)
                 self.legacy_probes(input["members"])
                 recipes = {}
+                component = None
             production = proof["previous"]
             prefix = "batch-"+digest(batch["id"])[:23]
             build_job, test_job, stage_job = (prefix+"-"+name for name in ("build","check","stage"))
@@ -440,8 +565,9 @@ class BatchTargets:
                 release=prefix+"-"+side
                 current=baseline["schema_version"]
                 migrations=paths.get(baseline["release"],[])
-                self.reusable(release,build_job,"release.publish.v1",
-                    {"check":checked["id"],"build":built["id"],"target":"linux-x86_64","schema_version":schema,
+                publish = "release.publish.v2" if component else "release.publish.v1"
+                self.reusable(release,build_job,publish,
+                    {**({"components":{"flow":component}} if component else {}), "check":checked["id"],"build":built["id"],"target":"linux-x86_64","schema_version":schema,
                      "previous_release":baseline["release"],
                      "compatible_from_schemas":[schema] if schema==current else [],"migrations":migrations})
                 self.reusable(release+"-validate",test_job,"release.validate.v1",{"release_id":release})
@@ -461,8 +587,10 @@ class BatchTargets:
             build_dataset=read(self.coordinator/"journal.json")["selected"]["dataset_id"]
             plan={"source":input["source"],"build":built["id"],"build_dataset":build_dataset,"membership_sha256":input["membership_sha256"],
                   "targets":stages,"artifact_sha256":built["artifact_sha256"],"regressions":checks}
-            if batch.get("request",{}).get("workflow_version") == 3:
+            if batch.get("request",{}).get("workflow_version") in (3,4):
                 plan["activation"] = ident
+            if component:
+                plan["flow_runtime"] = component
             if recipes:
                 plan["recipes"]=recipes
                 plan["launchers"]=approved["launchers"]
@@ -475,8 +603,11 @@ class BatchTargets:
                                                      target["stage"]["schema_version"]) != plan["launchers"]["disposable"]:
             raise ValueError("disposable launcher changed after Reviewer approval")
         selected=self.install(plan.get("activation",ident),target["stage"],target["baseline"])
-        return {"commit":plan["source"],"artifact_sha256":plan["artifact_sha256"],
-                "membership_sha256":plan["membership_sha256"],"selected":selected}
+        result = {"commit":plan["source"],"artifact_sha256":plan["artifact_sha256"],
+                  "membership_sha256":plan["membership_sha256"],"selected":selected}
+        if "flow_runtime" in plan:
+            result["component"] = plan["flow_runtime"]
+        return result
 
     @staticmethod
     def validate_probe(request):
@@ -583,6 +714,8 @@ class BatchTargets:
         verified={"commit":input["source"],"artifact_sha256":plan["artifact_sha256"],
                   "membership_sha256":input["membership_sha256"],"verified":True,"deployment":input["deployment"],
                   "release":release,"install_proof":install_proof,"member_results":results}
+        if "flow_runtime" in plan:
+            verified["flow_runtime"] = self.verify_runtime(api,plan["flow_runtime"],selected,batch)
         write_once(self.plan_path(batch).with_name("verified.json"),verified)
         return verified
 
@@ -596,7 +729,7 @@ class BatchTargets:
                 or verified["result"]["commit"]!=input["source"]
                 or input["expected_main"]!=batch["request"]["expected_main"]):
             raise ValueError("Git publication requires the exact tested release")
-        if batch.get("request", {}).get("workflow_version") in (2,3):
+        if batch.get("request", {}).get("workflow_version") in (2,3,4):
             readiness = batch["proof"]["publication-readiness"]["result"]
             if (readiness["disposable_verification"] != verified["id"]
                     or readiness["artifact_sha256"] != input["artifact_sha256"]

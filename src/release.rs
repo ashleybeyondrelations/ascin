@@ -12,6 +12,7 @@ use std::{
 };
 
 const PUBLISH: &str = "release.publish.v1";
+const PUBLISH_COMPONENTS: &str = "release.publish.v2";
 const TARGET: &str = "linux-x86_64";
 
 #[derive(Deserialize, Serialize)]
@@ -29,6 +30,8 @@ struct Request {
     previous_release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     migration_patch: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    components: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -55,10 +58,10 @@ pub fn job_publications(
                 json_extract(result, '$.manifest_sha256'),
                 json_extract(result, '$.manifest.artifact_sha256'),
                 json_extract(result, '$.manifest.previous_release')
-         FROM calls WHERE job=?1 AND tool=?2 AND state='succeeded'
+         FROM calls WHERE job=?1 AND tool IN (?2,?3) AND state='succeeded'
          ORDER BY rowid",
     )?;
-    let rows = stmt.query_map(params![job, PUBLISH], |row| {
+    let rows = stmt.query_map(params![job, PUBLISH, PUBLISH_COMPONENTS], |row| {
         Ok(PublicationReference {
             release_id: row.get(0)?,
             source_commit: row.get(1)?,
@@ -73,8 +76,8 @@ pub fn job_publications(
 fn manifest(db: &Connection, id: &str) -> Result<Option<Value>> {
     let raw: Option<String> = db
         .query_row(
-            "SELECT result FROM calls WHERE id=? AND tool=? AND state='succeeded'",
-            params![id, PUBLISH],
+            "SELECT result FROM calls WHERE id=? AND tool IN (?,?) AND state='succeeded'",
+            params![id, PUBLISH, PUBLISH_COMPONENTS],
             |row| row.get(0),
         )
         .optional()?;
@@ -198,6 +201,16 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
         .commit
         .as_deref()
         .ok_or("publication requires a Git pin")?;
+    match &request.components {
+        Some(components) if work.tool.id == PUBLISH_COMPONENTS
+            && components.as_object().is_some_and(|items| items.len() == 1)
+            && components["flow"].as_object().is_some_and(|flow| flow.len() == 2)
+            && components["flow"]["source"] == commit
+            && components["flow"]["sha256"].as_str().is_some_and(|sha| sha.len() == 64
+                && sha.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))) => {}
+        None if work.tool.id == PUBLISH => {}
+        _ => return Err("release components must pin an exact Flow digest and matching source commit".into()),
+    }
     let digest =
         {
             let db = db.lock().expect("database lock");
@@ -492,7 +505,7 @@ fn edit_check(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value
 pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
     match work.tool.id.as_str() {
         "release.check-edit.v1" => edit_check(db, state, work),
-        PUBLISH => publish(db, state, work),
+        PUBLISH | PUBLISH_COMPONENTS => publish(db, state, work),
         "release.validate.v1" => validate(db, state, work),
         "release.schema.v1" => candidate_schema(db, state, work),
         _ => Err("unknown release operation".into()),

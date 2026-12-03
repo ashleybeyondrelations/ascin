@@ -83,7 +83,8 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous, 
             attempt=None, migrations=None, snapshot=None):
     _, candidate = reviewed_candidate(operator, publication, allow_preflight=True)
     commit = candidate["commit"]
-    run = "release-" + digest([publication, schema, previous["release"], previous["schema_version"]])[:24]
+    run = "release-" + digest([publication, schema, previous["release"], previous["schema_version"]] if previous
+                              else [publication,schema,"fresh"])[:24]
     build_job, test_job, deploy_job = (run + "-" + purpose for purpose in ("build", "test", "stage"))
     for recipient in ("flow-native-builder", "flow-native-tester"):
         operator.call("PUT", f"/handoffs/{publication}/{recipient}", {})
@@ -98,44 +99,46 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous, 
     build = candidate.get("build")
     if build is None:
         build = invoke(builder, run + "-build", build_job, "coordination.build.v1")["id"]
-    release = invoke(builder, run, build_job, "release.publish.v1", {
-        "check": checked["id"], "build": build, "target": "linux-x86_64",
-        "schema_version": schema, "previous_release": previous["release"],
-        "compatible_from_schemas": [schema] if schema == previous["schema_version"] else [],
-        **({"migrations":migrations} if migrations else {})})
+    inputs = {"check":checked["id"], "build":build, "target":"linux-x86_64", "schema_version":schema,
+              **({"migrations":migrations} if migrations else {})}
+    if previous:
+        inputs.update(previous_release=previous["release"],
+                      compatible_from_schemas=[schema] if schema == previous["schema_version"] else [])
+    release = invoke(builder,run,build_job,"release.publish.v1",inputs)
     for recipient in ("flow-native-tester", "flow-native-deployer"):
         builder.call("PUT", f"/handoffs/{release['id']}/{recipient}", {})
     inputs = {"release_id": release["id"]}
     invoke(tester, run + "-validate", test_job, "release.validate.v1", inputs)
-    if snapshot:
-        inputs["snapshot"]=snapshot
-    rehearsal = run + "-rehearse"
-    if attempt:
-        record = operator.call("GET", "/releases/" + release["id"])
-        manifest = record["manifest"]
-        rehearsed = any(
-            item["state"] == "succeeded"
-            and evidence.get("release_id") == release["id"]
-            and evidence.get("manifest_sha256") == record["manifest_sha256"]
-            and evidence.get("artifact_sha256") == manifest["artifact_sha256"]
-            and evidence.get("previous_release") == previous["release"]
-            and evidence.get("migration", {}).get("from_schema") == previous["schema_version"]
-            and evidence.get("migration", {}).get("to_schema") == schema
-            and (not migrations or evidence.get("migration",{}).get("applied_migrations")==migrations)
-            and (not snapshot or evidence.get("snapshot")==snapshot+".sqlite")
-            and evidence.get("recovery", {}).get("strategy") ==
-                ("compatible-rollback" if schema==previous["schema_version"] else "restore-before-write-forward-after")
-            for item in record["rehearsals"] for evidence in (item.get("evidence") or {},)
-        )
-        if not rehearsed:
-            invoke(tester, rehearsal + "-" + digest(attempt)[:12], test_job, "migration.rehearse.v1", inputs)
-    else:
-        invoke(tester, rehearsal, test_job, "migration.rehearse.v1", inputs)
+    if previous:
+        if snapshot:
+            inputs["snapshot"]=snapshot
+        rehearsal = run + "-rehearse"
+        if attempt:
+            record = operator.call("GET", "/releases/" + release["id"])
+            manifest = record["manifest"]
+            rehearsed = any(
+                item["state"] == "succeeded"
+                and evidence.get("release_id") == release["id"]
+                and evidence.get("manifest_sha256") == record["manifest_sha256"]
+                and evidence.get("artifact_sha256") == manifest["artifact_sha256"]
+                and evidence.get("previous_release") == previous["release"]
+                and evidence.get("migration", {}).get("from_schema") == previous["schema_version"]
+                and evidence.get("migration", {}).get("to_schema") == schema
+                and (not migrations or evidence.get("migration",{}).get("applied_migrations")==migrations)
+                and (not snapshot or evidence.get("snapshot")==snapshot+".sqlite")
+                and evidence.get("recovery", {}).get("strategy") ==
+                    ("compatible-rollback" if schema==previous["schema_version"] else "restore-before-write-forward-after")
+                for item in record["rehearsals"] for evidence in (item.get("evidence") or {},)
+            )
+            if not rehearsed:
+                invoke(tester, rehearsal + "-" + digest(attempt)[:12], test_job, "migration.rehearse.v1", inputs)
+        else:
+            invoke(tester, rehearsal, test_job, "migration.rehearse.v1", inputs)
     stage = invoke(deployer, run + "-stage", deploy_job, "release.stage.v1",
                    {"publication": release["id"]})["result"]
     suite = {"check":checked["id"], "build":build, "commit":commit, "release":release["id"],
              "artifact_sha256":stage["artifact_sha256"]}
-    return dict(stage, commit=commit, schema_version=schema, previous_release=previous["release"], suite=suite)
+    return dict(stage, commit=commit, schema_version=schema, previous_release=previous["release"] if previous else None, suite=suite)
 
 
 def main():

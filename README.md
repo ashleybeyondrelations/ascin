@@ -304,6 +304,10 @@ attempts through the normal claim loop. The driver verifies the retained receipt
 disposable Acceptor report.
 
 
+An optional disposable policy `fresh_pool` names a private `root`, an `approval_key` distinct from production, and a bounded list of free loopback `ports`. The receiver uses the enrolled disposable host as its bootstrap template and allocates fresh host and dataset identities from the reviewed case. The standard `ascin-hub@.service` template must be installed for the service account. It stages the same retained executable and signs a generation-zero selection against the closed database.
+
+For paired Flow updates, enroll `flow_runtime` in the disposable and production batch receiver policies. Each runtime has its own `root`, Flow service `unit` and expected Core `hub`. The service runs Python from `root/current` and sets `ASCIN_FLOW_RUNTIME_STATUS` to `root/health.json`. Enroll the current package before the first switch. On disposable, set `verification_program` and `verification_config` for the reusable `flow/runtime_probe.py` driver, with a separately enrolled fixture credential, intake job, plain-English brief and expected stage/outcome pairs. The batch receiver stages only the reviewed component. Installed behavior receipts gate publication. The runtime installer uses the same journaled selection for a standalone Flow update.
+
 ## Run the Linux acceptance tests
 
 Run the repository suite with `cargo test --locked --offline` after preparing the local Rust toolchain. The additional rollout tests use disposable datasets under `.ascin/scratch`.

@@ -99,6 +99,7 @@ def check(root, systemd=False, registered=None):
         if external is None:
             components=root/name
             shutil.copytree(root/"launcher",components)
+            shutil.copy2(PROJECT/"src"/"store.rs",components/"store.rs")
             script=components/"host_launcher.py"
             script.write_text(change(script.read_text()))
             build(components,archive)

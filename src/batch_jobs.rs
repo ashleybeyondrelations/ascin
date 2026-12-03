@@ -1,6 +1,6 @@
 //! Durable membership and manifest references for ordinary Ascin batch jobs.
 use crate::{
-    bridges::writable,
+    bridges::writable, store::{self, Admission},
     internal, jobs,
     participants::{forbidden, Actor},
     HttpError, Hub,
@@ -92,12 +92,21 @@ pub async fn place(
 ) -> Result<Json<Value>, HttpError> {
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
-    writable(&tx)?;
-    authorize(&tx, &actor, &issue)?;
+    let value = place_in(&tx,&actor,&issue,input)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(value))
+}
+
+fn place_in(tx: &rusqlite::Transaction<'_>, actor: &Actor, issue: &str, input: Placement)
+    -> Result<Value,HttpError>
+{
+    writable(tx)?;
+    authorize(tx, actor, issue)?;
     let held: bool = tx
         .query_row(
-            "SELECT coalesce((SELECT next_owner<>'Batcher' FROM batch_deferrals
-        WHERE issue=? ORDER BY rowid DESC LIMIT 1),0)",
+            "SELECT EXISTS(SELECT 1 FROM batch_followup_groups WHERE parent=? AND kind<>'Batcher')
+            OR coalesce((SELECT next_owner<>'Batcher' FROM batch_deferrals
+        WHERE issue=?1 ORDER BY rowid DESC LIMIT 1),0)",
             [&issue],
             |r| r.get(0),
         )
@@ -123,9 +132,9 @@ pub async fn place(
         {
             return Err(conflict("accepted version already has a placement"));
         }
-        return Ok(Json(
-            json!({"issue":issue,"batch":batch,"revision":revision}),
-        ));
+        return Ok(
+            json!({"issue":issue,"batch":batch,"revision":revision})
+        );
     }
     if input.batch.is_some() != input.expected_revision.is_some()
         || (input.new_batch && input.batch.is_some())
@@ -186,10 +195,9 @@ pub async fn place(
         params![issue, batch, revision],
     )
     .map_err(internal)?;
-    tx.commit().map_err(internal)?;
-    Ok(Json(
-        json!({"issue":issue,"batch":batch,"revision":revision}),
-    ))
+    Ok(
+        json!({"issue":issue,"batch":batch,"revision":revision})
+    )
 }
 
 pub async fn inspect(
@@ -329,12 +337,20 @@ pub async fn split(
     if !matches!(actor, Actor::Operator) {
         return Err(forbidden());
     }
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    let result = split_in(&tx,&actor,&parent,units)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(result))
+}
+
+fn split_in(tx: &rusqlite::Transaction<'_>, actor: &Actor, parent: &str, units: Vec<SplitUnit>)
+    -> Result<Value,HttpError>
+{
     if !(2..=16).contains(&units.len()) {
         return Err(conflict("split requires 2-16 independently accepted units"));
     }
-    let mut db = hub.db.lock().unwrap();
-    let tx = db.transaction().map_err(internal)?;
-    writable(&tx)?;
+    writable(tx)?;
     let prior = self::units(&tx, &parent)?;
     if !prior.is_empty() {
         if prior.len() == units.len()
@@ -344,7 +360,7 @@ pub async fn split(
                     && a["dependencies"] == json!(b.dependencies)
             })
         {
-            return Ok(Json(json!({"parent":parent,"units":units.len()})));
+            return Ok(json!({"parent":parent,"units":units.len()}));
         }
         return Err(conflict(
             "this accepted version already has a different split",
@@ -398,8 +414,7 @@ pub async fn split(
         )
         .map_err(internal)?;
     }
-    tx.commit().map_err(internal)?;
-    Ok(Json(json!({"parent":parent,"units":earlier.len()})))
+    Ok(json!({"parent":parent,"units":earlier.len()}))
 }
 
 pub fn dependencies(db: &Connection, issues: &[String]) -> Result<(), HttpError> {
@@ -533,4 +548,174 @@ pub fn pin_manifest(
         ));
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Followup {
+    report: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedSplit {
+    units: Vec<ProposedUnit>,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedUnit {
+    key: String,
+    scope: String,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+fn dispatcher(actor: &Actor) -> Result<&str,HttpError> {
+    match actor {
+        Actor::Participant(id) if id == "flow-route" => Ok(id),
+        _ => Err(forbidden()),
+    }
+}
+
+fn create_group(
+    tx: &rusqlite::Transaction<'_>, actor: &Actor, parent: &str, basis: &str,
+    kind: &str, detail: &str, units: Vec<ProposedUnit>,
+) -> Result<Value,HttpError> {
+    let owner = dispatcher(actor)?;
+    let id = format!("followup-{:x}",Sha256::digest(json!([parent,basis,kind]).to_string()))[..50].to_owned();
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM batch_followup_groups WHERE id=?)",[&id],|r|r.get::<_,bool>(0))
+        .map_err(internal)?
+    {
+        return Ok(json!({"group":id,"parent":parent}));
+    }
+    authorize(tx,actor,parent)?;
+    if units.is_empty() || units.len()>16 || (kind == "split" && units.len()<2) || detail.trim().is_empty()
+        || detail.len() > 4096 || tx.query_row("SELECT EXISTS(SELECT 1 FROM batch_placements WHERE issue=?1 AND removed_revision IS NULL
+                                               UNION ALL SELECT 1 FROM batch_followup_groups WHERE parent=?1)",[parent],|r|r.get::<_,bool>(0)).map_err(internal)?
+    {
+        return Err(conflict("managed follow-up requires an unplaced parent, a reason and bounded units"));
+    }
+    let job: String = tx.query_row("SELECT job FROM calls WHERE id=?",[parent],|r|r.get(0)).map_err(internal)?;
+    tx.execute("INSERT INTO batch_followup_groups(id,parent,dispatcher,kind,details) VALUES(?,?,?,?,?)",
+        params![id,parent,owner,kind,detail]).map_err(internal)?;
+    let mut prior = std::collections::BTreeMap::<String,String>::new();
+    for (position,unit) in units.into_iter().enumerate() {
+        crate::validate_id(&unit.key)?;
+        if unit.scope.trim().is_empty() || unit.scope.len()>2400 || prior.contains_key(&unit.key) {
+            return Err(conflict("managed units must have distinct labels and nonempty bounded scope"));
+        }
+        let dependencies = unit.dependencies.iter().map(|key| prior.get(key).cloned()
+            .ok_or_else(|| conflict("dependencies must precede their managed units"))).collect::<Result<Vec<_>,_>>()?;
+        let child = format!("batch-unit-{:x}",Sha256::digest(json!([id,position]).to_string()))[..55].to_owned();
+        let request = format!("Follow up on accepted case {parent}. {detail}\n\nUnit scope: {}",unit.scope);
+        if request.len()>4096 {
+            return Err(conflict("unit brief exceeds the intake limit"));
+        }
+        match store::admit_as(tx,&Actor::Operator,&child,"flow.start.v1",Some(&job),&json!({"request":request}))
+            .map_err(internal)?
+        {
+            Admission::Accepted(_) => {}
+            Admission::Draining => return Err(crate::draining()),
+            _ => return Err(conflict("the accepted case no longer has an available managed intake")),
+        }
+        tx.execute("INSERT INTO batch_followup_children VALUES(?,?,?,?,?)",
+            params![id,child,position,unit.scope,json!(dependencies).to_string()]).map_err(internal)?;
+        prior.insert(unit.key,child);
+    }
+    Ok(json!({"group":id,"parent":parent}))
+}
+
+pub async fn propose_split(State(hub):State<Hub>,Extension(actor):Extension<Actor>,
+    Path(parent):Path<String>,Json(input):Json<Followup>) -> Result<Json<Value>,HttpError>
+{
+    let owner = dispatcher(&actor)?;
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    let detail:String = tx.query_row(
+        "SELECT json_extract(r.result,'$.detail') FROM occurrences o JOIN calls r ON r.id=o.report
+          JOIN calls a ON a.id=o.id
+          WHERE o.issue=? AND o.dispatcher=? AND o.report=? AND a.state='succeeded' AND r.state='succeeded'
+            AND json_extract(o.request,'$.role')='batcher.flow.v1' AND json_extract(r.result,'$.outcome')='passed'",
+        params![parent,owner,input.report],|r|r.get(0)).optional().map_err(internal)?.ok_or_else(forbidden)?;
+    let plan: ProposedSplit = serde_json::from_str(&detail).map_err(|_| conflict("Batcher report does not contain a managed split"))?;
+    let result = create_group(&tx,&actor,&parent,&input.report,"split",&plan.reason,plan.units)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(result))
+}
+
+pub async fn followup_child(State(hub):State<Hub>,Extension(actor):Extension<Actor>,
+    Path(child):Path<String>) -> Result<Json<Value>,HttpError>
+{
+    let owner = dispatcher(&actor)?;
+    let db = hub.db.lock().unwrap();
+    let result = db.query_row(
+        "SELECT g.id,g.parent,g.kind FROM batch_followup_children c JOIN batch_followup_groups g ON g.id=c.group_id
+          WHERE c.child=? AND g.dispatcher=?",
+        params![child,owner],|r|Ok(json!({"group":r.get::<_,String>(0)?,"parent":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?})))
+        .optional().map_err(internal)?.ok_or_else(|| (StatusCode::NOT_FOUND,"unknown managed follow-up".into()))?;
+    Ok(Json(result))
+}
+
+pub async fn advance_followup(State(hub):State<Hub>,Extension(actor):Extension<Actor>)
+    -> Result<Json<Value>,HttpError>
+{
+    let owner = dispatcher(&actor)?;
+    let mut db = hub.db.lock().unwrap();
+    let tx = db.transaction().map_err(internal)?;
+    writable(&tx)?;
+    let deferred: Option<(String,String,String,i64,String)> = tx.query_row(
+        "SELECT d.issue,d.next_owner,d.reason,d.revision,d.job FROM batch_deferrals d
+          JOIN production_eligibility e ON e.issue=d.issue
+          JOIN calls origin ON origin.id=d.issue
+          JOIN occurrences a ON a.id=json_extract(e.member,'$.disposable_occurrence')
+          WHERE a.dispatcher=? AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=origin.job)
+            AND NOT EXISTS(SELECT 1 FROM batch_followup_groups g WHERE g.parent=d.issue)
+            AND NOT EXISTS(SELECT 1 FROM batch_placements p WHERE p.issue=d.issue AND p.removed_revision IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM batch_deferrals later WHERE later.issue=d.issue AND later.rowid>d.rowid)
+          ORDER BY d.rowid LIMIT 1",
+        [owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(internal)?;
+    if let Some((issue,kind,reason,revision,batch)) = deferred {
+        if kind == "Batcher" {
+            let placement = place_in(&tx,&actor,&issue,Placement {batch:None,expected_revision:None,new_batch:true})?;
+            let group = format!("relocated-{:x}",Sha256::digest(json!([issue,batch,revision]).to_string()))[..50].to_owned();
+            tx.execute("INSERT INTO batch_followup_groups VALUES(?,?,?,?,?,1)",
+                params![group,issue,owner,kind,reason]).map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            return Ok(Json(json!({"group":group,"parent":issue,"placement":placement,"completed":true})));
+        }
+        let result=create_group(&tx,&actor,&issue,&format!("{batch}-{revision}"),&kind,&reason,
+            vec![ProposedUnit {key:"replacement".into(),scope:format!("Address the saved {kind} deferral and independently validate the revised candidate."),dependencies:vec![]}])?;
+        tx.commit().map_err(internal)?;
+        return Ok(Json(result));
+    }
+    let ready: Option<(String,String,String)> = tx.query_row(
+        "SELECT g.id,g.parent,g.kind FROM batch_followup_groups g WHERE g.dispatcher=? AND g.completed=0
+        AND NOT EXISTS(SELECT 1 FROM batch_followup_children c LEFT JOIN production_eligibility e ON e.issue=c.child
+                       WHERE c.group_id=g.id AND e.issue IS NULL)
+        ORDER BY g.rowid LIMIT 1",[owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+        .optional().map_err(internal)?;
+    let Some((group,parent,kind))=ready else { return Ok(Json(Value::Null)); };
+    let units = {
+        let mut query=tx.prepare("SELECT child,scope,dependencies FROM batch_followup_children WHERE group_id=? ORDER BY position").map_err(internal)?;
+        let rows = query.query_map([&group],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
+            .map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        rows.into_iter().map(|(issue,scope,deps)|Ok(SplitUnit {issue,scope,dependencies:serde_json::from_str(&deps).map_err(internal)?}))
+            .collect::<Result<Vec<_>,HttpError>>()?
+    };
+    let children = units.iter().map(|u|u.issue.clone()).collect::<Vec<_>>();
+    if kind=="split" {
+        split_in(&tx,&actor,&parent,units)?;
+    }
+    let first = place_in(&tx,&actor,&children[0],Placement {batch:None,expected_revision:None,new_batch:true})?;
+    let batch = first["batch"].as_str().ok_or_else(|| internal("missing managed batch placement"))?;
+    let mut revision = first["revision"].as_u64().ok_or_else(|| internal("missing managed batch revision"))?;
+    for child in &children[1..] {
+        let result = place_in(&tx,&actor,child,Placement {batch:Some(batch.to_owned()),expected_revision:Some(revision),new_batch:false})?;
+        revision = result["revision"].as_u64().ok_or_else(|| internal("missing managed batch revision"))?;
+    }
+    tx.execute("UPDATE batch_followup_groups SET completed=1 WHERE id=?",[&group]).map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(json!({"group":group,"parent":parent,"batch":batch,"revision":revision,"children":children,"completed":true})))
 }

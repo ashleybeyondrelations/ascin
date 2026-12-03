@@ -129,6 +129,122 @@ class BatchNative(unittest.TestCase):
             self.assertEqual(git(repo,"rev-parse","HEAD"), base)
             self.assertEqual(git(repo,"status","--porcelain"), "")
 
+    def test_authored_migration_retains_only_catalog_and_sql_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git(repo,"init","-qb","main")
+            git(repo,"config","user.name","Fixture")
+            git(repo,"config","user.email","fixture@example.invalid")
+            (repo/"src").mkdir()
+            (repo/"src"/"store.rs").write_text('const MIGRATIONS: [(&str, &str); 1] = [\n    ("base.v1", ""),\n];\n')
+            git(repo,"add",".")
+            git(repo,"commit","-qm","base")
+            base = git(repo,"rev-parse","HEAD")
+            git(repo,"update-ref","refs/ascin/pins/"+base,base)
+            args = {"base":base,"id":"test-field","from_schema":1,"sql":"ALTER TABLE jobs ADD COLUMN test TEXT;"}
+            def append(data):
+                return subprocess.run([HUB,"append-batch-migration",repo,repo/".git"/"migration.index"],
+                    input=json.dumps(data),text=True,capture_output=True)
+            authored = append(args)
+            self.assertEqual(authored.returncode,0,authored.stderr)
+            result = json.loads(authored.stdout)
+            self.assertEqual(result["migration"],"test-field.v2")
+            self.assertEqual(git(repo,"diff-tree","--no-commit-id","--name-only","-r",result["commit"]).splitlines(),
+                             [result["path"],"src/store.rs"])
+            self.assertIn("PRAGMA user_version=2;",git(repo,"show",result["commit"]+":"+result["path"]))
+            self.assertEqual(append(args).stdout,authored.stdout)
+            self.assertNotEqual(append({**args,"from_schema":2}).returncode,0)
+            self.assertEqual(git(repo,"status","--porcelain"),"")
+
+    def test_isolated_disposable_reservations_survive_replay_and_keep_other_targets(self):
+        import socket
+        import shutil
+        from unittest.mock import patch
+        from fresh_disposable import Pool, read
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template, production, storage, repo = (root/name for name in ("template","production","pool","repo"))
+            for item in (template,production,storage,repo):
+                item.mkdir()
+            (template/"bootstrap").mkdir()
+            (template/"bootstrap"/"fixture").write_text("trusted bootstrap")
+            (production/"approval.pub").write_bytes(b"distinct key")
+            key = root/"disposable.pem"
+            subprocess.run(["openssl","genpkey","-algorithm","ed25519","-out",key],check=True)
+            with socket.socket() as first_socket, socket.socket() as second_socket:
+                first_socket.bind(("127.0.0.1",0))
+                second_socket.bind(("127.0.0.1",0))
+                ports = [first_socket.getsockname()[1],second_socket.getsockname()[1]]
+            pool = Pool({"root":str(storage),"approval_key":str(key),"ports":ports},template,production,repo)
+            first = pool.reserve("alpha","reviewed-alpha")
+            second = pool.reserve("beta","reviewed-beta")
+            self.assertNotEqual(read(first/"host.json")["port"],read(second/"host.json")["port"])
+            self.assertEqual(pool.reserve("alpha","reviewed-alpha"),first)
+            with self.assertRaisesRegex(TimeoutError,"slots are occupied"):
+                pool.reserve("gamma","reviewed-gamma")
+            git(repo,"init","-qb","main")
+            artifact = "a"*64
+            shutil.copy2(HUB,first/"artifacts"/artifact)
+            # The built coordinator can initialize a closed SQLite dataset without listening or admitting work.
+            # Pool isolation itself adds bwrap around this entry point on the enrolled host.
+            dataset = first/"datasets"/"exercise"
+            dataset.mkdir()
+            subprocess.run([HUB,"initialize-disposable",repo,dataset],check=True,capture_output=True)
+            self.assertTrue((dataset/"coordination.sqlite").is_file())
+            self.assertFalse((dataset/"coordination.sqlite-wal").exists())
+            with patch("fresh_disposable.subprocess.run") as stop:
+                pool.release("alpha","reviewed-alpha")
+                pool.release("alpha","reviewed-alpha")
+                stop.assert_called_once()
+            self.assertTrue(second.is_dir())
+            self.assertTrue(production.is_dir())
+
+    def test_flow_component_restarts_once_and_rolls_back_if_unhealthy(self):
+        import runtime_install as runtime
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root/"repo"
+            repo.mkdir()
+            git(repo,"init","-qb","main")
+            git(repo,"config","user.name","Fixture")
+            git(repo,"config","user.email","fixture@example.invalid")
+            (repo/"flow").mkdir()
+            def revision(text):
+                (repo/"flow"/"ascin_flow.py").write_text(text)
+                git(repo,"add",".")
+                git(repo,"commit","-qm",text)
+                return git(repo,"rev-parse","HEAD")
+            before = revision("before")
+            after = revision("after")
+            broken = revision("broken")
+            target = root/"installer"
+            target.mkdir()
+            first, second, third = (runtime.package(repo,commit,target/"versions") for commit in (before,after,broken))
+            (target/"current").symlink_to(target/"versions"/first["sha256"])
+            class FixtureService:
+                count = 0
+                def pid(self):
+                    return 1000+self.count
+                def restart(self):
+                    self.count += 1
+                    folder = (target/"current").resolve()
+                    if folder.name != third["sha256"]:
+                        runtime.atomic_record(target/"health.json",{"pid":self.pid(),"component":folder.name,
+                             "source":runtime.read(folder/"component.json")["source"],"hub":"fixture","generation":2})
+            service = FixtureService()
+            installer = runtime.Installer(target,"flow.service","fixture",service)
+            good = installer.activate("paired-release",second["sha256"],2)
+            self.assertEqual(good["phase"],"confirmed")
+            self.assertEqual(installer.activate("paired-release",second["sha256"],2),good)
+            self.assertEqual(service.count,1)
+            # Terminate waiting immediately in the isolated broken-service fixture.
+            from unittest.mock import patch
+            with patch.object(installer,"_wait",side_effect=[ValueError("unhealthy"),good["evidence"]]):
+                with self.assertRaisesRegex(ValueError,"unhealthy"):
+                    installer.activate("broken-release",third["sha256"],2)
+            self.assertEqual(installer.selected(),second["sha256"])
+            self.assertEqual(runtime.read(target/"activation-broken-release.json")["phase"],"rolled-back")
+
     def test_production_checks_keep_independent_member_dispositions(self):
         runtime = object.__new__(BatchTargets)
         api = Mock()

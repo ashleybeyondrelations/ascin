@@ -428,3 +428,57 @@ pub fn compose_command(args: &[std::ffi::OsString]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Append only an authored SQL file and the matching catalog entry to retained batch source.
+pub fn append_migration(args: &[std::ffi::OsString]) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        base: String,
+        id: String,
+        from_schema: usize,
+        sql: String,
+    }
+    let [repo,index] = args else { return Err("expected repository and private migration index".into()); };
+    let repo = Path::new(repo);
+    let index = Path::new(index);
+    let req: Request = serde_json::from_reader(std::io::stdin().lock())?;
+    if req.id.is_empty() || req.id.len() > 48 || !req.id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        || req.sql.trim().is_empty() || req.sql.len() > 64 * 1024 || req.sql.contains('\0')
+        || !req.sql.trim_end().ends_with(';') || req.sql.to_ascii_lowercase().contains("user_version")
+        || req.from_schema == 0 || req.from_schema > 1024
+    {
+        return Err("expected a bounded SQL migration without a user_version pragma".into());
+    }
+    check_pin(repo,&req.base)?;
+    let version = req.from_schema + 1;
+    let original = text(repo,&["show",&format!("{}:src/store.rs",req.base)])?;
+    let file = format!("managed_v{version}_{}.sql",req.id.replace('-',"_"));
+    let marker = format!("const MIGRATIONS: [(&str, &str); {}] = [",req.from_schema);
+    let start = original.find(&marker).ok_or("the authored migration does not follow the source catalog schema")?;
+    let end = original[start..].find("\n];").map(|end| start+end).ok_or("source migration catalog has no closing entry")?;
+    let id = format!("{}.v{version}",req.id);
+    if original.contains(&format!("\"{id}\"")) || original.contains(&file) {
+        return Err("migration ID or source file already exists".into());
+    }
+    let joined = format!("{}\n    (\"{id}\", include_str!(\"{file}\")),{}", &original[..end],&original[end..]);
+    let catalog = joined.replacen(&marker,&format!("const MIGRATIONS: [(&str, &str); {version}] = ["),1);
+    let sql = format!("{}\nPRAGMA user_version={version};\n",req.sql.trim_end());
+    let run = |args: &[&str]| -> Result<String> {
+        let output = command(repo).env("GIT_INDEX_FILE",index).args(args).output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    run(&["read-tree",&req.base])?;
+    if !run(&["ls-files","--",&format!("src/{file}")])?.is_empty() {
+        return Err("the authored migration would replace an existing path".into());
+    }
+    set_batch_blob(repo,index,"src/store.rs","100644",catalog.as_bytes())?;
+    set_batch_blob(repo,index,&format!("src/{file}"),"100644",sql.as_bytes())?;
+    let tree = run(&["write-tree"])?;
+    let commit = batch_commit(repo,&tree,&req.base,&format!("Append managed migration {id}"))?;
+    println!("{}",serde_json::json!({"base":req.base,"commit":commit,"path":format!("src/{file}"),"migration":id}));
+    Ok(())
+}

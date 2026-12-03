@@ -1,0 +1,248 @@
+"""Install a digest-addressed Flow runtime independently of the Flow process."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+import fcntl
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def atomic_record(path, value):
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        temporary = Path(folder)/"record"
+        with temporary.open("wb") as output:
+            output.write(encode(value))
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(path)
+    fd = os.open(path.parent,os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def validate_files(files):
+    if (not 1 <= len(files) <= 64 or "ascin_flow.py" not in files or "component.json" in files
+            or any(not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:py|json)",name)
+                   for name in files)):
+        raise ValueError("Flow component must contain its entry point and flat Python or JSON files")
+
+
+def package(repository, commit, destination):
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}",commit):
+        raise ValueError("Flow runtime needs an exact Git source commit")
+    env = {key:value for key,value in os.environ.items() if not key.startswith(("ASCIN_","GIT_"))}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+
+    def git(*args):
+        return subprocess.check_output(["git","-C",repository,*args],env=env,timeout=20)
+
+    files = {}
+    for item in git("ls-tree","-rz",commit,"--","flow/").split(b"\0"):
+        if not item:
+            continue
+        meta, name = item.decode().split("\t",1)
+        mode, kind, oid = meta.split()
+        if not name.endswith((".py",".json")):
+            continue
+        if kind != "blob" or mode not in ("100644","100755"):
+            raise ValueError("Flow component paths must be ordinary tracked files")
+        files[name.removeprefix("flow/")] = oid
+    validate_files(files)
+    destination.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination) as folder:
+        temp = Path(folder)
+        hashes = {}
+        total = 0
+        for name, oid in files.items():
+            size = int(git("cat-file","-s",oid))
+            total += size
+            if total > 2 * 1024 * 1024:
+                raise ValueError("Flow component exceeds its size limit")
+            body = git("cat-file","blob",oid)
+            if len(body) != size:
+                raise ValueError("Flow component object changed while packaging")
+            (temp/name).write_bytes(body)
+            hashes[name] = digest(body)
+        manifest = {"version":1,"source":commit,"files":hashes}
+        sha = digest(encode(manifest))
+        (temp/"component.json").write_bytes(encode(manifest))
+        target = destination/sha
+        if not target.exists():
+            temp.rename(target)
+        verify(target,sha)
+    return {"source":commit,"sha256":sha}
+
+
+def verify(directory, expected):
+    manifest = read(directory/"component.json")
+    if (manifest["version"] != 1 or digest(encode(manifest)) != expected
+            or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}",manifest["source"])):
+        raise ValueError("Flow runtime manifest differs from the requested component")
+    files = manifest["files"]
+    validate_files(files)
+    for name, sha in files.items():
+        path = directory/name
+        if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024 or digest(path.read_bytes()) != sha:
+            raise ValueError("Flow runtime file differs from the requested component")
+    return manifest
+
+
+def health(entry, path, hub, route):
+    directory = Path(entry).resolve(strict=True).parent
+    manifest = read(directory/"component.json")
+    sha = digest(encode(manifest))
+    verify(directory,sha)
+    atomic_record(path,{"pid":os.getpid(),"component":sha,"source":manifest["source"],
+                        "hub":hub["hub"],"generation":hub["generation"],"route":route})
+
+
+class Service:
+    def __init__(self, unit):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*\.service",unit):
+            raise ValueError("Flow runtime target needs an enrolled service unit")
+        self.unit = unit
+
+    def command(self, verb, *args):
+        return subprocess.check_output(["systemctl","--user","--no-ask-password",verb,self.unit,*args],
+                                       text=True,timeout=30).strip()
+
+    def restart(self):
+        self.command("restart")
+
+    def pid(self):
+        return int(self.command("show","--property=MainPID","--value"))
+
+
+class Installer:
+    def __init__(self, root, unit, hub, service=None):
+        self.root = Path(root).resolve(strict=True)
+        self.versions = self.root/"versions"
+        self.versions.mkdir(exist_ok=True)
+        self.hub = hub
+        self.service = service or Service(unit)
+
+    @contextmanager
+    def lock(self):
+        with (self.root/"installer.lock").open("a") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            yield
+
+    def selected(self):
+        current = self.root/"current"
+        if not current.is_symlink():
+            raise ValueError("enroll the current Flow runtime before updating it")
+        selected = current.resolve(strict=True)
+        if selected.parent != self.versions:
+            raise ValueError("Flow selection is outside the enrolled versions root")
+        verify(selected,selected.name)
+        return selected.name
+
+    def observe(self, sha, generation):
+        expected = verify(self.versions/sha,sha)
+        try:
+            result = read(self.root/"health.json")
+        except (FileNotFoundError,ValueError):
+            return None
+        pid = self.service.pid()
+        if (pid > 0 and result["pid"] == pid and result["component"] == sha
+                and result["source"] == expected["source"] and result["hub"] == self.hub
+                and (generation is None or result["generation"] == generation)):
+            return result
+        return None
+
+    def _switch(self, sha):
+        with tempfile.TemporaryDirectory(dir=self.root) as temporary:
+            link = Path(temporary)/"current"
+            link.symlink_to(self.versions/sha,target_is_directory=True)
+            link.replace(self.root/"current")
+        self.service.restart()
+
+    def _wait(self, sha, generation):
+        end = time.monotonic() + 35
+        while time.monotonic() < end:
+            evidence = self.observe(sha,generation)
+            if evidence is not None:
+                return evidence
+            time.sleep(.2)
+        raise ValueError("Flow service did not confirm the requested runtime")
+
+    def activate(self, request, sha, generation):
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}",request) or not re.fullmatch(r"[a-f0-9]{64}",sha):
+            raise ValueError("invalid Flow activation ID or component digest")
+        verify(self.versions/sha,sha)
+        record = self.root/("activation-"+request+".json")
+        with self.lock():
+            current = self.selected()
+            if record.exists():
+                attempt = read(record)
+                if (attempt["component"],attempt["generation"]) != (sha,generation):
+                    raise ValueError("Flow activation ID is already bound")
+                if attempt["phase"] == "confirmed":
+                    if current != sha or self.observe(sha,generation) is None:
+                        raise ValueError("the previously confirmed Flow runtime is no longer serving")
+                    return attempt
+                if attempt["phase"] == "rolled-back":
+                    raise ValueError("Flow activation was rolled back")
+            else:
+                attempt = {"component":sha,"generation":generation,"previous":current,"phase":"switching"}
+                atomic_record(record,attempt)
+            if current not in (attempt["previous"],sha):
+                raise ValueError("Flow selection changed during activation")
+            try:
+                evidence = self.observe(sha,generation) if current == sha else None
+                if evidence is None:
+                    self._switch(sha)
+                    evidence = self._wait(sha,generation)
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+                self._switch(attempt["previous"])
+                restored = self._wait(attempt["previous"],None)
+                atomic_record(record,{**attempt,"phase":"rolled-back","restored":restored})
+                raise
+            confirmed = {**attempt,"phase":"confirmed","evidence":evidence}
+            atomic_record(record,confirmed)
+            return confirmed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command",required=True)
+    stage = commands.add_parser("package")
+    stage.add_argument("repository",type=Path)
+    stage.add_argument("commit")
+    stage.add_argument("destination",type=Path)
+    activation = commands.add_parser("activate")
+    activation.add_argument("root",type=Path)
+    activation.add_argument("unit")
+    activation.add_argument("hub")
+    activation.add_argument("request")
+    activation.add_argument("component")
+    activation.add_argument("generation",type=int)
+    args = parser.parse_args()
+    if args.command == "package":
+        result = package(args.repository,args.commit,args.destination)
+    else:
+        result = Installer(args.root,args.unit,args.hub).activate(args.request,args.component,args.generation)
+    print(encode(result).decode())
+
+
+if __name__ == "__main__":
+    main()

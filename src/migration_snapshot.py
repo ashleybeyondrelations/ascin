@@ -131,6 +131,8 @@ _CATEGORIES = (
     ("batch_placements", "SELECT * FROM batch_placements ORDER BY job,issue,revision", ("job","issue","revision"), 35),
     ("batch_units", "SELECT * FROM batch_units ORDER BY issue", ("issue",), 35),
     ("batch_deferrals", "SELECT * FROM batch_deferrals ORDER BY job,revision,issue", ("job","revision","issue"), 35),
+    ("batch_followup_groups", "SELECT * FROM batch_followup_groups ORDER BY id", ("id",), 40),
+    ("batch_followup_children", "SELECT * FROM batch_followup_children ORDER BY child", ("child",), 40),
     ("job_release_manifests", "SELECT * FROM job_release_manifests ORDER BY job,revision", ("job","revision"), 35),
 )
 
@@ -186,7 +188,7 @@ def _git_pins(records, call_paths):
         if call["tool"] in ("source.apply.v1","case.check.v1","case.publish.v1"):
             result = json.loads(call["result"])
             pins.update((call_paths[call["id"]], result[field]) for field in ("base", "commit") if result.get(field))
-        elif call["tool"] == "release.publish.v1":
+        elif call["tool"] in ("release.publish.v1","release.publish.v2"):
             source = json.loads(call["result"])["manifest"]["source"]
             pins.add((source["repository"], source["commit"]))
     return sorted(pins)
@@ -280,7 +282,7 @@ def snapshot_inventory(database: Path) -> dict:
     for row in records["calls"]:
         if row["state"] != "succeeded" or row.get("result") is None:
             continue
-        if row["tool"] == "release.publish.v1":
+        if row["tool"] in ("release.publish.v1","release.publish.v2"):
             artifacts.add(json.loads(row["result"])["manifest"]["artifact_sha256"])
 
     return {

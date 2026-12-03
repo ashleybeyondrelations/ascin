@@ -22,6 +22,60 @@ import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
 
 
+def exercise_managed_followups(admin, flow, owner, state, first_batch):
+    """Verify durable dispatch and placement with pre-settled case evidence on isolated Core."""
+    def accepted(db, issue, *, new_origin=False):
+        if new_origin:
+            db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES(?,'flow.start.v1','succeeded','feature','{}','{}')",(issue,))
+        receipt = issue+"-accepted"
+        db.execute("INSERT INTO occurrences VALUES(?,?,NULL,?,'flow-route','flow-acceptor','{}',NULL)",
+                   (receipt,issue,"a"*64))
+        db.execute("INSERT INTO production_eligibility VALUES(?,?)",
+                   (issue,json.dumps({"issue":issue,"disposable_occurrence":receipt})))
+    from contextlib import closing
+    plan = {"units":[{"key":"interface","scope":"Keep interface behavior."},
+                     {"key":"storage","scope":"Keep storage behavior.","dependencies":["interface"]}],
+            "reason":"This accepted change contains two separately deliverable components."}
+    with closing(sqlite3.connect(state)) as db, db:
+        accepted(db,"split-source",new_origin=True)
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES('split-report','case.report.v1','succeeded','feature','{}',?)",
+                   (json.dumps({"outcome":"passed","detail":json.dumps(plan)}),))
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES('split-batcher','agent.provision.v1','succeeded','feature','{}','{}')")
+        db.execute("INSERT INTO occurrences VALUES('split-batcher','split-source','split-source-accepted',?,'flow-route','flow-batcher',?,'split-report')",
+                   ("a"*64,json.dumps({"role":"batcher.flow.v1"})))
+        accepted(db,"deferred-source",new_origin=True)
+        db.execute("INSERT INTO batch_deferrals VALUES(?,99,'deferred-source','Resolve a missing schema decision.','Mediator')",(first_batch,))
+    try:
+        owner.call("PUT","/batch-followups/split-source",{"report":"split-report"})
+    except HTTPError as error:
+        assert error.code==403,error.read()
+    else:
+        raise AssertionError("owner bypassed the scoped dispatcher")
+    group = flow.call("PUT","/batch-followups/split-source",{"report":"split-report"})
+    assert flow.call("PUT","/batch-followups/split-source",{"report":"split-report"}) == group
+    deferred = flow.call("PUT","/batch-followup-queue")
+    assert deferred["parent"]=="deferred-source"
+    assert flow.call("PUT","/batch-followup-queue") is None
+    with closing(sqlite3.connect(state)) as db, db:
+        children = [row[0] for row in db.execute("SELECT child FROM batch_followup_children WHERE group_id=? ORDER BY position",
+                                                (group["group"],))]
+        replacement = db.execute("SELECT child FROM batch_followup_children WHERE group_id=?",
+                                 (deferred["group"],)).fetchone()[0]
+        assert flow.call("GET","/batch-followup-child/"+replacement)["kind"]=="Mediator"
+        assert len(children)==2
+        accepted(db,children[0])
+    assert flow.call("PUT","/batch-followup-queue") is None
+    with closing(sqlite3.connect(state)) as db, db:
+        accepted(db,children[1])
+        accepted(db,replacement)
+    done = flow.call("PUT","/batch-followup-queue")
+    assert done["children"]==children
+    assert admin.call("GET","/batch-jobs/"+done["batch"])["issues"]==children
+    assert flow.call("PUT","/batch-followup-queue")["children"]==[replacement]
+    assert flow.call("PUT","/batch-followup-queue") is None
+    print("Verified managed split and deferral dispatch with independently accepted child receipts.")
+
+
 def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False):
     repo=root/"source"
     repo.mkdir()
@@ -441,7 +495,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                      "definition":definition_digest(batch_definitions()[1 if legacy_batch else 0])}
             admitted = admin.call("PUT","/production-batches/attempt-one",trigger)
             assert admitted["stage"] == "queued"
-            assert admitted["request"].get("workflow_version") == (None if legacy_batch else 3)
+            assert admitted["request"].get("workflow_version") == (None if legacy_batch else 4)
             deadline=time.monotonic()+30
             remote=root/"bare-remote"
             remote.mkdir()
@@ -491,6 +545,11 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                         selected={"generation":2,"commit":candidate,"artifact_sha256":digest_value,
                                   "deployment":work["id"],"release":release_record["release_id"]}
                         settle(production,work,{"selected":selected})
+                    elif verb=="maintenance.batch-runtime.v1":
+                        observed.append("production-runtime")
+                        assert args["side"]=="production" and args["selection"]==selected
+                        assert args["component"]==component
+                        settle(production,work,{"selection":selected,"component":component})
                     elif verb=="maintenance.batch-generation.v1" and args["phase"]=="observe":
                         observed.append("observe")
                         assert selected
@@ -524,9 +583,21 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                         check=invoke(admin,"combined-check",job,"coordination.check.v1")
                         build=invoke(admin,"combined-build",job,"coordination.build.v1")
                         digest_value=build["artifact_sha256"]
-                        release_record=invoke(admin,"combined-release",job,"release.publish.v1",{
-                            "check":check["id"],"build":build["id"],"target":"linux-x86_64","schema_version":35})["result"]
-                        settle(target,work,{"commit":candidate,"artifact_sha256":digest_value,"membership_sha256":args["membership_sha256"]})
+                        release_inputs={"check":check["id"],"build":build["id"],"target":"linux-x86_64","schema_version":35}
+                        component = {"sha256":"c"*64,"source":candidate}
+                        if not legacy_batch:
+                            release_inputs["components"]={"flow":component}
+                        release_record=invoke(admin,"combined-release",job,
+                            "release.publish.v1" if legacy_batch else "release.publish.v2",release_inputs)["result"]
+                        disposable_selection = {"generation":2,"commit":candidate,"deployment":work["id"],
+                            "artifact_sha256":digest_value,"release":release_record["release_id"]}
+                        settle(target,work,{"commit":candidate,"artifact_sha256":digest_value,"membership_sha256":args["membership_sha256"],
+                            "selected":disposable_selection,**({} if legacy_batch else {"component":component})})
+                    elif work["tool"]=="maintenance.batch-runtime.v1":
+                        observed.append("disposable-runtime")
+                        assert args["side"]=="disposable" and args["selection"]==disposable_selection
+                        assert args["component"]==component
+                        settle(target,work,{"selection":disposable_selection,"component":component})
                     elif work["tool"]=="maintenance.batch-verify.v1":
                         if not legacy_batch and verify_failure is None:
                             verify_failure=work["id"]
@@ -545,7 +616,9 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                             "membership_sha256":args["membership_sha256"],"verified":True,"deployment":args["deployment"],
                             "release":{k:release_record[k] for k in ("release_id","manifest_sha256")},
                             "install_proof":{"artifact_sha256":digest_value},
-                            "member_results":{"feature-one":{"passed":True,"regression":"combined-check"}}})
+                            "member_results":{"feature-one":{"passed":True,"regression":"combined-check"}},
+                            **({} if legacy_batch else {"flow_runtime":{"component":component["sha256"],
+                                "source":candidate,"passed":True}})})
                     else:
                         assert work["tool"]==("maintenance.batch-compose.v1" if legacy_batch else "maintenance.batch-compose.v2")
                         assert args["main"]==canonical
@@ -568,11 +641,14 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 expected.extend(("migration-baselines", "disposable-readiness"))
             expected.append("prepare")
             if not legacy_batch:
-                expected.append("verify-attempt")
+                expected.extend(("disposable-runtime","verify-attempt"))
             expected.append("verify")
             if not legacy_batch:
                 expected.append("publication-readiness")
-            expected.extend(("publish","promote","observe","clean"))
+            expected.extend(("publish","promote"))
+            if not legacy_batch:
+                expected.append("production-runtime")
+            expected.extend(("observe","clean"))
             assert observed==expected,(observed,delivery)
             decisions=["implementer","migrator","accept_combined"]
             if not legacy_batch:
@@ -585,6 +661,12 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             attachments=admin.call("GET","/jobs/"+placement["job"]+"/release-manifests")
             assert attachments[0]["manifest_sha256"]==release_record["manifest_sha256"]
             print("Verified the Core and Flow batch lifecycle against isolated operation receipts and a bare Git main.")
+            if not legacy_batch:
+                flow.terminate()
+                flow.wait(10)
+                flow = None
+                exercise_managed_followups(admin,flow_client,owner,root/"core"/"coordination.sqlite",placement["job"])
+
         security.call("DELETE","/grants/permit-start")
         reject(403,lambda:owner.call("PUT","/invocations/fresh",start))
         print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],

@@ -24,10 +24,10 @@
     "worker": "flow-batch-installer"
   },
   "migrator": {
-    "instruction": "Inspect the composed candidate and actual serving baseline in the handoff. Record the supported starting releases, data intent, migration scripts and expected result. A change to the candidate or missing migration path is a blocker. The receiver will rehearse the enrolled Git-tracked path against each target. Report passed with the exact composition receipt inspection when the candidate is ready to rehearse. Put the proposed plan in JSON detail as schema_version, paths (object mapping starting release IDs to ordered applied migration IDs), and intent (nonempty string). For a same-schema release, use the current schema and an empty paths object. Never approve installation.",
+    "instruction": "Inspect the composed candidate and actual serving baseline in the handoff. Record the supported starting releases, data intent, migration scripts and expected result. A change to the candidate or missing migration path is a blocker. The receiver will rehearse the enrolled Git-tracked path against each target. Report passed with the exact composition receipt inspection when the candidate is ready to rehearse. Put the proposed plan in JSON detail as schema_version, paths (object mapping starting release IDs to ordered applied migration IDs), and intent (nonempty string). For a same-schema release, use the current schema and an empty paths object. Never approve installation. If the combined source needs one additional SQLite migration, export one artifact containing only the SQL body. Keep the same JSON fields and add migration_package with id (a lowercase hyphenated migration name) and from_schema (the schema already declared by the composed source). Set schema_version to from_schema plus one and include the  ID with its .vN suffix in the ordered target paths. Do not include PRAGMA user_version in the SQL. Flow appends the migration and sends the resulting exact source and data plan through Reviewer and rehearsal.",
     "profile": "sol-6.2-high.v1",
-    "role": "batch-migrator.flow.v1",
-    "worker": "flow-batch-migrator"
+    "role": "batch-migrator.flow.v2",
+    "worker": "flow-batch-migrator-v2"
   },
   "plan_checks": {
     "instruction": "Inspect the exact composed source receipt. Preserve each member approved installed recipe and evidence stage. Author a combined recipe as JSON with schema ascin.installed-check-recipe.v1 and one to seven steps. Each step contains id, operation, field and equals. Use only enrolled operations, such as hub.field.v1 and fixture.job-open.v1, and add an interaction assertion covering the combined changes. Export exactly one artifact.put.v1 receipt for it. Record any missing capability and report blocked when a required check cannot run. Report passing only with the composition inspection and combined recipe artifact.",
@@ -42,7 +42,7 @@
     "worker": "flow-batch-implementer-v2"
   },
   "review": {
-    "instruction": "Inspect the disposable readiness receipt, exact composed source, migration plan, the combined recipe and each member evidence scope. Check that the approved inputs match the frozen members, exact candidate and observed targets. Report passed only when the receiver can run the plan and the source and evidence agree. Report blocked with the missing prerequisite. Include the readiness inspection.",
+    "instruction": "Inspect the disposable readiness receipt, exact composed source, migration plan, the combined recipe and each member evidence scope. Check that the approved inputs match the frozen members, exact candidate and observed targets. When batch_evidence has migration_source and migration_artifact, inspect the migration source receipt, read the appended SQL on your reviewed source pin, and check it against both target paths and the data preservation criteria. Report passed only when the receiver can run the plan and the source and evidence agree. Report blocked with the missing prerequisite. Include the readiness inspection.",
     "profile": "terra-6.1-high.v1",
     "role": "batch-reviewer.flow.v1",
     "worker": "flow-batch-reviewer"

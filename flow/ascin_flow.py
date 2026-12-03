@@ -53,7 +53,7 @@ class Client:
 
 def batch_definitions():
     return [json.loads(Path(__file__).with_name(name).read_text())
-            for name in ("batch-delivery.json", "batch-delivery.v1.json", "batch-delivery.v2.json")]
+            for name in ("batch-delivery.json", "batch-delivery.v1.json", "batch-delivery.v2.json", "batch-delivery.v3.json")]
 
 
 def batch_route(definition):
@@ -63,7 +63,10 @@ def batch_route(definition):
     batcher = route["batcher"]
     steps={**definition["steps"],"Batcher":{**batcher,"instruction":batcher["instruction"] + (
         " Treat overlapping source paths as integration work for Implementer. Keep otherwise compatible changes together"
-        " unless the intended behaviors conflict or an identified dependency requires a different batch.")}}
+        " unless the intended behaviors conflict or an identified dependency requires a different batch."
+        " When the intended scope explicitly permits independently deliverable units, propose a split with JSON keys"
+        " reason and units. Each unit contains key, scope, and optional dependencies (earlier unit keys)."
+        " Each unit will run through its own review and Test Acceptance before placement.")}}
     steps["Acceptor"]={**steps["Acceptor"],"passed":"Batcher"}
     return {**definition,"steps":steps,"batch_placement":True,"batch_route":route}
 
@@ -256,6 +259,20 @@ class Flow:
             steps["RehearsalTamper"] = {**steps["Deploy"], "passed": "Deploy"}
             steps["Acceptor"] = {**steps["Acceptor"], "passed": None}
             definition = {**definition, "steps": steps, "rehearsal_case": True}
+        if ident.startswith("batch-unit-"):
+            try:
+                followup = self.core.call("GET","/batch-followup-child/"+ident)
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+            else:
+                definition = {**definition,"managed_followup":followup}
+                if followup["kind"] == "Mediator":
+                    steps = dict(definition["steps"])
+                    first = definition["first"]
+                    steps[first] = {**steps[first],"passed":"Mediator"}
+                    steps["Mediator"] = {**steps["Mediator"],"passed":"Tester"}
+                    definition["steps"] = steps
         definition_digest = digest(definition)
         self.db.execute(
             "INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail) "
@@ -334,7 +351,7 @@ class Flow:
     def publish_eligibility(self, issue):
         self.record_eligibility(issue)
         definition = json.loads(issue["definition"])
-        if definition.get("batch_placement"):
+        if definition.get("batch_placement") and not definition.get("managed_followup"):
             placement = self.core.call("PUT", "/batch-placements/" + issue["id"], {})
             detail = f"First flow complete - awaiting deployment. Batch {placement['batch']} revision {placement['revision']}."
         else:
@@ -351,7 +368,7 @@ class Flow:
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
-        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","verify","combined-accepting","planning-disposable-repair"))
+        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","planning-disposable-repair"))
         if not batch:
             return
         if decision:=batch.get("decision"):
@@ -367,7 +384,7 @@ class Flow:
                      "revision":batch["request"]["revision"],"prior":{"id":decision["prior"]["id"]},
                      "members":members,"source":batch["proof"].get("source"),
                      "previous":batch["proof"].get("previous"),"instruction":node["instruction"]}
-            if batch["request"].get("workflow_version") in (2,3):
+            if batch["request"].get("workflow_version") in (2,3,4):
                 context["batch_evidence"] = decision["evidence"]
                 context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
                 if decision["step"] == "migrator":
@@ -466,6 +483,12 @@ class Flow:
                 self.advance_production()
             except (ValueError, HTTPError, URLError, TimeoutError, ConnectionError) as error:
                 print(f"Production batch progress paused: {error}", file=sys.stderr, flush=True)
+        if self.definition.get("batch_placement") and not self.definition.get("handoff_rehearsal"):
+            try:
+                self.core.call("PUT","/batch-followup-queue")
+            except HTTPError as error:
+                if error.code != 404:
+                    print(f"Managed batch follow-up paused: {error}",file=sys.stderr,flush=True)
         issue=self.db.execute("""SELECT * FROM issues i WHERE state IN ('running','waiting')
             OR (state='eligible' AND NOT EXISTS(SELECT 1 FROM published_eligibility e WHERE e.issue=i.id))
             ORDER BY touched,rowid LIMIT 1""").fetchone()
@@ -603,6 +626,8 @@ class Flow:
             if stage in ("Repair", "Implementer") and "Compile" in latest:
                 context["compile_receipt"] = latest["Compile"]["id"]
                 context["compile_diagnostic"] = latest["Compile"]["report"]["detail"]
+            if spec.get("managed_followup"):
+                context["managed_followup"] = spec["managed_followup"]
             if stage == "Batcher":
                 context["accepted_member"] = self.record_eligibility(issue)
                 context["open_batches"] = self.core.call("GET","/batch-placements/"+issue["id"])
@@ -674,7 +699,7 @@ class Flow:
                     deployed = next(r["observed"] for r in reversed(history) if r["stage"] == "Deploy")
                     passed = (installed.operation_match(observed, deployed, checks) and observed["passed"]
                               and all(observed.get(key) == deployed.get(key)
-                                      for key in ("suite","schema_observation","schema_version","launcher")))
+                                      for key in ("suite","schema_observation","schema_version","launcher","fresh_target")))
                     if passed and spec.get("rehearsal_case"):
                         witness = observed.get("rehearsal") or {}
                         challenge = next(r for r in reversed(history) if r["stage"] == "RehearsalTamper")
@@ -751,13 +776,29 @@ class Flow:
             if not required.issubset(present):
                 self.block(issue,"required evidence missing from "+stage)
                 return
-        if stage == "Batcher" and outcome == "passed":
-            placement = self.place_member(issue, body, result["report"]["detail"])
-            result["placement"] = placement
-            result["report"]["detail"] = (
-                f"First flow complete - awaiting deployment. Batch {placement['batch']} revision {placement['revision']}."
-            )
+        if stage == "Acceptor" and outcome == "passed" and checks_enabled:
+            deployed = next(entry for entry in reversed(history) if entry["stage"] == "Deploy")
+            if deployed["observed"].get("fresh_target"):
+                release = "release-disposable-" + digest([issue["id"],result["report_id"]])[:32]
+                self.delivery.call("PUT","/invocations/"+release,{"job":"flow-deployment",
+                    "tool":"maintenance.release-disposable.v1",
+                    "input":{"deployment":deployed["id"],"acceptance":result["report_id"]}})
         successor = handoff_role or (stage if outcome in ("clarification","blocked") else node.get(outcome))
+        if stage == "Acceptor" and outcome == "passed" and spec.get("managed_followup"):
+            successor = "$production-eligible"
+        if stage == "Batcher" and outcome == "passed":
+            detail = json.loads(result["report"]["detail"])
+            if isinstance(detail,dict) and "units" in detail:
+                group = self.core.call("PUT","/batch-followups/"+issue["id"],{"report":result["report_id"]})
+                result["managed_split"] = group
+                result["report"]["detail"] = f"Waiting for independently accepted units in {group['group']}."
+                successor = None
+            else:
+                placement = self.place_member(issue, body, result["report"]["detail"])
+                result["placement"] = placement
+                result["report"]["detail"] = (
+                    f"First flow complete - awaiting deployment. Batch {placement['batch']} revision {placement['revision']}."
+                )
         if (stage == "Deployer" and outcome == "passed" and successor == "Verify"
                 and spec.get("automatic_disposable")
                 and spec["steps"]["Deploy"].get("operation") == "maintenance.deploy.v1"):
@@ -1110,11 +1151,15 @@ def main():
                     thread_delivery=thread_delivery, thread_public_key=args.thread_public_key)
         if approver_token:
             flow.disposable_approver = Client(args.core, approver_token)
+        runtime_status = os.environ.get("ASCIN_FLOW_RUNTIME_STATUS")
         health_at=0
         while True:
             try:
                 if time.monotonic()>=health_at:
                     flow.health()
+                    if runtime_status:
+                        from runtime_install import health
+                        health(__file__, Path(runtime_status), core.call("GET","/hub"), digest(definition))
                     health_at=time.monotonic()+25
                 flow.receive()
                 flow.tick()

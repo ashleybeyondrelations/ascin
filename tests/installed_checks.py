@@ -71,7 +71,7 @@ class InstalledChecks(unittest.TestCase):
         self.flow = Flow(self.db, self, None, definition, self, self)
         reads = {"fixture.marker.v1": {"path": "/fixture-marker", "fields": ["value"]}}
         policy = SimpleNamespace(host=self.host, policy={"hub_id": "launcher-fixture"}, installed_reads=reads,
-                                 package=self.package, transfer_staged=lambda _: None)
+                                 package=self.package, transfer_staged=lambda *_: None)
         hosts = {"disposable": self.host, "production": self.root / "production"}
         self.targets = native.NativeTargets(self, hosts, self.local, policy, receiver="native-disposable")
         self.targets.inspect = self.inspect

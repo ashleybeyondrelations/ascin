@@ -15,6 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 from zipfile import ZipFile
 
+from fresh_disposable import Pool
 import handoff_rehearsal as rehearsal
 import installed_checks as installed
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
@@ -211,8 +212,30 @@ class DisposablePreparation:
         if public_key != (host/"approval.pub").read_bytes() or (
                 production_key.exists() and public_key == production_key.read_bytes()):
             raise ValueError("automatic preparation requires the disposable-only signing key")
+        self.pool = Pool(policy["fresh_pool"],host,production,Path(config["repository"]).resolve(strict=True)) if policy.get("fresh_pool") else None
 
-    def transfer_staged(self, stage):
+    def fresh_host(self, issue, publication, slot=None):
+        host = self.pool.reserve(issue,publication)
+        if slot is not None and host.name != slot:
+            raise ValueError("case reservation differs from the prepared target")
+        return host
+
+    def fresh_package(self, issue, publication, receipt, schema, previous):
+        host = self.fresh_host(issue,publication)
+        stage = prepare(*self.clients,publication,schema,None)
+        if stage["artifact_sha256"] != receipt["artifact_sha256"] or stage["commit"] != receipt["commit"]:
+            raise ValueError("fresh release differs from the independently reviewed build")
+        launcher = prepare_disposable_launcher(self.clients[0],self.host,self.staging,self.key,
+                    publication,receipt["commit"],previous["schema_version"],schema)
+        self.pool.stage_launcher(host,launcher["launcher_sha256"])
+        self.transfer_staged(stage,host)
+        database_sha = self.pool.initialize(host,stage["artifact_sha256"],schema)
+        stage["fresh_target"] = host.name
+        stage["launcher"] = launcher
+        return stage,database_sha,host
+
+    def transfer_staged(self, stage, host=None):
+        host = host or self.host
         evidence, artifact = stage["release_evidence_sha256"], stage["artifact_sha256"]
         if any(not isinstance(value,str) or not re.fullmatch(r"[0-9a-f]{64}",value)
                for value in (evidence,artifact)):
@@ -220,7 +243,7 @@ class DisposablePreparation:
         for folder, name, checksum in (("artifacts",artifact,artifact),
                                       ("releases",evidence+".json",evidence)):
             try:
-                install_staged_file(self.staging/folder/name,self.host/folder/name,checksum)
+                install_staged_file(self.staging/folder/name,host/folder/name,checksum)
             except ValueError as error:
                 raise ValueError(f"staged {folder}/{name} differs from its release receipt") from error
 
@@ -233,6 +256,7 @@ class DisposablePreparation:
         if (previous["host_id"], journal["hub_id"]) != (config["host_id"], config["hub_id"]):
             raise ValueError("disposable baseline differs from the enrolled policy")
         schema_proof = None
+        fresh = bool(checks and self.pool)
         if checks:
             try:
                 schema_proof = reviewed_schema(self.clients[0], publication, receipt)
@@ -240,9 +264,9 @@ class DisposablePreparation:
                 raise installed.HandoffError("Deployer", f"Could not observe the reviewed executable schema. {error}") from error
             schema = schema_proof["schema_version"]
             migrations = requests = None
-            if schema < previous["schema_version"]:
+            if not fresh and schema < previous["schema_version"]:
                 raise installed.HandoffError("Deployer", "The reviewed build would downgrade the disposable schema.")
-            if schema != previous["schema_version"]:
+            if not fresh and schema != previous["schema_version"]:
                 paths = config.get("migration_paths", {})
                 migrations = paths.get(previous["release_id"])
                 if migrations is None:
@@ -269,7 +293,7 @@ class DisposablePreparation:
             requests = recipe["requests"]
             if not isinstance(requests, list) or not requests:
                 raise ValueError("automatic disposable activation requires a registered acceptance probe")
-        changes_schema = schema != previous["schema_version"]
+        changes_schema = not fresh and schema != previous["schema_version"]
         artifact = receipt["artifact_sha256"]
         if not receipt.get("build") or not re.fullmatch(r"[0-9a-f]{64}", artifact):
             raise ValueError("expected the retained preflight artifact digest")
@@ -277,13 +301,16 @@ class DisposablePreparation:
         if changes_schema:
             snapshot=snapshot_input(self.production,self.host,
                                     "individual-"+digest([publication,previous["release_id"],previous["generation"]])[:28])
+        host, database_sha = self.host,None
         try:
-            options={"attempt":attempt} if attempt else {}
-            if migrations:
-                options.update(migrations=migrations,snapshot=snapshot)
-            stage = prepare(*self.clients, publication, schema,
-                            {"release": previous["release_id"], "schema_version": previous["schema_version"]},
-                            **options)
+            if fresh:
+                stage,database_sha,host = self.fresh_package(issue,publication,receipt,schema,previous)
+            else:
+                options = {"attempt":attempt} if attempt else {}
+                if migrations:
+                    options.update(migrations=migrations,snapshot=snapshot)
+                stage = prepare(*self.clients,publication,schema,
+                    {"release":previous["release_id"],"schema_version":previous["schema_version"]},**options)
         except RuntimeError as error:
             raise ValueError(str(error)) from error
         if stage["artifact_sha256"] != artifact or stage["commit"] != receipt["commit"]:
@@ -295,7 +322,7 @@ class DisposablePreparation:
             if changes_schema:
                 stage["launcher"] = prepare_disposable_launcher(self.clients[0], self.host, self.staging,
                     self.key, publication, receipt["commit"], previous["schema_version"], schema)
-        self.transfer_staged(stage)
+        self.transfer_staged(stage,host)
         signed = {
             "version": 1, "action": "activate", "transaction_id": "test-" + digest(publication)[:40],
             "host_id": config["host_id"], "hub_id": config["hub_id"],
@@ -303,6 +330,9 @@ class DisposablePreparation:
             "manifest_sha256": stage["manifest_sha256"], "release_evidence_sha256": stage["release_evidence_sha256"],
             "dataset_id": previous["dataset_id"],
         }
+        if database_sha:
+            signed.update(host_id=host.name,hub_id=host.name,expected_generation=0,
+                          dataset_id="fresh",dataset_sha256=database_sha)
         if "launcher" in stage:
             signed["required_launcher_sha256"] = stage["launcher"]["launcher_sha256"]
         if changes_schema:
@@ -320,7 +350,7 @@ class DisposablePreparation:
                 (package/"probe.json").write_text(encode({"artifact_sha256": artifact, "requests": requests}))
             doc = package/"disposable.json"
             doc.write_text(encode(signed))
-            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key,
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.pool.key if database_sha else self.key,
                             "-in", doc, "-out", package/"disposable.sig"], check=True, timeout=5)
             package.rename(directory)
 
@@ -417,6 +447,10 @@ class NativeTargets:
         elif checks is not None or tamper is not False:
             raise ValueError("case recipes are limited to disposable delivery")
         stage=read(directory/"stage.json")
+        if stage.get("fresh_target"):
+            if target != "disposable" or not checks or not self.disposable.pool:
+                raise ValueError("fresh targets are restricted to reviewed disposable checks")
+            host = self.disposable.fresh_host(origin["issue"],publication_id,stage["fresh_target"])
         if stage["commit"]!=publication["commit"]:
             raise ValueError("prepared release does not match the reviewed commit")
         if "artifact_sha256" in publication and stage["artifact_sha256"]!=publication["artifact_sha256"]:
@@ -433,14 +467,14 @@ class NativeTargets:
                 or inputs["accepted_artifact"]!=stage["artifact_sha256"]):
                 raise ValueError("production requires passing disposable evidence for the same artifact")
         if target == "disposable" and self.disposable:
-            self.disposable.transfer_staged(stage)
+            self.disposable.transfer_staged(stage,host)
         request=directory/(target+".json")
         signature=directory/(target+".sig")
         signed=read(request)
         if signed["release_id"]!=stage["publication"] or signed["manifest_sha256"]!=stage["manifest_sha256"] or signed["release_evidence_sha256"]!=stage["release_evidence_sha256"]:
             raise ValueError("signed activation differs from the prepared release")
         if checks:
-            if signed.get("hub_id") != self.disposable.policy["hub_id"]:
+            if signed.get("hub_id") != stage.get("fresh_target",self.disposable.policy["hub_id"]):
                 raise installed.HandoffError("Deployer", "Signed activation names a different disposable launcher hub.")
             if not stage.get("schema_observation") and ("drain_seconds" in signed
                     or stage["schema_version"] != read(host/"journal.json")["selected"]["schema_version"]):
@@ -492,6 +526,14 @@ class NativeTargets:
                 if stage.get("launcher"):
                     result["launcher"] = stage["launcher"]
                 result["schema_version"] = state["schema_version"]
+            if stage.get("fresh_target"):
+                result["fresh_target"] = stage["fresh_target"]
+                enrollment = self.disposable.installed_reads.get(installed.MANAGED_HINTS)
+                if enrollment:
+                    control, _ = self.inspect(host,result)
+                    key = Path(enrollment["credential_file"]).read_text().strip()
+                    control.call("PUT","/participants/managed-hints-fixture",{"role":"managed-hints-fixture.v1",
+                        "receiver":"ascin.coordination","token_sha256":hashlib.sha256(key.encode()).hexdigest()})
             # The signed launcher hub name and the serving database identity are separate.
             # Verify uses the Core identity observed on this confirmed service.
             if not state.get("hub") or state["generation"] != signed["expected_generation"] + 1:
@@ -503,6 +545,8 @@ class NativeTargets:
 
     @staticmethod
     def confirmed_activation(host, request, signed):
+        if not (host/"journal.json").exists():
+            return False
         journal = read(host/"journal.json")
         tx = journal["transactions"].get(signed["transaction_id"])
         if not tx or tx["phase"] != "confirmed":
@@ -909,6 +953,8 @@ class NativeTargets:
             if checks:
                 if any(deployed.get(key) != candidate[key] for key in ("commit", "artifact_sha256")):
                     raise installed.HandoffError("Deployer", "Deployment receipt differs from the reviewed build.")
+                if deployed.get("fresh_target"):
+                    host = self.disposable.fresh_host(case["issue"],deployed["publication_receipt"],deployed["fresh_target"])
                 steps = self.packaged_checks(directory, checks)
                 return self.observe_checks(work, host, deployed, checks, steps)
         api, state = self.inspect(host, deployed)
@@ -957,7 +1003,56 @@ class NativeTargets:
             result["scratch_probe"] = self.scratch_cleanup_probe(api, host, work, deployed, candidate, case)
         return result
 
+    def reclaim_cancelled(self):
+        if self.disposable is None or self.disposable.pool is None:
+            return
+        pool = self.disposable.pool
+        for path in pool.root.glob("case-*/reservation.json"):
+            slot = read(path)
+            issue = identifier(slot["issue"])
+            try:
+                origin = self.core.call("GET","/invocations/"+issue)
+                job = identifier(origin["job"]["id"])
+                status = self.core.call("GET","/jobs/"+job+"/cancel")
+            except HTTPError as error:
+                if error.code in (403,404):
+                    continue
+                raise
+            if status["cancelled"]:
+                pool.release(issue,identifier(slot["publication"]))
+
+    def release_fresh(self, work):
+        if self.disposable is None or self.disposable.pool is None or work["job"] != "flow-deployment":
+            raise ValueError("fresh disposable release requires the enrolled disposable receiver")
+        data = work["input"]
+        deployment = self.receipt(data["deployment"],"maintenance.deploy.v1")
+        acceptance = self.record(data["acceptance"],"case.report.v1")
+        accepted = self.occurrence(acceptance)
+        checks = deployment.get("installed_checks",{})
+        if (not deployment.get("fresh_target") or acceptance["result"]["outcome"] != "passed"
+                or accepted["role"] != "acceptor.flow.v1" or accepted["report_id"] != acceptance["id"]
+                or accepted["issue"] != checks.get("issue") or accepted["definition"] != checks.get("definition")):
+            raise ValueError("fresh disposable release requires passing acceptance for the same case")
+        verified = False
+        for exported in accepted["exports"]:
+            if exported["tool"] != "artifact.read.v1":
+                continue
+            try:
+                proof = json.loads(exported["result"]["content"])
+            except (KeyError,TypeError,ValueError):
+                continue
+            if (isinstance(proof,dict) and proof.get("deployment") == data["deployment"]
+                    and proof.get("installed_checks") == checks and proof.get("passed") is True):
+                verified = True
+                break
+        if not verified:
+            raise ValueError("acceptance did not inspect the exact disposable verification proof")
+        self.disposable.pool.release(checks["issue"],deployment["publication_receipt"])
+        return {"issue":checks["issue"],"slot":deployment["fresh_target"],"released":True}
+
     def run(self, work):
+        if work["tool"] == "maintenance.release-disposable.v1":
+            return self.release_fresh(work)
         if work["tool"].startswith("maintenance.batch-"):
             if self.batch is None:
                 raise ValueError("native receiver has no enrolled batch policy")
@@ -1041,6 +1136,7 @@ def main():
                         if not binding["revoked"] and binding["spec"]["expected_site"]==args.receiver:
                             receiver.call("PUT",f"/connectors/{binding['revision']}/health",
                                           {"connected":True,"reported_site":args.receiver})
+                    targets.reclaim_cancelled()
                     health_at=time.monotonic()+20
                 cycle(db,receiver,targets)
             except (URLError,ConnectionError,FileNotFoundError,TimeoutError,subprocess.TimeoutExpired):

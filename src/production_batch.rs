@@ -20,6 +20,8 @@ const PRODUCTION_JOB: &str = "flow-production-batch-deployment";
 const GENERATION: &str = "maintenance.batch-generation.v1";
 const COMPOSE: &str = "maintenance.batch-compose.v1";
 const COMPOSE_V2: &str = "maintenance.batch-compose.v2";
+const MIGRATION_SOURCE: &str = "maintenance.batch-migration-source.v1";
+const RUNTIME: &str = "maintenance.batch-runtime.v1";
 const BASELINES: &str = "maintenance.batch-baselines.v1";
 const READINESS: &str = "maintenance.batch-readiness.v1";
 const PREPARE: &str = "maintenance.batch-prepare.v1";
@@ -33,12 +35,12 @@ const TERMINAL: &str = "'accepted','recovered','rejected'";
 
 pub(crate) fn disposable_reserved(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM production_batches
-        WHERE stage IN ('migration-baselines','planning-migration','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-disposable-repair') AND json_type(request,'$.batch_job')='text')",
+        WHERE stage IN ('migration-baselines','planning-migration','migration-source','disposable-readiness','planning-review','prepare','disposable-runtime','verify','combined-accepting','planning-disposable-repair') AND json_type(request,'$.batch_job')='text')",
         [], |r| r.get(0))
 }
 
 pub(crate) fn reserved(tool: &str) -> bool {
-    matches!(tool, GENERATION | COMPOSE | COMPOSE_V2 | BASELINES | READINESS | PREPARE | VERIFY | PUBLISH | PROMOTE | RECOVER | CLEAN)
+    matches!(tool, GENERATION | COMPOSE | COMPOSE_V2 | MIGRATION_SOURCE | RUNTIME | BASELINES | READINESS | PREPARE | VERIFY | PUBLISH | PROMOTE | RECOVER | CLEAN)
 }
 
 #[derive(Deserialize)]
@@ -101,7 +103,7 @@ fn settled(db: &Connection, id: &str, tool: &str) -> Result<Value, HttpError> {
 
 // These role stages are pinned independently of the individual authoring route.
 fn versioned(batch: &Value) -> bool {
-    matches!(batch["request"]["workflow_version"].as_u64(), Some(2 | 3))
+    matches!(batch["request"]["workflow_version"].as_u64(), Some(2 | 3 | 4))
 }
 
 fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static str)> {
@@ -112,6 +114,8 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
         "planning-checks" => Some(("plan_checks","batch-implementer.flow.v2","compose")),
         "planning-review" => Some(("review","batch-reviewer.flow.v1","disposable-readiness")),
         "planning-source" => Some(("implementer","batch-implementer.flow.v1","generation")),
+        "planning-migration" if batch["request"]["workflow_version"] == 4 =>
+            Some(("migrator","batch-migrator.flow.v2","migration-baselines")),
         "planning-migration" if versioned(batch) =>
             Some(("migrator","batch-migrator.flow.v1","migration-baselines")),
         "planning-migration" => Some(("migrator","batch-migrator.flow.v1","compose")),
@@ -123,7 +127,7 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
 }
 
 pub(crate) fn is_batch_role(role: &str) -> bool {
-    matches!(role,"batch-implementer.flow.v1"|"batch-implementer.flow.v2"|"batch-reviewer.flow.v1"|"batch-migrator.flow.v1"|
+    matches!(role,"batch-implementer.flow.v1"|"batch-implementer.flow.v2"|"batch-reviewer.flow.v1"|"batch-migrator.flow.v1"|"batch-migrator.flow.v2"|
         "batch-test-acceptor.flow.v1"|"batch-test-deployer.flow.v1"|"batch-installer.flow.v1")
 }
 
@@ -279,8 +283,9 @@ fn admit_in(db: &Connection, actor: &Actor, id: &str, input: Trigger) -> Result<
             validate_id(job)?;
             request["batch_job"]=json!(job);
             request["definition"]=json!(definition);
-            static DEFINITIONS: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock::new(|| {
-                [include_str!("../flow/batch-delivery.v2.json"),include_str!("../flow/batch-delivery.json")]
+            static DEFINITIONS: std::sync::LazyLock<[String; 3]> = std::sync::LazyLock::new(|| {
+                [include_str!("../flow/batch-delivery.v2.json"),include_str!("../flow/batch-delivery.v3.json"),
+                 include_str!("../flow/batch-delivery.json")]
                     .map(|raw| {
                         let definition: Value = serde_json::from_str(raw).expect("valid built-in batch definition");
                         format!("{:x}", Sha256::digest(definition.to_string().as_bytes()))
@@ -444,7 +449,8 @@ fn call(
                 "result":receipt.result,"detail":receipt.detail}))),
         };
     }
-    let (job, revision) = if matches!(tool, COMPOSE | COMPOSE_V2 | BASELINES | READINESS | PREPARE | VERIFY) {
+    let (job, revision) = if stage == "disposable-runtime"
+        || matches!(tool, COMPOSE | COMPOSE_V2 | MIGRATION_SOURCE | BASELINES | READINESS | PREPARE | VERIFY) {
         (DISPOSABLE_JOB, &batch["disposable_revision"])
     } else {
         (PRODUCTION_JOB, &batch["production_revision"])
@@ -608,7 +614,8 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
     let source = if batch["stage"] == "planning-repair" { Value::Null } else { compose["id"].clone() };
     Ok(json!({"members":members,"compose":source,
         "repairs":batch["proof"]["repairs"],"recipe":batch["proof"]["plan_checks"]["recipe"],
-        "migration":batch["proof"]["migrator"]["report"]}))
+        "migration":batch["proof"]["migrator"]["report"],"migration_source":batch["proof"]["migration-source"]["id"],
+        "migration_artifact":batch["proof"]["migrator"]["artifact"]}))
 }
 
 fn required_inspections(batch: &Value, step: &str) -> Vec<String> {
@@ -621,7 +628,8 @@ fn required_inspections(batch: &Value, step: &str) -> Vec<String> {
             }
         }
         "migrator" => required.push(&batch["proof"]["compose"]["id"]),
-        "review" => required.extend([&batch["proof"]["compose"]["id"], &batch["proof"]["migrator"]["report"]]),
+        "review" => required.extend([&batch["proof"]["compose"]["id"], &batch["proof"]["migrator"]["report"],
+                                      &batch["proof"]["migration-source"]["id"]]),
         "accept_combined" => {
             let results = &batch["proof"]["verify"]["result"]["member_results"];
             for member in members {
@@ -648,7 +656,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     if stage == "queued" {
         return set(db, batch, "generation", "");
     }
-    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "disposable-readiness" | "planning-review" | "prepare" | "verify" | "planning-disposable-repair" | "combined-accepting" | "publication-readiness" | "publish" | "promote")
+    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "migration-source" | "disposable-readiness" | "planning-review" | "prepare" | "disposable-runtime" | "verify" | "planning-disposable-repair" | "combined-accepting" | "publication-readiness" | "publish" | "promote")
         && member_cancelled(db, &stage, batch)?
     {
         return set(db, batch, "rejected", "selected issue cancelled before production dispatch");
@@ -694,6 +702,14 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                         }
                     }
                 }
+                if passed && key == "migrator" && batch["request"]["workflow_version"] == 4 {
+                    let plan = outcome["detail"].as_str().and_then(|detail| decode(detail).ok());
+                    if plan.as_ref().is_some_and(|plan| plan["migration_package"].is_object()) {
+                        let artifact = reported_artifact(db,&occurrence,&outcome,64*1024)?;
+                        passed &= artifact.is_some();
+                        decision["artifact"] = artifact.unwrap_or(Value::Null);
+                    }
+                }
                 batch["proof"][key] = decision;
                 if stage == "planning-disposable-repair" {
                     let failed_stage = batch["proof"]["disposable_failure"]["stage"].as_str().ok_or_else(missing)?.to_owned();
@@ -734,6 +750,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     let next=match stage.as_str() {
                         "planning-source" | "planning-repair" => "compose",
                         "planning-checks" => "migration-baselines",
+                        "planning-migration" if batch["proof"]["migrator"]["artifact"].is_object() => "migration-source",
                         "planning-migration" if versioned(batch) => "disposable-readiness",
                         "planning-migration" | "planning-review" => "prepare",
                         "combined-accepting" if versioned(batch) => "publication-readiness",
@@ -793,9 +810,14 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         "compose" => (if versioned(batch) { COMPOSE_V2 } else { COMPOSE }, json!({"batch":id,"main":batch["request"]["expected_main"],
             "previous":previous,"membership_sha256":manifest,"members":batch["members"]})),
         "migration-baselines" => (BASELINES, json!({"batch":id,"source":source})),
+        "migration-source" => (MIGRATION_SOURCE, json!({"batch":id,"source":source})),
         "disposable-readiness" | "prepare" => (
             if stage == "prepare" { PREPARE } else { READINESS },
             json!({"batch":id,"source":source,"membership_sha256":manifest,"members":batch["members"]})),
+        "disposable-runtime" => (RUNTIME,json!({"batch":id,"side":"disposable","selection":prepared["result"]["selected"],
+            "component":prepared["result"]["component"]})),
+        "production-runtime" => (RUNTIME,json!({"batch":id,"side":"production","selection":promotion["result"]["selected"],
+            "component":prepared["result"]["component"]})),
         "verify" => (VERIFY, json!({"batch":id,"source":source,"deployment":prepared["id"],
             "artifact_sha256":prepared["result"]["artifact_sha256"],"membership_sha256":manifest,"members":batch["members"]})),
         "publish" => (PUBLISH, json!({"batch":id,"source":source,
@@ -896,6 +918,12 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         "migration-baselines" if success && result["commit"] == source
             && result["production"] == previous && selected(&result["disposable"]) =>
             set(db,batch,"planning-migration",""),
+        "migration-source" if success && result["base"] == source && hex(&result["commit"], &[40,64])
+            && result["artifact"] == batch["proof"]["migrator"]["artifact"] =>
+        {
+            batch["proof"]["source"] = result["commit"].clone();
+            set(db,batch,"disposable-readiness","")
+        }
         "disposable-readiness" if success && result["commit"] == source
             && result["membership_sha256"] == manifest
             && result["combined_recipe"] == batch["proof"]["plan_checks"]["recipe"] =>
@@ -918,8 +946,15 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         "compose" => set(db,batch,"rejected","combined source needs Implementer reconciliation"),
         "prepare" if success && result["commit"] == source && result["membership_sha256"] == manifest
             && hex(&result["artifact_sha256"], &[64]) => {
-            set(db, batch, "verify", "")
+            let next = if result["component"].is_object() && batch["request"]["workflow_version"] == 4 {
+                "disposable-runtime"
+            } else { "verify" };
+            set(db, batch, next, "")
         }
+        "disposable-runtime" if success && result["component"] == prepared["result"]["component"]
+            && result["selection"] == prepared["result"]["selected"] => set(db,batch,"verify",""),
+        "production-runtime" if success && result["component"] == prepared["result"]["component"]
+            && result["selection"] == promotion["result"]["selected"] => set(db,batch,"observe",""),
         "verify" if success && result["commit"] == source && result["verified"] == true
             && result["membership_sha256"] == manifest
             && result["artifact_sha256"] == prepared["result"]["artifact_sha256"]
@@ -934,6 +969,10 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 if publication["manifest"]["source"]["commit"]!=source
                     || publication["manifest"]["artifact_sha256"]!=result["artifact_sha256"]
                     || result["install_proof"]["artifact_sha256"]!=result["artifact_sha256"]
+                    || publication["manifest"]["components"]["flow"].is_object() && (
+                        result["flow_runtime"]["passed"] != true
+                        || result["flow_runtime"]["component"] != publication["manifest"]["components"]["flow"]["sha256"]
+                        || result["flow_runtime"]["source"] != source)
                     || result["member_results"].as_object().is_none_or(|results| {
                         let members=batch["members"].as_array().expect("validated members");
                         results.len()!=members.len() || members.iter().any(|member| {
@@ -950,7 +989,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 set(db, batch, "promote", "")
             }
         }
-        "prepare" | "verify" if batch["request"]["workflow_version"] == 3 => {
+        "prepare" | "verify" if matches!(batch["request"]["workflow_version"].as_u64(),Some(3 | 4)) => {
             let detail = receipt["detail"].as_str().unwrap_or("disposable operation did not match the reviewed batch");
             batch["proof"]["disposable_failures"][receipt["id"].as_str().ok_or_else(missing)?] = receipt.clone();
             batch["proof"]["disposable_failure"] = json!({"stage":stage,"id":receipt["id"],"detail":detail});
@@ -969,7 +1008,10 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             && result["selected"]["commit"] == source && &result["selected"]["artifact_sha256"] == artifact
             && result["selected"]["deployment"] == receipt["id"] =>
         {
-            set(db, batch, "observe", "")
+            let next = if prepared["result"]["component"].is_object() && batch["request"]["workflow_version"] == 4 {
+                "production-runtime"
+            } else { "observe" };
+            set(db, batch, next, "")
         }
         "observe" if success && result["selected"] == promotion["result"]["selected"]
             && (!versioned(batch) || checks_cover_members(batch,&result["member_checks"], |check| {
@@ -989,7 +1031,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             }
             set(db, batch, "accepting", "")
         }
-        "promote" | "observe" => set(db, batch, "recover", "production effects require reconciliation"),
+        "promote" | "production-runtime" | "observe" => set(db, batch, "recover", "production effects require reconciliation"),
         "migration-baselines" | "disposable-readiness" | "publication-readiness" => set(db,batch,"rejected",
             receipt["detail"].as_str().unwrap_or("required target readiness evidence did not match")),
         _ => set(db, batch, "rejected", "required generation or disposable verification evidence did not match"),
@@ -1186,7 +1228,8 @@ pub(crate) fn decision_context(
             }
         }
     }
-    for reference in [&evidence["compose"], &evidence["recipe"]["invocation"], &evidence["migration"]] {
+    for reference in [&evidence["compose"], &evidence["recipe"]["invocation"], &evidence["migration"],
+        &evidence["migration_source"], &evidence["migration_artifact"]["invocation"]] {
         if let Some(id) = reference.as_str() {
             references.push(id.to_owned());
         }

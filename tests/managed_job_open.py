@@ -188,6 +188,10 @@ def exercise(root):
         db.execute("DELETE FROM agent_roles WHERE id='managed-hints-fixture.v1'")
         db.execute("DELETE FROM job_actions WHERE tool='release.schema.v1'")
         db.execute("DELETE FROM tools WHERE id='release.schema.v1'")
+        db.execute("DELETE FROM job_actions WHERE tool='release.publish.v2'")
+        db.execute("DELETE FROM tools WHERE id='release.publish.v2'")
+        db.execute("DROP TABLE batch_followup_children")
+        db.execute("DROP TABLE batch_followup_groups")
         db.execute("PRAGMA user_version=37")
     with hub(repo, state) as admin:
         assert admin("/jobs/direct") == direct
