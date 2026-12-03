@@ -37,6 +37,39 @@ struct Validation {
     release_id: String,
 }
 
+#[derive(Serialize)]
+pub struct PublicationReference {
+    release_id: String,
+    source_commit: String,
+    manifest_sha256: String,
+    artifact_sha256: String,
+    previous_release: Option<String>,
+}
+
+pub fn job_publications(
+    db: &Connection,
+    job: &str,
+) -> rusqlite::Result<Vec<PublicationReference>> {
+    let mut stmt = db.prepare(
+        "SELECT id, json_extract(result, '$.manifest.source.commit'),
+                json_extract(result, '$.manifest_sha256'),
+                json_extract(result, '$.manifest.artifact_sha256'),
+                json_extract(result, '$.manifest.previous_release')
+         FROM calls WHERE job=?1 AND tool=?2 AND state='succeeded'
+         ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map(params![job, PUBLISH], |row| {
+        Ok(PublicationReference {
+            release_id: row.get(0)?,
+            source_commit: row.get(1)?,
+            manifest_sha256: row.get(2)?,
+            artifact_sha256: row.get(3)?,
+            previous_release: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
 fn manifest(db: &Connection, id: &str) -> Result<Option<Value>> {
     let raw: Option<String> = db
         .query_row(

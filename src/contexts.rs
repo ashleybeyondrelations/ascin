@@ -1,5 +1,5 @@
 use crate::{
-    jobs::{self, OpenJob, Opening},
+    jobs::{self, HintError, OpenJob, Opening, StartingHint},
     participants::Actor,
     revisions,
     store::{self, Result, Work},
@@ -14,6 +14,8 @@ use std::sync::Mutex;
 struct Open {
     job: String,
     candidate: Option<String>,
+    #[serde(default)]
+    start_here: Vec<StartingHint>,
 }
 pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     let mut db = db.lock().expect("database lock");
@@ -40,7 +42,7 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         let owner = owner
             .as_deref()
             .ok_or("a participant-owned context is required")?;
-        let job = match jobs::open_in(
+        let opening = jobs::open_with_hints(
             &tx,
             &req.job,
             &OpenJob {
@@ -49,15 +51,33 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
                 candidate: req.candidate,
             },
             Some(owner),
-        )? {
+            &actor,
+            &req.start_here,
+            |job| {
+                if let Some(id) = assignment {
+                    tx.execute(
+                        "INSERT INTO assignment_context VALUES(?,?)
+                         ON CONFLICT(assignment) DO UPDATE SET job=excluded.job",
+                        params![id, job.id],
+                    )?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| -> store::Error {
+            match error {
+                HintError::Conflict => "job ID already used with different starting hints".into(),
+                HintError::Forbidden => "starting hint outside caller authority".into(),
+                HintError::Invalid(reason) => reason.into(),
+                HintError::Database(error) => error.into(),
+            }
+        })?;
+        let job = match opening {
             Opening::Open(job) => job,
             Opening::SourceUnavailable(reason) => return Err(reason.into()),
             _ => return Err("job outside scope or conflicting request".into()),
         };
-        if let Some(id) = assignment {
-            tx.execute("INSERT INTO assignment_context VALUES(?,?) ON CONFLICT(assignment) DO UPDATE SET job=excluded.job",params![id,job.id])?;
-        }
-        serde_json::to_value(job)?
+        serde_json::to_value(jobs::readback(&tx, &actor, job)?)?
     } else {
         let id = work.input["invocation"]
             .as_str()

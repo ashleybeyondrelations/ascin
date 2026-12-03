@@ -50,6 +50,31 @@ class IsolatedBatchCore:
 
 
 class TestBatchFlow(unittest.TestCase):
+    def test_handoff_compacts_with_full_report_references_and_preserves_owner_decision(self):
+        from ascin_flow import compact_handoff, encode
+        earlier = {"stage":"Reviewer","report_id":"review-report"}
+        later = {"stage":"Mediator","report_id":"later-report"}
+        context = {
+            "instruction":"Read the complete blocking finding.", "evidence":[],
+            "history":{
+                "Reviewer":{"receipt":"review-report","outcome":"failed","detail":"é"*8000},
+                "Mediator":{"receipt":"later-report","outcome":"passed","detail":"Continue with the reviewed recipe."},
+            },
+            "case_owner_decisions":[{"parent":"old","decision":"å"*4000},
+                                    {"parent":"recent","decision":"Keep live verification at acceptance."}],
+            "case_addenda":[{"receipt":"early-mediator-report","decision":"ä"*5000},
+                            {"receipt":"later-report","decision":"Preserve this finding."}],
+        }
+        evidence = {}
+        compact_handoff(context,[earlier,later],evidence)
+        self.assertLessEqual(len(encode(context).encode()),16000)
+        self.assertEqual(context["history"]["Reviewer"]["receipt"], "review-report")
+        self.assertNotIn("detail", context["history"]["Reviewer"])
+        self.assertIn("review-report", evidence)
+        self.assertIn("early-mediator-report", evidence)
+        self.assertEqual(context["owner_decision"],"Keep live verification at acceptance.")
+        self.assertEqual(context["case_addenda"][1]["decision"],"Preserve this finding.")
+
     def test_automatic_package_signs_the_exact_disposable_artifact(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

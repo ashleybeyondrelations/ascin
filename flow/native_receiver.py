@@ -579,7 +579,8 @@ class NativeTargets:
                     or job["source_commits"]["coordination-source"] != commit):
                 raise ValueError("fixture job selected an unexpected source or binding")
             if empty:
-                return api.call("GET", f"/jobs/{job_id}/release-manifests") == [], job_id, []
+                readback = api.call("GET", f"/jobs/{job_id}")
+                return readback.get("id") == job_id and readback.get("release_publications", []) == [], job_id, []
 
             check = invoke(api, prefix + "-check", job_id, "coordination.check.v1")
             build = invoke(api, prefix + "-build", job_id, "coordination.build.v1")
@@ -589,23 +590,27 @@ class NativeTargets:
             for release_id in (prefix + "-first", prefix + "-second"):
                 receipt = invoke(api, release_id, job_id, "release.publish.v1", inputs)
                 result = receipt["result"]
+                manifest = result["manifest"]
                 sha = result["manifest_sha256"]
+                artifact = manifest["artifact_sha256"]
+                previous = inputs.get("previous_release")
                 if (receipt["id"] != release_id or receipt["job"]["id"] != job_id
-                        or result["release_id"] != release_id
-                        or result["manifest"]["source"]["commit"] != commit
-                        or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)):
+                        or result["release_id"] != release_id or manifest["source"]["commit"] != commit
+                        or manifest.get("previous_release") != previous
+                        or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
+                               for value in (sha, artifact))):
                     raise ValueError("publication differs from the fixture job or source")
-                expected.append({"revision": commit, "release_id": release_id, "manifest_sha256": sha})
+                expected.append({"release_id": release_id, "source_commit": commit, "manifest_sha256": sha,
+                                 "artifact_sha256": artifact, "previous_release": previous})
                 inputs = {**inputs, "previous_release": release_id}
-            observed = api.call("GET", f"/jobs/{job_id}/release-manifests")
+            readback = api.call("GET", f"/jobs/{job_id}")
         except HTTPError as error:
             if error.code not in (403, 404, 409):
                 raise
             raise installed.HandoffError("Deployer", "The disposable manifest fixture could not be prepared.") from error
         except (KeyError, TypeError, ValueError, RuntimeError) as error:
             raise installed.HandoffError("Deployer", f"Manifest history fixture preparation failed. {error}") from error
-        matches = (isinstance(observed, list) and len(observed) == len(expected)
-                   and all(row in observed for row in expected))
+        matches = readback.get("id") == job_id and readback.get("release_publications") == expected
         return matches, job_id, expected
 
     def run_check(self, api, state, deployed, checks, step, attempt):

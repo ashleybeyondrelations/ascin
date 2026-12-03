@@ -133,15 +133,21 @@ class InstalledChecks(unittest.TestCase):
                     "id": job, **expected, "source_commits": {"coordination-source": COMMIT},
                 }))
             self.assertEqual((method, inputs), ("GET", None))
-            self.assertTrue(path.endswith("/release-manifests"))
+            self.assertEqual(path, f"/jobs/{job}")
+            readback = deepcopy(self.manifest_jobs[job])
             if self.manifest_rows is not None and job.endswith("-history"):
-                return deepcopy(self.manifest_rows)
-            return [
-                {"revision": COMMIT, "release_id": receipt["id"],
-                 "manifest_sha256": receipt["result"]["manifest_sha256"]}
+                readback["release_publications"] = deepcopy(self.manifest_rows)
+                return readback
+            rows = [
+                {"source_commit": COMMIT, "release_id": receipt["id"],
+                 "manifest_sha256": receipt["result"]["manifest_sha256"],
+                 "artifact_sha256": ARTIFACT, "previous_release": receipt["input"].get("previous_release")}
                 for receipt in self.manifest_operations.values()
                 if receipt["tool"] == "release.publish.v1" and receipt["job"]["id"] == job
             ]
+            if rows:
+                readback["release_publications"] = rows
+            return readback
         if path == "/fixture-marker":
             self.assertEqual((method, inputs), ("GET", None))
             self.marker_reads += 1
@@ -174,7 +180,8 @@ class InstalledChecks(unittest.TestCase):
                 previous = ident.removesuffix("-second") + "-first" if ident.endswith("-second") else None
                 self.assertEqual(inputs.get("previous_release"), previous)
                 result = {"release_id": ident, "manifest_sha256": hashlib.sha256(ident.encode()).hexdigest(),
-                          "manifest": {"source": {"commit": COMMIT}}}
+                          "manifest": {"source": {"commit": COMMIT}, "artifact_sha256": ARTIFACT,
+                                       "previous_release": previous}}
             saved = {"id": ident, "tool": tool, "job": {"id": job}, "input": inputs, "result": result}
             self.manifest_operations[ident] = deepcopy(saved)
             if ident.endswith("-second") and self.lose_manifest_reply:
@@ -363,7 +370,8 @@ class InstalledChecks(unittest.TestCase):
         field = "history_matches_publications"
         matched, job_id, expected = self.targets.manifest_history(api, state, deployment, field)
         self.assertTrue(matched)
-        for rows in ([], [expected[0]] * 2, [{**expected[0], "revision": BASE}, expected[1]]):
+        for rows in ([], [expected[0]] * 2, [{**expected[0], "source_commit": BASE}, expected[1]],
+                     [expected[0], {**expected[1], "previous_release": None}]):
             with self.subTest(rows=rows):
                 self.manifest_rows = rows
                 self.assertEqual(self.targets.manifest_history(api, state, deployment, field),
@@ -383,14 +391,20 @@ class InstalledChecks(unittest.TestCase):
         self.assertEqual(self.inspections, before)
         self.assertEqual(self.opens, 0)
 
-    def test_unenrolled_operation_prevents_install(self):
+    def test_unenrolled_operation_mediates_before_install(self):
         self.recipe_steps[-1]["operation"] = "fixture.unenrolled.v1"
         self.advance_to("Deploy")
         self.flow.advance(self.current())
-        self.assertEqual(self.current()["stage"], "Tester")
+        self.assertEqual(self.current()["stage"], "Mediator")
         self.assertIn("unenrolled operation", self.current()["detail"])
         self.assertEqual(self.installs, 0)
         self.assertEqual(self.opens, 0)
+
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Tester")
+        context = json.loads(self.assignments[self.current()["parent"]]["instructions"])
+        self.assertIn("unenrolled operation", context["handoff_failure"])
+        self.assertEqual(context["installed_baseline"]["baseline"], "baseline-failure")
 
 
     def test_missing_required_review_check_returns_to_reviewer(self):

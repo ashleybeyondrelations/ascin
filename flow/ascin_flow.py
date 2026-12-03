@@ -51,11 +51,19 @@ class Client:
             return json.load(reply) if reply.status != 204 else None
 
 
+def batch_definitions():
+    return [json.loads(Path(__file__).with_name(name).read_text())
+            for name in ("batch-delivery.json", "batch-delivery.v1.json")]
+
+
 def batch_route(definition):
-    route=json.loads(Path(__file__).with_name("batch-delivery.json").read_text())
+    route = batch_definitions()[0]
     if definition["steps"]["Acceptor"].get("passed") != "$production-eligible":
         raise ValueError("batch placement requires the accepted disposable maintenance route")
-    steps={**definition["steps"],"Batcher":route["batcher"]}
+    batcher = route["batcher"]
+    steps={**definition["steps"],"Batcher":{**batcher,"instruction":batcher["instruction"] + (
+        " Treat overlapping source paths as integration work for Implementer. Keep otherwise compatible changes together"
+        " unless the intended behaviors conflict or an identified dependency requires a different batch.")}}
     steps["Acceptor"]={**steps["Acceptor"],"passed":"Batcher"}
     return {**definition,"steps":steps,"batch_placement":True,"batch_route":route}
 
@@ -309,20 +317,32 @@ class Flow:
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
-        self.batch_uses_disposable = bool(batch and batch["stage"] in ("prepare","verify","combined-accepting"))
+        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","verify","combined-accepting"))
         if not batch:
             return
         if decision:=batch.get("decision"):
-            route=self.definition.get("batch_route")
-            if not route or digest(route)!=batch["request"]["definition"]:
+            active = self.definition.get("batch_route")
+            pinned = batch["request"]["definition"]
+            route = next((item for item in (active, *batch_definitions()) if item and digest(item) == pinned), None)
+            if route is None:
                 raise ValueError("the admitted batch requires its pinned delivery definition")
-            node=route[decision["step"]]
+            node = route[decision["step"]]
             members=[{"issue":m["issue"],"publication":m["publication_receipt"],
                       "disposable_acceptance":m["disposable_acceptance"]} for m in batch["members"]]
             context={"batch":batch["id"],"stage":decision["step"],"evidence":[],
-                     "revision":batch["request"]["revision"],"prior":decision["prior"],
+                     "revision":batch["request"]["revision"],"prior":{"id":decision["prior"]["id"]},
                      "members":members,"source":batch["proof"].get("source"),
                      "previous":batch["proof"].get("previous"),"instruction":node["instruction"]}
+            if batch["request"].get("workflow_version") == 2:
+                context["batch_evidence"] = decision["evidence"]
+                context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
+                if decision["step"] == "migrator":
+                    context["instruction"] += (
+                        " Use the prior receipt for both starting releases. Inspect the composed source receipt too."
+                        " Use the exact migration IDs in the candidate and name the paths from both starting releases."
+                    )
+            else:
+                context["prior"] = decision["prior"]
             self.core.call("PUT","/occurrences/"+decision["occurrence"],
                            {"issue":decision["prior"]["id"],"definition":digest(route),"parent":None,
                             "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]})
@@ -473,7 +493,8 @@ class Flow:
             return
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
         history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
-        if len(history) >= 2 and history[-1]["stage"] == mediator and history[-2]["stage"] == stage:
+        if (len(history) >= 2 and history[-1]["stage"] == mediator
+                and history[-2].get("mediation_resume", history[-2]["stage"]) == stage):
             # A stage still blocked after mediation needs an owner decision.
             mediate_blocked = False
         saved=self.db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue["id"],issue["position"])).fetchone()
@@ -489,10 +510,12 @@ class Flow:
             latest = {r["stage"]: r for r in history if latest[r["stage"]] is r}
             evidence={e["id"]:e for r in latest.values() for e in r.get("exports",[])}
             context={"issue":issue["id"],"request":issue["request"],"stage":stage,"instruction":node["instruction"],
-                     "history":{k:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"]} for k,r in latest.items()},
+                     "history":{key:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"],
+                                     **({"receipt":r["report_id"]} if r.get("report_id") else {})}
+                                for key,r in latest.items()},
                      "evidence":[e.copy() for e in evidence.values()]}
             if checks_enabled:
-                self.installed_context(stage, history, latest, context, evidence)
+                self.installed_context(stage, history, latest, context, evidence, mediator)
                 if spec.get("rehearsal_case") and stage == "Tester":
                     context["required_fixture_recipe"] = rehearsal.RECIPE
                     context["instruction"] += " Use required_fixture_recipe for this disposable rehearsal."
@@ -545,17 +568,11 @@ class Flow:
             decisions=self.case_decisions(issue["id"])
             if decisions:
                 context["case_owner_decisions"]=decisions
-            # Keep receipts accessible by ID when their contents exceed the provider prompt.
             if "operation" not in node:
                 for item in context["evidence"]:
                     if item["tool"] in ("source.read.v1","artifact.read.v1") or len(encode(item.get("result")))>1200:
                         item.pop("result",None)
-                if len(encode(context))>16000:
-                    context["evidence"]=[{"id":e["id"],"tool":e["tool"]} for e in evidence.values()]
-                    for prior in context["history"].values():
-                        prior["detail"]=prior["detail"][:400]
-                if len(encode(context))>16000:
-                    raise ValueError("handoff exceeds assignment context limit")
+                compact_handoff(context, history, evidence)
             if "operation" in node:
                 # Inputs are resolved only from exported receipts of this issue.
                 if checks_enabled and stage in ("Deploy", "RehearsalTamper"):
@@ -646,7 +663,13 @@ class Flow:
                 result["handoff_failure"] = reason
                 if observed.get("probe_result"):
                     result["handoff_failure"] += " Probe result " + encode(observed["probe_result"])
-        if checks_enabled and outcome == "passed" and stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor"):
+                if mediator and handoff_role == "Tester" and installed.unavailable_capability(reason):
+                    result["mediation_resume"] = handoff_role
+                    handoff_role = mediator
+        tester_mediates = stage == "Tester" and (
+            outcome == "mediate" or (outcome == "blocked" and mediate_blocked))
+        if checks_enabled and (tester_mediates or (
+                outcome == "passed" and stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor"))):
             try:
                 self.settle_installed_stage(stage, history, result)
             except installed.HandoffError as error:
@@ -689,8 +712,10 @@ class Flow:
             successor = mediator
         if successor == "$waiting":
             mediation_outcomes = ("mediate", "blocked") if spec.get("mediate_blocked") else ("mediate",)
-            successor = next(r["stage"] for r in reversed(history)
-                             if r["stage"] != mediator and r["report"]["outcome"] in mediation_outcomes)
+            successor = next(
+                r.get("mediation_resume", r["stage"]) for r in reversed(history)
+                if r["stage"] != mediator
+                and (r.get("mediation_resume") or r["report"]["outcome"] in mediation_outcomes))
         if successor == "$production-eligible" or (
                 successor and spec["steps"][successor].get("operation") == "maintenance.promote.v1"):
             successor = None
@@ -704,10 +729,10 @@ class Flow:
                 (successor or stage,state,detail,parent,issue["id"],issue["position"]))
 
     @staticmethod
-    def installed_context(stage, history, latest, context, evidence):
+    def installed_context(stage, history, latest, context, evidence, mediator):
         if stage == "Tester":
             context["instruction"] += (
-                " Export exactly one additional artifact with the case's installed check recipe."
+                " When reporting passed, export exactly one additional artifact with the case's installed check recipe."
                 ' The recipe has keys schema and steps. Use schema "ascin.installed-check-recipe.v1".'
                 " Include one to seven steps, each with id, operation, field and equals."
                 " Use a lowercase step ID with letters, digits or hyphens."
@@ -717,11 +742,13 @@ class Flow:
                 " on reusable disposable fixtures. Both fields are booleans."
                 ' An equality can use a bounded JSON scalar or {"bound":"commit"} with commit, generation,'
                 " release or artifact_sha256 bound to the serving build. Select checks that prove the scoped behavior."
-                " If behavior requires another receiver-enrolled operation, identify it and route the gap through mediation."
+                " If the proposed operation or field is unavailable or its enrollment cannot be confirmed,"
+                " report mediate before review with the criterion, proposed check, missing capability and requested proof."
+                " Export the regression and failing baseline with that report if they are available."
                 " Keep the recipe within 8192 UTF-8 bytes. When replacing a recipe, retain the original regression and baseline"
                 " and export only the replacement recipe.")
         original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
-        if stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor") and original:
+        if original and (stage == mediator or stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor")):
             context["installed_baseline"] = original
             baseline_tester = next(r for r in history if r["id"] == original["tester"]["occurrence"])
             for entry in baseline_tester["exports"]:
@@ -750,8 +777,10 @@ class Flow:
                 "result": {key: observed[key] for key in (*identity_fields, "installed_checks", "probe_result")},
                 "deployed": {key: deployed[key] for key in identity_fields},
             }
+            if "Compile" in latest:
+                context["reviewed_build_receipt"] = latest["Compile"]["id"]
             context["instruction"] += (
-                " Read the probe_result and Tester recipe via artifact.read.v1 and export both reads in your report."
+                " Read the retained reviewed build receipt when supplied. Read the probe_result and Tester recipe via artifact.read.v1 and export both reads in your report."
                 " Independently compare its case, reviewer approval and recipe, passing check, build, delivery and"
                 " verification references, and serving generation, release and artifact digest with the deployed build."
                 " Read the Tester recipe and confirm every required observation meets its expectation before passing.")
@@ -759,12 +788,16 @@ class Flow:
     @staticmethod
     def settle_installed_stage(stage, history, result):
         if stage == "Tester":
+            passed = result["report"]["outcome"] == "passed"
             original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
             if original is None:
-                original = result["installed_baseline"] = installed.baseline(result)
-            result["installed_tester"] = {
-                "original": original, "recipe": installed.recipe_reference(result, original),
-            }
+                original = installed.baseline(result, required=passed)
+                if original is not None:
+                    result["installed_baseline"] = original
+            if passed:
+                result["installed_tester"] = {
+                    "original": original, "recipe": installed.recipe_reference(result, original),
+                }
         if stage in ("Coder", "Repair"):
             original = next(r["installed_baseline"] for r in history if r.get("installed_baseline"))
             patches = [e["result"] for e in installed.exported(result, "artifact.put.v1",
@@ -879,6 +912,44 @@ class Flow:
     def block(self,issue,reason):
         with self.db:
             self.db.execute("UPDATE issues SET state='blocked', detail=? WHERE id=?",(reason,issue["id"]))
+
+
+def compact_handoff(context, history, evidence):
+    def fits():
+        return len(encode(context).encode("utf-8")) <= 16000
+
+    if fits():
+        return
+    context["instruction"] += (
+        " Read the referenced reports with receipt.inspect.v1 for complete findings before acting."
+        " Earlier owner decisions remain in the case history."
+    )
+    context["evidence"] = [{"id":entry["id"],"tool":entry["tool"]} for entry in evidence.values()]
+    if "case_owner_decisions" in context:
+        decisions = context["case_owner_decisions"]
+        latest = decisions[-1]
+        context["case_owner_decisions"] = [
+            {"parent":item["parent"]} for item in decisions
+            if item != latest or context.get("owner_decision") == latest["decision"]
+        ]
+        if context.get("owner_decision") != latest["decision"]:
+            context["owner_decision"] = latest["decision"]
+    for entry in context.get("case_addenda", [])[:-1]:
+        entry.pop("decision", None)
+        evidence[entry["receipt"]] = {"id":entry["receipt"],"tool":"case.report.v1"}
+    for entry in history:
+        if fits():
+            return
+        prior = context["history"][entry["stage"]]
+        receipt = entry.get("report_id")
+        if receipt and prior.get("receipt") == receipt and "detail" in prior:
+            evidence[receipt] = {"id":receipt,"tool":"case.report.v1"}
+            prior.pop("detail")
+        elif prior.get("detail") and "observed" in entry:
+            prior["receipt"] = entry["id"]
+            prior.pop("detail")
+    if not fits():
+        raise ValueError("required handoff fields exceed the assignment context limit")
 
 
 def resolve(value, history):

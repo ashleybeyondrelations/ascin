@@ -24,6 +24,16 @@ fn maintainer_provisions_and_returns_a_candidate() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_job_open_preserves_ordered_hints_and_original_pins() {
+    let status = Command::new("python3")
+        .args(["-B", "tests/managed_job_open.py", env!("CARGO_BIN_EXE_ascin")])
+        .status()
+        .expect("Python is required for the managed job-open test");
+    assert!(status.success(), "managed job-open integration test failed");
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn published_release_records_exact_binary_validation() {

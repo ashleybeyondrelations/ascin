@@ -11,12 +11,20 @@ FIXTURE_FIELDS = ("receiver", "job_type", "commit")
 MANIFEST_HISTORY = "fixture.manifest-history.v1"
 MANIFEST_HISTORY_FIELDS = ("history_matches_publications", "empty_history")
 BOUND_FIELDS = ("generation", "release", "artifact_sha256", "commit")
+_UNENROLLED_OPERATION = "requests an unenrolled operation."
+_UNENROLLED_FIELD = "requests a field outside receiver policy."
 
 
 class HandoffError(ValueError):
     def __init__(self, role, reason):
         self.role = role
         super().__init__(f"{role} must resolve installed checks. {reason}")
+
+
+def unavailable_capability(detail):
+    # Receiver failures cross the connector as receipt detail strings.
+    return detail.startswith("Tester must resolve installed checks. Step ") and detail.endswith(
+        (" " + _UNENROLLED_OPERATION, " " + _UNENROLLED_FIELD))
 
 
 def exported(occurrence, tool, predicate):
@@ -36,7 +44,7 @@ def receipt(entry):
     return {"occurrence": entry["id"], "report": entry["report_id"]}
 
 
-def baseline(tester):
+def baseline(tester, *, required=True):
     for check in tester.get("exports", []):
         result = check.get("result") or {}
         if (check["tool"] == "case.check.v1" and result.get("passed") is False
@@ -46,7 +54,9 @@ def baseline(tester):
                     e["id"] == regression["invocation"] and e["result"] == regression):
                 return {"tester": receipt(tester), "baseline": check["id"],
                         "base": result["base"], "regression": regression}
-    raise HandoffError("Tester", "Export the original regression and its failing baseline receipt.")
+    if required:
+        raise HandoffError("Tester", "Export the original regression and its failing baseline receipt.")
+    return None
 
 
 def recipe_reference(tester, original):
@@ -136,9 +146,9 @@ def decode_recipe(raw, ref, reads):
         operation = step["operation"]
         fields = enrolled_fields(reads, operation)
         if not fields:
-            raise HandoffError("Tester", f"Step {step['id']} requests an unenrolled operation.")
+            raise HandoffError("Tester", f"Step {step['id']} {_UNENROLLED_OPERATION}")
         if step["field"] not in fields:
-            raise HandoffError("Tester", f"Step {step['id']} requests a field outside receiver policy.")
+            raise HandoffError("Tester", f"Step {step['id']} {_UNENROLLED_FIELD}")
         value = step["equals"]
         if not (scalar(value) or (isinstance(value, dict) and set(value) == {"bound"}
                                   and value["bound"] in BOUND_FIELDS)):

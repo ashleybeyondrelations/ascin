@@ -3,6 +3,7 @@ from pathlib import Path
 import hashlib
 import json
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from git_pin import HUB, PROJECT, OPEN, hub
 
@@ -82,6 +84,13 @@ def invoke(api, invocation, job, tool, data, state="succeeded"):
     return receipt
 
 
+def publication_reference(record):
+    manifest = record["manifest"]
+    return {"release_id": record["release_id"], "source_commit": manifest["source"]["commit"],
+            "manifest_sha256": record["manifest_sha256"], "artifact_sha256": manifest["artifact_sha256"],
+            "previous_release": manifest["previous_release"]}
+
+
 def exercise(root):
     repo, state = root / "repository", root / "state"
     repo.mkdir()
@@ -97,8 +106,10 @@ def exercise(root):
     with hub(repo, state) as api:
         api("/jobs/builder", OPEN)
         original = api("/jobs/publisher", release_job)
-        api("/jobs/tester", release_job)
+        empty = api("/jobs/tester", release_job)
+        assert "release_publications" not in empty
         commit("different pin")
+        api("/jobs/revised-builder", OPEN)
         api("/jobs/mismatch", release_job)
     check_inventory(root, state / "coordination.sqlite")
     check_seed_transitions(root, state / "coordination.sqlite")
@@ -107,12 +118,22 @@ def exercise(root):
         digest = hashlib.file_digest(binary, "sha256").hexdigest()
     artifact = state / "artifacts" / digest
     shutil.copy2(HUB, artifact)
+    revised_package = state / "revised-package"
+    shutil.copy2(HUB, revised_package)
+    with revised_package.open("ab") as binary:
+        binary.write(b"revised package")
+    with revised_package.open("rb") as binary:
+        revised_digest = hashlib.file_digest(binary, "sha256").hexdigest()
+    revised_package.rename(state / "artifacts" / revised_digest)
     with sqlite3.connect(state / "coordination.sqlite") as db:
         schema, = db.execute("PRAGMA user_version").fetchone()
         db.executemany(
             "INSERT INTO calls(id,tool,job,state,artifact_sha256) VALUES (?,?,?,'succeeded',?)",
             [("fixture-check", "coordination.check.v1", "builder", None),
-             ("fixture-build", "coordination.build.v1", "builder", digest)],
+             ("fixture-build", "coordination.build.v1", "builder", digest),
+             ("fixture-repack", "coordination.build.v1", "builder", revised_digest),
+             ("fixture-revised-check", "coordination.check.v1", "revised-builder", None),
+             ("fixture-revised-build", "coordination.build.v1", "revised-builder", revised_digest)],
         )
     inputs = {"check": "fixture-check", "build": "fixture-build",
               "target": "linux-x86_64", "schema_version": schema}
@@ -129,6 +150,50 @@ def exercise(root):
                              ensure_ascii=False).encode()
         assert hashlib.sha256(encoded).hexdigest() == published["manifest_sha256"]
         assert api("/releases/release") == {**published, "validations": [], "rehearsals": []}
+        prior = publication_reference(published)
+        assert api("/jobs/publisher") == {**original, "release_publications": [prior]}
+        assert api("/jobs/tester") == empty
+
+        repacked = invoke(api, "repack", "publisher", "release.publish.v1",
+                          {**inputs, "build": "fixture-repack", "previous_release": "release"})["result"]
+        repack = publication_reference(repacked)
+        history = [prior, repack]
+        assert repack["previous_release"] == prior["release_id"]
+        assert repack["artifact_sha256"] != prior["artifact_sha256"]
+        assert api("/jobs/publisher", release_job)["release_publications"] == history
+
+        revised = invoke(api, "release-revised", "mismatch", "release.publish.v1",
+                         {**inputs, "check": "fixture-revised-check", "build": "fixture-revised-build",
+                          "previous_release": "release"})["result"]
+        successor = publication_reference(revised)
+        assert successor["previous_release"] == prior["release_id"]
+        for key in ("release_id", "source_commit", "manifest_sha256", "artifact_sha256"):
+            assert successor[key] != prior[key]
+        assert api("/jobs/mismatch")["release_publications"] == [successor]
+        assert api("/jobs/publisher")["release_publications"] == history
+
+        for recipient in ("authorized-reader", "unauthorized-reader"):
+            token = secrets.token_hex(32)
+            api("/participants/" + recipient, {"token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+                                              "role": "tester.v1", "receiver": OPEN["receiver"]})
+            if recipient == "authorized-reader":
+                api("/handoffs/release/" + recipient, {})
+            request = Request(api.url + "/invocations/release", headers={"Authorization": "Bearer " + token})
+            if recipient == "authorized-reader":
+                with urlopen(request, timeout=10) as response:
+                    received = json.load(response)["result"]
+                manifest_bytes = json.dumps(received["manifest"], sort_keys=True, separators=(",", ":"),
+                                            ensure_ascii=False).encode()
+                assert hashlib.sha256(manifest_bytes).hexdigest() == prior["manifest_sha256"]
+                with artifact.open("rb") as binary:
+                    assert hashlib.file_digest(binary, "sha256").hexdigest() == received["manifest"]["artifact_sha256"]
+            else:
+                try:
+                    with urlopen(request, timeout=10):
+                        raise AssertionError("participant without a handoff accessed the release receipt")
+                except HTTPError as error:
+                    assert error.code == 403
+
         invoke(api, "same-job", "publisher", "release.validate.v1", {"release_id": "release"}, "failed")
         validated = invoke(api, "smoke", "tester", "release.validate.v1", {"release_id": "release"})["result"]
         assert validated["manifest_sha256"] == published["manifest_sha256"]
@@ -150,6 +215,9 @@ def exercise(root):
         assert any(row["evidence"] == validated for row in record["validations"])
     with hub(repo, state) as api:
         assert api("/releases/release") == record
+        assert api("/jobs/publisher")["release_publications"] == history
+        assert api("/jobs/mismatch")["release_publications"] == [successor]
+        assert api("/jobs/tester") == empty
 
 
 if __name__ == "__main__":

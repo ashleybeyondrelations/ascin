@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 37] = [
+const MIGRATIONS: [(&str, &str); 38] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -102,6 +102,7 @@ const MIGRATIONS: [(&str, &str); 37] = [
         include_str!("batch_units_parent_index.sql"),
     ),
     ("job-start-here.v37", include_str!("job_start_here.sql")),
+    ("managed-job-start-here.v38", include_str!("managed_job_start_here.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -139,19 +140,17 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
     }
 
     let seeds: Vec<Tool> = serde_json::from_str(include_str!("../tools.json"))?;
-    for tool in seeds {
-        let definition = serde_json::to_string(&tool)?;
+    // Migrations can reference seeded tools and apply declared seed updates
+    // before the exact-definition check. Both steps use the same transaction.
+    let definitions = seeds
+        .iter()
+        .map(|tool| Ok((tool, serde_json::to_string(tool)?)))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    for (tool, definition) in &definitions {
         tx.execute(
             "INSERT OR IGNORE INTO tools VALUES (?, ?)",
             params![tool.id, definition],
         )?;
-        let stored: String =
-            tx.query_row("SELECT definition FROM tools WHERE id=?", [&tool.id], |r| {
-                r.get(0)
-            })?;
-        if stored != definition {
-            return Err(format!("changed definition for immutable tool {}", tool.id).into());
-        }
     }
     let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))?;
     if version > MIGRATIONS.len() {
@@ -159,6 +158,15 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
     }
     for (_, sql) in &MIGRATIONS[version..] {
         tx.execute_batch(sql)?;
+    }
+    for (tool, definition) in definitions {
+        let stored: String =
+            tx.query_row("SELECT definition FROM tools WHERE id=?", [&tool.id], |r| {
+                r.get(0)
+            })?;
+        if stored != definition {
+            return Err(format!("changed definition for immutable tool {}", tool.id).into());
+        }
     }
     if recover {
         tx.execute("UPDATE calls SET state='queued' WHERE state='running' AND id IN(SELECT assignment FROM recoverable_sessions)",[])?;

@@ -282,10 +282,29 @@ pub async fn start(
             return Err(conflict("blocked occurrence requires mediation"));
         }
     }
-    if crate::production_batch::is_batch_role(&req.role) {
-        crate::production_batch::decision_context(&tx,&id,&req.issue,&req.role,&req.definition,&req.instructions)?;
+    let batch_source = if crate::production_batch::is_batch_role(&req.role) {
+        let source = crate::production_batch::decision_context(
+            &tx,&id,&req.issue,&req.role,&req.definition,&req.instructions,&req.worker)?;
         tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![req.issue, req.worker])
             .map_err(internal)?;
+        source
+    } else {
+        None
+    };
+    if req.role == "acceptor.flow.v1" {
+        let context: Value = serde_json::from_str(&req.instructions).unwrap_or(Value::Null);
+        if let Some(build) = context["reviewed_build_receipt"].as_str() {
+            let bindings = &context["installed_verification"]["result"]["installed_checks"];
+            let prepared = crate::case_check::disposable_build(&tx, build).map_err(internal)?;
+            let Some((issue, candidate)) = prepared else { return Err(forbidden()); };
+            if issue != req.issue || bindings["build"] != build
+                || bindings["definition"] != req.definition || bindings["check"] != candidate["check"]
+                || bindings["artifact_sha256"] != candidate["artifact_sha256"] {
+                return Err(forbidden());
+            }
+            tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![build,req.worker])
+                .map_err(internal)?;
+        }
     }
     if req.role == "production-acceptor.flow.v1" {
         let observation = crate::production_batch::acceptance_context(
@@ -307,15 +326,16 @@ pub async fn start(
     if jobs::lookup(&tx, &newjob).map_err(internal)?.is_some() {
         return Err(conflict("occurrence job already exists"));
     }
-    let Opening::Open(job) = jobs::open_in(
+    let Opening::Open(job) = jobs::open_with_batch_source(
         &tx,
         &newjob,
         &OpenJob {
             receiver,
             job_type,
-            candidate: None,
+            candidate: batch_source.clone(),
         },
         Some(&req.worker),
+        batch_source.is_some(),
     )
     .map_err(internal)?
     else {
@@ -337,9 +357,10 @@ pub async fn start(
         let eligible: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls report ON report.id=o.report
-            JOIN json_each(report.result,'$.evidence') e JOIN calls a ON a.id=o.id
-            WHERE o.issue=? AND a.state='succeeded' AND e.value=?)",
-                params![req.issue, reference],
+            JOIN calls a ON a.id=o.id
+            WHERE o.issue=?1 AND o.dispatcher=?2 AND a.state='succeeded' AND report.state='succeeded'
+            AND (report.id=?3 OR EXISTS(SELECT 1 FROM json_each(report.result,'$.evidence') WHERE value=?3)))",
+                params![req.issue, dispatcher, reference],
                 |r| r.get(0),
             )
             .map_err(internal)?;

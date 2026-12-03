@@ -79,6 +79,76 @@ class BatchNative(unittest.TestCase):
                 canonical.publish(base,candidates[0][1])
             self.assertEqual(canonical.head(),candidate)
 
+    def test_composition_retains_and_repairs_only_the_frozen_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git(repo, "init", "-qb", "main")
+            git(repo, "config", "user.name", "Fixture")
+            git(repo, "config", "user.email", "fixture@example.invalid")
+
+            def commit(message):
+                git(repo, "add", ".")
+                git(repo, "commit", "-qm", message)
+                revision = git(repo, "rev-parse", "HEAD")
+                git(repo, "update-ref", "refs/ascin/pins/" + revision, revision)
+                return revision
+
+            (repo/"shared.py").write_text("feature = 'base'\n")
+            base = commit("base")
+            git(repo, "switch", "-qc", "first", base)
+            (repo/"shared.py").write_text("feature = 'first'\n")
+            first = commit("first")
+            git(repo, "switch", "-qc", "second", base)
+            (repo/"shared.py").write_text("feature = 'second'\n")
+            (repo/"second-only").write_text("keep this change")
+            second = commit("second")
+            git(repo, "switch", "-qc", "third", base)
+            (repo/"third-only").write_text("apply after the repair")
+            third = commit("third")
+            git(repo, "switch", "-q", "main")
+            inputs = {"head":base,"serving":base,"members":[[base,first],[base,second],[base,third]]}
+            def compose(repairs):
+                return subprocess.run([HUB,"compose-batch-source",repo,repo/".git"/"private.index"],
+                                      input=json.dumps({**inputs,"repairs":repairs}),
+                                      text=True,capture_output=True)
+            conflict = json.loads(compose([]).stdout)
+            self.assertEqual(conflict["paths"], ["shared.py"])
+            self.assertEqual(conflict["delta"], second)
+            checkpoint = conflict["checkpoint"]
+            self.assertIn(">>>>>>> incoming-member", git(repo, "show", checkpoint+":shared.py"))
+            repair = {"checkpoint":checkpoint,"files":{"shared.py":"feature = ('first', 'second')\n"}}
+            self.assertNotEqual(compose([{**repair,"checkpoint":first}]).returncode, 0)
+            self.assertNotEqual(compose([{**repair,"files":{**repair["files"],"third-only":"bad"}}]).returncode, 0)
+            fixed = compose([repair])
+            self.assertEqual(fixed.returncode, 0, fixed.stderr)
+            self.assertEqual(compose([repair]).stdout, fixed.stdout)
+            candidate = json.loads(fixed.stdout)["commit"]
+            self.assertEqual(git(repo,"ls-tree","--name-only",candidate).splitlines(),
+                             ["second-only","shared.py","third-only"])
+            self.assertEqual(git(repo,"show",candidate+":shared.py"), repair["files"]["shared.py"].strip())
+            self.assertEqual(git(repo,"rev-parse","HEAD"), base)
+            self.assertEqual(git(repo,"status","--porcelain"), "")
+
+    def test_migrator_supplies_paths_for_frozen_starts_under_receiver_policy(self):
+        runtime = object.__new__(BatchTargets)
+        runtime.host = Path("/disposable")
+        runtime.policy = {"allowed_migrations":["add-hints.v38"]}
+        disposable = {"release":"disposable-base","schema_version":37,"deployment":"baseline","generation":4}
+        production = {"release":"production-base","schema_version":37}
+        paths = {"disposable-base":["add-hints.v38"],"production-base":["add-hints.v38"]}
+        migration = {"schema_version":38,"paths":paths,"intent":"Preserve jobs and add hints."}
+        runtime.current = Mock(return_value=(None,disposable))
+        batch = {"request":{"workflow_version":2},"proof":{"previous":production,
+            "migration-baselines":{"result":{"disposable":disposable}},
+            "migrator":{"outcome":{"detail":json.dumps(migration)}}}}
+        self.assertEqual(runtime.target_inputs("prepare",batch),(disposable,38,paths))
+        runtime.policy["allowed_migrations"]=[]
+        with self.assertRaisesRegex(ValueError, "outside the enrolled"):
+            runtime.target_inputs("prepare",batch)
+        runtime.current.return_value=(None,{**disposable,"generation":5})
+        with self.assertRaisesRegex(ValueError, "changed after Migrator"):
+            runtime.target_inputs("prepare",batch)
+
     def test_one_build_and_both_installed_acceptance_checks(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime=object.__new__(BatchTargets)

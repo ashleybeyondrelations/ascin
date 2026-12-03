@@ -1,5 +1,5 @@
-use crate::participants::Actor;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use crate::{participants::Actor, release};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -61,7 +61,7 @@ pub struct DirectOpenJob {
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StartingHint {
+pub(crate) struct StartingHint {
     source_set: String,
     role: String,
     commit: String,
@@ -78,6 +78,8 @@ pub struct JobReadback {
     job: Job,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     start_here: Vec<StartingHint>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    release_publications: Vec<release::PublicationReference>,
 }
 
 #[derive(Debug)]
@@ -102,21 +104,49 @@ pub fn open_direct(
 ) -> Result<Opening, HintError> {
     let DirectOpenJob { candidate, receiver, job_type, start_here } = request;
     let tx = db.transaction()?;
-    let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)", [id], |r| r.get(0))?;
     let owner = match actor {
         Actor::Participant(owner) => Some(owner.as_str()),
         _ => None,
     };
-    let outcome = open_in(&tx, id, &OpenJob { candidate, receiver, job_type }, owner)?;
-    if let Opening::Open(job) = &outcome {
-        if existing {
-            if stored_hints(&tx, id)? != start_here {
-                return Err(HintError::Conflict);
-            }
-        } else if !start_here.is_empty() {
-            save_hints(&tx, actor, job, &start_here)?;
-        }
+    let outcome = open_with_hints(
+        &tx,
+        id,
+        &OpenJob { candidate, receiver, job_type },
+        owner,
+        actor,
+        &start_here,
+        |_| Ok(()),
+    )?;
+    if matches!(outcome, Opening::Open(_)) {
         tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+// The caller owns the transaction, including any assignment context update.
+pub(crate) fn open_with_hints(
+    tx: &Transaction<'_>,
+    id: &str,
+    request: &OpenJob,
+    owner: Option<&str>,
+    actor: &Actor,
+    start_here: &[StartingHint],
+    bind_context: impl FnOnce(&Job) -> rusqlite::Result<()>,
+) -> Result<Opening, HintError> {
+    let existing: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?)", [id], |row| row.get(0),
+    )?;
+    let outcome = open_in(tx, id, request, owner)?;
+    if let Opening::Open(job) = &outcome {
+        if existing && stored_hints(tx, id)?.as_slice() != start_here {
+            return Err(HintError::Conflict);
+        }
+        // An assignment reads through its newly selected job. Validation or
+        // serialization failure rolls the context switch back with the job.
+        bind_context(job)?;
+        if !existing && !start_here.is_empty() {
+            save_hints(tx, actor, job, start_here)?;
+        }
     }
     Ok(outcome)
 }
@@ -199,7 +229,12 @@ pub fn readback(db: &Connection, actor: &Actor, job: Job) -> rusqlite::Result<Jo
             start_here.push(hint);
         }
     }
-    Ok(JobReadback { job, start_here })
+    let release_publications = release::job_publications(db, &job.id)?;
+    Ok(JobReadback {
+        job,
+        start_here,
+        release_publications,
+    })
 }
 
 pub enum Opening {
@@ -234,6 +269,16 @@ pub fn open_in(
     request: &OpenJob,
     owner: Option<&str>,
 ) -> rusqlite::Result<Opening> {
+    open_with_batch_source(tx, id, request, owner, false)
+}
+
+pub(crate) fn open_with_batch_source(
+    tx: &Connection,
+    id: &str,
+    request: &OpenJob,
+    owner: Option<&str>,
+    authorized_batch_source: bool,
+) -> rusqlite::Result<Opening> {
     if let Some(p) = owner {
         let actor = crate::participants::Actor::Participant(p.to_owned());
         let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM participants p JOIN agent_roles r ON r.id=p.role JOIN receiver_bindings b ON b.receiver=p.receiver AND b.source_set=r.source_set AND b.job_type=r.job_type WHERE p.id=? AND r.job_type=? AND p.receiver=?)",params![p,request.job_type,request.receiver],|r|r.get(0))?;
@@ -241,7 +286,7 @@ pub fn open_in(
             return Ok(Opening::Unbound);
         }
         if let Some(call) = &request.candidate {
-            if !actor.receipt(&tx, call)? {
+            if !authorized_batch_source && !actor.receipt(&tx, call)? {
                 return Ok(Opening::Unbound);
             }
         }
@@ -279,12 +324,18 @@ pub fn open_in(
                     AND json_type(c.result,'$.commit')='text'
                 )))",params![call,request.job_type],
              |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if found.is_none() && owner.is_none() && matches!(request.job_type.as_str(),
-            "ascin.build-release.v1" | crate::batch_jobs::JOB_TYPE)
+        if found.is_none() && (authorized_batch_source || (owner.is_none() && matches!(request.job_type.as_str(),
+            "ascin.build-release.v1" | crate::batch_jobs::JOB_TYPE)))
         {
             found=tx.query_row("SELECT 'ascin.coordination',w.path,json_extract(b.proof,'$.source')
-                FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=? AND b.stage IN ('prepare','verify')
+                FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=? AND b.stage IN ('planning-checks','planning-migration','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-recovery')
                 AND json_type(b.request,'$.batch_job')='text' AND json_type(b.proof,'$.source')='text'",
+                [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        }
+        if found.is_none() && authorized_batch_source {
+            found = tx.query_row("SELECT 'ascin.coordination',w.path,json_extract(b.proof,'$.repair_conflict.result.checkpoint')
+                FROM production_batches b CROSS JOIN workspace w
+                WHERE b.stage='planning-repair' AND json_extract(b.proof,'$.repair_conflict.id')=?",
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }
         let Some((receiver, path, oid)) = found else {

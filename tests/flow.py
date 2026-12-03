@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 
 from git_pin import HUB, PROJECT
 sys.path.insert(0,str(PROJECT/"flow"))
-from ascin_flow import Client, batch_route, digest as definition_digest
+from ascin_flow import Client, batch_definitions, batch_route, digest as definition_digest
 from enroll import enroll, enroll_native_delivery, enroll_disposable_approver
 from native_release import invoke, reviewed_candidate
 from native_batch import BatchTargets, CanonicalGit
@@ -22,7 +22,7 @@ import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
 
 
-def exercise(root, automatic=False, patch_only=False, batching=False):
+def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -438,8 +438,10 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
             git("update-ref","refs/ascin/pins/"+canonical,canonical)
             trigger={"issues":["feature-one"],"batch_job":placement["job"],"revision":placement["revision"],
                      "expected_main":canonical,"expected_generation":1,
-                     "definition":definition_digest(definition["batch_route"])}
-            assert admin.call("PUT","/production-batches/attempt-one",trigger)["stage"]=="queued"
+                     "definition":definition_digest(batch_definitions()[1 if legacy_batch else 0])}
+            admitted = admin.call("PUT","/production-batches/attempt-one",trigger)
+            assert admitted["stage"] == "queued"
+            assert admitted["request"].get("workflow_version") == (None if legacy_batch else 2)
             deadline=time.monotonic()+30
             remote=root/"bare-remote"
             remote.mkdir()
@@ -447,6 +449,11 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
             git("push",str(remote),canonical+":refs/heads/main")
             publisher=object.__new__(BatchTargets)
             publisher.git=CanonicalGit(repo,str(remote))
+            publisher.host=root/"production"
+            publisher.policy={"production_probes":{"feature-one":[{"method":"GET","path":"/counter","field":["count"],"equals":2}]}}
+            main_selection={"generation":1,"commit":base,"deployment":"baseline",
+                            "artifact_sha256":"a"*64,"schema_version":35}
+            publisher.current=lambda *_:(None,main_selection)
             observed=[]
             selected=None
             def settle(target,work,result):
@@ -460,8 +467,14 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
                     if verb=="maintenance.batch-generation.v1" and args["phase"]=="generation":
                         assert args["expected_main"]==canonical
                         observed.append("generation")
-                        settle(production,work,{"main":canonical,"selected":{"generation":1,"commit":base,
-                            "deployment":"baseline","artifact_sha256":"a"*64,"schema_version":35}})
+                        settle(production,work,{"main":canonical,"selected":main_selection})
+                    elif verb=="maintenance.batch-generation.v1" and args["phase"]=="publication-readiness":
+                        observed.append("publication-readiness")
+                        verified=admin.call("GET","/production-batches/attempt-one")["proof"]["verify"]
+                        settle(production,work,{"main":canonical,"selected":main_selection,
+                            "member_checks":{"feature-one":{"passed":True}},
+                            "probe_policy_sha256":definition_digest(publisher.policy["production_probes"]),
+                            "artifact_sha256":digest_value,"disposable_verification":verified["id"]})
                     elif verb=="maintenance.batch-publish.v1":
                         observed.append("publish")
                         assert publisher.git.head()==canonical
@@ -480,7 +493,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
                     elif verb=="maintenance.batch-generation.v1" and args["phase"]=="observe":
                         observed.append("observe")
                         assert selected
-                        settle(production,work,{"selected":selected})
+                        settle(production,work,{"selected":selected,"member_checks":{"feature-one":{"passed":True,
+                            "observations":[{"path":"/counter","observed":2}]}}})
                     elif verb=="maintenance.batch-clean.v1":
                         observed.append("clean")
                         settle(production,work,{"artifact_sha256":digest_value,"state":"removed"})
@@ -489,8 +503,19 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
                 work=target.call("POST","/claim")
                 if work:
                     args=work["input"]
-                    if work["tool"]=="maintenance.batch-prepare.v1":
+                    if work["tool"]=="maintenance.batch-baselines.v1":
+                        observed.append("migration-baselines")
+                        settle(target,work,{"commit":candidate,"disposable":main_selection,"production":main_selection})
+                    elif work["tool"]=="maintenance.batch-readiness.v1":
+                        observed.append("disposable-readiness")
+                        proof=admin.call("GET","/production-batches/attempt-one")["proof"]
+                        settle(target,work,{"commit":candidate,"membership_sha256":args["membership_sha256"],
+                            "combined_recipe":proof["plan_checks"]["recipe"]})
+                    elif work["tool"]=="maintenance.batch-prepare.v1":
                         observed.append("prepare")
+                        if not legacy_batch:
+                            proof=admin.call("GET","/production-batches/attempt-one")["proof"]
+                            assert proof["review"]["outcome"]["outcome"]=="passed"
                         job="fixture-combined-build"
                         pin=admin.call("PUT","/jobs/"+job,{"job_type":"ascin_maintenance_batch",
                                       "candidate":composition_receipt,"receiver":"ascin.coordination"})
@@ -509,21 +534,36 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
                             "membership_sha256":args["membership_sha256"],"verified":True,"deployment":args["deployment"],
                             "release":{k:release_record[k] for k in ("release_id","manifest_sha256")},
                             "install_proof":{"artifact_sha256":digest_value},
-                            "member_results":{"feature-one":{"passed":True}}})
+                            "member_results":{"feature-one":{"passed":True,"regression":"combined-check"}}})
                     else:
-                        assert work["tool"]=="maintenance.batch-compose.v1" and args["main"]==canonical
+                        assert work["tool"]==("maintenance.batch-compose.v1" if legacy_batch else "maintenance.batch-compose.v2")
+                        assert args["main"]==canonical
                         observed.append("compose")
                         composition_receipt=work["id"]
                         delta=args["members"][0]["publication"]
-                        candidate=subprocess.check_output([HUB,"compose-batch-source",repo,root/"batch.index"],text=True,
-                            input=json.dumps({"head":canonical,"serving":base,"members":[[delta["base"],delta["commit"]]]})).strip()
+                        composition={"head":canonical,"serving":base,"members":[[delta["base"],delta["commit"]]]}
+                        if not legacy_batch:
+                            composition["repairs"] = args["repairs"]
+                        output=subprocess.check_output([HUB,"compose-batch-source",repo,root/"batch.index"],text=True,
+                            input=json.dumps(composition)).strip()
+                        candidate=output if legacy_batch else json.loads(output)["commit"]
                         settle(target,work,{"main":canonical,"commit":candidate,"membership_sha256":args["membership_sha256"]})
                 delivery=admin.call("GET","/production-batches/attempt-one")
                 if delivery["stage"]=="accepted":
                     break
                 time.sleep(.06)
-            assert observed==["generation","compose","prepare","verify","publish","promote","observe","clean"],(observed,delivery)
-            for decision in ("implementer","migrator","accept_combined"):
+            expected=["generation","compose"]
+            if not legacy_batch:
+                expected.extend(("migration-baselines", "disposable-readiness"))
+            expected.extend(("prepare","verify"))
+            if not legacy_batch:
+                expected.append("publication-readiness")
+            expected.extend(("publish","promote","observe","clean"))
+            assert observed==expected,(observed,delivery)
+            decisions=["implementer","migrator","accept_combined"]
+            if not legacy_batch:
+                decisions.extend(("plan_checks","review"))
+            for decision in decisions:
                 assert delivery["proof"][decision]["outcome"]["outcome"]=="passed"
             assert delivery["proof"]["source"]==candidate
             assert delivery["proof"]["acceptances"]["feature-one"]["report"]["outcome"]=="passed"
@@ -546,7 +586,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False):
 if __name__=="__main__":
     (PROJECT/".ascin/scratch").mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=PROJECT/".ascin/scratch",prefix="flow-") as temp:
-        batching = "--batch-delivery" in sys.argv
+        legacy_batch = "--legacy-batch-delivery" in sys.argv
+        batching = legacy_batch or "--batch-delivery" in sys.argv
         patch_only = batching or "--patch-only" in sys.argv
         exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv,
-                 patch_only=patch_only,batching=batching)
+                 patch_only=patch_only,batching=batching,legacy_batch=legacy_batch)

@@ -1,5 +1,7 @@
 use crate::store::Result;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -182,7 +184,112 @@ pub fn compose(
     selected: &str,
     members: &[(String, String)],
 ) -> Result<String> {
-    compose_with_installed(repo,index,selected,None,members)
+    match compose_with_installed(repo,index,selected,None,members,None)? {
+        Composition::Complete { commit } => Ok(commit),
+        Composition::Conflict { .. } => Err("unexpected managed conflict".into()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConflictRepair {
+    checkpoint: String,
+    files: BTreeMap<String, String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Composition {
+    Complete { commit: String },
+    Conflict { checkpoint: String, delta: String, paths: Vec<String> },
+}
+
+fn batch_commit(repo: &Path, tree: &str, parent: &str, message: &str) -> Result<String> {
+    let output = command(repo)
+        .env("GIT_AUTHOR_NAME", "Ascin")
+        .env("GIT_AUTHOR_EMAIL", "ascin@localhost")
+        .env("GIT_COMMITTER_NAME", "Ascin")
+        .env("GIT_COMMITTER_EMAIL", "ascin@localhost")
+        .env("GIT_AUTHOR_DATE", "@946684800 +0000")
+        .env("GIT_COMMITTER_DATE", "@946684800 +0000")
+        .args(["-c", "commit.gpgsign=false", "commit-tree", tree, "-p", parent, "-m", message])
+        .output()?;
+    if !output.status.success() {
+        return Err("could not retain the batch tree".into());
+    }
+    let commit = String::from_utf8(output.stdout)?.trim().to_owned();
+    run(repo, &["update-ref", &format!("refs/ascin/pins/{commit}"), &commit])?;
+    Ok(commit)
+}
+
+fn set_batch_blob(repo: &Path, index: &Path, path: &str, mode: &str, bytes: &[u8]) -> Result<()> {
+    let mut hash = command(repo).args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let sent = hash.stdin.take().ok_or("missing Git blob input")?.write_all(bytes);
+    let output = hash.wait_with_output()?;
+    sent?;
+    if !output.status.success() {
+        return Err("could not retain a batch conflict blob".into());
+    }
+    let oid = String::from_utf8(output.stdout)?;
+    let entry = format!("{mode},{},{path}",oid.trim());
+    if !command(repo).env("GIT_INDEX_FILE", index)
+        .args(["update-index", "--add", "--cacheinfo", &entry]).status()?.success()
+    {
+        return Err("could not update the private batch index".into());
+    }
+    Ok(())
+}
+
+// Repair is limited to ordinary text files present with the same mode on both sides.
+fn retain_batch_conflict(repo: &Path, index: &Path, parent: &str, delta: &str)
+    -> Result<(String, BTreeMap<String, String>)>
+{
+    let output = command(repo).env("GIT_INDEX_FILE", index).args(["ls-files", "-u", "-z"]).output()?;
+    if !output.status.success() {
+        return Err("could not inspect the private batch conflict index".into());
+    }
+    let entries = String::from_utf8(output.stdout)?;
+    let mut conflicts: BTreeMap<String, [Option<(&str, &str)>; 3]> = BTreeMap::new();
+    for entry in entries.split_terminator('\0') {
+        let (stage, path) = entry.split_once('\t').ok_or("invalid conflict entry")?;
+        let parts = stage.split_ascii_whitespace().collect::<Vec<_>>();
+        let [mode, blob, position] = parts.as_slice() else { return Err("invalid conflict stage".into()); };
+        let position = position.parse::<usize>()?;
+        if !matches!(*mode, "100644" | "100755") || !(1..=3).contains(&position)
+            || path.len() > 240 || !path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+        {
+            return Err("batch conflict needs a manual non-text or path repair".into());
+        }
+        conflicts.entry(path.to_owned()).or_default()[position-1] = Some((mode, blob));
+    }
+    if conflicts.is_empty() || conflicts.len() > 8 {
+        return Err("Git did not produce a bounded text conflict".into());
+    }
+    let mut paths = BTreeMap::new();
+    for (path, stages) in conflicts {
+        let [Some((base_mode, base)), Some((our_mode, ours)), Some((their_mode, theirs))] = stages
+        else { return Err("batch conflict includes a file addition or removal".into()); };
+        if base_mode != our_mode || our_mode != their_mode {
+            return Err("batch conflict includes a file mode change".into());
+        }
+        let markers = command(repo).args(["merge-file", "--object-id", "--stdout", "--diff3",
+            "-L","combined-so-far","-L","member-base","-L","incoming-member",ours,base,theirs]).output()?;
+        if !matches!(markers.status.code(), Some(1..=127)) || markers.stdout.len() > 128 * 1024
+            || !std::str::from_utf8(&markers.stdout)?.contains("<<<<<<< combined-so-far")
+        {
+            return Err("could not retain a bounded text conflict for Implementer".into());
+        }
+        set_batch_blob(repo, index, &path, our_mode, &markers.stdout)?;
+        paths.insert(path,our_mode.to_owned());
+    }
+    let tree = command(repo).env("GIT_INDEX_FILE", index).arg("write-tree").output()?;
+    if !tree.status.success() {
+        return Err("could not retain the conflict checkpoint".into());
+    }
+    let tree = String::from_utf8(tree.stdout)?;
+    let checkpoint = batch_commit(repo, tree.trim(), parent, &format!("Ascin batch conflict {delta}"))?;
+    Ok((checkpoint, paths))
 }
 
 fn compose_with_installed(
@@ -191,8 +298,8 @@ fn compose_with_installed(
     selected: &str,
     installed: Option<(&str,&str)>,
     members: &[(String,String)],
-) -> Result<String> {
-    use std::io::Write;
+    managed_repairs: Option<&[ConflictRepair]>,
+) -> Result<Composition> {
 
     let context = || {
         let mut process = command(repo);
@@ -213,7 +320,8 @@ fn compose_with_installed(
     if lock.exists() {
         fs::remove_file(lock)?;
     }
-    let result = (|| -> Result<String> {
+    let result = (|| -> Result<Composition> {
+        let mut repairs = managed_repairs.unwrap_or_default().iter();
         check_pin(repo, selected)?;
         checked(context().args(["read-tree", selected]).output()?)?;
         let installed=installed.map(|(base,commit)| (base,commit,true));
@@ -241,22 +349,35 @@ fn compose_with_installed(
                 .spawn()?;
             let sent = apply.stdin.take().ok_or("missing git apply input")?.write_all(&patch.stdout);
             if !apply.wait()?.success() {
-                return Err(format!("source delta {commit} conflicts on the canonical candidate").into());
+                if managed_repairs.is_none() {
+                    return Err(format!("source delta {commit} conflicts on the canonical candidate").into());
+                }
+                let (checkpoint, paths) = retain_batch_conflict(repo,index,selected,commit)?;
+                let Some(repair) = repairs.next() else {
+                    return Ok(Composition::Conflict { checkpoint, delta:commit.to_owned(), paths:paths.into_keys().collect() });
+                };
+                if repair.checkpoint != checkpoint || !paths.keys().eq(repair.files.keys()) {
+                    return Err("composition repair differs from the exact conflict checkpoint or paths".into());
+                }
+                for (path, mode) in paths {
+                    let text = &repair.files[&path];
+                    if text.len() > 128 * 1024 || text.contains('\0') || text.lines().any(|line|
+                        ["<<<<<<< combined-so-far","||||||| member-base",">>>>>>> incoming-member"]
+                            .iter().any(|marker| line.starts_with(marker)))
+                    {
+                        return Err("composition repair contains unresolved markers or oversized content".into());
+                    }
+                    set_batch_blob(repo,index,&path,&mode,text.as_bytes())?;
+                }
             }
             sent?;
         }
+        if repairs.next().is_some() {
+            return Err("composition no longer has the recorded conflict".into());
+        }
         let tree = checked(context().arg("write-tree").output()?)?;
-        let commit = checked(command(repo)
-            .env("GIT_AUTHOR_NAME", "Ascin")
-            .env("GIT_AUTHOR_EMAIL", "ascin@localhost")
-            .env("GIT_COMMITTER_NAME", "Ascin")
-            .env("GIT_COMMITTER_EMAIL", "ascin@localhost")
-            .env("GIT_AUTHOR_DATE", "@946684800 +0000")
-            .env("GIT_COMMITTER_DATE", "@946684800 +0000")
-            .args(["-c", "commit.gpgsign=false", "commit-tree", &tree, "-p", selected, "-m", "Ascin production batch"])
-            .output()?)?;
-        run(repo, &["update-ref", &format!("refs/ascin/pins/{commit}"), &commit])?;
-        Ok(commit)
+        let commit = batch_commit(repo, &tree, selected, "Ascin production batch")?;
+        Ok(Composition::Complete { commit })
     })();
     if index.exists() {
         fs::remove_file(index)?;
@@ -272,6 +393,7 @@ pub fn compose_command(args: &[std::ffi::OsString]) -> Result<()> {
         head: String,
         serving: String,
         members: Vec<(String,String)>,
+        repairs: Option<Vec<ConflictRepair>>,
     }
     let [repository,index] = args else {
         return Err("expected repository and private batch index".into());
@@ -279,7 +401,9 @@ pub fn compose_command(args: &[std::ffi::OsString]) -> Result<()> {
     let input: Input = serde_json::from_reader(std::io::stdin().lock())?;
     let oids = std::iter::once(&input.head).chain(std::iter::once(&input.serving))
         .chain(input.members.iter().flat_map(|(base,candidate)| [base,candidate]));
-    if input.members.is_empty() || input.members.len()>16 || oids.into_iter().any(|oid| {
+    if input.members.is_empty() || input.members.len()>16
+        || input.repairs.as_ref().is_some_and(|repairs| repairs.len() > 4)
+        || oids.into_iter().any(|oid| {
         !matches!(oid.len(),40|64) || !oid.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     }) {
         return Err("batch composition requires exact retained commits".into());
@@ -296,7 +420,11 @@ pub fn compose_command(args: &[std::ffi::OsString]) -> Result<()> {
         Some(base)
     };
     let installed=base.as_deref().map(|base|(base,input.serving.as_str()));
-    let commit=compose_with_installed(repository,Path::new(index),&input.head,installed,&input.members)?;
-    println!("{commit}");
+    let composed=compose_with_installed(repository,Path::new(index),&input.head,installed,&input.members,input.repairs.as_deref())?;
+    if let (None, Composition::Complete { commit }) = (&input.repairs, &composed) {
+        println!("{commit}");
+    } else {
+        println!("{}", serde_json::to_string(&composed)?);
+    }
     Ok(())
 }

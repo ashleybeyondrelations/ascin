@@ -254,10 +254,11 @@ A takeover already in progress keeps its pinned launcher. After it finishes, run
 
 ## Project tracking
 
-Use the active documents below when opening an assignment.
+Use the active documents below to track work and open assignments.
 
 | Document | What to use it for |
 | --- | --- |
+| [To-do list](TODO.md) | Current batch tasks, links to the phase plans and operational follow-ups. |
 | [Implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) | Phase 3 priorities, dependencies and the later multi-thread and self-maintenance gates. |
 | [Batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md) | The next assignments, from Git-tracked migration paths and Batcher placement through confirmed publication, production verification and recovery. |
 | [Deployment plan](DEPLOYMENT-PLAN.md) | The Linux self-maintenance gate, Phase 4 provenance and access, and Phase 5 transition from Agent Workflows. |
@@ -280,8 +281,8 @@ Enable the reusable manifest history fixture on a disposable receiver with
 `"fixture.manifest-history.v1": {"prepare": true}` in its protected `installed_reads` map.
 Tester can request the boolean fields `history_matches_publications` and `empty_history`.
 The receiver opens fixture jobs on the serving source pin. It uses the normal check, build and
-publication tools to create two related release receipts, then compares their IDs, digests and
-source revisions with the installed job history. The empty-history check opens a separate job
+publication tools to create two related release receipts, then compares their IDs, digests,
+source revisions and previous-release link with the installed job readback. The empty-history check opens a separate job
 without publishing. The fixture uses stable IDs for the installed source so retries reuse the
 same jobs and receipts. It never requests release activation.
 

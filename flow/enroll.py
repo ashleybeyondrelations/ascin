@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import time
 
-from ascin_flow import Client, batch_route, encode
+from ascin_flow import Client, batch_definitions, batch_route, encode
 import originating_thread as thread
 import provisioner_wake as provisioner
 
@@ -32,6 +32,10 @@ NATIVE_OPERATIONS = {
 }
 DISPOSABLE_BATCH_OPERATIONS = {
     "batch-compose": {"batch":"string","main":"string","previous":"object","membership_sha256":"string","members":"array"},
+    "batch-compose.v2": {"batch":"string","main":"string","previous":"object","membership_sha256":"string",
+                         "members":"array","repairs":"array"},
+    "batch-baselines": {"batch": "string", "source": "string"},
+    "batch-readiness": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
     "batch-prepare": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
     "batch-verify": {"batch": "string", "source": "string", "deployment": "string",
                      "artifact_sha256": "string", "membership_sha256": "string", "members": "array"},
@@ -66,7 +70,10 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
             optional = {"batch-generation":{"expected_main":"string"},
                         "batch-promote":{"git_publication":"string"}}.get(operation,{})
             properties.update({key:{"type":kind} for key,kind in optional.items()})
-            admin.call("PUT", f"/connectors/{target}/operations/maintenance.{operation}.v1", {
+            if "repairs" in properties:
+                properties["repairs"]["items"] = {"type":"object"}
+            name = operation if operation.endswith(".v2") else operation + ".v1"
+            admin.call("PUT", f"/connectors/{target}/operations/maintenance.{name}", {
                 "description": "Ascin maintenance " + operation,
                 "input_schema": {"type": "object", "properties": properties,
                                  "required": list(fields), "additionalProperties": False},
@@ -83,8 +90,8 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
     if production_receiver:
         delivery_target("flow-native-production", production_receiver, "flow-production-batch-deployment",
                         PRODUCTION_BATCH_OPERATIONS)
-        for operation in ("batch-compose","batch-verify"):
-            admin.call("PUT",f"/dispatch-origins/flow-route/{receiver}/maintenance.{operation}.v1")
+        for operation in ("batch-compose.v1", "batch-compose.v2", "batch-baselines.v1", "batch-readiness.v1", "batch-verify.v1"):
+            admin.call("PUT",f"/dispatch-origins/flow-route/{receiver}/maintenance.{operation}")
         for operation in ("batch-generation","batch-recover"):
             admin.call("PUT",f"/dispatch-origins/flow-route/{production_receiver}/maintenance.{operation}.v1")
     return delivery
@@ -190,18 +197,26 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False):
     put("/dispatch-origins/flow-route/flow/flow.start.v1")
     roles=dict(ROLES)
     if route.get("batch_placement"):
-        for key,name in (("implementer","Implementer"),("migrator","Migrator"),
-                         ("accept_combined","Batch Test Acceptor"),("installer","Installer")):
-            node=route["batch_route"][key]
-            role=node["role"]
-            definition={"name":name,"purpose":node["instruction"],
-                        "handoff":"Return a case.report with the exact inspected evidence.",
-                        "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
-                        "profile":node["profile"],"completion":"case.report.v1",
-                        "actions":["source.read.v1","receipt.inspect.v1","artifact.read.v1","case.report.v1"]}
-            register({"kind":"scoped-role","id":role,"definition":definition})
-            participant(node["worker"],role,RECEIVER)
-            put("/dispatch-grants/flow-route/"+node["worker"])
+        enrolled = set()
+        for definition in batch_definitions():
+            for key, name in (("implementer", "Implementer"), ("migrator", "Migrator"),
+                              ("review", "Reviewer"), ("accept_combined", "Batch Test Acceptor"),
+                              ("installer", "Installer")):
+                node = definition.get(key)
+                if node is None or node["role"] in enrolled:
+                    continue
+                role = node["role"]
+                actions = ["source.read.v1", "receipt.inspect.v1", "artifact.read.v1", "case.report.v1"]
+                if role == "batch-implementer.flow.v2":
+                    actions.append("artifact.put.v1")
+                register({"kind": "scoped-role", "id": role, "definition": {
+                    "name": name, "purpose": node["instruction"],
+                    "handoff": "Return a case.report with the exact inspected evidence.",
+                    "job_type": "ascin.case.v1", "source_set": "ascin.build-sources.v3", "receiver": RECEIVER,
+                    "profile": node["profile"], "completion": "case.report.v1", "actions": actions}})
+                participant(node["worker"], role, RECEIVER)
+                put("/dispatch-grants/flow-route/" + node["worker"])
+                enrolled.add(role)
     for name,existing in (("Batcher","Mediator"),("Production-Acceptor","Acceptor"),
                           ("Production-Deployer","Deployer")):
         if any(v.get("role")==name.lower()+".flow.v1" for v in route["steps"].values()):
@@ -214,6 +229,8 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False):
         node=next((v for v in baseline["steps"].values() if v.get("role")==ident),{})
         if role not in ROLES:
             node=next(v for v in route["steps"].values() if v.get("role")==ident)
+            if role == "Batcher":
+                node = batch_definitions()[1]["batcher"]
         definition={"name":role,"purpose":node.get("instruction",role+" exception handling"),
             "handoff":"Record a case.report with your outcome and settled evidence receipt IDs.",
             "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,

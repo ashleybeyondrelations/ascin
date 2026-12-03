@@ -800,6 +800,44 @@
         },
         "candidate": {
           "type": "string"
+        },
+        "start_here": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "source_set": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "commit": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "start_line": {
+                "type": "integer"
+              },
+              "end_line": {
+                "type": "integer"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_set",
+              "role",
+              "commit",
+              "path",
+              "start_line",
+              "end_line"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [

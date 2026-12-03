@@ -79,14 +79,34 @@ def perform(context):
         reviewed=next(r for r in reversed(evidence) if r["tool"]=="case.check.v1" and r["result"]["passed"])
         published=yield task("case.publish.v1",{"check":reviewed["id"],"preflight":context["compile_receipt"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
-    elif stage in ("implementer","migrator","accept_combined"):
+    elif stage in ("implementer","plan_checks","migrator","review","accept_combined"):
         reference=yield task("receipt.inspect.v1",{"invocation":context["prior"]["id"]})
         assert reference["result"]["id"]==context["prior"]["id"]
+        receipts=[reference]
         detail="Compose the exact reviewed changes on canonical main."
+        batch=context.get("batch_evidence")
+        if batch:
+            inspect=[]
+            if stage=="implementer":
+                for member in batch["members"]:
+                    inspect.extend((member["publication"],member["acceptance"]))
+            elif stage=="plan_checks":
+                receipts.append((yield packet(json.dumps({"schema":"ascin.installed-check-recipe.v1","steps":[
+                    {"id":"serving","operation":"hub.field.v1","field":"draining","equals":False}]}))))
+            elif stage=="migrator":
+                inspect.append(batch["compose"])
+            elif stage=="review":
+                inspect.extend((batch["compose"],batch["migration"]))
+            elif stage=="accept_combined":
+                inspect.extend(member["regression"] for member in reference["result"]["result"]["member_results"].values())
+            for invocation in inspect:
+                inspected=yield task("receipt.inspect.v1",{"invocation":invocation})
+                assert inspected["result"]["id"]==invocation
+                receipts.append(inspected)
         if stage=="migrator":
             detail=json.dumps({"schema_version":context["previous"]["schema_version"],
                                "paths":{},"intent":"This is a same-schema fixture."})
-        yield report("passed",detail,[reference])
+        yield report("passed",detail,receipts)
     elif stage=="Batcher":
         assert context["accepted_member"]["disposable_acceptance"]
         assert context["open_batches"]==[]
@@ -149,7 +169,7 @@ for line in sys.stdin:
         else:
             title=msg["params"]["name"]
             role={"Repair":"Implementer","AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer",
-                  "implementer":"Implementer","migrator":"Migrator",
+                  "implementer":"Implementer","plan_checks":"Implementer","migrator":"Migrator","review":"Reviewer",
                   "accept_combined":"Batch Test Acceptor"}.get(context["stage"],context["stage"])
             counts_path=Path("../role-thread-numbers.json")
             counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}

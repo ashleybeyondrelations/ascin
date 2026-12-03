@@ -6,7 +6,7 @@
       "role": "scoper.flow.v1",
       "brief_revision": "latest",
       "worker": "flow-scoper",
-      "instruction": "Read the pinned source, scope the requested change and report testable acceptance criteria. Use clarification when owner input is needed. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job. Choose reasonable bounds for this rehearsal unless the request gives limits. Ask for owner clarification only if essential.",
+      "instruction": "Read the pinned source, scope the requested change and report testable acceptance criteria. Use clarification when owner input is needed. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job. Choose reasonable bounds for this rehearsal unless the request gives limits. Ask the owner only for unresolved product scope or authority. Once the requested behavior and criteria are settled, hand off to Tester even if the installed test capability is unknown. Tester can reproduce the baseline and ask Mediator where to verify the evidence.",
       "passed": "Tester"
     },
     "Tester": {

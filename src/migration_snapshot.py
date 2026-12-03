@@ -336,6 +336,29 @@ def _upgrade_flow_start(old: dict) -> dict:
     return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
 
 
+def _upgrade_managed_job_open(old: dict) -> dict:
+    definition = json.loads(old["definition"])
+    prior = {
+        "additionalProperties": False,
+        "properties": {"candidate": {"type": "string"}, "job": {"type": "string"}},
+        "required": ["job"], "type": "object",
+    }
+    if definition.get("protocol") != "tool-revision.v1" or definition.get("input_schema") != prior:
+        return old
+    fields = {name: {"type": "string"} for name in ("source_set", "role", "commit", "path", "reason")}
+    fields.update((name, {"type": "integer"}) for name in ("start_line", "end_line"))
+    prior["properties"]["start_here"] = {
+        "items": {
+            "additionalProperties": False, "properties": dict(sorted(fields.items())),
+            "required": ["source_set", "role", "commit", "path", "start_line", "end_line"],
+            "type": "object",
+        },
+        "type": "array",
+    }
+    definition["input_schema"] = prior
+    return {**old, "definition": json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
+
+
 def verification_patch(manifest: dict, previous: dict, generation: int):
     """Bind a version-1 verification patch to a serving generation and exact build."""
     patch = manifest.get("migration_patch")
@@ -409,6 +432,8 @@ def verify_continuity(before: dict, after: dict, patch: dict | None = None) -> N
                     and any(row["receiver"] == "flow" and row["tool"] == key[0]
                             for row in before["records"]["receiver_operations"])):
                 old = _upgrade_flow_start(old)
+            elif category == "tools" and key == ("job.open.v1",) and start < 38 <= end:
+                old = _upgrade_managed_job_open(old)
             if key not in new_rows:
                 raise ValueError(f"missing historical record in {category}: {key!r}")
             new = new_rows[key]
