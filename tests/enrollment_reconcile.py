@@ -1,4 +1,5 @@
 """Verify packaged, replayable migration enrollment against an isolated Core."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -8,8 +9,9 @@ import tempfile
 
 from git_pin import PROJECT, HUB
 sys.path.insert(0, str(PROJECT/"flow"))
-from ascin_flow import Client
+from ascin_flow import Client, encode
 from enroll import reconcile_profile
+from native_release import invoke
 from runtime_install import package, verify, Installer, atomic_record
 
 
@@ -52,6 +54,10 @@ def exercise(root):
         admin = Client(url, token)
         admin.call("PUT", "/connectors/fixture-native/1", {"endpoint":"https://fixture.invalid",
                    "credential_ref":"fixture", "expected_site":"fixture-native"})
+        item = json.loads((runtime/"maintenance-profiles.json").read_text())[0]
+        legacy = "enroll-"+hashlib.sha256(encode(item).encode()).hexdigest()[:32]
+        admin.call("PUT","/jobs/operator-enrollment",{"receiver":"ascin.coordination","job_type":"ascin.development.v1"})
+        invoke(admin,legacy,"operator-enrollment","registry.register.v1",item)
         profile = root/"profile.json"
         profile.write_text(json.dumps({"native_receiver":"fixture-native", "automatic_disposable":True}))
         keys = root/"keys"
@@ -59,6 +65,9 @@ def exercise(root):
                    runtime/"patch-maintenance.json", "--profile", profile]
         env = dict(os.environ, ASCIN_TOKEN=token)
         subprocess.run(command, env=env, check=True, text=True)
+        scoped = "enroll-"+hashlib.sha256(encode(["flow-registration",item]).encode()).hexdigest()[:32]
+        assert admin.call("GET","/invocations/"+scoped)["state"] == "succeeded"
+        assert admin.call("GET","/invocations/"+legacy)["job"]["id"] == "operator-enrollment"
         installer_root = root/"installer"
         installer_root.mkdir()
         (installer_root/"versions").mkdir()

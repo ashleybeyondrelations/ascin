@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import re
 import time
+from urllib.error import HTTPError
 
 from ascin_flow import Client, MIGRATION_MEDIATOR, PROGRAM_ACCEPTOR, batch_definitions, batch_route, encode
 import originating_thread as thread
@@ -192,17 +193,28 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
     keys.mkdir(mode=0o700,parents=True,exist_ok=True)
     def put(path,body=None):
         return admin.call("PUT",path,body)
-    put("/jobs/flow-registration",{"job_type":"ascin.development.v1","receiver":RECEIVER})
+    registration_job = "flow-registration"
+    put("/jobs/"+registration_job,{"job_type":"ascin.development.v1","receiver":RECEIVER})
     def register(item):
         ident="enroll-"+hashlib.sha256(encode(item).encode()).hexdigest()[:32]
         path="/invocations/"+ident
-        receipt=put(path,{"job":"flow-registration","tool":"registry.register.v1","input":item})
+        request = {"job":registration_job,"tool":"registry.register.v1","input":item}
+        try:
+            receipt=put(path,request)
+        except HTTPError as error:
+            if error.code != 409 or error.read().decode(errors="replace").strip() != "ID already used for different invocation parameters":
+                raise
+            # Older operator enrollment could use the same content ID in a
+            # different job. Retry with an ID scoped to this enrollment job.
+            scoped = hashlib.sha256(encode([registration_job,item]).encode()).hexdigest()[:32]
+            path = "/invocations/enroll-"+scoped
+            receipt = put(path,request)
         until=time.monotonic()+30
         while receipt["state"] in ("queued","running") and time.monotonic()<until:
             time.sleep(.05)
             receipt=admin.call("GET",path)
         if receipt["state"]!="succeeded":
-            raise ValueError("registration failed: "+str(receipt["detail"]))
+            raise ValueError("registration failed for " + item["id"] + ": " + str(receipt["detail"]))
     def participant(name,role,receiver):
         secret=credential(keys,name)
         put("/participants/"+name,{"role":role,"receiver":receiver,"token_sha256":hashlib.sha256(secret.encode()).hexdigest()})
@@ -262,7 +274,15 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
         put("/dispatch-grants/flow-route/"+node["worker"])
         node = PROGRAM_ACCEPTOR
         register({"kind":"scoped-role","id":node["role"],"definition":{
-            "name":"Batch Test Acceptor","purpose":node["instruction"],"handoff":"Return verified program receipts.",
+            "name":"Batch Test Acceptor",
+            # Keep the enrolled role stable. Updated test instructions belong to the assignment.
+            "purpose":("Independently inspect Verify and the member regressions. Run any outstanding approved "
+                       "test programs from batch_evidence.programs. To run one, report blocked with JSON "
+                       '{"test_member":"member issue","recipe":{"invocation":"...","sha256":"...","size":123}}. '
+                       "Use the reviewed Tester program, or write the case-specific Python program and export it "
+                       "with artifact.put.v1. Read flow/acceptance_program.py for the protocol. "
+                       "Inspect the receiver receipt for every installed test before passing."),
+            "handoff":"Return verified program receipts.",
             "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
             "profile":node["profile"],"completion":"case.report.v1",
             "actions":["source.read.v1","receipt.inspect.v1","artifact.read.v1","artifact.put.v1","case.report.v1"]}})
@@ -282,6 +302,12 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
             node=next(v for v in route["steps"].values() if v.get("role")==ident)
             if role == "Batcher":
                 node = batch_definitions()[1]["batcher"]
+            elif role == "Production-Acceptor":
+                node = {"instruction": (
+                    "Check the public API of the production Ascin instance after takeover. Require evidence from a "
+                    "fresh job on the installed revision. Finish by calling case.report.v1. Set outcome to exactly "
+                    "one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence "
+                    "to an array of settled tool invocation IDs from your own job.")}
         definition={"name":role,"purpose":node.get("instruction",role+" exception handling"),
             "handoff":"Record a case.report with your outcome and settled evidence receipt IDs.",
             "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
