@@ -30,6 +30,28 @@ def perform(context):
     evidence=context.get("evidence",[])
     def report(outcome,detail,receipts=()):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})
+    if context.get("request") == "Exercise a provider halt after saving evidence.":
+        if stage == "Scoper":
+            yield report("passed", "Check the disposable counter.")
+        elif stage == "Tester":
+            test = yield packet("assert False, 'fixture baseline'")
+            check = yield task("case.check.v1", {"regression":test["result"]})
+            assert check["result"]["passed"] is False
+            # The provider exits the turn before the role can file its report.
+        elif stage == "Mediator":
+            halt = context["unexpected_halt"]
+            assert halt["kind"] == "provider" and halt["stage"] == "Tester", halt
+            failed = yield task("receipt.inspect.v1", {"invocation":halt["receipt"]})
+            assert failed["result"]["state"] == "failed", failed
+            baseline = next(ref for ref in evidence if ref["tool"] == "case.check.v1")
+            inspected = yield task("receipt.inspect.v1", {"invocation":baseline["id"]})
+            assert inspected["result"]["result"]["passed"] is False, inspected
+            denied = yield task("source.read.v1", {"path":"counter.py"})
+            assert denied["state"] == "failed" and "report-only halt" in denied["detail"], denied
+            yield report("blocked", "Record a disposition pending provider review.", [failed, inspected])
+        else:
+            raise AssertionError("a report-only halt dispatched work")
+        return
     if stage=="Scoper":
         if "Mediator" not in context["history"]:
             yield report("blocked","Can an authorized stage run the installed check?")
@@ -186,6 +208,10 @@ for line in sys.stdin:
             thread_id=p["threadId"]
             assert thread_id.startswith("fixture-") and "projectId" not in p
             assert (released/thread_id).is_file()
+            if (Path("../archived-threads")/thread_id).is_file():
+                emit(id=msg["id"],error={"code":-32000,
+                    "message":f"session {thread_id} is archived. Run thread/unarchive first."})
+                continue
         emit(id=msg["id"],result={"thread":{"id":thread_id,"projectId":configured_project or "ascin-flow-fixture"},
                                 "model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
     elif method=="thread/name/set":
@@ -223,7 +249,8 @@ for line in sys.stdin:
         context=json.loads(context if creating else context.split("\n",1)[-1])
         assert title is None
         program=perform(context)
-        pause_after_artifact=not resumed and context["stage"]=="Tester"
+        pause_after_artifact=(not resumed and context["stage"]=="Tester"
+                              and context.get("request") != "Exercise a provider halt after saving evidence.")
         step=next(program)
         count=100
         if creating:
@@ -231,7 +258,9 @@ for line in sys.stdin:
     elif "result" in msg and msg.get("id",0)>=100:
         receipt=json.loads(msg["result"]["contentItems"][0]["text"])
         assert (receipt["state"]=="succeeded"
-                or (context["stage"] == "Deployer" and count == 100 and receipt["state"] == "failed")), receipt
+                or (context["stage"] == "Deployer" and count == 100 and receipt["state"] == "failed")
+                or (context.get("unexpected_halt", {}).get("kind") == "provider"
+                    and receipt["state"] == "failed")), receipt
         if pause_after_artifact and count==100:
             for _ in range(2):
                 emit(method="thread/tokenUsage/updated",params={"threadId":thread_id,"turnId":"turn","tokenUsage":{"total":{"totalTokens":8000000},"last":{"totalTokens":8000000}}})

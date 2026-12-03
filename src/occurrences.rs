@@ -88,6 +88,7 @@ struct Start {
     instructions: String,
     handoff_overflow: Option<Value>,
     deployment_failure: Option<String>,
+    halted_occurrence: Option<String>,
     #[serde(default)]
     evidence: Vec<String>,
     #[serde(default)]
@@ -168,6 +169,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     let row:Option<(String, bool, bool)>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
         'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
         'role',json_extract(o.request,'$.role'),'brief_revision',coalesce(json_extract(o.request,'$.brief_revision'),json_extract(o.request,'$.role')),
+        'report_only_halt',json_extract(o.request,'$.halted_occurrence'),
         'origin_job',(SELECT job FROM calls WHERE id=o.issue),'continuation',(SELECT answer FROM continuations WHERE parent=o.id),
         'exports',json((SELECT json_group_array(json_object('id',e.id,'tool',e.tool,'result',json(e.result))) FROM calls e
         JOIN json_each(r.result,'$.evidence') ref ON e.id=ref.value WHERE c.state='succeeded')),
@@ -181,6 +183,16 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         return Ok(None);
     };
     let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
+    if value["state"] == "failed" {
+        let mut evidence = db.prepare(
+            "SELECT c.id,c.tool FROM assignment_calls a JOIN calls c ON c.id=a.invocation
+             WHERE a.assignment=?1 AND c.state='succeeded' ORDER BY c.rowid DESC LIMIT 64",
+        )?;
+        let evidence = evidence.query_map([id], |row| {
+            Ok(json!({"id":row.get::<_,String>(0)?,"tool":row.get::<_,String>(1)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        value["halt"] = json!({"receipt":id,"evidence":evidence});
+    }
     let outcome = value["report"]["outcome"].as_str();
     let (failures, compile_failed): (i64, bool) = if use_repetition {
         (0, false)
@@ -219,7 +231,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         value["scope_gate"] = json!({"question":question,"role":value["role"],
             "decisions":[{"type":"string","non_blank":true,"max_bytes":OWNER_ANSWER_MAX_BYTES}]});
         value["repeated_blocker"] = repeat;
-    } else if awaiting_owner && outcome == Some("clarification") {
+    } else if awaiting_owner && (outcome == Some("clarification") || !value["report_only_halt"].is_null()) {
         let question = value["report"]["detail"].clone();
         let role = value["role"].clone();
         value["scope_gate"] = json!({
@@ -399,16 +411,29 @@ pub async fn start(
         )
         .optional()
         .map_err(internal)?;
+    if req.halted_occurrence.is_some() && req.halted_occurrence != last {
+        return Err(conflict("halt does not match the current predecessor"));
+    }
     if last != req.parent {
         return Err(conflict("stale predecessor"));
     }
     if let Some(prev) = &last {
         let parent = status(&tx, prev).map_err(internal)?.unwrap();
-        if parent["definition"] != req.definition
-            || parent["dispatcher"] != dispatcher
-            || parent["state"] != "succeeded"
-            || parent["report"].is_null()
-        {
+        if parent["definition"] != req.definition || parent["dispatcher"] != dispatcher {
+            return Err(conflict("predecessor belongs to a different route"));
+        }
+        if !parent["report_only_halt"].is_null() {
+            return Err(conflict("provider halt permits disposition only"));
+        }
+        if req.halted_occurrence.is_some() {
+            if req.role != MEDIATOR_ROLE || parent["role"] == MEDIATOR_ROLE
+                || parent["state"] != "failed" || !parent["report"].is_null()
+                || !req.required_grants.is_empty() || req.deployment_failure.is_some()
+                || req.recovery_of.is_some()
+            {
+                return Err(conflict("invalid report-only halt handoff"));
+            }
+        } else if parent["state"] != "succeeded" || parent["report"].is_null() {
             return Err(conflict("predecessor has no matching settled report"));
         }
         if parent["awaiting_owner"] == true
@@ -563,8 +588,11 @@ pub async fn start(
             JOIN calls a ON a.id=o.id
             WHERE o.issue=?1 AND o.dispatcher=?2 AND a.state='succeeded' AND report.state='succeeded'
             AND (report.id=?3 OR EXISTS(SELECT 1 FROM json_each(report.result,'$.evidence') WHERE value=?3)
-              OR (o.id=?3 AND EXISTS(SELECT 1 FROM continuations WHERE parent=o.id))))",
-                params![req.issue, dispatcher, reference],
+              OR (o.id=?3 AND EXISTS(SELECT 1 FROM continuations WHERE parent=o.id))))
+             OR EXISTS(SELECT 1 FROM assignment_calls link JOIN calls e ON e.id=link.invocation
+                       WHERE link.assignment=?4 AND e.id=?3 AND e.state='succeeded')
+             OR COALESCE(?3=?4,0)",
+                params![req.issue, dispatcher, reference, req.halted_occurrence],
                 |r| r.get(0),
             )
             .map_err(internal)?;
@@ -622,6 +650,13 @@ pub async fn start(
     let _ = h.provision_wake.try_send(());
     Ok(Json(response))
 }
+pub(crate) fn report_only_halt(db: &Connection, assignment: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM occurrences WHERE id=? AND json_type(request,'$.halted_occurrence')='text')",
+        [assignment], |row| row.get(0),
+    )
+}
+
 pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -643,6 +678,11 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     let mut db = db.lock().unwrap();
     let tx = db.transaction()?;
     let (assignment,job):(String,String)=tx.query_row("SELECT a.assignment,c.job FROM assignment_calls a JOIN calls c ON c.id=a.invocation JOIN occurrences o ON o.id=a.assignment WHERE a.invocation=?",[&work.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    if !matches!(body.outcome.as_str(), "blocked" | "clarification")
+        && report_only_halt(&tx, &assignment)?
+    {
+        return Err("halt disposition requires a blocked or clarification report".into());
+    }
     for id in &body.evidence {
         if !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM calls c WHERE c.id=? AND c.job=? AND c.state='succeeded')",

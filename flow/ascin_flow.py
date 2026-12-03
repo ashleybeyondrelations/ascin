@@ -241,6 +241,9 @@ class Flow:
             case_sources["mediator_addenda"] = addenda
         status = {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
             "steps":steps,"case_sources":case_sources}
+        if halt := next((step["receipt"]["halt"] for step in reversed(steps)
+                         if step["receipt"] and step["receipt"].get("halt")), None):
+            status["last_halt"] = halt
         status["role_briefs"] = {stage: node.get("brief_revision", node["role"])
                                 for stage, node in definition["steps"].items() if "role" in node}
         if issue["id"] == SCRATCH_CLEANUP_ISSUE:
@@ -810,6 +813,21 @@ class Flow:
             return
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
         history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
+        previous = history[-1] if history else {}
+        halt = previous.get("halt") if stage == mediator else None
+        if previous.get("report_only_halt") and previous["id"] == issue["parent"]:
+            # The owner can record a disposition. Core keeps the stopped operation paused.
+            receipt = self.core.call("GET", "/occurrences/" + issue["parent"])
+            if receipt["awaiting_owner"]:
+                return
+            with self.db:
+                if receipt["continuation"]:
+                    self.db.execute("INSERT OR IGNORE INTO case_decisions VALUES(?,?,?,?)",
+                                    (issue["id"],issue["parent"],issue["position"],receipt["continuation"]))
+                self.db.execute("UPDATE issues SET state='blocked',detail=? WHERE id=?",
+                                ("Provider halt disposition recorded. Review is required before proceeding.",
+                                 issue["id"]))
+            return
         if (len(history) >= 2 and history[-1]["stage"] == mediator
                 and (history[-1].get("mediation_route", {}).get("next_stage") == stage
                      or history[-2].get("mediation_resume", history[-2]["stage"]) == stage)):
@@ -839,8 +857,25 @@ class Flow:
                      "history":{key:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"],
                                      **({"receipt":r["report_id"]} if r.get("report_id") else {})}
                                 for key,r in latest.items()}}
+            if halt:
+                context["unexpected_halt"] = halt
+                if halt["kind"] == "provider":
+                    evidence[previous["id"]] = {"id":previous["id"], "tool":"agent.provision.v1"}
+                    context["instruction"] = (
+                        "Review the provider halt for disposition only. Refer to the failed occurrence and "
+                        "saved case evidence. Record the provider review needed or the decision the owner "
+                        "must make about disposition. Leave the stopped work paused. "
+                        "Use case.report.v1 with blocked or clarification and cite the receipt inspections."
+                    )
+                else:
+                    context["instruction"] += (
+                        " Resolve the unexpected halt using the pinned route. Check the exact failed "
+                        "prerequisite and retained evidence. For a broken independent fixture, route "
+                        "correction to Tester with the retained patch and existing review requirements. "
+                        "Request clarification when a decision exceeds the case's authority."
+                    )
             recovery = None
-            if spec.get("repeat_blockers") and "operation" not in node:
+            if spec.get("repeat_blockers") and not (halt and halt["kind"] == "provider") and "operation" not in node:
                 context["instruction"] += (
                     " For a known unresolved failure, include a blocker object in the report's JSON detail "
                     'with operation, prerequisite, and recovery. Use stable lowercase identifiers, such as '
@@ -982,6 +1017,8 @@ class Flow:
                     body["repeat_blockers"] = True
                     if recovery:
                         body["recovery_of"] = recovery["report"]
+                if halt and halt["kind"] == "provider":
+                    body["halted_occurrence"] = previous["id"]
                 if deployment_failure:
                     body["deployment_failure"] = deployment_failure
                 if overflow:
@@ -1051,11 +1088,26 @@ class Flow:
                         self.db.execute("UPDATE issues SET state='running', detail='' WHERE id=?", (issue["id"],))
                 return
             if not receipt["report"]:
-                self.block(issue,receipt.get("detail") or receipt["state"])
+                reason = receipt.get("detail") or receipt["state"]
+                if spec.get("mediate_halts") and receipt.get("halt") and mediator:
+                    result = {"id":ident, "stage":stage, "exports":receipt["halt"]["evidence"],
+                              "halt":{"kind":"provider","stage":stage,"receipt":ident,"reason":reason},
+                              "report":{"outcome":"failed","detail":reason}}
+                    with self.db:
+                        self.settle_step(issue, result, mediator if stage != mediator else None,
+                                         "running" if stage != mediator else "blocked", reason, ident)
+                else:
+                    self.block(issue, reason)
                 return
             result={**receipt,"stage":stage}
             parent=ident
         outcome=result["report"]["outcome"]
+        if body.get("halted_occurrence"):
+            detail = result["report"]["detail"]
+            with self.db:
+                self.settle_step(issue, result, stage, "waiting", detail, parent)
+                self.queue_scope_notice(issue["id"], result)
+            return
         handoff_role = None
         if checks_enabled and outcome == "failed" and stage in ("Deploy", "Verify", "RehearsalTamper"):
             handoff_role = next((role for role in ("Tester", "Reviewer", "Coder", "Deployer")
@@ -1105,9 +1157,15 @@ class Flow:
                 tester = result.get("installed_tester") or {}
                 if tester.get("batch_acceptance") or tester.get("recipe"):
                     required.discard("artifact.put.v1")  # A saved regression and recipe or plan can be reused.
-            if not required.issubset(present):
-                self.block(issue,"required evidence missing from "+stage)
-                return
+            if missing := sorted(required - present):
+                reason = "required evidence missing from " + stage + ": " + ", ".join(missing)
+                if spec.get("mediate_halts") and mediator and stage != mediator:
+                    result["handoff_failure"] = reason
+                    outcome = "failed"
+                    handoff_role = mediator
+                else:
+                    self.block(issue, reason)
+                    return
         if stage == "Acceptor" and outcome == "passed" and checks_enabled:
             deployed = next(entry for entry in reversed(history) if entry["stage"] == "Deploy")
             if deployed["observed"].get("fresh_target"):
@@ -1116,9 +1174,15 @@ class Flow:
                     "tool":"maintenance.release-disposable.v1",
                     "input":{"deployment":deployed["id"],"acceptance":result["report_id"]}})
         successor = handoff_role or (stage if outcome in ("clarification","blocked") else node.get(outcome))
-        if spec.get("repeat_blockers") and mediator and successor is None and outcome == "failed" and stage != mediator:
+        if (mediator and stage != mediator and outcome == "failed"
+                and (spec.get("mediate_halts") or spec.get("repeat_blockers")) and successor is None):
             result["mediation_resume"] = stage
             successor = mediator
+        if (spec.get("mediate_halts") and stage != mediator and outcome == "failed"
+                and successor == mediator and not result.get("awaiting_owner")):
+            result["halt"] = {"kind":"handoff","stage":stage,"receipt":result.get("report_id", ident),
+                              "reason":result.get("handoff_failure", result["report"]["detail"])}
+            result.setdefault("mediation_resume", stage)
         if stage == "Acceptor" and outcome == "passed" and spec.get("managed_followup"):
             successor = "$production-eligible"
         if stage == "Batcher" and outcome == "passed":
@@ -1181,9 +1245,7 @@ class Flow:
             state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
         detail = result.get("handoff_failure", result["report"]["detail"])
         with self.db:
-            self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",(encode(result),issue["id"],issue["position"]))
-            self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
-                (successor or stage,state,detail,parent,issue["id"],issue["position"]))
+            self.settle_step(issue, result, successor, state, detail, parent)
             if stage == "Acceptor" and outcome == "passed":
                 if successor:
                     next_action = f"Continue to {successor}."
@@ -1192,6 +1254,12 @@ class Flow:
                 else:
                     next_action = "Review the passing disposable acceptance receipt."
                 self.queue_acceptance_notice(issue["id"], result, history, next_action)
+
+    def settle_step(self, issue, result, successor, state, detail, parent):
+        self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
+                        (encode(result),issue["id"],issue["position"]))
+        self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
+                        (successor or issue["stage"],state,detail,parent,issue["id"],issue["position"]))
 
     @staticmethod
     def installed_context(stage, history, latest, context, evidence):
@@ -1506,7 +1574,9 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
         latest.pop("decision",None)
         evidence[latest["receipt"]] = {"id":latest["receipt"],"tool":"case.report.v1"}
     if not fits() and overflow:
-        for key in ("evidence", "history", "case_owner_decisions", "case_addenda",
+        if halt := context.get("unexpected_halt"):
+            halt.pop("reason", None)
+        for key in ("evidence", "history", "case_owner_decisions", "case_addenda", "handoff_failure",
                     "compile_diagnostic", "installed_verification", "reviewed_release_suite", "open_batches"):
             if fits():
                 break

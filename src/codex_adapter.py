@@ -46,6 +46,11 @@ class WriterBusy(Exception):
     pass
 
 
+class ArchivedLane(Exception):
+    def __init__(self, session, detail):
+        self.session, self.detail = session, detail
+
+
 class Reconnect(Exception):
     def __init__(self, session, call_id, wait, receipt):
         self.session, self.call_id, self.wait, self.receipt = session, call_id, wait, receipt
@@ -174,8 +179,12 @@ def run(provider, request, recovery=None):
         try:
             return rpc(2, "thread/resume", threadId=thread_id, **options)
         except RuntimeError as error:
-            if str(error) == f"thread/resume: thread {thread_id} already has an active writer":
+            detail = str(error)
+            if detail == f"thread/resume: thread {thread_id} already has an active writer":
                 raise WriterBusy(thread_id) from None
+            if (recovery is None and
+                    detail.startswith(f"thread/resume: session {thread_id} is archived.")):
+                raise ArchivedLane(thread_id, detail) from None
             raise
 
     instructions = request["instructions"]
@@ -337,6 +346,9 @@ if __name__ == "__main__":
     except WriterBusy as busy:
         # The provider process has exited and no turn was submitted.
         write(sys.stdout, {"event": "writer_busy", "session": str(busy)})
+    except ArchivedLane as archived:
+        write(sys.stdout, {"event": "archived_lane", "session":archived.session,
+                           "detail":archived.detail})
     except Exception as error:
         write(sys.stdout, {"event": "error", "detail": str(error)})
         sys.exit(1)

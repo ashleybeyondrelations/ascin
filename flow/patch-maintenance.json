@@ -1,6 +1,7 @@
 {
   "first": "Scoper",
   "repeat_blockers": true,
+  "mediate_halts": true,
   "installed_checks": true,
   "batch_acceptance_plans": true,
   "steps": {

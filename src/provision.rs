@@ -225,6 +225,24 @@ fn defer_for_writer(db: &Connection, id: &str, seconds: i64) -> rusqlite::Result
     Ok(())
 }
 
+fn retry_archived_lane(db: &Connection, id: &str, detail: &str) -> rusqlite::Result<bool> {
+    let scheduled = db.execute(
+        "UPDATE assignments SET settings=json_set(settings,'$.role_thread_archive_failure',?2,
+            '$.role_thread_retry_at',unixepoch()+?3)
+         WHERE invocation=?1 AND json_type(settings,'$.role_thread_archive_failure') IS NULL
+           AND EXISTS(SELECT 1 FROM occurrences WHERE id=?1)",
+        params![id, detail, WRITER_RETRY_SECONDS],
+    )? == 1;
+    if scheduled {
+        db.execute(
+            "UPDATE calls SET state='queued',detail='Waiting once for the assigned desktop lane to be restored'
+             WHERE id=?1",
+            [id],
+        )?;
+    }
+    Ok(scheduled)
+}
+
 fn writer_busy(db: &Connection, id: &str, session: &str) -> rusqlite::Result<()> {
     db.execute("UPDATE assignments SET settings=json_set(settings,'$.role_thread_busy_until',unixepoch()+?2)
         WHERE invocation=(SELECT invocation FROM assignments WHERE session=?1 ORDER BY rowid DESC LIMIT 1)",
@@ -391,6 +409,11 @@ fn invoke(
     {
         let mut connection = db.lock().expect("database lock");
         let tx = connection.transaction()?;
+        if !matches!(tool, "receipt.inspect.v1" | "artifact.read.v1" | "case.report.v1")
+            && crate::occurrences::report_only_halt(&tx, &a.id)?
+        {
+            return Err("tool outside report-only halt disposition".into());
+        }
         id = tx.query_row("SELECT 'agent-' || lower(hex(randomblob(16)))", [], |r| {
             r.get(0)
         })?;
@@ -673,6 +696,18 @@ fn execute(
                     }
                     return Err("writer conflict did not name the reserved lane".into());
                 }
+                Some("archived_lane") if !started && recovery.is_none() => {
+                    let expected = continuation
+                        .map(String::as_str)
+                        .or(a.settings["role_thread_reuse"].as_str());
+                    let detail = event["detail"].as_str().ok_or("missing archive diagnostic")?;
+                    if let Some(session) = expected.filter(|id| event["session"].as_str() == Some(*id)) {
+                        if detail.starts_with(&format!("thread/resume: session {session} is archived.")) {
+                            return Ok(json!({"archived_lane":detail}));
+                        }
+                    }
+                    return Err("archive failure did not match the reserved lane".into());
+                }
                 Some("error") => {
                     return Err(event["detail"]
                         .as_str()
@@ -712,6 +747,21 @@ pub fn run(
                     let mut conn = db.lock().unwrap();
                     let tx = conn.transaction()?;
                     writer_busy(&tx, &a.id, session)?;
+                    tx.commit()?;
+                    continue;
+                }
+            }
+            if let Ok(ref value) = result {
+                if let Some(detail) = value["archived_lane"].as_str() {
+                    let mut conn = db.lock().unwrap();
+                    let tx = conn.transaction()?;
+                    let retry_armed = retry_archived_lane(&tx, &a.id, detail)?;
+                    crate::allowances::account(&tx, &a.id, None, started.elapsed().as_secs() as i64)?;
+                    if !retry_armed {
+                        tx.execute("UPDATE calls SET state='failed',detail=?2 WHERE id=?1",
+                                   params![a.id, detail])?;
+                        crate::provision_wake::assignment_settled(&tx, &a.id);
+                    }
                     tx.commit()?;
                     continue;
                 }

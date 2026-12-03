@@ -76,7 +76,7 @@ def exercise_managed_followups(admin, flow, owner, state, first_batch):
     print("Verified managed split and deferral dispatch with independently accepted child receipts.")
 
 
-def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False):
+def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False, unexpected_halt=False, archived_lane=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -193,7 +193,46 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 response=owner.call("GET",path)
             raise AssertionError(response)
         flow=launch()
+        if unexpected_halt:
+            start["input"]["request"] = "Exercise a provider halt after saving evidence."
         owner.call("PUT","/invocations/feature-one",start)
+        if unexpected_halt:
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                state = case_status("halt-check-" + secrets.token_hex(4))
+                if state.get("state") == "waiting" and state.get("stage") == "Mediator":
+                    break
+                time.sleep(.4)
+            else:
+                raise AssertionError(state)
+            assert state["last_halt"]["stage"] == "Tester", state
+            assert [step["stage"] for step in state["steps"]] == ["Scoper", "Tester", "Mediator"], state
+            stopped, reviewed = [step["receipt"] for step in state["steps"][1:]]
+            assert stopped.get("report_id") is None and reviewed["report_only_halt"] == stopped["id"]
+            assert reviewed["scope_gate"]["question"] == "Record a disposition pending provider review.", reviewed
+            assert len(reviewed["exports"]) == 2, reviewed
+            flow.terminate()
+            flow.wait(10)
+            flow = launch()
+            assert case_status("halt-restart")["steps"] == state["steps"]
+            owner.call("PUT", "/occurrences/" + reviewed["id"] + "/continue", "Request provider review.")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                state = case_status("halt-disposition-" + secrets.token_hex(4))
+                if state["state"] == "blocked":
+                    break
+                time.sleep(.4)
+            else:
+                raise AssertionError(state)
+            assert len(state["steps"]) == 3 and state["last_halt"]["receipt"] == stopped["id"], state
+            assert state["case_sources"]["owner_decisions"] == [
+                {"parent":reviewed["id"], "decision":"Request provider review."}], state
+            reject(409, lambda: flow_client.call("PUT", "/occurrences/halt-invalid-retry", {
+                "issue":"feature-one", "definition":reviewed["definition"], "parent":reviewed["id"],
+                "worker":"flow-tester", "role":"tester.flow.v1", "instructions":"Resume the stopped work."
+            }))
+            print("Verified scoped halt evidence, one Mediator assignment across restart, and a disposition without retry.")
+            return
         stopped=False
         outstanding=False
         stale_granted=None
@@ -288,9 +327,26 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 before=admin.call("GET","/assignments/"+assignment)
                 assert before["state"]=="allowance-paused" and len(before["calls"])==1,before
                 path=f"/assignments/{assignment}/continue/test-extension"
+                if archived_lane:
+                    archived = root/"core"/"sessions"/"archived-threads"/("fixture-"+assignment)
+                    archived.parent.mkdir(exist_ok=True)
+                    archived.touch()
                 reject(403,lambda:flow_client.call("PUT",path))
                 owner.call("PUT",path)
                 owner.call("PUT",path)
+                if archived_lane:
+                    for _ in range(30):
+                        queued = admin.call("GET","/assignments/"+assignment)
+                        if queued["settings"].get("role_thread_archive_failure"):
+                            break
+                        time.sleep(.25)
+                    else:
+                        raise AssertionError(queued)
+                    assert queued["state"] == "queued" and queued["calls"] == before["calls"], queued
+                    archived.unlink()
+                    flow.terminate()
+                    flow.wait(10)
+                    flow = launch()
                 usage=admin.call("GET","/assignments/"+assignment)["allowance"]
                 assert usage["assignment_tokens"]==8_000_000 and usage["job_tokens_left"]==8_000_000,usage
                 continued=True
@@ -298,6 +354,17 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 blocked = history[-1]
                 assert blocked["awaiting_owner"] and not blocked["awaiting_mediator"], blocked
                 owner.call("PUT", "/occurrences/"+blocked["id"]+"/continue", "Use the settled verification receipt.")
+            if archived_lane and stage == "Coder":
+                [tester] = [r for r in history if r["stage"] == "Tester"]
+                assert tester["id"] == assignment and tester["state"] == "succeeded", tester
+                recovered = admin.call("GET","/assignments/"+assignment)
+                assert recovered["settings"]["role_thread_archive_failure"] == (
+                    f"thread/resume: session fixture-{assignment} is archived. Run thread/unarchive first."
+                ), recovered
+                assert len(recovered["calls"]) == 4, recovered
+                assert len([r for r in history if r["stage"]=="Mediator"]) == 1, history
+                print("Verified the restored desktop lane resumed the same assignment once after a restart.")
+                return
             failures=[r for r in history if r["report"]["outcome"]=="failed"]
             if len(failures)==2 and status=="waiting" and stage=="Coder":
                 path="/occurrences/"+failures[-1]["id"]+"/continue"
@@ -713,4 +780,5 @@ if __name__=="__main__":
         batching = legacy_batch or "--batch-delivery" in sys.argv
         patch_only = batching or "--patch-only" in sys.argv
         exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv,
-                 patch_only=patch_only,batching=batching,legacy_batch=legacy_batch)
+                 patch_only=patch_only,batching=batching,legacy_batch=legacy_batch,
+                 unexpected_halt="--unexpected-halt" in sys.argv, archived_lane="--archived-lane" in sys.argv)

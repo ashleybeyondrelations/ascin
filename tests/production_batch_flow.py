@@ -270,6 +270,41 @@ class TestBatchFlow(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_coder_without_a_failure_route_sends_fixture_evidence_to_mediator(self):
+        route = json.loads((PROJECT / "flow/patch-maintenance.json").read_text())
+        del route["installed_checks"]
+        retained = {"id":"saved-patch","tool":"artifact.put.v1"}
+        diagnostic = {"id":"fixture-error","tool":"case.check.v1"}
+        report = {"id":"coder-occurrence","state":"succeeded","report_id":"coder-report",
+                  "exports":[retained, diagnostic],
+                  "report":{"outcome":"failed","detail":"The fixture never created the assignment row."}}
+        plan = {"next_stage":"Tester","return_stage":None,"reason":"Fixture initialization failed.",
+                "work":"Correct the missing assignment row and carry forward the existing patch.",
+                "evidence":[retained["id"], diagnostic["id"]]}
+        mediator = {"id":"mediator-occurrence","state":"succeeded","report_id":"mediator-report",
+                    "exports":[],"report":{"outcome":"passed","detail":encode(plan)}}
+        with tempfile.TemporaryDirectory() as root:
+            db = open_store(Path(root) / "flow.sqlite")
+            self.addCleanup(db.close)
+            core = Mock()
+            core.call.side_effect = [report, {"awaiting_owner":False,"continuation":None}, mediator]
+            flow = Flow(db, core, None, route, core)
+            with db:
+                db.execute("""INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail)
+                    VALUES('case','job','request',?,?,'Coder',0,'running','')""", (encode(route), digest(route)))
+            def current():
+                return db.execute("SELECT * FROM issues WHERE id='case'").fetchone()
+            flow.advance(current())
+            self.assertEqual(current()["stage"],"Mediator")
+            self.assertEqual(flow.describe(current())["last_halt"]["receipt"],"coder-report")
+            flow.advance(current())
+            body = core.call.call_args.args[2]
+            self.assertNotIn("halted_occurrence", body)
+            self.assertEqual(set(body["evidence"]), {"saved-patch","fixture-error","coder-report"})
+            self.assertEqual(current()["stage"],"Tester")
+            self.assertEqual(current()["state"],"running")
+            self.assertEqual(flow.describe(current())["case_sources"]["owner_decisions"], [])
+
     def test_scratch_acceptor_must_read_the_installed_probe_receipt(self):
         reference = {"invocation":"probe-proof", "sha256":"a"*64, "size":100}
         for reads_proof in (False, True):
