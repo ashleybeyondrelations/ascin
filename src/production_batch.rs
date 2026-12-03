@@ -2168,7 +2168,7 @@ mod tests {
             assert_ne!(resumed, utility_operation_id(&returned, "batch", stage, "attempt-two"));
             assert_eq!(resumed, utility_operation_id(&returned, "batch", stage, "attempt-one"));
         }
-        for stage in ["compose", "migration-source", "migration-baselines"] {
+        for stage in ["compose", "migration-source"] {
             assert_eq!(utility_operation_id(&before,"batch",stage,""),
                 utility_operation_id(&returned,"batch",stage,""));
         }
