@@ -9,6 +9,9 @@ from installed_checks import STEP_ID, scalar
 from runtime_install import digest as file_digest
 
 
+UTILITY_ID = re.compile(r"utility\.[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.v[0-9]+")
+
+
 def checked_action(actions, name):
     if not isinstance(actions, dict):
         raise ValueError("disposable scenario actions must be keyed by enrolled action name")
@@ -36,17 +39,28 @@ def checked_action(actions, name):
     return result
 
 
-def prepare(spec, assertions, actions):
+def prepare(spec, assertions, actions, utilities=None):
     if not isinstance(spec, list) or len(spec) != len(assertions) or not 1 <= len(spec) <= 8:
         raise ValueError("a scenario needs one step for every required batch assertion")
     seen, bound = {}, {}
     for ident, step in zip(assertions, spec):
         if (not isinstance(step, dict) or set(step) != {"id", "action", "arguments", "field", "equals"}
                 or step["id"] != ident or not isinstance(step["action"], str)
-                or not re.fullmatch(STEP_ID, step["action"]) or not isinstance(step["field"], str)
+                or not (re.fullmatch(STEP_ID, step["action"]) or
+                        len(step["action"]) <= 80 and UTILITY_ID.fullmatch(step["action"]))
+                or not isinstance(step["field"], str)
                 or not isinstance(step["arguments"], dict) or not scalar(step["equals"])):
             raise ValueError(f"invalid disposable scenario step {ident}")
-        action = checked_action(actions, step["action"])
+        name = step["action"]
+        if name.startswith("utility."):
+            action = (utilities or {}).get(name)
+            if action is None:
+                raise ValueError(f"register and select disposable utility {name}")
+            if (not set(action["required"]).issubset(step["arguments"])
+                    or not any(isinstance(value, dict) for value in step["arguments"].values())):
+                raise ValueError(f"utility {name} needs its required inputs and an earlier installed observation")
+        else:
+            action = checked_action(actions, name)
         if step["field"] not in action["fields"] or not set(step["arguments"]).issubset(action["inputs"]):
             raise ValueError(f"step {ident} uses arguments or a field outside the action policy")
         for value in step["arguments"].values():
@@ -61,7 +75,7 @@ def prepare(spec, assertions, actions):
     return {"steps":spec, "actions":bound}
 
 
-def run(api, prepared, identity, ledger, *, read, retain):
+def run(api, prepared, identity, ledger, *, read, retain, registry=None):
     observations = []
     values, fields = {}, {}
     for step in prepared["steps"]:
@@ -81,6 +95,40 @@ def run(api, prepared, identity, ledger, *, read, retain):
         request = {**identity, "operation":step["action"], "step":ident,
                    "request_id":"scenario-"+digest([identity, ident])[:48], "arguments":arguments}
         path = ledger/(request["request_id"]+".json")
+        implementation = action.get("implementation")
+        if implementation:
+            if registry is None:
+                raise ValueError("registered scenario utility requires Coordination")
+            source_steps = {value["from"] for value in step["arguments"].values() if isinstance(value, dict)}
+            inherited = [receipt for observation in observations if observation["id"] in source_steps
+                         for receipt in observation["receipts"]]
+            if not inherited:
+                raise ValueError(f"utility {ident} has no installed source evidence")
+            run_id = "batch-utility-" + digest([request, implementation])[:40]
+            job = run_id + "-job"
+            registry.call("PUT", "/jobs/"+job, {"receiver":"ascin.coordination",
+                          "job_type":"use."+implementation["tool"]})
+            receipt = registry.call("PUT", "/invocations/"+run_id,
+                                    {"job":job, "tool":implementation["tool"], "input":arguments,
+                                     "expected_tool_revision":implementation["revision"]})
+            if receipt["state"] in ("queued", "running", "remote-queued", "remote-running"):
+                raise TimeoutError(f"waiting for batch scenario utility {ident}")
+            if (receipt.get("id") != run_id or receipt.get("tool") != implementation["tool"]
+                    or receipt.get("job", {}).get("id") != job or receipt["state"] != "succeeded"
+                    or receipt.get("implementation") != {k:implementation[k] for k in ("revision", "commit")}):
+                raise ValueError(f"scenario utility {ident} did not settle on the reviewed revision")
+            fields_result = receipt.get("result")
+            if (not isinstance(fields_result, dict) or not set(fields_result).issubset(action["fields"])
+                    or not all(scalar(value) for value in fields_result.values()) or step["field"] not in fields_result):
+                raise ValueError(f"scenario utility {ident} returned invalid evidence")
+            actual, expected = fields_result[step["field"]], step["equals"]
+            if type(actual) is not type(expected) or actual != expected:
+                raise ValueError(f"installed batch behavior failed assertion {ident}")
+            observations.append({"id":ident, "action":step["action"], "field":step["field"],
+                                 "observed":actual, "passed":True, "receipts":inherited,
+                                 "utility":{"receipt":run_id, **implementation}})
+            values[ident], fields[ident] = actual, fields_result
+            continue
         if path.exists():
             saved = read(path)
             if saved["request"] != request:

@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from git_pin import HUB, PROJECT
 
@@ -449,6 +449,50 @@ class BatchNative(unittest.TestCase):
             count.write_text("different reviewed scope")
             with self.assertRaisesRegex(ValueError,"policy changed after Reviewer"):
                 runtime.verify("verify", inputs, batch)
+
+    def test_registered_utility_carries_pinned_execution_and_installed_receipts(self):
+        import batch_scenario
+
+        tool = "utility.match-observation.v1"
+        pin = {"revision":"approved", "commit":"b"*40}
+        utility = {"inputs":["left","right"], "required":["left","right"], "fields":["matches"],
+                   "implementation":{"tool":tool,"activation":"activation",**pin}}
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory)
+            program = ledger/"action"
+            program.write_text("#!/usr/bin/env python3\n")
+            steps = [{"id":"notice","action":"observe","arguments":{},"field":"gate","equals":"gate-1"},
+                     {"id":"matches","action":tool,"arguments":{"left":{"from":"notice"},"right":"gate-1"},
+                      "field":"matches","equals":True}]
+            actions = {"observe":{"program":str(program),"inputs":[],"fields":["gate"],"receipt_tools":["notice.v1"]}}
+            plan = batch_scenario.prepare(steps, ["notice","matches"], actions, {tool:utility})
+            registry = Mock()
+            api = Mock()
+            api.call.return_value = {"id":"notice-receipt","tool":"notice.v1","state":"succeeded"}
+            def invoke(method, path, body):
+                if path.startswith("/jobs/"):
+                    return {}
+                self.assertEqual(body["expected_tool_revision"],"approved")
+                self.assertEqual(body["input"],{"left":"gate-1","right":"gate-1"})
+                return {"id":path.rsplit("/",1)[1],"tool":tool,"job":{"id":body["job"]},
+                        "state":"succeeded","implementation":pin,"result":{"matches":True}}
+            registry.call.side_effect = invoke
+            with patch.object(batch_scenario.subprocess,"run") as executable:
+                def observe(*args, **kwargs):
+                    request = json.loads(kwargs["input"])
+                    return Mock(returncode=0,stdout=json.dumps({"request_id":request["request_id"],
+                        "fields":{"gate":"gate-1"},"receipts":["notice-receipt"]}))
+                executable.side_effect = observe
+                for _ in range(2):
+                    verified = batch_scenario.run(api,plan,{"batch":"batch","target":{"generation":4}},
+                        ledger,read=lambda path:json.loads(path.read_text()),retain=write_once,registry=registry)
+                    result = verified[-1]
+                    self.assertEqual(result["utility"]["revision"],"approved")
+                    self.assertEqual(result["receipts"],[{"id":"notice-receipt","tool":"notice.v1"}])
+                self.assertEqual(executable.call_count,1)
+            with self.assertRaisesRegex(ValueError,"earlier installed observation"):
+                batch_scenario.prepare([{**steps[1],"arguments":{"left":"a","right":"a"}}],
+                    ["matches"],actions,{tool:utility})
 
     def test_disposable_inbox_replays_a_committed_notice_and_rejects_changes(self):
         from contextlib import closing

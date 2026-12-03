@@ -298,8 +298,17 @@ class BatchTargets:
             for name in sorted(actions):
                 action = batch_scenario.checked_action(actions, name)
                 catalog[name] = {key:action[key] for key in ("inputs", "fields")}
+            catalog.update(self.scenario_utilities())
             composition["scenario_actions"] = catalog
         return {**composition,"main":input["main"],"membership_sha256":input["membership_sha256"]}
+
+    def scenario_utilities(self):
+        try:
+            return self.core.call("GET", "/resolve/batch-utilities")
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            return {}
 
     def migration_source(self, ident, input, batch):
         if not self.policy.get("allow_authored_migration"):
@@ -560,6 +569,7 @@ class BatchTargets:
                        if member.get("batch_acceptance")}
         if set(scenarios) != set(obligations):
             raise ValueError("the combined recipe must cover exactly the members with required batch scenarios")
+        utilities = self.scenario_utilities() if obligations else {}
         for member in input["members"]:
             issue = member["issue"]
             verify = self.core.call("GET","/invocations/"+member["disposable_verification"])
@@ -585,7 +595,7 @@ class BatchTargets:
                 raise ValueError("batch scenario was not carried from individual acceptance for " + issue)
             if obligation:
                 scenario = batch_scenario.prepare(scenarios[issue], obligation["plan"]["assertions"],
-                                                  self.policy.get("batch_scenario_actions", {}))
+                                                  self.policy.get("batch_scenario_actions", {}), utilities)
                 recipes["members"][issue] = {"batch_acceptance":obligation, "scenario":scenario}
             else:
                 recipes["members"][issue] = recipe(checks["recipe"], "m-"+digest(issue)[:20])[0]
@@ -797,14 +807,16 @@ class BatchTargets:
             if binding.get("batch_acceptance"):
                 scenario = binding["scenario"]
                 reviewed = batch_scenario.prepare(scenario["steps"], binding["batch_acceptance"]["plan"]["assertions"],
-                                                  self.policy.get("batch_scenario_actions", {}))
+                                                  self.policy.get("batch_scenario_actions", {}),
+                                                  {name:action for name, action in scenario["actions"].items()
+                                                   if "implementation" in action})
                 if reviewed != scenario:
                     raise ValueError("disposable scenario action policy changed after Reviewer approval")
                 observed = api.call("GET","/hub")
                 identity = {"batch":batch["id"], "issue":issue, "target":selected, "hub":observed["hub"],
                             "combined_recipe":recipes["combined"]["recipe"], "component":plan.get("flow_runtime")}
                 steps = batch_scenario.run(api, scenario, identity, self.plan_path(batch).parent/"scenarios",
-                                           read=read, retain=write_once)
+                                           read=read, retain=write_once, registry=self.core)
                 results[issue] = {"passed":True,"regression":plan["regressions"][issue],
                                   "batch_acceptance":{"binding":binding["batch_acceptance"], "target":selected,
                                                       "recipe":identity["combined_recipe"],"steps":steps}}

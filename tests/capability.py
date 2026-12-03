@@ -248,6 +248,11 @@ def exercise(root, managed, live_restore=False):
         failed=invoke(reader,"hidden",TOOL,"read",args,"failed")
         assert "authority" in failed["detail"]
         tester("/handoffs/sample/reader",{})
+        pinned = {"job":"read", "tool":TOOL, "input":args, "expected_tool_revision":revision}
+        reject(409, lambda:reader("/invocations/pinned-consumption", {**pinned,"expected_tool_revision":"other-revision"}))
+        reader("/invocations/pinned-consumption", pinned)
+        observed = wait(reader, "pinned-consumption")
+        assert observed["state"] == "succeeded" and observed["implementation"]["revision"] == revision
         reject(400,lambda:reader("/invocations/bad",{"job":"read","tool":TOOL,"input":{}}))
         ordinary=invoke(reader,"count",TOOL,"read",args)
         assert ordinary["result"]==3 and ordinary["implementation"]["revision"]==revision

@@ -368,6 +368,8 @@ if __name__=="__main__":
     parser.add_argument("--provisioner-wake", action="store_true")
     parser.add_argument("--automatic-disposable", action="store_true")
     parser.add_argument("--batch-delivery", action="store_true")
+    parser.add_argument("--utility-tester", action="store_true",
+                        help="enroll a separate participant for registered utility validation")
     args=parser.parse_args()
     if args.disposable_callback and args.thread_relay_token_sha256:
         parser.error("use either the disposable callback installer or an external thread relay")
@@ -391,3 +393,9 @@ if __name__=="__main__":
         enroll_native_delivery(args.core,args.credentials,args.native_receiver,args.production_receiver)
     if args.automatic_disposable:
         enroll_disposable_approver(args.core, args.credentials, args.native_receiver)
+    if args.utility_tester:
+        name = "flow-utility-tester"
+        token = credential(args.credentials, name)
+        Client(args.core, os.environ["ASCIN_TOKEN"]).call("PUT", "/participants/"+name, {
+            "role":"tester.v1", "receiver":RECEIVER,
+            "token_sha256":hashlib.sha256(token.encode()).hexdigest()})

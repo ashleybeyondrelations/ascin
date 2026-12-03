@@ -12,7 +12,7 @@ use axum::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 const DISPOSABLE_JOB: &str = "flow-deployment";
@@ -86,6 +86,151 @@ fn flow(db: &Connection, actor: &Actor) -> Result<(), HttpError> {
     } else {
         Err(forbidden())
     }
+}
+
+fn utility_name(name: &str) -> bool {
+    name.starts_with("utility.")
+        && name.as_bytes().get(8).is_some_and(u8::is_ascii_lowercase)
+        && name.rsplit_once(".v").is_some_and(|(base, version)| {
+            base.len() > "utility.".len() && !version.is_empty()
+                && version.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        && crate::capabilities::valid_name(name)
+}
+
+fn utility_fields(schema: &Value) -> Option<Vec<String>> {
+    if schema["type"] != "object" || schema["additionalProperties"] != false {
+        return None;
+    }
+    let fields = match schema.get("properties") {
+        Some(value) => value.as_object()?,
+        None => return Some(Vec::new()),
+    };
+    (fields.len() <= 32 && fields.iter().all(|(name, field)| {
+        name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && crate::capabilities::valid_name(name)
+            && matches!(field["type"].as_str(), Some("string" | "null" | "integer" | "boolean" | "number"))
+    })).then(|| fields.keys().cloned().collect())
+}
+
+fn utility_catalog(db: &Connection) -> Result<Map<String, Value>, HttpError> {
+    let mut statement = db.prepare(
+        "SELECT b.tool,b.revision,b.activation,r.commit_id,t.definition,a.purpose
+         FROM tool_bindings b JOIN tool_revisions r ON r.id=b.revision
+         JOIN calls activation ON activation.id=b.activation AND activation.state='succeeded'
+         JOIN tools t ON t.id=b.tool
+         JOIN agent_roles a ON a.id=b.tool AND a.job_type='use.'||b.tool
+         JOIN role_completion c ON c.role=a.id AND c.tool=b.tool
+         JOIN receiver_bindings j ON j.job_type=a.job_type AND j.receiver=b.receiver
+         WHERE b.receiver='ascin.coordination' AND b.tool LIKE 'utility.%'
+         ORDER BY b.tool"
+    ).map_err(internal)?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?,
+        row.get::<_, String>(5)?))).map_err(internal)?;
+    let mut catalog = Map::new();
+    for row in rows {
+        let (tool, revision, activation, commit, definition, purpose) = row.map_err(internal)?;
+        let contract = decode(&definition)?;
+        if !utility_name(&tool) || contract["protocol"] != crate::revisions::EXECUTION
+            || !contract["args"][1].as_str().is_some_and(|path| path.starts_with("utilities/"))
+            || !contract["artifact_field"].is_null()
+        {
+            continue;
+        }
+        let (Some(inputs), Some(fields)) = (utility_fields(&contract["input_schema"]),
+            utility_fields(&contract["output_schema"])) else { continue };
+        if fields.is_empty() {
+            continue;
+        }
+        catalog.insert(tool.clone(), json!({"inputs":inputs,"fields":fields,
+            "description":contract["description"],"purpose":purpose,
+            "required":contract["input_schema"]["required"].as_array().cloned().unwrap_or_default(),
+            "implementation":{"tool":tool,"revision":revision,"commit":commit,"activation":activation}}));
+    }
+    Ok(catalog)
+}
+
+pub async fn utilities(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Map<String, Value>>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    if !matches!(actor, Actor::Operator) {
+        flow(&db, &actor)?;
+    }
+    utility_catalog(&db).map(Json)
+}
+
+pub(crate) fn reviewed_utility(db: &Connection, case: &str) -> store::Result<Option<Value>> {
+    let review: Option<(String, String, String, String, String)> = db.query_row(
+        "SELECT u.key,checked.id,checked.result,s.path,b.id
+         FROM production_batches b, json_each(b.proof,'$.utility_requests') u
+         JOIN occurrences review ON review.issue=json_extract(u.value,'$.case')
+         JOIN calls report ON report.id=review.report AND report.state='succeeded'
+         JOIN json_each(report.result,'$.evidence') e
+         JOIN calls checked ON checked.id=e.value AND checked.tool='case.check.v1' AND checked.state='succeeded'
+         JOIN assignment_calls c ON c.assignment=review.id AND c.invocation=checked.id
+         JOIN call_sources s ON s.id=checked.id
+         JOIN assignment_calls p ON p.invocation=json_extract(checked.result,'$.patch.invocation')
+         JOIN occurrences author ON author.id=p.assignment AND author.issue=review.issue AND author.worker<>review.worker
+         JOIN assignment_calls r ON r.invocation=json_extract(checked.result,'$.regression.invocation')
+         JOIN occurrences tester ON tester.id=r.assignment AND tester.issue=review.issue AND tester.worker<>author.worker
+         WHERE review.issue=? AND b.stage NOT IN ('rejected','recovered')
+           AND json_extract(review.request,'$.role')='reviewer.flow.v1'
+           AND json_extract(author.request,'$.role')='coder.flow.v1'
+           AND json_extract(tester.request,'$.role')='tester.flow.v1' AND tester.worker<>review.worker
+           AND json_extract(report.result,'$.outcome')='passed'
+           AND json_extract(checked.result,'$.passed')=1
+         ORDER BY checked.rowid DESC LIMIT 1",
+        [case], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).optional()?;
+    let Some((tool, review, result, repository, batch)) = review else { return Ok(None); };
+    let result: Value = serde_json::from_str(&result)?;
+    let commit = result["commit"].as_str().ok_or("utility review has no checked commit")?;
+    let base = result["base"].as_str().ok_or("utility review has no source base")?;
+    if !hex(&result["commit"], &[40, 64]) || !hex(&result["base"], &[40, 64]) {
+        return Err("invalid utility source revision".into());
+    }
+    let directory = format!("utilities/{tool}/");
+    let source = std::path::Path::new(&repository);
+    let changed = crate::git::run(source, &["diff", "--no-renames", "--name-only", base, commit])?;
+    if changed.is_empty() || changed.lines().any(|path| !path.starts_with(&directory)) {
+        return Err("utility proposal changes files outside its own directory".into());
+    }
+    let manifest_path = format!("{commit}:{directory}definition.json");
+    let size: usize = crate::git::run(source, &["cat-file", "-s", &manifest_path])?.parse()?;
+    if size > 16_384 {
+        return Err("utility definition exceeds 16 KiB".into());
+    }
+    let manifest: Value = serde_json::from_str(&crate::git::run(source, &["cat-file", "blob", &manifest_path])?)?;
+    let definition = &manifest["definition"];
+    let entry = format!("{directory}entry.py");
+    if definition["id"] != tool || definition["entry"] != entry
+        || !definition["artifact_field"].is_null()
+        || utility_fields(&definition["input_schema"]).is_none()
+        || utility_fields(&definition["output_schema"]).is_none_or(|fields| fields.is_empty())
+        || manifest["check"].as_object().is_none_or(|check| check.len() != 2
+            || !check.contains_key("input") || !check.contains_key("expected"))
+    {
+        return Err("utility definition must name its own entry, scalar contract and reviewed check".into());
+    }
+    Ok(Some(json!({"case":case,"batch":batch,"check_receipt":review,"commit":commit,
+        "definition":definition,"check":manifest["check"]})))
+}
+
+pub async fn utility_proposal(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+    Path(case): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    if !matches!(actor, Actor::Operator) {
+        flow(&db, &actor)?;
+    }
+    reviewed_utility(&db, &case)
+        .map_err(|error| conflict(&error.to_string()))?
+        .map(Json).ok_or_else(missing)
 }
 
 fn hex(value: &Value, sizes: &[usize]) -> bool {
@@ -437,6 +582,74 @@ fn operation_id(batch: &str, stage: &str, suffix: &str) -> String {
     format!("batch-op-{}", &digest[..40])
 }
 
+fn decision_id(batch: &Value, step: &str, prior: &str) -> String {
+    let id = batch["id"].as_str().expect("stored batch ID");
+    if step == "plan_checks" {
+        if let Some(report) = batch["proof"]["utility_replan"].as_str() {
+            return operation_id(id, step, &format!("{prior}:{report}"));
+        }
+    }
+    operation_id(id, step, prior)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissingUtility {
+    utility: String,
+    issue: String,
+    assertion: String,
+    purpose: String,
+}
+
+fn requested_utility(batch: &Value, outcome: &Value) -> Option<MissingUtility> {
+    let request: MissingUtility = serde_json::from_str(outcome["detail"].as_str()?).ok()?;
+    let needs_check = batch["members"].as_array()?.iter().any(|member|
+        member["issue"] == request.issue
+            && member["batch_acceptance"]["plan"]["assertions"].as_array()
+                .is_some_and(|assertions| assertions.iter().any(|id| id == &request.assertion)));
+    if !needs_check || !utility_name(&request.utility) || request.purpose.trim().is_empty()
+        || request.purpose.len() > 1024
+        || !batch["proof"]["utility_requests"][&request.utility].is_null()
+    {
+        return None;
+    }
+    Some(request)
+}
+
+fn request_utility(db: &Connection, batch: &mut Value, occurrence: &str, report: &str, utility: MissingUtility,
+    recipe: Option<Value>) -> Result<(), HttpError>
+{
+    let prior = utility_catalog(db)?.remove(&utility.utility);
+    let mut dependency = json!({"report":report,"occurrence":occurrence,"issue":utility.issue,"assertion":utility.assertion,
+        "purpose":utility.purpose,"recipe":recipe});
+    if let Some(prior) = prior {
+        dependency["implementation"] = prior["implementation"].clone();
+    } else {
+        let child = operation_id(batch["id"].as_str().ok_or_else(missing)?,
+                                 "utility", &utility.utility).replace("batch-op-", "batch-utility-case-");
+        let job: String = db.query_row("SELECT job FROM calls WHERE id=? AND tool='flow.start.v1'",
+            [&utility.issue], |row| row.get(0)).map_err(internal)?;
+        let brief = format!(
+            "Build the reusable Ascin utility {} for the batch assertion {} on case {}. {}\n\n\
+             Use the format in utilities/README.md. Keep all changes in utilities/{}/. It runs in \
+             the isolated tool worker and evaluates data supplied by installed checks. The Tester \
+             should specify the independent check and Reviewer should verify it against the entry. \
+             Flow publishes and validates the reviewed utility separately from a Core release.",
+            utility.utility, utility.assertion, utility.issue, utility.purpose, utility.utility);
+        match store::admit_as(db, &Actor::Operator, &child, "flow.start.v1", Some(&job),
+            &json!({"request":brief})).map_err(internal)?
+        {
+            Admission::Accepted(_) => {}
+            Admission::Draining => return Err(crate::draining()),
+            _ => return Err(conflict("the member's managed intake cannot open the utility case")),
+        }
+        dependency["case"] = json!(child);
+    }
+    batch["proof"]["utility_requests"][&utility.utility] = dependency;
+    batch["proof"]["awaiting_utility"] = json!(utility.utility);
+    set(db, batch, "queued", &format!("Waiting for the validated disposable utility {}",utility.utility))
+}
+
 fn call(
     db: &Connection,
     batch: &Value,
@@ -631,10 +844,18 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
     }
     let compose = &batch["proof"]["compose"];
     let source = if batch["stage"] == "planning-repair" { Value::Null } else { compose["id"].clone() };
-    Ok(json!({"members":members,"compose":source,
+    let mut evidence = json!({"members":members,"compose":source,
         "repairs":batch["proof"]["repairs"],"recipe":batch["proof"]["plan_checks"]["recipe"],
         "migration":batch["proof"]["migrator"]["report"],"migration_source":batch["proof"]["migration-source"]["id"],
-        "migration_artifact":batch["proof"]["migrator"]["artifact"]}))
+        "migration_artifact":batch["proof"]["migrator"]["artifact"]});
+    if batch["stage"] == "planning-checks" {
+        if let Some(requests) = batch["proof"]["utility_requests"].as_object() {
+            evidence["utility_requests"] = json!(requests.iter().map(|(tool, request)| (
+                tool.clone(), json!({"recipe":request["recipe"],"implementation":request["implementation"]})
+            )).collect::<Map<_, _>>());
+        }
+    }
+    Ok(evidence)
 }
 
 fn required_inspections(batch: &Value, step: &str) -> Vec<String> {
@@ -691,6 +912,20 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     let id = batch["id"].as_str().ok_or_else(missing)?.to_owned();
     let stage = batch["stage"].as_str().ok_or_else(missing)?.to_owned();
     if stage == "queued" {
+        if let Some(tool) = batch["proof"]["awaiting_utility"].as_str().map(str::to_owned) {
+            if member_cancelled(db, &stage, batch)? {
+                return set(db, batch, "rejected", "selected issue cancelled while waiting for a utility");
+            }
+            let approved = utility_catalog(db)?.remove(&tool).ok_or_else(missing)?;
+            let dependency = &mut batch["proof"]["utility_requests"][&tool];
+            dependency["implementation"] = approved;
+            let report = dependency["report"].clone();
+            let occurrence = dependency["occurrence"].clone();
+            batch["proof"]["utility_replan"] = report;
+            batch["proof"]["utility_parent"] = occurrence;
+            batch["proof"].as_object_mut().expect("stored batch proof").remove("awaiting_utility");
+            return set(db, batch, "planning-checks", "");
+        }
         return set(db, batch, "generation", "");
     }
     if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "migration-source" | "disposable-readiness" | "planning-review" | "prepare" | "disposable-runtime" | "verify" | "planning-disposable-repair" | "combined-accepting" | "publication-readiness" | "publish" | "promote")
@@ -700,7 +935,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     }
     if let Some((key,role,prior))=decision_role(batch) {
         let reference=batch["proof"][prior]["id"].as_str().ok_or_else(missing)?.to_owned();
-        let occurrence=operation_id(&id,key,&reference);
+        let occurrence=decision_id(batch,key,&reference);
         let checked: Option<(String, Option<String>, Option<String>)> = db.query_row(
             "SELECT assignment.state,o.report,r.result FROM occurrences o
              JOIN calls assignment ON assignment.id=o.id
@@ -714,6 +949,14 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 let outcome=decode(&raw)?;
                 let mut passed=outcome["outcome"]=="passed" && inspected(db,&occurrence,&outcome,&reference)?;
                 let mut decision = json!({"report":report,"outcome":outcome});
+                if key == "plan_checks" && outcome["outcome"] == "blocked"
+                    && inspected(db, &occurrence, &outcome, &reference)?
+                {
+                    if let Some(utility) = requested_utility(batch, &outcome) {
+                        let recipe = reported_artifact(db, &occurrence, &outcome, 8192)?;
+                        return request_utility(db, batch, &occurrence, &report, utility, recipe);
+                    }
+                }
                 if passed && versioned(batch) {
                     for required in required_inspections(batch, key) {
                         passed &= inspected(db, &occurrence, &outcome, &required)?;
@@ -1078,10 +1321,26 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
 }
 
 fn next(db: &Connection) -> Result<Option<String>, HttpError> {
-    db.query_row(
-        &format!("SELECT id FROM production_batches WHERE stage NOT IN ({TERMINAL})
-         ORDER BY stage='queued',rowid LIMIT 1"), [], |r| r.get(0),
-    ).optional().map_err(internal)
+    let mut statement = db.prepare(&format!(
+        "SELECT id,json_extract(proof,'$.awaiting_utility'),EXISTS(
+            SELECT 1 FROM json_each(members) m JOIN calls c ON c.id=json_extract(m.value,'$.issue')
+            JOIN cancelled_jobs j ON j.job=c.job) FROM production_batches
+         WHERE stage NOT IN ({TERMINAL}) ORDER BY stage='queued',rowid")).map_err(internal)?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?,
+        row.get::<_, Option<String>>(1)?, row.get::<_, bool>(2)?))).map_err(internal)?;
+    let mut catalog = None;
+    for row in rows {
+        let (id, waiting, cancelled) = row.map_err(internal)?;
+        let Some(waiting) = waiting else { return Ok(Some(id)); };
+        if cancelled { return Ok(Some(id)); }
+        if catalog.is_none() {
+            catalog = Some(utility_catalog(db)?);
+        }
+        if catalog.as_ref().is_some_and(|items| items.contains_key(&waiting)) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 pub async fn advance(
@@ -1102,7 +1361,10 @@ pub async fn advance(
     if let Some((key,_,prior))=decision_role(&updated) {
         let reference=updated["proof"][prior]["id"].as_str().ok_or_else(missing)?.to_owned();
         updated["decision"]=json!({"step":key,"prior":updated["proof"][prior],
-            "occurrence":operation_id(&id,key,&reference)});
+            "occurrence":decision_id(&updated,key,&reference)});
+        if key == "plan_checks" && updated["proof"]["utility_parent"].is_string() {
+            updated["decision"]["parent"] = updated["proof"]["utility_parent"].clone();
+        }
         if versioned(&updated) {
             updated["decision"]["evidence"] = batch_evidence(&tx, &updated)?;
         }
@@ -1243,7 +1505,7 @@ pub(crate) fn decision_context(
     let batch=get_in(db,id)?.ok_or_else(forbidden)?;
     let (key,expected,prior)=decision_role(&batch).ok_or_else(forbidden)?;
     if role!=expected || definition!=batch["request"]["definition"]
-        || occurrence!=operation_id(id,key,issue) || batch["proof"][prior]["id"]!=issue
+        || occurrence!=decision_id(&batch,key,issue) || batch["proof"][prior]["id"]!=issue
         || context["revision"]!=batch["request"]["revision"]
         || if versioned(&batch) { context["prior"] != json!({"id":issue}) }
            else { context["prior"]!=batch["proof"][prior] }
@@ -1283,12 +1545,32 @@ pub(crate) fn decision_context(
             }
         }
     }
+    if let Some(requests) = evidence["utility_requests"].as_object() {
+        for request in requests.values() {
+            if let Some(receipt) = request["recipe"]["invocation"].as_str() {
+                references.push(receipt.to_owned());
+            }
+        }
+    }
     for id in references {
         db.execute("INSERT OR IGNORE INTO handoffs SELECT id,?2 FROM calls WHERE id=?1 AND state='succeeded'",
             params![id,worker]).map_err(internal)?;
     }
     let source = if key == "repair" { Some(issue) } else { evidence["compose"].as_str() };
     Ok(source.map(str::to_owned))
+}
+
+pub(crate) fn authorized_utility_replan(db: &Connection, occurrence: &str, issue: &str,
+    role: &str, parent: &str, instructions: &str) -> Result<bool, HttpError>
+{
+    if role != "batch-implementer.flow.v2" {
+        return Ok(false);
+    }
+    let context: Value = decode(instructions)?;
+    let Some(id) = context["batch"].as_str() else { return Ok(false); };
+    let Some(batch) = get_in(db, id)? else { return Ok(false); };
+    Ok(batch["stage"] == "planning-checks" && batch["proof"]["utility_parent"] == parent
+        && batch["proof"]["compose"]["id"] == issue && decision_id(&batch, "plan_checks", issue) == occurrence)
 }
 
 pub(crate) fn acceptance_context(
@@ -1356,6 +1638,62 @@ mod tests {
     fn trigger(issues: &[&str], generation: u64) -> Trigger {
         Trigger { issues: issues.iter().map(|s| (*s).into()).collect(), expected_generation: generation,
             batch_job:None, revision:None, expected_main:None, expected_release:None, definition:None }
+    }
+
+    #[test]
+    fn missing_utility_waits_without_reserving_the_batch_lane() {
+        let mut db = Connection::open_in_memory().unwrap();
+        store::initialize(&mut db, "/workspace").unwrap();
+        let tool = "utility.match-observation.v1";
+        let compose = "retained-composition";
+        let report = "missing-utility-report";
+        let members = json!([{"issue":"callback","batch_acceptance":{"plan":{"assertions":["notice"]}}}]);
+        let proof = json!({"compose":{"id":compose},"source":"frozen-tree","awaiting_utility":tool,
+            "utility_requests":{(tool):{"report":report,"occurrence":"first-plan","recipe":{"invocation":"partial"}}}});
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,proof)
+                    VALUES('callback-batch','{\"revision\":8}',?1,1,1,?2)",
+            params![members.to_string(),proof.to_string()]).unwrap();
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision)
+                    VALUES('next-batch','{}','[]',1,1)", []).unwrap();
+        assert_eq!(next(&db).unwrap().as_deref(), Some("next-batch"));
+        assert!(requested_utility(&json!({"members":members}), &json!({"detail":json!({
+            "utility":tool,"issue":"callback","assertion":"notice","purpose":"Compare the saved notice."
+        }).to_string()})).is_some());
+        assert!(requested_utility(&json!({"members":members}), &json!({"detail":json!({
+            "utility":tool,"issue":"callback","assertion":"undeclared","purpose":"Compare the saved notice."
+        }).to_string()})).is_none());
+
+        let manifest: Value = serde_json::from_str(include_str!(
+            "../utilities/utility.match-observation.v1/definition.json")).unwrap();
+        let mut definition = manifest["definition"].clone();
+        definition["args"] = json!(["-I",definition["entry"]]);
+        definition["protocol"] = json!(crate::revisions::EXECUTION);
+        db.execute("INSERT INTO tools VALUES(?1,?2)", params![tool,definition.to_string()]).unwrap();
+        db.execute("INSERT INTO calls(id,tool,state) VALUES('utility-publication','tool.publish.v1','succeeded'),
+                   ('utility-activation','tool.activate.v1','succeeded')", []).unwrap();
+        db.execute("INSERT INTO tool_revisions VALUES('utility-publication',?1,'/workspace','tool-commit','utility-publication')",
+            [tool]).unwrap();
+        db.execute("INSERT INTO tool_bindings VALUES('ascin.coordination',?1,'utility-publication',1,'utility-activation')",
+            [tool]).unwrap();
+        assert_eq!(next(&db).unwrap().as_deref(), Some("next-batch"));
+        crate::capabilities::register_role(&db, tool.into(), serde_json::from_value(json!({
+            "tool":tool,"receiver":"ascin.coordination","purpose":"Check whether observed text matches."
+        })).unwrap()).unwrap();
+        assert_eq!(next(&db).unwrap().as_deref(), Some("callback-batch"));
+        let mut batch = get_in(&db,"callback-batch").unwrap().unwrap();
+        progress(&db,std::path::Path::new("."),&mut batch).unwrap();
+        let resumed = get_in(&db,"callback-batch").unwrap().unwrap();
+        assert_eq!(resumed["stage"],"planning-checks");
+        assert_eq!(resumed["request"]["revision"],8);
+        assert_eq!(resumed["proof"]["source"],"frozen-tree");
+        assert_eq!(resumed["proof"]["utility_requests"][tool]["recipe"]["invocation"],"partial");
+        let occurrence = decision_id(&resumed,"plan_checks",compose);
+        assert_ne!(occurrence,operation_id("callback-batch","plan_checks",compose));
+        let instructions = json!({"batch":"callback-batch"}).to_string();
+        assert!(authorized_utility_replan(&db,&occurrence,compose,
+            "batch-implementer.flow.v2","first-plan",&instructions).unwrap());
+        assert!(!authorized_utility_replan(&db,&occurrence,compose,
+            "batch-implementer.flow.v2","other-plan",&instructions).unwrap());
     }
 
     #[test]

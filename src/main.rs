@@ -138,6 +138,7 @@ async fn tools(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
+    expected_tool_revision: Option<String>,
     wait: Option<waits::Policy>,
     child_wait: Option<waits::ChildWait>,
     start_by_ms: Option<i64>,
@@ -320,9 +321,13 @@ async fn submit(
     Json(call): Json<Call>,
 ) -> Result<(StatusCode, Json<Receipt>), HttpError> {
     validate_id(&id)?;
+    if let Some(revision) = &call.expected_tool_revision {
+        validate_id(revision)?;
+    }
     if [
         "dep-",
         "batch-op-",
+        "batch-utility-case-",
         "cb-",
         "step-",
         "poll-",
@@ -351,7 +356,12 @@ async fn submit(
             &call.input,
         )
         .map_err(internal)?;
-        if matches!(result, Admission::Accepted(_)) {
+        if let Admission::Accepted(receipt) = &result {
+            if call.expected_tool_revision.as_ref().is_some_and(|expected| {
+                receipt.implementation.as_ref().map(|pin| &pin.revision) != Some(expected)
+            }) {
+                return Err((StatusCode::CONFLICT, "invocation requires a different approved tool revision".into()));
+            }
             lifetime::deadline(&tx, &id, call.start_by_ms, prior)?;
             if call.child_wait.is_some() || (prior && call.tool == "agent.provision.v1") {
                 waits::configure(&tx, &id, call.child_wait.as_ref(), prior)?;
@@ -630,6 +640,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/resolve/uses/{id}", get(resolve::uses))
         .route("/resolve/receivers/{receiver}", get(connectors::resolve))
         .route("/resolve/actions/{job}", get(resolve::actions))
+        .route("/resolve/batch-utilities", get(production_batch::utilities))
+        .route("/resolve/batch-utility-proposals/{case}", get(production_batch::utility_proposal))
         .route("/resolve/role-briefs", get(role_briefs::resolve))
         .route("/migration-previews/{id}", put(inventory::preview))
         .route("/migration-previews/{id}/apply", put(inventory::apply))

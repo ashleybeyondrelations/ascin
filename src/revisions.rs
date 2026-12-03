@@ -150,7 +150,7 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
     if !crate::capabilities::accessible(&tx, &job, &input.candidate)? {
         return Err("candidate outside job authority".into());
     }
-    let commit: String = tx
+    let commit = tx
         .query_row(
             "SELECT json_extract(c.result,'$.commit') FROM calls c
          JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
@@ -158,8 +158,33 @@ fn publish(db: &Mutex<Connection>, work: &Work) -> Result<()> {
             params![input.candidate, work.source.to_str()],
             |r| r.get(0),
         )
-        .optional()?
-        .ok_or("publication requires a successful source proposal in this repository")?;
+        .optional()?;
+    let commit: String = if let Some(commit) = commit {
+        commit
+    } else if definition.id.starts_with("utility.") {
+        let case: String = tx.query_row(
+            "SELECT o.issue FROM assignment_calls a JOIN occurrences o ON o.id=a.assignment
+             JOIN call_sources s ON s.id=a.invocation WHERE a.invocation=? AND s.path=?",
+            params![input.candidate, work.source.to_str()], |row| row.get(0))?;
+        let proposal = crate::production_batch::reviewed_utility(&tx, &case)?
+            .ok_or("utility requires an independently reviewed proposal")?;
+        let contract = &proposal["definition"];
+        let normalize = |schema: &Value| -> Result<Value> {
+            Ok(serde_json::to_value(serde_json::from_value::<crate::schema::Schema>(schema.clone())?)?)
+        };
+        if proposal["check_receipt"] != input.candidate
+            || contract["id"] != definition.id
+            || contract["entry"] != definition.args[1]
+            || contract["description"] != definition.description
+            || normalize(&contract["input_schema"])? != serde_json::to_value(&definition.input_schema)?
+            || normalize(&contract["output_schema"])? != serde_json::to_value(&definition.output_schema)?
+        {
+            return Err("registered utility differs from its reviewed proposal".into());
+        }
+        proposal["commit"].as_str().ok_or("utility review has no commit")?.to_owned()
+    } else {
+        return Err("publication requires a successful source proposal in this repository".into());
+    };
     if definition.output_schema.is_some() {
         let entry = format!("{}:{}", commit, definition.args[1]);
         if crate::git::run(&work.source, &["cat-file", "-t", &entry])? != "blob"

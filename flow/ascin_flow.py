@@ -158,6 +158,7 @@ class Flow:
         self.delivery = delivery
         self.compiler = compiler
         self.disposable_approver = None
+        self.utility_enrollment = None
         self.batch_uses_disposable = False
         self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
 
@@ -246,6 +247,13 @@ class Flow:
             definition = self.pin_definition()
         except ValueError as error:
             return {"error": str(error)}
+        if ident.startswith("batch-utility-case-"):
+            steps = dict(definition["steps"])
+            steps["Reviewer"] = {**steps["Reviewer"], "passed":"EnrollUtility"}
+            steps["EnrollUtility"] = {}
+            definition = {**definition, "steps":steps, "installed_checks":False,
+                          "batch_acceptance_plans":False, "batch_placement":False,
+                          "automatic_disposable":False, "utility_case":True}
         if definition.get("handoff_rehearsal"):
             if not rehearsal.selected(ident, text):
                 return {"error": "this disposable route accepts the fixed handoff rehearsal brief"}
@@ -393,10 +401,17 @@ class Flow:
                         context["instruction"] += (
                             " Add a scenarios object to the combined recipe keyed by issue ID for the required "
                             "batch_acceptance plans. For each, supply ordered steps with id (exact assertion ID), "
-                            "action (an enrolled alias from the composition receipt's scenario_actions), arguments "
+                            "action (an enrolled alias from the composition receipt's scenario_actions or an "
+                            "approved utility in batch_evidence.utility_requests), arguments "
                             "object, field and equals. Arguments can be scalars or a reference to an enrolled earlier output "
                             'like {"from":"scope-gate","field":"gate"}. '
-                            "Keep the ordinary combined interaction steps and report any missing action. "
+                            "Keep the ordinary combined interaction steps. If an approved assertion needs a reusable "
+                            "comparison or transformation of existing observations, report blocked with JSON detail "
+                            "containing utility (a stable tool ID like utility.compare-notice.v1), issue (member ID), "
+                            "assertion (the exact approved assertion ID), and purpose (the expected computation and "
+                            "inputs). Inspect composition and include any partial recipe artifact. Flow will open "
+                            "the utility case and return to this same candidate after enrollment. An operation that "
+                            "needs new host access goes through the relevant disposable runner's normal approval. "
                             "For a callback plan, start the fixture once, wait for the required gate using flow-stage, "
                             "check owner-notice with kind scope and the gate output, call continue-owner with that same "
                             "gate, then wait for the passing Acceptor report and check owner-notice with kind acceptance "
@@ -425,7 +440,7 @@ class Flow:
             else:
                 context["prior"] = decision["prior"]
             self.core.call("PUT","/occurrences/"+decision["occurrence"],
-                           {"issue":decision["prior"]["id"],"definition":digest(route),"parent":None,
+                           {"issue":decision["prior"]["id"],"definition":digest(route),"parent":decision.get("parent"),
                             "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]})
             return
         if batch["stage"] != "accepting":
@@ -522,6 +537,8 @@ class Flow:
         try:
             if issue["state"] == "eligible":
                 self.publish_eligibility(issue)
+            elif issue["stage"] == "EnrollUtility":
+                self.enroll_utility(issue)
             else:
                 self.advance(issue)
         except (KeyError, ValueError) as error:
@@ -538,6 +555,17 @@ class Flow:
                 state = "eligible"
             with self.db:
                 self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?",(state,reason,issue["id"]))
+
+    def enroll_utility(self, issue):
+        implementation = self.utility_enrollment.advance(issue["id"]) if self.utility_enrollment else None
+        if implementation:
+            state, detail = "accepted", "Enrolled utility revision " + implementation["revision"]
+        elif self.utility_enrollment:
+            state, detail = "waiting", "Publishing and independently validating the reviewed utility"
+        else:
+            state, detail = "waiting", "Waiting for the enrolled utility approval service"
+        with self.db:
+            self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?", (state,detail,issue["id"]))
 
     def authorize_disposable(self, issue, spec, stage, ident, body):
         if not spec.get("automatic_disposable") or stage not in ("Implementer", "Deploy", "RehearsalTamper"):
@@ -1225,6 +1253,14 @@ def main():
                     thread_delivery=thread_delivery, thread_public_key=thread_public_key, thread_job=thread_job)
         if approver_token:
             flow.disposable_approver = Client(args.core, approver_token)
+        utility_settings = [os.environ.get(name) for name in
+                            ("ASCIN_UTILITY_MANAGER_TOKEN", "ASCIN_UTILITY_TESTER_TOKEN", "ASCIN_UTILITY_APPROVAL_KEY")]
+        if any(utility_settings):
+            if not all(utility_settings) or utility_settings[0] == utility_settings[1]:
+                parser.error("utility enrollment requires manager and independent tester tokens and an approval key")
+            from utility_enrollment import Enrollment
+            manager, tester, key = utility_settings
+            flow.utility_enrollment = Enrollment(Client(args.core, manager), Client(args.core, tester), key)
         runtime_status = os.environ.get("ASCIN_FLOW_RUNTIME_STATUS")
         health_at=0
         while True:

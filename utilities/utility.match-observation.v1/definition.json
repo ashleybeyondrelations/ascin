@@ -1,0 +1,28 @@
+{
+  "definition": {
+    "id": "utility.match-observation.v1",
+    "description": "Check whether two observed text values match exactly.",
+    "entry": "utilities/utility.match-observation.v1/entry.py",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "left": {"type": "string"},
+        "right": {"type": "string"}
+      },
+      "required": ["left", "right"],
+      "additionalProperties": false
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "matches": {"type": "boolean"}
+      },
+      "required": ["matches"],
+      "additionalProperties": false
+    }
+  },
+  "check": {
+    "input": {"left": "retained-reference", "right": "different-reference"},
+    "expected": {"matches": false}
+  }
+}

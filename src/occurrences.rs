@@ -277,7 +277,10 @@ pub async fn start(
         {
             return Err(conflict("predecessor has no matching settled report"));
         }
-        if parent["awaiting_owner"] == true {
+        if parent["awaiting_owner"] == true
+            && !crate::production_batch::authorized_utility_replan(
+                &tx, &id, &req.issue, &req.role, prev, &req.instructions)?
+        {
             return Err(conflict("issue owner continuation required"));
         }
         if parent["awaiting_mediator"] == true && req.role != MEDIATOR_ROLE {
