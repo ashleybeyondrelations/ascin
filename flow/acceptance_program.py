@@ -1,0 +1,187 @@
+"""Execute a case-authored test through a bounded disposable fixture broker."""
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import select
+import subprocess
+import tempfile
+import time
+from urllib.error import HTTPError
+
+from ascin_flow import Client, digest, encode
+
+
+MAX_MESSAGE = 32768
+MAX_OPERATIONS = 96
+HTTP_PATH = re.compile(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
+
+
+class FixtureBroker:
+    def __init__(self, api, policy, binding, directory, retain, *, restart_unit=None):
+        self.api, self.policy, self.directory = api, policy, directory
+        self.binding = binding
+        self.retain, self.restart_unit = retain, restart_unit
+
+    def execute(self, ident, request):
+        operation = request.get("operation")
+        if operation == "request":
+            return self.request(request)
+        if operation == "restart" and set(request) == {"id", "operation"} and self.restart_unit:
+            return self.restart(ident)
+        if operation == "fixture" and set(request) == {"id","operation","action","arguments"}:
+            return self.fixture(ident, request)
+        raise ValueError("test operation is outside the enrolled disposable policy")
+
+    def request(self, request):
+        if set(request) - {"id","operation","identity","method","path","body"}:
+            raise ValueError("invalid disposable API request")
+        method, path, identity = (request.get(key) for key in ("method","path","identity"))
+        if (method not in ("GET","PUT") or not isinstance(path,str) or not HTTP_PATH.fullmatch(path)
+                or not isinstance(identity,str) or identity not in self.policy["identities"]
+                or method == "GET" and "body" in request):
+            raise ValueError("test request is outside the enrolled disposable policy")
+        scope = self.policy["identities"][identity]
+        if not any(method == route["method"] and re.fullmatch(route["path"],path) for route in scope["routes"]):
+            raise ValueError("test request path is outside the enrolled identity scope")
+        actor = Client(self.api.url,Path(scope["credential_file"]).read_text().strip())
+        try:
+            return {"status":200,"body":actor.call(method,path,request.get("body"))}
+        except HTTPError as error:
+            if error.code == 503:
+                raise TimeoutError("disposable API is temporarily unavailable") from error
+            return {"status":error.code,"body":error.read(4096).decode(errors="replace")}
+
+    def restart(self, ident):
+        def instance():
+            return subprocess.check_output(["systemctl","--user","show","--property=InvocationID","--value",
+                                            self.restart_unit],text=True,timeout=10).strip()
+
+        path = self.directory/(ident+"-restart.json")
+        current = instance()
+        if not current:
+            raise TimeoutError("waiting for a serving disposable Flow instance")
+        if path.is_file():
+            before = json.loads(path.read_text())["before"]
+        else:
+            before = current
+            self.retain(path,{"before":before})
+        if current == before:
+            subprocess.run(["systemctl","--user","restart",self.restart_unit],check=True,timeout=25)
+        current = instance()
+        if not current or current == before:
+            raise TimeoutError("waiting for disposable Flow to restart")
+        return {"before":before,"after":current}
+
+    def fixture(self, ident, request):
+        enrollment = self.policy.get("fixture")
+        if (not enrollment or not isinstance(request["action"],str) or request["action"] not in enrollment["actions"]
+                or not isinstance(request["arguments"],dict)):
+            raise ValueError("test fixture is outside the enrolled disposable policy")
+        from scenario_flow import Fixture
+        policy = json.loads(Path(enrollment["configuration"]).read_text())
+        if policy["core"] != self.api.url or policy["hub"] != self.policy["hub"]:
+            raise ValueError("fixture belongs to a different disposable hub")
+        fixture = Fixture(policy,{**self.binding,"request_id":ident,"arguments":request["arguments"],
+                                  "combined_recipe":self.binding["recipe"]})
+        actions = {"start-flow":fixture.start,"flow-stage":fixture.stage,
+                   "continue-owner":fixture.continue_owner,"owner-notice":fixture.notice}
+        fields, receipts = actions[request["action"]]()
+        return {"fields":fields,"receipts":receipts}
+
+
+def limits():
+    resource.setrlimit(resource.RLIMIT_AS, (256 << 20, 256 << 20))
+    resource.setrlimit(resource.RLIMIT_CPU, (20, 21))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def run(source, binding, assertions, *, execute, retain, directory):
+    """The program sees a private protocol, never the target token or host filesystem."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as files:
+        entry = Path(files)/"recipe.py"
+        entry.write_text(source, encoding="utf-8")
+        args = ["/usr/bin/bwrap","--unshare-user","--unshare-all","--disable-userns",
+                "--die-with-parent","--new-session","--clearenv","--cap-drop","ALL",
+                "--ro-bind","/usr","/usr","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
+                "--ro-bind",entry,"/recipe.py","--size",str(16 << 20),"--tmpfs","/tmp",
+                "--chdir","/","--","/usr/bin/python3","-ISBu","/recipe.py"]
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+                args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                preexec_fn=limits) as process:
+            try:
+                return exchange(process, binding, assertions, execute, retain, directory)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+def exchange(process, binding, assertions, execute, retain, directory):
+    deadline = time.monotonic() + 50
+    completed = {}
+    buffer = b""
+
+    def reply(value):
+        packet = encode(value).encode()+b"\n"
+        if len(packet) > MAX_MESSAGE:
+            raise ValueError("disposable test response exceeds the recipe protocol limit")
+        process.stdin.write(packet)
+        process.stdin.flush()
+
+    def message():
+        nonlocal buffer
+        while b"\n" not in buffer:
+            remaining = deadline-time.monotonic()
+            if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                raise ValueError("disposable test program exceeded its deadline")
+            chunk = os.read(process.stdout.fileno(), 8192)
+            if not chunk:
+                raise ValueError("disposable test program exited without its assertions")
+            buffer += chunk
+            if len(buffer.split(b"\n",1)[0]) > MAX_MESSAGE:
+                raise ValueError("disposable test message exceeds the recipe protocol limit")
+        line, buffer = buffer.split(b"\n",1)
+        return json.loads(line)
+
+    reply({"binding":binding, "assertions":assertions})
+    for _ in range(MAX_OPERATIONS+1):
+        request = message()
+        if not isinstance(request, dict):
+            raise ValueError("disposable recipe messages must be objects")
+        if set(request) == {"assertions"}:
+            results = request["assertions"]
+            if (not isinstance(results, list) or len(results) != len(assertions)
+                    or any(not isinstance(step, dict) or set(step) != {"id","passed","evidence"}
+                           or step["id"] != assertion or step["passed"] is not True
+                           or not isinstance(step["evidence"], list) or not step["evidence"]
+                           or not all(isinstance(ref, str) and ref in completed for ref in step["evidence"])
+                           for step, assertion in zip(results, assertions))):
+                raise ValueError("disposable test did not prove every required assertion with operation evidence")
+            process.stdin.close()
+            try:
+                if process.wait(timeout=max(1, deadline-time.monotonic())):
+                    raise ValueError("disposable test program did not exit successfully")
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("disposable test program exceeded its deadline") from error
+            return [{"id":step["id"],"passed":True,
+                     "receipts":[completed[ref] for ref in dict.fromkeys(step["evidence"])]} for step in results]
+        step = request.get("id")
+        if (not isinstance(step,str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,39}",step)
+                or step in completed or len(completed) >= MAX_OPERATIONS):
+            raise ValueError("disposable test operation needs a unique stable ID")
+        invocation = "test-"+digest([binding,step])[:40]
+        path = directory/(invocation+".json")
+        if path.is_file():
+            saved = json.loads(path.read_text())
+            if saved["request"] != request:
+                raise ValueError("a retry changed the disposable test operation")
+            result = saved["result"]
+        else:
+            result = execute(invocation,request)
+            retain(path,{"request":request, "result":result})
+        completed[step] = {"id":invocation,"tool":"disposable.test-operation","request":request,"result":result}
+        reply(result)
+    raise ValueError("disposable test program exceeded its operation limit")

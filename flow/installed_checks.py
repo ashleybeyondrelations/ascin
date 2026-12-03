@@ -108,9 +108,14 @@ def reviewed(reviewer, original, tester, recipe, patch, batch=None):
     except (TypeError, ValueError):
         approval = None
     field, required = ("batch_plan", batch["mediator"]["report"]) if batch else ("recipe_sha256", recipe["sha256"])
-    if not isinstance(approval, dict) or set(approval) != {field, "patch", "check", "reason"}:
+    program = batch.get("program") if batch else None
+    expected_fields = {field, "patch", "check", "reason"}
+    if program:
+        expected_fields.add("program_sha256")
+    if not isinstance(approval, dict) or set(approval) != expected_fields:
         raise HandoffError("Reviewer", "Record the approved test reference, exact patch, passing check and scope reason.")
     if (approval[field] != required or approval["patch"] != patch
+            or (program and approval["program_sha256"] != program["sha256"])
             or not isinstance(approval["reason"], str) or not approval["reason"].strip()):
         raise HandoffError("Reviewer", "Approval must name Tester's recipe digest and the exact candidate patch.")
     checks = exported(reviewer, "case.check.v1", lambda e: e["id"] == approval["check"])
@@ -174,9 +179,13 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
         recipe = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     except (ValueError, RecursionError) as error:
         raise HandoffError("Tester", "Recipe must contain valid UTF-8 JSON with unique fields.") from error
-    keys = {"schema", "steps", "scenarios"} if combined and isinstance(recipe, dict) and "scenarios" in recipe else {"schema", "steps"}
-    if (not isinstance(recipe, dict) or set(recipe) != keys or recipe["schema"] != SCHEMA
+    optional = {"scenarios", "programs"} if combined else set()
+    if (not isinstance(recipe, dict) or not {"schema", "steps"} <= set(recipe)
+            or set(recipe)-{"schema", "steps"}-optional or recipe["schema"] != SCHEMA
             or ("scenarios" in recipe and not isinstance(recipe["scenarios"], dict))
+            or ("programs" in recipe and (not isinstance(recipe["programs"], list)
+                or not all(isinstance(issue,str) for issue in recipe["programs"])
+                or len(set(recipe["programs"])) != len(recipe["programs"])))
             or not isinstance(recipe["steps"], list) or not 1 <= len(recipe["steps"]) <= 7):
         raise HandoffError("Tester", "Recipe needs the installed-check schema and one to seven steps.")
     ids, fixtures = set(), 0

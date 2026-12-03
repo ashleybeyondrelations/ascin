@@ -86,6 +86,7 @@ struct Start {
     role: String,
     brief_revision: Option<String>,
     instructions: String,
+    handoff_overflow: Option<Value>,
     #[serde(default)]
     evidence: Vec<String>,
     #[serde(default)]
@@ -216,7 +217,10 @@ pub async fn start(
         serde_json::from_value(raw.clone()).map_err(|_| conflict("invalid occurrence"))?;
     if req.definition.len() != 64
         || !req.definition.bytes().all(|c| c.is_ascii_hexdigit())
-        || req.evidence.len() > 64
+        || req.evidence.len() > if req.handoff_overflow.is_some() { 512 } else { 64 }
+        || req.handoff_overflow.as_ref().is_some_and(|value| {
+            !value.is_object() || value.to_string().len() > 512 * 1024
+        })
     {
         return Err(conflict("invalid definition digest or evidence list"));
     }
@@ -289,7 +293,7 @@ pub async fn start(
     }
     let batch_source = if crate::production_batch::is_batch_role(&req.role) {
         let source = crate::production_batch::decision_context(
-            &tx,&id,&req.issue,&req.role,&req.definition,&req.instructions,&req.worker)?;
+            &tx,&id,&req.issue,&req.role,&req.definition,&req.instructions,&req.worker,req.handoff_overflow.as_ref())?;
         tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![req.issue, req.worker])
             .map_err(internal)?;
         source

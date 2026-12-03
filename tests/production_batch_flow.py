@@ -50,6 +50,18 @@ class IsolatedBatchCore:
 
 
 class TestBatchFlow(unittest.TestCase):
+    def test_large_handoff_retains_complete_source_for_its_occurrence(self):
+        from ascin_flow import compact_handoff
+        decision = "café"*6000
+        context = {"issue":"case","stage":"Acceptor","instruction":"Inspect accepted evidence.",
+                   "history":{},"case_addenda":[{"receipt":"decision","decision":decision}],
+                   "installed_verification":{"result":decision},"evidence":[]}
+        overflow = compact_handoff(context,[],{},occurrence="occ-acceptance")
+        self.assertEqual(overflow["case_addenda"][0]["decision"],decision)
+        self.assertEqual(overflow["installed_verification"]["result"],decision)
+        self.assertEqual(context["handoff_overflow"],"occ-acceptance")
+        self.assertLessEqual(len(encode(context).encode()),16000)
+
     def test_handoff_compacts_with_full_report_references_and_preserves_owner_decision(self):
         from ascin_flow import compact_handoff, encode
         earlier = {"stage":"Reviewer","report_id":"review-report"}
@@ -132,7 +144,10 @@ class TestBatchFlow(unittest.TestCase):
             for folder, value in files.items():
                 (staging/folder).mkdir(parents=True)
                 suffix = ".json" if folder == "releases" else ""
-                (staging/folder/(digests[folder]+suffix)).write_bytes(value)
+                path = staging/folder/(digests[folder]+suffix)
+                path.write_bytes(value)
+                if folder == "artifacts":
+                    path.chmod(0o700)
             artifact = digests["artifacts"]
             receipt = {"build":"preflight", "artifact_sha256":artifact, "commit":"a"*40}
             stage = {"publication":"after", "commit":receipt["commit"], "artifact_sha256":artifact,

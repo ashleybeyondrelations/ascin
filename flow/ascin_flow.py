@@ -20,6 +20,16 @@ import originating_thread as thread
 
 
 SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
+PROGRAM_ACCEPTOR = {
+    "role":"batch-test-acceptor.flow.v2", "worker":"flow-batch-test-acceptor-v2",
+    "profile":"terra-6.1-high.v1",
+    "instruction":"Independently inspect Verify and the member regressions. Run any outstanding approved "
+                  "test programs from batch_evidence.programs. To run one, report blocked with JSON "
+                  '{"test_member":"member issue","recipe":{"invocation":"...","sha256":"...","size":123}}. '
+                  "Use the reviewed Tester program, or write the case-specific Python program and export it "
+                  "with artifact.put.v1. Read flow/acceptance_program.py for the protocol. Inspect the "
+                  "receiver receipt for every installed test before passing."
+}
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -197,6 +207,13 @@ class Flow:
                         for step in steps if step["receipt"]
                         for entry in step["receipt"].get("exports",[])],
         }
+        overflow = []
+        for row in self.db.execute("SELECT position,input FROM steps WHERE issue=? AND input IS NOT NULL",
+                                   (issue["id"],)):
+            if json.loads(row["input"]).get("handoff_overflow"):
+                overflow.append("occ-"+digest([issue["id"],row["position"]])[:36])
+        if overflow:
+            case_sources["handoff_overflow"] = overflow
         definition = json.loads(issue["definition"])
         addenda = mediator_addenda(definition,
                                   [step["receipt"] for step in steps if step["receipt"]])
@@ -440,7 +457,7 @@ class Flow:
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
-        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","planning-disposable-repair"))
+        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","acceptance-testing","planning-disposable-repair"))
         if not batch:
             return
         if decision:=batch.get("decision"):
@@ -449,7 +466,7 @@ class Flow:
             route = next((item for item in (active, *batch_definitions()) if item and digest(item) == pinned), None)
             if route is None:
                 raise ValueError("the admitted batch requires its pinned delivery definition")
-            node = route[decision["step"]]
+            node = PROGRAM_ACCEPTOR if decision.get("programs") else route[decision["step"]]
             members=[{"issue":m["issue"],"publication":m["publication_receipt"],
                       "disposable_acceptance":m["disposable_acceptance"]} for m in batch["members"]]
             context={"batch":batch["id"],"stage":decision["step"],"evidence":[],
@@ -462,7 +479,9 @@ class Flow:
                 if any(member.get("batch_acceptance") for member in batch["members"]):
                     if decision["step"] == "plan_checks":
                         context["instruction"] += (
-                            " Add a scenarios object to the combined recipe keyed by issue ID for the required "
+                            " List members whose acceptance will use Tester-authored programs in the programs "
+                            "array of the combined recipe. If a member already has a runnable declarative "
+                            "scenario, add a scenarios object keyed by issue ID for those members. The "
                             "batch_acceptance plans. For each, supply ordered steps with id (exact assertion ID), "
                             "action (an enrolled alias from the composition receipt's scenario_actions or an "
                             "approved utility in batch_evidence.utility_requests), arguments "
@@ -502,9 +521,16 @@ class Flow:
                     )
             else:
                 context["prior"] = decision["prior"]
-            self.core.call("PUT","/occurrences/"+decision["occurrence"],
-                           {"issue":decision["prior"]["id"],"definition":digest(route),"parent":decision.get("parent"),
-                            "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]})
+            body = {"issue":decision["prior"]["id"],"definition":digest(route),"parent":decision.get("parent"),
+                    "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]}
+            if len(body["instructions"].encode()) > 16000 and "batch_evidence" in context:
+                body["handoff_overflow"] = context.copy()
+                context.pop("batch_evidence")
+                context.pop("members")
+                context["handoff_overflow"] = decision["occurrence"]
+                context["instruction"] += " Read the handoff_overflow occurrence via receipt.inspect.v1 before deciding."
+                body["instructions"] = encode(context)
+            self.core.call("PUT","/occurrences/"+decision["occurrence"],body)
             return
         if batch["stage"] != "accepting":
             return
@@ -716,7 +742,8 @@ class Flow:
                         ' When source regression work can proceed but installed proof belongs on the combined build, '
                         'report passed with JSON {"batch_acceptance":{"criterion":"required behavior",'
                         '"reason":"why the combined disposable build is required","assertions":["assertion-id"]}}. '
-                        'Use short distinct lowercase IDs. Keep every required assertion open until Batch Test Acceptor. '
+                        'Criterion and reason each allow 768 UTF-8 bytes. Use one to eight distinct lowercase assertion '
+                        'IDs. Keep every required assertion open until Batch Test Acceptor. '
                         'Use this only within the existing case scope and authority.')
                 if spec.get("rehearsal_case") and stage == "Tester":
                     context["required_fixture_recipe"] = rehearsal.RECIPE
@@ -776,7 +803,7 @@ class Flow:
                 for item in context["evidence"]:
                     if item["tool"] in ("source.read.v1","artifact.read.v1") or len(encode(item.get("result")))>1200:
                         item.pop("result",None)
-                compact_handoff(context, history, evidence)
+                overflow = compact_handoff(context, history, evidence, occurrence=ident)
             if "operation" in node:
                 # Inputs are resolved only from exported receipts of this issue.
                 if checks_enabled and stage in ("Deploy", "RehearsalTamper"):
@@ -793,6 +820,8 @@ class Flow:
                 body={"issue":issue["id"],"definition":issue["digest"],"parent":issue["parent"],
                       "role":node["role"],"worker":node["worker"],"instructions":encode(context),
                       "evidence":list(evidence),"required_grants":grants}
+                if overflow:
+                    body["handoff_overflow"] = overflow
                 if "brief_revision" in node:
                     body["brief_revision"] = node["brief_revision"]
                 if mediate_blocked:
@@ -990,8 +1019,12 @@ class Flow:
             context["batch_acceptance"] = batch
             context["instruction"] += (
                 " The authorized installed check is required at Batch Test Acceptor on disposable. "
-                "Use the saved failing regression. Report passed to Coder when it proves the baseline gap. "
-                "The batch scenario will be prepared and reviewed for the combined candidate.")
+                "Use the saved failing regression. Export one additional artifact containing the Python "
+                "test program when you can author it now. The program reads one JSON binding line on stdin, "
+                "can send JSON-line requests to the disposable broker and must emit the assertion result list. "
+                "Read flow/acceptance_program.py for the protocol. "
+                "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
+                "finish any deferred test steps when the combined candidate is running.")
         elif stage == "Tester":
             context["instruction"] += (
                 " When reporting passed, export exactly one additional artifact with the case's installed check recipe."
@@ -1027,6 +1060,12 @@ class Flow:
             context["installed_tester"] = latest["Tester"]["installed_tester"]
             context["candidate_patch"] = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
             if context["installed_tester"].get("batch_acceptance"):
+                program = context["installed_tester"]["batch_acceptance"].get("program")
+                if program:
+                    entry = next(e for e in latest["Tester"]["exports"] if e["id"] == program["invocation"])
+                    evidence[entry["id"]] = entry
+                    context["evidence"].append(entry.copy())
+                    context["instruction"] += " Independently read the Tester program and include program_sha256 in your approval."
                 context["instruction"] += (
                     " Review the saved batch acceptance plan and the exact patch with the original regression. "
                     "On pass, report JSON with batch_plan (the Mediator report ID), patch (the full artifact reference), "
@@ -1083,6 +1122,14 @@ class Flow:
                     result["installed_baseline"] = original
             if passed:
                 batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
+                if batch:
+                    programs = installed.exported(result, "artifact.put.v1", lambda entry:
+                        installed.reference(entry["result"],64*1024)
+                        and entry["result"] != original["regression"])
+                    if len(programs) > 1:
+                        raise installed.HandoffError("Tester", "Export only one installed test program.")
+                    if programs:
+                        batch = {**batch, "program":programs[0]["result"]}
                 result["installed_tester"] = {
                     "original": original, "recipe": None if batch else installed.recipe_reference(result, original),
                     **({"batch_acceptance":batch} if batch else {}),
@@ -1212,16 +1259,22 @@ class Flow:
             self.db.execute("UPDATE issues SET state='blocked', detail=? WHERE id=?",(reason,issue["id"]))
 
 
-def compact_handoff(context, history, evidence):
+def compact_handoff(context, history, evidence, *, occurrence=None):
     def fits():
         return len(encode(context).encode("utf-8")) <= 16000
 
     if fits():
         return
+    overflow = json.loads(encode(context)) if occurrence else None
     context["instruction"] += (
         " Read the referenced reports with receipt.inspect.v1 for complete findings before acting."
         " Inspect earlier owner decision references to read their full case_continuation answers."
     )
+    if occurrence:
+        context["handoff_overflow"] = occurrence
+        context["instruction"] += (
+            " Inspect the handoff_overflow occurrence with receipt.inspect.v1 for the stored handoff."
+        )
     context["evidence"] = [{"id":entry["id"],"tool":entry["tool"]} for entry in evidence.values()]
     if "case_owner_decisions" in context:
         decisions = context["case_owner_decisions"]
@@ -1236,7 +1289,7 @@ def compact_handoff(context, history, evidence):
         evidence[entry["receipt"]] = {"id":entry["receipt"],"tool":"case.report.v1"}
     for entry in history:
         if fits():
-            return
+            return overflow
         prior = context["history"][entry["stage"]]
         receipt = entry.get("report_id")
         if receipt and prior.get("receipt") == receipt and "detail" in prior:
@@ -1249,8 +1302,15 @@ def compact_handoff(context, history, evidence):
         latest = context["case_addenda"][-1]
         latest.pop("decision",None)
         evidence[latest["receipt"]] = {"id":latest["receipt"],"tool":"case.report.v1"}
+    if not fits() and overflow:
+        for key in ("evidence", "history", "case_owner_decisions", "case_addenda",
+                    "compile_diagnostic", "installed_verification", "reviewed_release_suite", "open_batches"):
+            if fits():
+                break
+            context.pop(key, None)
     if not fits():
         raise ValueError("required handoff fields exceed the assignment context limit")
+    return overflow
 
 
 def resolve(value, history):

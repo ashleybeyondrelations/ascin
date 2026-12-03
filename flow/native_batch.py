@@ -12,13 +12,14 @@ import installed_checks as installed
 import originating_thread as thread
 import runtime_install as runtime
 import batch_scenario
+import acceptance_program
 from ascin_flow import Client, digest, encode
 from native_release import invoke, snapshot_input
 from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read
 
 
 OPERATIONS = {
-    "disposable": {"batch-compose", "batch-migration-source", "batch-baselines", "batch-runtime", "batch-readiness", "batch-prepare", "batch-verify"},
+    "disposable": {"batch-compose", "batch-migration-source", "batch-baselines", "batch-runtime", "batch-readiness", "batch-prepare", "batch-verify", "batch-test-program"},
     "production": {"batch-generation", "batch-runtime", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
 }
 MAIN = "refs/heads/main"
@@ -158,6 +159,7 @@ class BatchTargets:
             "batch-generation": self.generation, "batch-compose": self.compose, "batch-migration-source":self.migration_source,
             "batch-baselines": self.baselines, "batch-runtime":self.activate_runtime,
             "batch-readiness": self.readiness,
+            "batch-test-program": self.test_program,
             "batch-prepare": self.prepare,
             "batch-verify": self.verify, "batch-publish": self.publish,
             "batch-promote": self.promote, "batch-recover": self.recover, "batch-clean": self.clean,
@@ -561,14 +563,16 @@ class BatchTargets:
             steps = decoded["steps"]
             if any(step["operation"] == "fixture.handoff-marker.v1" for step in steps):
                 raise ValueError("the individual handoff rehearsal marker cannot prove batch behavior")
-            return {"recipe":ref, "steps":steps}, decoded.get("scenarios", {})
+            return {"recipe":ref, "steps":steps}, decoded.get("scenarios", {}), decoded.get("programs", [])
 
-        combined_recipe, scenarios = recipe(combined, "combined", combined=True)
+        combined_recipe, scenarios, programs = recipe(combined, "combined", combined=True)
         recipes = {"members":{}, "combined":combined_recipe}
         obligations = {member["issue"]:member["batch_acceptance"] for member in input["members"]
                        if member.get("batch_acceptance")}
-        if set(scenarios) != set(obligations):
+        if set(scenarios) & set(programs) or set(scenarios) | set(programs) != set(obligations):
             raise ValueError("the combined recipe must cover exactly the members with required batch scenarios")
+        if programs and not self.program_policy():
+            raise ValueError("disposable test programs require an enrolled fixture policy")
         utilities = self.scenario_utilities() if obligations else {}
         for member in input["members"]:
             issue = member["issue"]
@@ -594,9 +598,13 @@ class BatchTargets:
             if checks.get("batch_acceptance") != obligation:
                 raise ValueError("batch scenario was not carried from individual acceptance for " + issue)
             if obligation:
-                scenario = batch_scenario.prepare(scenarios[issue], obligation["plan"]["assertions"],
-                                                  self.policy.get("batch_scenario_actions", {}), utilities)
-                recipes["members"][issue] = {"batch_acceptance":obligation, "scenario":scenario}
+                binding = {"batch_acceptance":obligation}
+                if issue in programs:
+                    binding["program"] = obligation.get("program")
+                else:
+                    binding["scenario"] = batch_scenario.prepare(scenarios[issue], obligation["plan"]["assertions"],
+                                                              self.policy.get("batch_scenario_actions", {}), utilities)
+                recipes["members"][issue] = binding
             else:
                 recipes["members"][issue] = recipe(checks["recipe"], "m-"+digest(issue)[:20])[0]
         launchers = {side:self.launcher_for(self.native.hosts[side], baseline["schema_version"], schema)
@@ -608,7 +616,8 @@ class BatchTargets:
                 **({"runtime_baselines":runtime_baselines} if runtime_baselines else {}),
                 "flow_runtime":component,
                 "combined_recipe":combined,"recipes":recipes,"disposable":disposable,
-                "schema_version":schema,"migration_paths":paths,"runner_policy_sha256":digest(reads)}
+                "schema_version":schema,"migration_paths":paths,"runner_policy_sha256":digest(reads),
+                **({"program_policy_sha256":digest(self.program_policy())} if programs else {})}
 
     def prepare(self, ident, input, batch):
         folder = self.plan_path(batch)
@@ -688,6 +697,8 @@ class BatchTargets:
                 plan["runner_policy_sha256"]=approved["runner_policy_sha256"]
                 if "runtime_baselines" in approved:
                     plan["runtime_baselines"] = approved["runtime_baselines"]
+                if "program_policy_sha256" in approved:
+                    plan["program_policy_sha256"] = approved["program_policy_sha256"]
             write_once(folder,plan)
         if any(plan[k]!=input[k] for k in ("source","membership_sha256")):
             raise ValueError("batch plan differs from the frozen request")
@@ -801,10 +812,15 @@ class BatchTargets:
         combined = (run_recipe(batch["id"], recipes["combined"]) if recipes else
                     self.acceptance(api,self.policy["combined_probes"],values))
         results={}
+        deferred={}
         for member in input["members"]:
             issue=member["issue"]
             binding = recipes["members"][issue] if recipes else {}
             if binding.get("batch_acceptance"):
+                if "program" in binding:
+                    deferred[issue] = binding
+                    results[issue] = {"passed":True,"regression":plan["regressions"][issue],"deferred":True}
+                    continue
                 scenario = binding["scenario"]
                 reviewed = batch_scenario.prepare(scenario["steps"], binding["batch_acceptance"]["plan"]["assertions"],
                                                   self.policy.get("batch_scenario_actions", {}),
@@ -836,8 +852,46 @@ class BatchTargets:
                   "release":release,"install_proof":install_proof,"member_results":results}
         if "flow_runtime" in plan:
             verified["flow_runtime"] = self.verify_runtime(api,plan["flow_runtime"],selected,batch)
+        if deferred:
+            verified["deferred_programs"] = deferred
         write_once(self.plan_path(batch).with_name("verified.json"),verified)
         return verified
+
+    def program_policy(self):
+        explicit = self.policy.get("test_programs")
+        if explicit:
+            return explicit
+        path = self.host/"flow"/thread.DISPOSABLE_SETUP/"programs.json"
+        return read(path) if path.is_file() else None
+
+    def test_program(self, ident, input, batch):
+        plan = read(self.plan_path(batch))
+        verified = batch["proof"]["verify"]
+        issue, ref = input["member"], input["recipe"]
+        if input["verification"] != verified["id"] or issue not in verified["result"]["deferred_programs"]:
+            raise ValueError("test program must belong to the verified disposable batch")
+        policy = self.program_policy()
+        if not policy or digest(policy) != plan.get("program_policy_sha256"):
+            raise ValueError("disposable program policy differs from the reviewed policy")
+        selection_id = plan.get("activation",batch["proof"]["prepare"]["id"])
+        api, selection = self.current(self.host,selection_id)
+        observed = api.call("GET","/hub")
+        if selection != batch["proof"]["prepare"]["result"]["selected"] or observed["hub"] != policy["hub"]:
+            raise ValueError("test program requires the exact verified disposable target and hub")
+        job = "batch-program-"+digest(ident)[:26]
+        self.open(job,"ascin.case.v1")
+        source = self.native.read_probe_artifact(job,ref,"recipe","Batch Test Acceptor").decode()
+        member = next(member for member in batch["members"] if member["issue"] == issue)
+        binding = {"issue":issue,"batch":batch["id"],"hub":observed["hub"],"target":selection,"recipe":ref}
+        ledger = self.plan_path(batch).parent/"programs"/ident
+        broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
+                                      restart_unit=self.runtime_policy()["unit"] if policy.get("restart") else None)
+        steps = acceptance_program.run(source,binding,member["batch_acceptance"]["plan"]["assertions"],
+                                       execute=broker.execute,retain=write_once,directory=ledger)
+        if self.current(self.host,selection_id)[1] != selection:
+            raise ValueError("disposable changed while the test program ran")
+        return {"member":issue,"verification":verified["id"],"passed":True,
+                "batch_acceptance":{"binding":member["batch_acceptance"],"target":selection,"recipe":ref,"steps":steps}}
 
     def publish(self, ident, input, batch):
         verified=batch["proof"]["verify"]

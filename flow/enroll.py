@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import time
 
-from ascin_flow import Client, batch_definitions, batch_route, encode
+from ascin_flow import Client, PROGRAM_ACCEPTOR, batch_definitions, batch_route, encode
 import originating_thread as thread
 import provisioner_wake as provisioner
 
@@ -41,6 +41,7 @@ DISPOSABLE_BATCH_OPERATIONS = {
     "batch-baselines": {"batch": "string", "source": "string"},
     "batch-readiness": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
     "batch-prepare": {"batch": "string", "source": "string", "membership_sha256": "string", "members": "array"},
+    "batch-test-program": {"batch":"string","member":"string","verification":"string","recipe":"object"},
     "batch-verify": {"batch": "string", "source": "string", "deployment": "string",
                      "artifact_sha256": "string", "membership_sha256": "string", "members": "array"},
 }
@@ -228,6 +229,14 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
                 participant(node["worker"], role, RECEIVER)
                 put("/dispatch-grants/flow-route/" + node["worker"])
                 enrolled.add(role)
+        node = PROGRAM_ACCEPTOR
+        register({"kind":"scoped-role","id":node["role"],"definition":{
+            "name":"Batch Test Acceptor","purpose":node["instruction"],"handoff":"Return verified program receipts.",
+            "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
+            "profile":node["profile"],"completion":"case.report.v1",
+            "actions":["source.read.v1","receipt.inspect.v1","artifact.read.v1","artifact.put.v1","case.report.v1"]}})
+        participant(node["worker"],node["role"],RECEIVER)
+        put("/dispatch-grants/flow-route/"+node["worker"])
     for name,existing in (("Batcher","Mediator"),("Production-Acceptor","Acceptor"),
                           ("Production-Deployer","Deployer")):
         if any(v.get("role")==name.lower()+".flow.v1" for v in route["steps"].values()):

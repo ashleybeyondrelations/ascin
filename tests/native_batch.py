@@ -19,6 +19,57 @@ def git(repo, *args):
 
 
 class BatchNative(unittest.TestCase):
+    def test_one_program_runner_uses_different_recipes_and_reconciles_replay(self):
+        from acceptance_program import run
+
+        for assertion, operations in (("denied",[("wrong-user",403)]),("one-notice",[("before",1),("after",1)])):
+            with self.subTest(assertion=assertion), tempfile.TemporaryDirectory() as directory:
+                program = (
+                    "import json,sys\n"
+                    "binding=json.loads(sys.stdin.readline())\n"
+                    "assert binding['binding']['release']=='disposable'\n"
+                    f"operations={operations!r}\n"
+                    "for name,expected in operations:\n"
+                    " print(json.dumps({'id':name,'operation':'fixture'}))\n"
+                    " assert json.loads(sys.stdin.readline())['value']==expected\n"
+                    f"print(json.dumps({{'assertions':[{{'id':{assertion!r},'passed':True,"
+                    "'evidence':[name for name,_ in operations]}]}))\n"
+                )
+                recorded = []
+                def execute(invocation, request):
+                    recorded.append(invocation)
+                    return {"value":dict(operations)[request["id"]]}
+                for _ in range(2):
+                    results = run(program,{"release":"disposable"},[assertion],execute=execute,
+                                  retain=write_once,directory=Path(directory))
+                    self.assertEqual(results[0]["id"],assertion)
+                    self.assertEqual(len(results[0]["receipts"]),len(operations))
+                self.assertEqual(len(recorded),len(operations))
+
+    def test_release_receipt_delivers_without_the_stage_watcher(self):
+        from native_receiver import DisposablePreparation
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            preparation = object.__new__(DisposablePreparation)
+            preparation.production = directory/"controller"
+            preparation.staging = directory/"absent-mirror"
+            preparation.host = directory/"disposable"
+            evidence, data = b"release evidence", b"reviewed executable"
+            manifest, binary = hashlib.sha256(evidence).hexdigest(), hashlib.sha256(data).hexdigest()
+            receipt = {"release_evidence_sha256":manifest,"artifact_sha256":binary}
+            for folder, name, contents in (("releases",manifest+".json",evidence),("artifacts",binary,data)):
+                path = preparation.production/folder/name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(contents)
+                path.chmod(0o700)
+            preparation.transfer_staged(receipt)
+            preparation.transfer_staged(receipt)
+            self.assertEqual((preparation.host/"artifacts"/binary).read_bytes(),data)
+            (preparation.host/"artifacts"/binary).write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError,"differs from its release receipt"):
+                preparation.transfer_staged(receipt)
+
     def test_publish_only_the_composed_fast_forward_and_reconcile(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)

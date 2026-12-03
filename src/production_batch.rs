@@ -26,6 +26,7 @@ const BASELINES: &str = "maintenance.batch-baselines.v1";
 const READINESS: &str = "maintenance.batch-readiness.v1";
 const PREPARE: &str = "maintenance.batch-prepare.v1";
 const VERIFY: &str = "maintenance.batch-verify.v1";
+const TEST_PROGRAM: &str = "maintenance.batch-test-program.v1";
 const PUBLISH: &str = "maintenance.batch-publish.v1";
 const PROMOTE: &str = "maintenance.batch-promote.v1";
 const CLEAN: &str = "maintenance.batch-clean.v1";
@@ -35,12 +36,12 @@ const TERMINAL: &str = "'accepted','recovered','rejected'";
 
 pub(crate) fn disposable_reserved(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM production_batches
-        WHERE stage IN ('migration-baselines','planning-migration','migration-source','disposable-readiness','planning-review','prepare','disposable-runtime','verify','combined-accepting','planning-disposable-repair') AND json_type(request,'$.batch_job')='text')",
+        WHERE stage IN ('migration-baselines','planning-migration','migration-source','disposable-readiness','planning-review','prepare','disposable-runtime','verify','combined-accepting','acceptance-testing','planning-disposable-repair') AND json_type(request,'$.batch_job')='text')",
         [], |r| r.get(0))
 }
 
 pub(crate) fn reserved(tool: &str) -> bool {
-    matches!(tool, GENERATION | COMPOSE | COMPOSE_V2 | MIGRATION_SOURCE | RUNTIME | BASELINES | READINESS | PREPARE | VERIFY | PUBLISH | PROMOTE | RECOVER | CLEAN)
+    matches!(tool, GENERATION | COMPOSE | COMPOSE_V2 | MIGRATION_SOURCE | RUNTIME | BASELINES | READINESS | PREPARE | VERIFY | TEST_PROGRAM | PUBLISH | PROMOTE | RECOVER | CLEAN)
 }
 
 #[derive(Deserialize)]
@@ -265,6 +266,8 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
             Some(("migrator","batch-migrator.flow.v1","migration-baselines")),
         "planning-migration" => Some(("migrator","batch-migrator.flow.v1","compose")),
         "planning-disposable-repair" => Some(("test_deployer","batch-test-deployer.flow.v1","disposable_failure")),
+        "combined-accepting" if batch["proof"]["verify"]["result"]["deferred_programs"].is_object() =>
+            Some(("accept_combined","batch-test-acceptor.flow.v2","verify")),
         "combined-accepting" => Some(("accept_combined","batch-test-acceptor.flow.v1","verify")),
         "planning-recovery" => Some(("installer","batch-installer.flow.v1","recovery_failure")),
         _ => None,
@@ -273,7 +276,7 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
 
 pub(crate) fn is_batch_role(role: &str) -> bool {
     matches!(role,"batch-implementer.flow.v1"|"batch-implementer.flow.v2"|"batch-reviewer.flow.v1"|"batch-migrator.flow.v1"|"batch-migrator.flow.v2"|
-        "batch-test-acceptor.flow.v1"|"batch-test-deployer.flow.v1"|"batch-installer.flow.v1")
+        "batch-test-acceptor.flow.v1"|"batch-test-acceptor.flow.v2"|"batch-test-deployer.flow.v1"|"batch-installer.flow.v1")
 }
 
 pub async fn eligible(
@@ -589,6 +592,11 @@ fn decision_id(batch: &Value, step: &str, prior: &str) -> String {
             return operation_id(id, step, &format!("{prior}:{report}"));
         }
     }
+    if step == "accept_combined" {
+        if let Some(report) = batch["proof"]["program_request"]["report"].as_str() {
+            return operation_id(id, step, &format!("{prior}:{report}"));
+        }
+    }
     operation_id(id, step, prior)
 }
 
@@ -666,6 +674,8 @@ fn call(
         batch["proof"]["disposable_retries"][stage].as_str().unwrap_or("")
     } else if stage=="cleanup" {
         batch["proof"]["cleanup_request"].as_str().unwrap_or("")
+    } else if stage == "acceptance-testing" {
+        batch["proof"]["program_request"]["report"].as_str().unwrap_or("")
     } else {
         ""
     };
@@ -678,7 +688,7 @@ fn call(
         };
     }
     let (job, revision) = if stage == "disposable-runtime"
-        || matches!(tool, COMPOSE | COMPOSE_V2 | MIGRATION_SOURCE | BASELINES | READINESS | PREPARE | VERIFY) {
+        || matches!(tool, COMPOSE | COMPOSE_V2 | MIGRATION_SOURCE | BASELINES | READINESS | PREPARE | VERIFY | TEST_PROGRAM) {
         (DISPOSABLE_JOB, &batch["disposable_revision"])
     } else {
         (PRODUCTION_JOB, &batch["production_revision"])
@@ -855,6 +865,10 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
             )).collect::<Map<_, _>>());
         }
     }
+    if batch["stage"] == "combined-accepting" && batch["proof"]["verify"]["result"]["deferred_programs"].is_object() {
+        evidence["programs"] = batch["proof"]["verify"]["result"]["deferred_programs"].clone();
+        evidence["program_results"] = batch["proof"]["program_results"].clone();
+    }
     Ok(evidence)
 }
 
@@ -908,6 +922,50 @@ fn has_batch_acceptance_evidence(member: &Value, check: &Value, selected: &Value
                 }))
 }
 
+fn requested_program(db: &Connection, batch: &Value, occurrence: &str, outcome: &Value)
+    -> Result<Option<(String, Value)>, HttpError>
+{
+    let Some(request) = outcome["detail"].as_str().and_then(|detail| decode(detail).ok()) else {
+        return Ok(None);
+    };
+    let Some(issue) = request["test_member"].as_str() else { return Ok(None); };
+    let approved = &batch["proof"]["verify"]["result"]["deferred_programs"][issue];
+    if request.as_object().is_none_or(|fields| fields.len()!=2) || !approved.is_object()
+        || batch["proof"]["program_results"][issue]["state"] == "succeeded"
+    {
+        return Ok(None);
+    }
+    let reference = &request["recipe"];
+    if !reference.is_object() || !hex(&reference["sha256"], &[64])
+        || reference["size"].as_u64().is_none_or(|size| size == 0 || size > 65536)
+        || reference["invocation"].as_str().is_none_or(|id| validate_id(id).is_err())
+        || reference == &batch["proof"]["program_results"][issue]["recipe"]
+    {
+        return Ok(None);
+    }
+    if approved["program"] != *reference
+        && reported_artifact(db, occurrence, outcome, 65536)?.as_ref() != Some(reference)
+    {
+        return Ok(None);
+    }
+    Ok(Some((issue.to_owned(), reference.clone())))
+}
+
+fn program_evidence(db: &Connection, batch: &Value, occurrence: &str, outcome: &Value)
+    -> Result<bool, HttpError>
+{
+    if let Some(programs) = batch["proof"]["verify"]["result"]["deferred_programs"].as_object() {
+        for issue in programs.keys() {
+            let proof = &batch["proof"]["program_results"][issue];
+            let Some(id) = proof["id"].as_str() else { return Ok(false); };
+            if proof["state"] != "succeeded" || !inspected(db,occurrence,outcome,id)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Result<(), HttpError> {
     let id = batch["id"].as_str().ok_or_else(missing)?.to_owned();
     let stage = batch["stage"].as_str().ok_or_else(missing)?.to_owned();
@@ -928,7 +986,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         }
         return set(db, batch, "generation", "");
     }
-    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "migration-source" | "disposable-readiness" | "planning-review" | "prepare" | "disposable-runtime" | "verify" | "planning-disposable-repair" | "combined-accepting" | "publication-readiness" | "publish" | "promote")
+    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "migration-source" | "disposable-readiness" | "planning-review" | "prepare" | "disposable-runtime" | "verify" | "planning-disposable-repair" | "combined-accepting" | "acceptance-testing" | "publication-readiness" | "publish" | "promote")
         && member_cancelled(db, &stage, batch)?
     {
         return set(db, batch, "rejected", "selected issue cancelled before production dispatch");
@@ -948,6 +1006,16 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             Some((state,Some(report),Some(raw))) if state=="succeeded" => {
                 let outcome=decode(&raw)?;
                 let mut passed=outcome["outcome"]=="passed" && inspected(db,&occurrence,&outcome,&reference)?;
+                if key == "accept_combined" && role == "batch-test-acceptor.flow.v2" {
+                    if outcome["outcome"] == "blocked" && inspected(db,&occurrence,&outcome,&reference)? {
+                        if let Some((member, recipe)) = requested_program(db,batch,&occurrence,&outcome)? {
+                            batch["proof"]["program_request"] = json!({"member":member,"recipe":recipe,
+                                "report":report,"parent":occurrence});
+                            return set(db,batch,"acceptance-testing","Batch Test Acceptor requested a disposable program");
+                        }
+                    }
+                    passed &= program_evidence(db,batch,&occurrence,&outcome)?;
+                }
                 let mut decision = json!({"report":report,"outcome":outcome});
                 if key == "plan_checks" && outcome["outcome"] == "blocked"
                     && inspected(db, &occurrence, &outcome, &reference)?
@@ -1100,6 +1168,8 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             "component":prepared["result"]["component"]})),
         "verify" => (VERIFY, json!({"batch":id,"source":source,"deployment":prepared["id"],
             "artifact_sha256":prepared["result"]["artifact_sha256"],"membership_sha256":manifest,"members":batch["members"]})),
+        "acceptance-testing" => (TEST_PROGRAM, json!({"batch":id,"member":batch["proof"]["program_request"]["member"],
+            "verification":verified["id"],"recipe":batch["proof"]["program_request"]["recipe"]})),
         "publish" => (PUBLISH, json!({"batch":id,"source":source,
             "expected_main":batch["request"]["expected_main"],"artifact_sha256":artifact,
             "disposable_verification":verified["id"],"release":verified["result"]["release"],
@@ -1235,6 +1305,18 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             && result["selection"] == prepared["result"]["selected"] => set(db,batch,"verify",""),
         "production-runtime" if success && result["component"] == prepared["result"]["component"]
             && result["selection"] == promotion["result"]["selected"] => set(db,batch,"observe",""),
+        "acceptance-testing" => {
+            let request = batch["proof"]["program_request"].clone();
+            let member = request["member"].as_str().ok_or_else(missing)?;
+            let binding = batch["members"].as_array().ok_or_else(missing)?
+                .iter().find(|candidate| candidate["issue"] == member).ok_or_else(missing)?;
+            let valid = success && result["member"] == member && result["verification"] == verified["id"]
+                && result["passed"] == true && has_batch_acceptance_evidence(binding,result,
+                    &prepared["result"]["selected"],&request["recipe"]);
+            batch["proof"]["program_results"][member] = json!({
+                "id":receipt["id"],"recipe":request["recipe"],"state":if valid {"succeeded"} else {"failed"}});
+            set(db,batch,"combined-accepting",if valid {""} else {"Disposable program did not pass; inspect its receipt"})
+        }
         "verify" if success && result["commit"] == source && result["verified"] == true
             && result["membership_sha256"] == manifest
             && result["artifact_sha256"] == prepared["result"]["artifact_sha256"]
@@ -1257,9 +1339,19 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                         let members=batch["members"].as_array().expect("validated members");
                         results.len()!=members.len() || members.iter().any(|member| {
                             member["issue"].as_str().and_then(|key|results.get(key))
-                                .is_none_or(|check|check["passed"]!=true
-                                    || !has_batch_acceptance_evidence(member, check, &prepared["result"]["selected"],
-                                        &batch["proof"]["disposable-readiness"]["result"]["combined_recipe"]))
+                                .is_none_or(|check|{
+                                    let readiness = &batch["proof"]["disposable-readiness"]["result"];
+                                    let issue = member["issue"].as_str().unwrap_or_default();
+                                    let binding = &readiness["recipes"]["members"][issue];
+                                    let deferred = &result["deferred_programs"][issue];
+                                    check["passed"]!=true || if binding.get("program").is_some() {
+                                        check["deferred"] != true || deferred != binding
+                                            || binding["batch_acceptance"] != member["batch_acceptance"]
+                                    } else {
+                                        !deferred.is_null() || !has_batch_acceptance_evidence(member,check,
+                                            &prepared["result"]["selected"],&readiness["combined_recipe"])
+                                    }
+                                })
                         })
                     })
                 {
@@ -1364,6 +1456,12 @@ pub async fn advance(
             "occurrence":decision_id(&updated,key,&reference)});
         if key == "plan_checks" && updated["proof"]["utility_parent"].is_string() {
             updated["decision"]["parent"] = updated["proof"]["utility_parent"].clone();
+        }
+        if key == "accept_combined" && updated["proof"]["verify"]["result"]["deferred_programs"].is_object() {
+            updated["decision"]["programs"] = true.into();
+            if updated["proof"]["program_request"]["parent"].is_string() {
+                updated["decision"]["parent"] = updated["proof"]["program_request"]["parent"].clone();
+            }
         }
         if versioned(&updated) {
             updated["decision"]["evidence"] = batch_evidence(&tx, &updated)?;
@@ -1499,6 +1597,7 @@ pub(crate) fn decision_context(
     definition:&str,
     instructions: &str,
     worker: &str,
+    overflow: Option<&Value>,
 ) -> Result<Option<String>,HttpError> {
     let context: Value=decode(instructions)?;
     let id=context["batch"].as_str().ok_or_else(forbidden)?;
@@ -1516,7 +1615,9 @@ pub(crate) fn decision_context(
         return Ok(None);
     }
     let evidence = batch_evidence(db, &batch)?;
-    if context["batch_evidence"] != evidence {
+    let evidence_in_handoff = overflow.filter(|_| context["handoff_overflow"] == occurrence)
+        .unwrap_or(&context);
+    if evidence_in_handoff["batch_evidence"] != evidence {
         return Err(forbidden());
     }
     let mut references = required_inspections(&batch, key);
@@ -1524,7 +1625,7 @@ pub(crate) fn decision_context(
         for reference in [ &member["publication"], &member["acceptance"], &member["verification"],
             &member["regression"]["invocation"], &member["recipe"]["invocation"],
             &member["probe_result"]["invocation"], &member["review_check"],
-            &member["batch_acceptance"]["mediator"]["report"] ] {
+            &member["batch_acceptance"]["mediator"]["report"], &member["batch_acceptance"]["program"]["invocation"] ] {
             if let Some(id) = reference.as_str() {
                 references.push(id.to_owned());
             }
@@ -1552,8 +1653,15 @@ pub(crate) fn decision_context(
             }
         }
     }
+    if let Some(programs) = evidence["program_results"].as_object() {
+        for program in programs.values() {
+            if let Some(id) = program["id"].as_str() {
+                references.push(id.to_owned());
+            }
+        }
+    }
     for id in references {
-        db.execute("INSERT OR IGNORE INTO handoffs SELECT id,?2 FROM calls WHERE id=?1 AND state='succeeded'",
+        db.execute("INSERT OR IGNORE INTO handoffs SELECT id,?2 FROM calls WHERE id=?1 AND state IN ('succeeded','failed')",
             params![id,worker]).map_err(internal)?;
     }
     let source = if key == "repair" { Some(issue) } else { evidence["compose"].as_str() };
@@ -1563,12 +1671,16 @@ pub(crate) fn decision_context(
 pub(crate) fn authorized_utility_replan(db: &Connection, occurrence: &str, issue: &str,
     role: &str, parent: &str, instructions: &str) -> Result<bool, HttpError>
 {
-    if role != "batch-implementer.flow.v2" {
+    if !matches!(role,"batch-implementer.flow.v2"|"batch-test-acceptor.flow.v2") {
         return Ok(false);
     }
     let context: Value = decode(instructions)?;
     let Some(id) = context["batch"].as_str() else { return Ok(false); };
     let Some(batch) = get_in(db, id)? else { return Ok(false); };
+    if role == "batch-test-acceptor.flow.v2" {
+        return Ok(batch["stage"] == "combined-accepting" && batch["proof"]["program_request"]["parent"] == parent
+            && batch["proof"]["verify"]["id"] == issue && decision_id(&batch,"accept_combined",issue) == occurrence);
+    }
     Ok(batch["stage"] == "planning-checks" && batch["proof"]["utility_parent"] == parent
         && batch["proof"]["compose"]["id"] == issue && decision_id(&batch, "plan_checks", issue) == occurrence)
 }
@@ -1714,6 +1826,20 @@ mod tests {
         check["batch_acceptance"]["target"] = target.clone();
         check["batch_acceptance"]["steps"][1]["receipts"] = json!([]);
         assert!(!has_batch_acceptance_evidence(&member,&check,&target,&recipe));
+    }
+
+    #[test]
+    fn deferred_program_uses_reviewed_tester_input_and_holds_until_receipts() {
+        let db = Connection::open_in_memory().unwrap();
+        let recipe = json!({"invocation":"tester-program","sha256":"a".repeat(64),"size":105});
+        let request = json!({"outcome":"blocked","detail":json!({"test_member":"callback","recipe":recipe}).to_string()});
+        let batch = json!({"proof":{"verify":{"result":{"deferred_programs":{"callback":{"program":recipe}}}}}});
+        assert_eq!(requested_program(&db,&batch,"acceptor",&request).unwrap(),
+            Some(("callback".into(),recipe.clone())));
+        assert!(!program_evidence(&db,&batch,"acceptor",&request).unwrap());
+        let unapproved = json!({"outcome":"blocked",
+            "detail":json!({"test_member":"other-case","recipe":recipe}).to_string()});
+        assert!(requested_program(&db,&batch,"acceptor",&unapproved).unwrap().is_none());
     }
 
     #[test]

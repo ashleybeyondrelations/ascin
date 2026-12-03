@@ -56,6 +56,22 @@ def install_staged_file(source, destination, expected):
         temporary.replace(destination)
 
 
+def deliver_staged_file(controller, mirror, host, folder, name, digest):
+    """Deliver the stage receipt's file directly from its enrolled controller."""
+    destination = host/folder/name
+    source = controller/folder/name
+    if not source.is_file():
+        source = mirror/folder/name
+    try:
+        install_staged_file(source, destination, digest)
+    except FileNotFoundError as error:
+        raise TimeoutError(f"waiting for staged {folder}/{name} from the enrolled controller") from error
+    except ValueError as error:
+        raise ValueError(f"staged {folder}/{name} differs from its release receipt") from error
+    if folder == "artifacts" and not os.access(destination, os.X_OK):
+        raise ValueError(f"staged executable {name} lost its executable permissions")
+
+
 def launcher_selection(host):
     path = host/"launcher-selection.json"
     return read(path) if path.exists() else {"generation":0,"pending":None,"default":None,"trials":{}}
@@ -77,7 +93,7 @@ def compatible_launcher(host, current, target):
     return selected if current in supports and target in supports else None
 
 
-def prepare_disposable_launcher(core, host, staging, key, publication, commit, current, target):
+def prepare_disposable_launcher(core, host, staging, key, publication, commit, current, target, *, controller=None):
     run = "disposable-launcher-" + digest(publication)[:26]
     selected = compatible_launcher(host, current, target)
     if selected is not None:
@@ -99,7 +115,8 @@ def prepare_disposable_launcher(core, host, staging, key, publication, commit, c
     artifact = staged["result"]["artifact_sha256"]
     if not re.fullmatch(r"[0-9a-f]{64}", artifact) or artifact != built["artifact_sha256"]:
         raise ValueError("staged launcher differs from the reviewed build")
-    archive = staging/"launcher-artifacts"/artifact
+    deliver_staged_file(controller or staging, staging, host, "launcher-artifacts", artifact, artifact)
+    archive = host/"launcher-artifacts"/artifact
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != artifact:
             raise ValueError("launcher archive differs from its stage receipt")
@@ -110,7 +127,6 @@ def prepare_disposable_launcher(core, host, staging, key, publication, commit, c
             manifest = json.loads(bundle.read("launcher.json"))
     if any(schema not in manifest["coordinator_schemas"] for schema in (current,target)):
         raise installed.HandoffError("Coder", f"Reviewed launcher must support schemas {current} and {target}.")
-    install_staged_file(archive, host/"launcher-artifacts"/artifact, artifact)
     selection = launcher_selection(host)
     saved = selection["trials"].get(run)
     config = read(host/"host.json")
@@ -226,7 +242,7 @@ class DisposablePreparation:
         if stage["artifact_sha256"] != receipt["artifact_sha256"] or stage["commit"] != receipt["commit"]:
             raise ValueError("fresh release differs from the independently reviewed build")
         launcher = prepare_disposable_launcher(self.clients[0],self.host,self.staging,self.key,
-                    publication,receipt["commit"],previous["schema_version"],schema)
+                    publication,receipt["commit"],previous["schema_version"],schema,controller=self.production)
         self.pool.stage_launcher(host,launcher["launcher_sha256"])
         self.transfer_staged(stage,host)
         database_sha = self.pool.initialize(host,stage["artifact_sha256"],schema)
@@ -242,10 +258,7 @@ class DisposablePreparation:
             raise ValueError("invalid staged release or artifact digest")
         for folder, name, checksum in (("artifacts",artifact,artifact),
                                       ("releases",evidence+".json",evidence)):
-            try:
-                install_staged_file(self.staging/folder/name,host/folder/name,checksum)
-            except ValueError as error:
-                raise ValueError(f"staged {folder}/{name} differs from its release receipt") from error
+            deliver_staged_file(self.production, self.staging, host, folder, name, checksum)
 
     def package(self, directory, publication, receipt, issue, *, attempt=None, checks=None, raw_recipe=None):
         config = self.policy
@@ -321,7 +334,8 @@ class DisposablePreparation:
             stage["schema_observation"] = schema_proof
             if changes_schema:
                 stage["launcher"] = prepare_disposable_launcher(self.clients[0], self.host, self.staging,
-                    self.key, publication, receipt["commit"], previous["schema_version"], schema)
+                    self.key, publication, receipt["commit"], previous["schema_version"], schema,
+                    controller=self.production)
         self.transfer_staged(stage,host)
         signed = {
             "version": 1, "action": "activate", "transaction_id": "test-" + digest(publication)[:40],

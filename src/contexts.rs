@@ -97,6 +97,19 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
             return Err("receipt outside job authority".into());
         }
         let mut receipt = json!(store::receipt(&tx, id)?.ok_or("receipt unavailable")?);
+        if assignment == Some(id) {
+            let overflow: Option<(String, Option<String>)> = tx.query_row(
+                "SELECT json_extract(o.request,'$.handoff_overflow'),s.source_set
+                 FROM occurrences o JOIN calls origin ON origin.id=o.issue
+                 LEFT JOIN job_source_sets s ON s.job=origin.job
+                 WHERE o.id=? AND json_type(o.request,'$.handoff_overflow')='object'",
+                [id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((content, source_set)) = overflow {
+                receipt["handoff_overflow"] = json!({"case_source_set":source_set,
+                    "content":serde_json::from_str::<serde_json::Value>(&content)?});
+            }
+        }
         if let Some(assignment) = assignment.filter(|_| shared) {
             let continuation: Option<String> = tx.query_row(
                 "SELECT n.answer FROM continuations n
