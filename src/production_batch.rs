@@ -698,6 +698,26 @@ fn requested_utility(batch: &Value, outcome: &Value) -> Option<MissingUtility> {
     Some(request)
 }
 
+fn available_utility(db: &Connection, batch: &Value, tool: &str) -> Result<Option<Value>, HttpError> {
+    let Some(approved) = utility_catalog(db)?.remove(tool) else { return Ok(None) };
+    let dependency = &batch["proof"]["utility_requests"][tool];
+    if let Some(case) = dependency["case"].as_str() {
+        let Some(proposal) = reviewed_utility(db, case).map_err(internal)? else { return Ok(None) };
+        let candidate: Option<String> = db.query_row(
+            "SELECT candidate FROM tool_revisions WHERE id=?",
+            [approved["implementation"]["revision"].as_str().ok_or_else(missing)?],
+            |row| row.get(0)).optional().map_err(internal)?;
+        if approved["implementation"]["commit"] != proposal["commit"]
+            || candidate.as_deref() != proposal["check_receipt"].as_str() {
+            return Ok(None);
+        }
+    } else if dependency["implementation"].is_object()
+        && dependency["implementation"] != approved["implementation"] {
+        return Ok(None);
+    }
+    Ok(Some(approved))
+}
+
 fn request_utility(db: &Connection, batch: &mut Value, occurrence: &str, report: &str, utility: MissingUtility,
     recipe: Option<Value>) -> Result<(), HttpError>
 {
@@ -732,6 +752,15 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: &str, report:
     set(db, batch, "queued", &format!("Waiting for the validated disposable utility {}",utility.utility))
 }
 
+fn utility_operation_id(batch: &Value, id: &str, stage: &str, suffix: &str) -> String {
+    let epoch = batch["proof"]["utility_acceptance_return"].as_str().unwrap_or("");
+    let suffix = if !epoch.is_empty() && matches!(stage,
+        "disposable-readiness" | "prepare" | "disposable-runtime" | "verify" | "acceptance-testing") {
+        format!("{suffix}:{epoch}")
+    } else { suffix.to_owned() };
+    operation_id(id, stage, &suffix)
+}
+
 fn call(
     db: &Connection,
     batch: &Value,
@@ -764,9 +793,9 @@ fn call(
                 && retry["verification"] == batch["proof"]["verify"]["id"]
         });
     let invocation = if retrying_program {
-        operation_id(id, stage, &format!("{suffix}:read-retry"))
+        utility_operation_id(batch, id, stage, &format!("{suffix}:read-retry"))
     } else {
-        operation_id(id, stage, suffix)
+        utility_operation_id(batch, id, stage, suffix)
     };
     if let Some(receipt) = store::receipt(db, &invocation).map_err(internal)? {
         return match receipt.state.as_str() {
@@ -1102,9 +1131,39 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             if member_cancelled(db, &stage, batch)? {
                 return set(db, batch, "rejected", "selected issue cancelled while waiting for a utility");
             }
-            let approved = utility_catalog(db)?.remove(&tool).ok_or_else(missing)?;
+            let Some(approved) = available_utility(db, batch, &tool)? else {
+                let dependency = &batch["proof"]["utility_requests"][&tool];
+                if let Some(child) = dependency["case"].as_str() {
+                    let poll = batch["proof"]["utility_poll"].as_u64().unwrap_or(0);
+                    let status = operation_id(&id, "utility-status", &format!("{child}:{poll}"));
+                    if let Some(receipt) = store::receipt(db, &status).map_err(internal)? {
+                        if receipt.state == "succeeded" {
+                            let result = receipt.result.unwrap_or(Value::Null);
+                            if !result["error"].is_null()
+                                || matches!(result["state"].as_str(), Some("blocked" | "rejected" | "failed" | "cancelled" | "accepted")) {
+                                batch["proof"]["utility_failure"] = json!({"status":status,"result":result});
+                                return set(db, batch, "rejected", "linked utility child stopped. Inspect its retained status and resume through a reviewed batch attempt");
+                            }
+                            batch["proof"]["utility_poll"] = json!(poll + 1);
+                        } else if !matches!(receipt.state.as_str(), "queued" | "running" | "remote-queued" | "remote-running") {
+                            batch["proof"]["utility_failure"] = json!({"status":status,"state":receipt.state,"detail":receipt.detail});
+                            return set(db, batch, "rejected", "linked utility status failed. Inspect the retained utility status invocation");
+                        }
+                    } else {
+                        let job: String = db.query_row("SELECT job FROM calls WHERE id=?", [child], |row| row.get(0)).map_err(internal)?;
+                        match store::admit_as(db, &Actor::Operator, &status, "flow.status.v1", Some(&job),
+                            &json!({"issue":child})).map_err(internal)? {
+                            Admission::Accepted(_) => {}
+                            Admission::Draining => return Err(crate::draining()),
+                            _ => return set(db, batch, "rejected", "linked utility child status could not be admitted"),
+                        }
+                    }
+                    return set(db, batch, "queued", "Waiting for the exact reviewed utility activation and child status");
+                }
+                return Ok(());
+            };
             let dependency = &mut batch["proof"]["utility_requests"][&tool];
-            dependency["implementation"] = approved;
+            dependency["implementation"] = approved["implementation"].clone();
             let report = dependency["report"].clone();
             let occurrence = dependency["occurrence"].clone();
             batch["proof"]["utility_replan"] = report;
@@ -1175,11 +1234,16 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     passed &= program_evidence(db,batch,&occurrence,&outcome)?;
                 }
                 let mut decision = json!({"report":report,"outcome":outcome});
-                if key == "plan_checks" && outcome["outcome"] == "blocked"
+                if matches!(key, "plan_checks" | "accept_combined") && outcome["outcome"] == "blocked"
                     && inspected(db, &occurrence, &outcome, &reference)?
                 {
                     if let Some(utility) = requested_utility(batch, &outcome) {
                         let recipe = reported_artifact(db, &occurrence, &outcome, 8192)?;
+                        if key == "accept_combined" {
+                            let retained = batch["proof"].clone();
+                            batch["proof"]["utility_returns"][&report] = retained;
+                            batch["proof"]["utility_acceptance_return"] = json!(report);
+                        }
                         return request_utility(db, batch, &occurrence, &report, utility, recipe);
                     }
                 }
@@ -1255,6 +1319,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 if passed {
                     let next=match stage.as_str() {
                         "planning-source" | "planning-repair" => "compose",
+                        "planning-checks" if batch["proof"]["utility_acceptance_return"].is_string() => "disposable-readiness",
                         "planning-checks" => "migration-baselines",
                         "planning-migration" if batch["proof"]["migrator"]["artifact"].is_object() => "migration-source",
                         "planning-migration" if versioned(batch) => "disposable-readiness",
@@ -1603,15 +1668,14 @@ fn next(db: &Connection) -> Result<Option<String>, HttpError> {
          WHERE stage NOT IN ({TERMINAL}) ORDER BY stage='queued',rowid")).map_err(internal)?;
     let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?,
         row.get::<_, Option<String>>(1)?, row.get::<_, bool>(2)?))).map_err(internal)?;
-    let mut catalog = None;
+
     for row in rows {
         let (id, waiting, cancelled) = row.map_err(internal)?;
         let Some(waiting) = waiting else { return Ok(Some(id)); };
         if cancelled { return Ok(Some(id)); }
-        if catalog.is_none() {
-            catalog = Some(utility_catalog(db)?);
-        }
-        if catalog.as_ref().is_some_and(|items| items.contains_key(&waiting)) {
+        let batch = get_in(db, &id)?.ok_or_else(missing)?;
+        if available_utility(db, &batch, &waiting)?.is_some()
+            || batch["proof"]["utility_requests"][&waiting]["case"].is_string() {
             return Ok(Some(id));
         }
     }
@@ -1949,6 +2013,23 @@ mod tests {
         ).unwrap();
         db.execute_batch(include_str!("production_batch.sql")).unwrap();
         db
+    }
+
+    #[test]
+    fn acceptance_utility_return_refreshes_disposable_receipts_and_preserves_source() {
+        let before = json!({"proof":{}});
+        let returned = json!({"proof":{"utility_acceptance_return":"missing-comparison"}});
+        for stage in ["disposable-readiness", "prepare", "disposable-runtime", "verify", "acceptance-testing"] {
+            let prior = utility_operation_id(&before, "batch", stage, "attempt-one");
+            let resumed = utility_operation_id(&returned, "batch", stage, "attempt-one");
+            assert_ne!(resumed, prior);
+            assert_ne!(resumed, utility_operation_id(&returned, "batch", stage, "attempt-two"));
+            assert_eq!(resumed, utility_operation_id(&returned, "batch", stage, "attempt-one"));
+        }
+        for stage in ["compose", "migration-source", "migration-baselines"] {
+            assert_eq!(utility_operation_id(&before,"batch",stage,""),
+                utility_operation_id(&returned,"batch",stage,""));
+        }
     }
 
     #[test]

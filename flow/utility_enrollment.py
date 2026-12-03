@@ -52,11 +52,14 @@ class Enrollment:
         definition = proposal["definition"]
         tool = definition["id"]
         catalog = self.manager.call("GET", "/resolve/batch-utilities")
-        if tool in catalog:
-            return catalog[tool]["implementation"]
         prefix = "enroll-utility-" + digest([case, proposal["check_receipt"]])[:26]
         author, validation, deploy = (prefix+"-"+name for name in ("author", "test", "deploy"))
         revision = prefix+"-publish"
+        if tool in catalog:
+            implementation = catalog[tool]["implementation"]
+            if implementation["revision"] != revision or implementation["commit"] != proposal["commit"]:
+                raise ValueError("the selected utility does not match this case's reviewed revision")
+            return implementation
         self.job(self.manager, author, "ascin.development.v1")
         if not self.invoke(self.manager, prefix+"-define", author, "tool.define.v1", definition):
             return None

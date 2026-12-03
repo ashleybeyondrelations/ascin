@@ -630,6 +630,8 @@ class Flow:
                             "the runner can already collect, report blocked with this JSON detail shape: "
                             '{"utility":"utility.compare-observation.v1","issue":"member issue",'
                             '"assertion":"approved assertion ID","purpose":"inputs and expected comparison"}. '
+                            "Read utility_requests retained in each member's approved batch acceptance obligation "
+                            "and resolve that missing computation before any effects. "
                             "Use exactly one request and cite the composition inspection and any partial "
                             "recipe artifact. Flow will open the utility case and resume this plan after "
                             "enrollment. Missing authority or data collection belongs to the disposable "
@@ -639,7 +641,14 @@ class Flow:
                     elif decision["step"] == "accept_combined":
                         context["instruction"] += (
                             " Independently check every deferred assertion and its settled receipts under member_results."
-                            " Require the reviewed recipe and exact installed target for each.")
+                            " Require the reviewed recipe and exact installed target for each."
+                            " If an approved assertion needs a reusable computational utility over observations"
+                            " the broker is already permitted to collect, report blocked with JSON utility_requests"
+                            " containing exactly one object with utility, issue, assertion and purpose."
+                            " Name the exact approved assertion and inspect the verification receipt."
+                            " Flow retains this batch and evidence and returns through planning and independent review"
+                            " after the linked utility is reviewed, signed, registered and activated."
+                            " A missing observation or permission must remain a prerequisite for the broker.")
                 if decision["step"] == "migrator":
                     context["instruction"] += (
                         " Use the prior receipt for both starting releases. Inspect the composed source receipt too."
@@ -804,7 +813,7 @@ class Flow:
         elif self.utility_enrollment:
             state, detail = "waiting", "Publishing and independently validating the reviewed utility"
         else:
-            state, detail = "waiting", "Waiting for the enrolled utility approval service"
+            state, detail = "blocked", "Utility enrollment is not configured. Configure the independent approval service before resuming this child."
         with self.db:
             self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?", (state,detail,issue["id"]))
 
@@ -1368,7 +1377,13 @@ class Flow:
                 'name its artifact ID in JSON report detail as {"program":"artifact invocation ID"}. '
                 "Retain saved source regression references after mediation without exporting copies. "
                 "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
-                "finish any deferred test steps when the combined candidate is running.")
+                "finish any deferred test steps when the combined candidate is running. "
+                "If an approved assertion needs a reusable computational utility, record utility_requests "
+                "in JSON report detail as a one-item list with utility, issue, assertion and purpose. "
+                "Use its exact approved assertion ID and describe only computation over observations "
+                "the broker is already permitted to collect. Flow retains the request for batch planning "
+                "and independently enrolls the utility before the combined test. Missing observation "
+                "authority remains a broker prerequisite.")
         elif stage == "Tester":
             context["instruction"] += (
                 " When the installed check recipe is needed, export it as one additional artifact."
@@ -1496,6 +1511,20 @@ class Flow:
                         prior_batch.get("program_requirements") if prior_batch.get("mediator") == batch["mediator"] else None)
                     if requirements is not None:
                         batch = {**batch, "program_requirements":requirements}
+                    if prior_batch.get("mediator") == batch["mediator"] and prior_batch.get("utility_requests"):
+                        batch = {**batch, "utility_requests":prior_batch["utility_requests"]}
+                    try:
+                        detail = json.loads(result["report"]["detail"])
+                    except (ValueError, TypeError):
+                        detail = {}
+                    if isinstance(detail, dict) and "utility_requests" in detail:
+                        requests = detail["utility_requests"]
+                        if (not isinstance(requests, list) or len(requests) != 1
+                                or not isinstance(requests[0], dict)
+                                or set(requests[0]) != {"utility", "issue", "assertion", "purpose"}
+                                or requests[0]["assertion"] not in batch["plan"]["assertions"]):
+                            raise installed.HandoffError(stage, "Tie one utility request to this case's approved assertion.")
+                        batch = {**batch, "utility_requests":requests}
                 result["installed_tester"] = {
                     "original": original,
                     "recipe": None if batch else installed.recipe_reference(result, original, saved=previous.get("recipe")),
