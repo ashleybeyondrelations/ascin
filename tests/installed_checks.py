@@ -73,7 +73,8 @@ class InstalledChecks(unittest.TestCase):
         self.flow = Flow(self.db, self, None, definition, self, self)
         reads = {"fixture.marker.v1": {"path": "/fixture-marker", "fields": ["value"]}}
         policy = SimpleNamespace(host=self.host, policy={"hub_id": "launcher-fixture"}, installed_reads=reads,
-                                 package=self.package, transfer_staged=lambda *_: None)
+                                 package=self.package, transfer_staged=lambda *_: None,
+                                 migration_inspection=self.migration_inspection)
         hosts = {"disposable": self.host, "production": self.root / "production"}
         self.targets = native.NativeTargets(self, hosts, self.local, policy, receiver="native-disposable")
         self.targets.inspect = self.inspect
@@ -93,7 +94,23 @@ class InstalledChecks(unittest.TestCase):
         (self.host / "journal.json").write_text(encode({"pending": None, "selected": selected,
                                                        "transactions": transactions}))
 
-    def package(self, directory, publication, candidate, issue, *, attempt, checks, raw_recipe):
+    def migration_inspection(self, publication, candidate, case):
+        selected = json.loads((self.host / "journal.json").read_text())["selected"]
+        baseline = {key: selected[key] for key in ("schema_version", "generation")}
+        baseline.update(release=selected["release_id"], commit=BASE,
+                        artifact_sha256="a" * 64, dataset_id="fixture")
+        return {"issue": case["issue"], "definition": case["definition"], "build": publication,
+                "candidate": {**candidate, "schema_version": 37, "migration_catalog": []},
+                "baseline": baseline, "changes_schema": False}
+
+    def package(self, directory, publication, candidate, issue, *, attempt, checks, raw_recipe,
+                migration, migration_link):
+        self.assertIsNone(migration)
+        if migration_link:
+            self.assertEqual(set(migration_link), {"inspection"})
+            inspection = self.receipts[migration_link["inspection"]]
+            self.assertEqual(inspection["tool"], "maintenance.inspect-migration.v1")
+            self.assertEqual(inspection["result"]["build"], publication)
         self.assertEqual(issue, self.issue)
         self.assertEqual(candidate["artifact_sha256"], ARTIFACT)
         directory.mkdir(parents=True)
