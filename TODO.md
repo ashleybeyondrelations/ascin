@@ -9,6 +9,9 @@
 
 ## Next end-to-end batch
 
+- [x] Count settled failed corrections toward same-blocker recurrence and queue passing Test Acceptor notices for opted-in cases without a prior owner gate. Both source changes are on local main in `34dd260`.
+- [ ] Verify the seven retained live assertions on the combined installed release before production acceptance. [Batch evidence](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3a1-carry-member-and-interaction-checks-into-the-batch)
+
 ### Manual handoffs to close before the retry
 
 1. [P3-08.8 handoff size](IMPLEMENTATION-BRIEFS.md#p3-088-keep-handoff-overflow-in-the-case-sourceset). Keep the requested action and exact evidence references in the handoff. Save the full decision, recipe and test receipts in the case SourceSet and verify the receiving role can open them.
