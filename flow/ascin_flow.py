@@ -656,6 +656,10 @@ class Flow:
                             " after the linked utility is reviewed, signed, registered and activated."
                             " A missing observation or permission must remain a prerequisite for the broker.")
                 if decision["step"] == "migrator":
+                    if batch["proof"].get("utility_acceptance_return"):
+                        context["instruction"] += (
+                            " The candidate is frozen. Revalidate its existing migration paths against the current "
+                            "disposable baseline and the retained production baseline.")
                     context["instruction"] += (
                         " Use the prior receipt for both starting releases. Inspect the composed source receipt too."
                         " Use the exact migration IDs in the candidate and name the paths from both starting releases."

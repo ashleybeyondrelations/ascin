@@ -777,7 +777,7 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: &str, report:
 fn utility_operation_id(batch: &Value, id: &str, stage: &str, suffix: &str) -> String {
     let epoch = batch["proof"]["utility_acceptance_return"].as_str().unwrap_or("");
     let suffix = if !epoch.is_empty() && matches!(stage,
-        "disposable-readiness" | "prepare" | "disposable-runtime" | "verify" | "acceptance-testing") {
+        "migration-baselines" | "disposable-readiness" | "prepare" | "disposable-runtime" | "verify" | "acceptance-testing") {
         format!("{suffix}:{epoch}")
     } else { suffix.to_owned() };
     let suffix = match (stage, batch["proof"]["program_readiness_failure"]["id"].as_str()) {
@@ -1169,12 +1169,29 @@ fn program_evidence(db: &Connection, batch: &Value, occurrence: &str, outcome: &
         for issue in programs.keys() {
             let proof = &batch["proof"]["program_results"][issue];
             let Some(id) = proof["id"].as_str() else { return Ok(false); };
-            if proof["state"] != "succeeded" || !inspected(db,occurrence,outcome,id)? {
+            if proof["state"] != "succeeded"
+                || (!proof["verification"].is_null() && proof["verification"] != batch["proof"]["verify"]["id"])
+                || !inspected(db,occurrence,outcome,id)? {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+fn retain_acceptance_return(batch: &mut Value, report: &str) {
+    let proof = batch["proof"].as_object_mut().expect("stored batch proof");
+    let mut retained = Map::new();
+    for key in ["plan_checks", "migration-baselines", "migrator", "disposable-readiness", "review",
+        "prepare", "disposable-runtime", "verify", "program_request", "program_results",
+        "program_retries", "accept_combined", "disposable_retries"]
+    {
+        if let Some(value) = proof.remove(key) {
+            retained.insert(key.to_owned(), value);
+        }
+    }
+    batch["proof"]["utility_returns"][report] = Value::Object(retained);
+    batch["proof"]["utility_acceptance_return"] = json!(report);
 }
 
 fn retryable_program_read(db: &Connection, batch: &Value, receipt: &Value)
@@ -1252,9 +1269,15 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             dependency["implementation"] = approved["implementation"].clone();
             let report = dependency["report"].clone();
             let occurrence = dependency["occurrence"].clone();
-            batch["proof"]["check_plan_replan"] = json!({"epoch":report,"parent":occurrence});
+            let parent = if batch["proof"]["utility_acceptance_return"] == report {
+                let compose = batch["proof"]["compose"]["id"].as_str().ok_or_else(missing)?;
+                json!(decision_id(batch, "plan_checks", compose))
+            } else {
+                occurrence
+            };
+            batch["proof"]["check_plan_replan"] = json!({"epoch":report,"parent":parent});
             batch["proof"]["utility_replan"] = report;
-            batch["proof"]["utility_parent"] = occurrence;
+            batch["proof"]["utility_parent"] = parent;
             batch["proof"].as_object_mut().expect("stored batch proof").remove("awaiting_utility");
             return set(db, batch, "planning-checks", "");
         }
@@ -1327,9 +1350,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     if let Some(utility) = requested_utility(batch, &outcome) {
                         let recipe = reported_artifact(db, &occurrence, &outcome, 8192)?;
                         if key == "accept_combined" {
-                            let retained = batch["proof"].clone();
-                            batch["proof"]["utility_returns"][&report] = retained;
-                            batch["proof"]["utility_acceptance_return"] = json!(report);
+                            retain_acceptance_return(batch, &report);
                         }
                         return request_utility(db, batch, &occurrence, &report, utility, recipe);
                     }
@@ -1362,6 +1383,8 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 if passed && key == "migrator" && batch["request"]["workflow_version"] == 4 {
                     let plan = outcome["detail"].as_str().and_then(|detail| decode(detail).ok());
                     if plan.as_ref().is_some_and(|plan| plan["migration_package"].is_object()) {
+                        // Returning for a new acceptance utility keeps the frozen source.
+                        passed &= batch["proof"]["utility_acceptance_return"].is_null();
                         let artifact = reported_artifact(db,&occurrence,&outcome,64*1024)?;
                         passed &= artifact.is_some();
                         decision["artifact"] = artifact.unwrap_or(Value::Null);
@@ -1406,8 +1429,9 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 if passed {
                     let next=match stage.as_str() {
                         "planning-source" | "planning-repair" => "compose",
-                        "planning-checks" if batch["proof"]["utility_acceptance_return"].is_string()
-                            || batch["proof"]["program_readiness_failure"].is_object() => "disposable-readiness",
+                        "planning-checks" if batch["proof"]["program_readiness_failure"]["id"].is_string()
+                            && batch["proof"]["program_readiness_failure"]["id"] == batch["proof"]["check_plan_replan"]["epoch"]
+                            => "disposable-readiness",
                         "planning-checks" => "migration-baselines",
                         "planning-migration" if batch["proof"]["migrator"]["artifact"].is_object() => "migration-source",
                         "planning-migration" if versioned(batch) => "disposable-readiness",
@@ -1641,7 +1665,8 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 return set(db,batch,"acceptance-testing","Retrying the same disposable program after a temporary read failure");
             }
             batch["proof"]["program_results"][member] = json!({
-                "id":receipt["id"],"recipe":request["recipe"],"state":if valid {"succeeded"} else {"failed"}});
+                "id":receipt["id"],"recipe":request["recipe"],"verification":verified["id"],
+                "state":if valid {"succeeded"} else {"failed"}});
             set(db,batch,"combined-accepting",if valid {""} else {"Disposable program did not pass; inspect its receipt"})
         }
         "verify" if success && result["commit"] == source && result["verified"] == true
@@ -2136,7 +2161,7 @@ mod tests {
     fn acceptance_utility_return_refreshes_disposable_receipts_and_preserves_source() {
         let before = json!({"proof":{}});
         let returned = json!({"proof":{"utility_acceptance_return":"missing-comparison"}});
-        for stage in ["disposable-readiness", "prepare", "disposable-runtime", "verify", "acceptance-testing"] {
+        for stage in ["migration-baselines", "disposable-readiness", "prepare", "disposable-runtime", "verify", "acceptance-testing"] {
             let prior = utility_operation_id(&before, "batch", stage, "attempt-one");
             let resumed = utility_operation_id(&returned, "batch", stage, "attempt-one");
             assert_ne!(resumed, prior);
@@ -2256,6 +2281,26 @@ mod tests {
         check["batch_acceptance"]["target"] = target.clone();
         check["batch_acceptance"]["steps"][1]["receipts"] = json!([]);
         assert!(!has_batch_acceptance_evidence(&member,&check,&target,&recipe));
+    }
+
+    #[test]
+    fn acceptance_return_retires_program_receipts_without_changing_the_candidate() {
+        let mut batch = json!({"id":"fixture","proof":{
+            "source":"combined","compose":{"id":"compose"},"verify":{"id":"verify-old"},
+            "prepare":{"id":"deploy-old"},"program_request":{"member":"alpha"},
+            "program_results":{"alpha":{"id":"prior","state":"succeeded"}},
+            "program_retries":{"alpha":{"id":"temporary-read-failure"}},
+            "utility_returns":{"earlier":{"verify":{"id":"verify-earlier"}}},
+        }});
+        retain_acceptance_return(&mut batch,"request");
+        assert_eq!(batch["proof"]["source"],"combined");
+        assert_eq!(batch["proof"]["compose"]["id"],"compose");
+        assert!(batch["proof"]["verify"].is_null());
+        assert!(batch["proof"]["program_request"].is_null());
+        assert!(batch["proof"]["program_results"].is_null());
+        assert_eq!(batch["proof"]["utility_returns"]["request"]["program_results"]["alpha"]["id"],"prior");
+        assert!(batch["proof"]["utility_returns"]["request"]["utility_returns"].is_null());
+        assert_eq!(batch["proof"]["utility_returns"]["earlier"]["verify"]["id"],"verify-earlier");
     }
 
     #[test]

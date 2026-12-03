@@ -387,7 +387,10 @@ class BatchTargets:
                 **({"migrations":appended} if "ids" in package else {})}
 
     def plan_path(self, batch):
-        return self.ledger/identifier(batch["id"])/"plan.json"
+        folder = self.ledger/identifier(batch["id"])
+        if epoch := batch.get("proof", {}).get("utility_acceptance_return"):
+            folder = folder/("replan-"+digest(epoch)[:26])
+        return folder/"plan.json"
 
     def reusable(self, ident, job, tool, inputs=None):
         try:
@@ -653,6 +656,9 @@ class BatchTargets:
         if programs and not self.program_policy():
             raise ValueError("Program readiness: disposable test programs require an enrolled fixture policy")
         utilities = self.scenario_utilities() if obligations else {}
+        for name, request in batch["proof"].get("utility_requests", {}).items():
+            if request.get("implementation") and utilities.get(name, {}).get("implementation") != request["implementation"]:
+                raise ValueError(f"Program readiness: the reviewed utility {name} is no longer selected")
         if names := decoded.get("program_actions"):
             actions = self.policy.get("batch_scenario_actions", {})
             recipes["program_actions"] = {name:batch_scenario.checked_action(actions, name) for name in names}
@@ -741,6 +747,8 @@ class BatchTargets:
             production = proof["previous"]
             migration_retry = proof.get("migration_mediation", {}).get("report")
             preparation = [batch["id"],migration_retry] if migration_retry else batch["id"]
+            if epoch := proof.get("utility_acceptance_return"):
+                preparation = [preparation, epoch]
             prefix = "batch-"+digest(preparation)[:23]
             build_job, test_job, stage_job = (prefix+"-"+name for name in ("build","check","stage"))
             for job in (build_job,test_job):
