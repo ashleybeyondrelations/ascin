@@ -319,9 +319,9 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get(1)?,
+                    r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get(3)?,
+                    r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get(5)?,
                     r.get::<_, bool>(6)?,
@@ -403,6 +403,11 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
             "UPDATE calls SET state='running',detail=NULL WHERE id=?",
             [&id],
         )?;
+        let instructions = if occurrence {
+            let bound = crate::jobs::lookup(&tx, &job)?.ok_or("missing occurrence job")?;
+            format!("{}{}", instructions, crate::jobs::read_first_note(
+                &tx, &crate::participants::Actor::Assignment(id.clone()), bound)?)
+        } else { instructions };
         tx.commit()?;
         return Ok(Some(Assignment {
             id,

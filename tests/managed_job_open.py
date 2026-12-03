@@ -157,13 +157,14 @@ def exercise(root):
         steps = [
             [TOOL, {"job": "assignment-target", "candidate": proposal["id"], "start_here": candidate_hints}],
             ["source.read.v1", {"path": text.name}],
+            ["receipt.inspect.v1", {"invocation": "assignment"}],
             [TOOL, {"job": "assignment-denied", "start_here": [shared]}],
         ]
         author("/invocations/assignment", {"job": "origin", "tool": "agent.provision.v1",
                                             "input": {"role": ROLE, "instructions": json.dumps(steps)}})
         assert wait(author, "assignment")["state"] == "failed"
         assignment = author("/assignments/assignment")
-        open_call, read_call, denial_call = [author("/invocations/" + ident) for ident in assignment["calls"]]
+        open_call, read_call, self_call, denial_call = [author("/invocations/" + ident) for ident in assignment["calls"]]
         assert "source.query.v1" not in {tool["id"] for tool in assignment["settings"]["tools"]}
         assert open_call["caller"] == "assignment:assignment" and open_call["state"] == "succeeded", open_call
         assignment_job = open_call["result"]
@@ -173,6 +174,8 @@ def exercise(root):
         assert assignment_job["start_here"] == candidate_hints and author("/jobs/assignment-target") == assignment_job
         assert read_call["job"]["id"] == "assignment-target" and read_call["state"] == "succeeded", read_call
         assert read_call["result"]["commit"] == candidate_pin
+        assert self_call["state"] == "succeeded", self_call
+        assert self_call["result"]["start_here"] == candidate_hints, self_call
         assert denial_call["state"] == "failed" and "outside caller authority" in denial_call["detail"], denial_call
 
     before = job_records(state)

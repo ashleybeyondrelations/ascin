@@ -572,6 +572,9 @@ pub async fn start(
     else {
         return Err(conflict("worker source bindings unavailable"));
     };
+    jobs::inherit_case_hints(&tx, &req.issue, &req.definition, &dispatcher,
+        &Actor::Participant(req.worker.clone()), &job)
+        .map_err(|_| conflict("case starting hints unavailable under worker pins"))?;
     if let Some(prev) = &last {
         let previous_job: String = tx
             .query_row("SELECT job FROM calls WHERE id=?", [prev], |r| r.get(0))

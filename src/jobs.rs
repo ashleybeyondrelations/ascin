@@ -222,6 +222,63 @@ fn save_hints(db: &Connection, actor: &Actor, job: &Job, hints: &[StartingHint])
     Ok(())
 }
 
+// Carry advisory references only: the new role keeps its own bindings and pins.
+// Newest managed context wins the ordering; the case origin is the fallback.
+pub(crate) fn inherit_case_hints(
+    db: &Connection, issue: &str, definition: &str, dispatcher: &str,
+    actor: &Actor, job: &Job,
+) -> Result<(), HintError> {
+    let mut sources = db.prepare(
+        "SELECT job FROM (
+           SELECT ctx.job,o.rowid AS position,1 AS priority FROM occurrences o
+             JOIN assignment_context ctx ON ctx.assignment=o.id
+             WHERE o.issue=?1 AND o.definition=?2 AND o.dispatcher=?3
+           UNION ALL
+           SELECT json_extract(c.result,'$.id'),o.rowid,0 FROM occurrences o
+             JOIN assignment_calls link ON link.assignment=o.id JOIN calls c ON c.id=link.invocation
+             WHERE o.issue=?1 AND o.definition=?2 AND o.dispatcher=?3
+               AND c.tool='job.open.v1' AND c.state='succeeded')
+         ORDER BY position DESC,priority DESC,job")?;
+    let mut origins = sources.query_map(params![issue, definition, dispatcher], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    origins.push(db.query_row("SELECT job FROM calls WHERE id=?", [issue], |r| r.get(0))?);
+    let mut hints = Vec::new();
+    for origin in origins {
+        for hint in stored_hints(db, &origin)? {
+            if hints.len() == 32 { break; }
+            if !hints.contains(&hint) && readable_pin(db, actor, job, &hint)?
+                .is_some_and(|(_, pin)| pin == hint.commit) {
+                hints.push(hint);
+                let encoded = serde_json::to_vec(&hints)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                if encoded.len() > crate::authoring::MAX_BYTES { hints.pop(); }
+            }
+        }
+    }
+    if !hints.is_empty() { save_hints(db, actor, job, &hints)?; }
+    Ok(())
+}
+
+// The complete authorized list stays on job readback. Keep provider context small.
+pub(crate) fn read_first_note(db: &Connection, actor: &Actor, job: Job) -> rusqlite::Result<String> {
+    let hints = readback(db, actor, job)?.start_here;
+    if hints.is_empty() { return Ok(String::new()); }
+    let mut note = String::from("\nRead first (ordered pinned references; advisory):");
+    for hint in hints.iter().take(5) {
+        // JSON escaping keeps reasons and paths from changing the list structure.
+        let mut item = json!({"source_set":hint.source_set,"role":hint.role,"commit":hint.commit,
+            "path":hint.path,"start_line":hint.start_line,"end_line":hint.end_line});
+        if let Some(reason) = &hint.reason {
+            item["reason"] = json!(reason.chars().take(120).collect::<String>());
+        }
+        let line = format!("\n- {}", item);
+        if note.len() + line.len() > 3000 { break; }
+        note.push_str(&line);
+    }
+    note.push_str("\nUse receipt.inspect.v1 on this assignment for the complete authorized start_here list and case handoff overflow before deciding. Expand reads with the existing source tools when needed.");
+    Ok(note)
+}
+
 pub fn readback(db: &Connection, actor: &Actor, job: Job) -> rusqlite::Result<JobReadback> {
     let mut start_here = Vec::new();
     for hint in stored_hints(db, &job.id)? {
@@ -519,4 +576,50 @@ pub fn select_source(role: &str, path: &str, branch: &str) -> crate::store::Resu
         }
     }
     crate::git::retain(repo, branch)
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn case_hints_keep_order_and_filter_case_definition_and_pin() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE occurrences(id TEXT,issue TEXT,definition TEXT,dispatcher TEXT);
+            CREATE TABLE assignment_context(assignment TEXT,job TEXT);
+            CREATE TABLE assignment_calls(assignment TEXT,invocation TEXT);
+            CREATE TABLE calls(id TEXT,job TEXT,result TEXT,tool TEXT,state TEXT);
+            CREATE TABLE job_start_here(job TEXT PRIMARY KEY,hints TEXT);
+            CREATE TABLE job_source_commits(job TEXT,role TEXT,commit_id TEXT);
+            CREATE TABLE source_members(source_set TEXT,role TEXT,operation TEXT,path TEXT);
+            CREATE TABLE job_actions(job_type TEXT,role TEXT,operation TEXT,tool TEXT);").unwrap();
+        let root = env!("CARGO_MANIFEST_DIR");
+        let output = std::process::Command::new("git").args(["-C", root, "rev-parse", "HEAD"])
+            .output().unwrap();
+        assert!(output.status.success());
+        let pin = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        let hint = |line, commit: &str| json!({"source_set":"source","role":"code",
+            "commit":commit,"path":"Cargo.toml","start_line":line,"end_line":line});
+        db.execute("INSERT INTO source_members VALUES('source','code','read',?)", [root]).unwrap();
+        db.execute("INSERT INTO job_source_commits VALUES('recipient','code',?)", [&pin]).unwrap();
+        db.execute_batch("INSERT INTO job_actions VALUES('development','code','read','source.read.v1');
+            INSERT INTO calls VALUES('case','origin',NULL,NULL,NULL);
+            INSERT INTO occurrences VALUES('scoper','case','definition','route');
+            INSERT INTO occurrences VALUES('other','other-case','definition','route');
+            INSERT INTO occurrences VALUES('stale','case','other-definition','route');
+            INSERT INTO assignment_context VALUES('scoper','managed');
+            INSERT INTO assignment_context VALUES('other','foreign');
+            INSERT INTO assignment_context VALUES('stale','stale');").unwrap();
+        for (job, hints) in [("origin", json!([hint(1,&pin)])),
+            ("managed", json!([hint(2,&pin),hint(3,"wrong-pin"),hint(1,&pin)])),
+            ("foreign", json!([hint(4,&pin)])), ("stale", json!([hint(5,&pin)]))] {
+            db.execute("INSERT INTO job_start_here VALUES(?,?)", params![job,hints.to_string()]).unwrap();
+        }
+        let job = Job { id:"recipient".into(),receiver:"receiver".into(),job_type:"development".into(),
+            source_set:"source".into(),job_source_set:"job:recipient".into(),shared_source_sets:vec![],
+            candidate:None,source_commits:Default::default() };
+        inherit_case_hints(&db,"case","definition","route",&Actor::Operator,&job).unwrap();
+        assert_eq!(serde_json::to_value(stored_hints(&db,"recipient").unwrap()).unwrap(),
+            json!([hint(2,&pin),hint(1,&pin)]));
+    }
 }
