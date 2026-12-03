@@ -79,7 +79,7 @@ def perform(context):
         reviewed=next(r for r in reversed(evidence) if r["tool"]=="case.check.v1" and r["result"]["passed"])
         published=yield task("case.publish.v1",{"check":reviewed["id"],"preflight":context["compile_receipt"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
-    elif stage in ("implementer","plan_checks","migrator","review","accept_combined"):
+    elif stage in ("implementer","plan_checks","migrator","review","test_deployer","accept_combined"):
         reference=yield task("receipt.inspect.v1",{"invocation":context["prior"]["id"]})
         assert reference["result"]["id"]==context["prior"]["id"]
         receipts=[reference]
@@ -103,6 +103,9 @@ def perform(context):
                 inspected=yield task("receipt.inspect.v1",{"invocation":invocation})
                 assert inspected["result"]["id"]==invocation
                 receipts.append(inspected)
+        if stage=="test_deployer":
+            assert reference["result"]["state"]=="failed"
+            detail=json.dumps({"action":"retry","operation":context["prior"]["id"],"reason":"The installed API is available again."})
         if stage=="migrator":
             detail=json.dumps({"schema_version":context["previous"]["schema_version"],
                                "paths":{},"intent":"This is a same-schema fixture."})
@@ -169,7 +172,7 @@ for line in sys.stdin:
         else:
             title=msg["params"]["name"]
             role={"Repair":"Implementer","AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer",
-                  "implementer":"Implementer","plan_checks":"Implementer","migrator":"Migrator","review":"Reviewer",
+                  "implementer":"Implementer","plan_checks":"Implementer","migrator":"Migrator","review":"Reviewer","test_deployer":"Batch Test Deployer",
                   "accept_combined":"Batch Test Acceptor"}.get(context["stage"],context["stage"])
             counts_path=Path("../role-thread-numbers.json")
             counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}

@@ -287,6 +287,35 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> 
     let schema = body["schema_version"]
         .as_u64()
         .ok_or("missing schema version")?;
+    let smoke = smoke_candidate(state, work, digest, Some(schema), work.participant)?;
+    Ok(json!({"release_id":request.release_id,"manifest_sha256":record["manifest_sha256"],
+        "artifact_sha256":digest,"target":TARGET,"smoke":smoke}))
+}
+
+fn candidate_schema(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
+    let build = work.input["build"].as_str().ok_or("expected reviewed preflight build")?;
+    let candidate = {
+        let db = db.lock().expect("database lock");
+        let job: String = db.query_row("SELECT job FROM calls WHERE id=?", [&work.id], |r| r.get(0))?;
+        if !crate::capabilities::accessible(&db, &job, build)? {
+            return Err("reviewed build outside the schema check job".into());
+        }
+        let (_, candidate) = crate::case_check::disposable_build(&db, build)?
+            .ok_or("schema inspection requires the retained independently reviewed build")?;
+        candidate
+    };
+    if candidate["commit"].as_str() != work.commit.as_deref() {
+        return Err("schema check job pins a different candidate".into());
+    }
+    let digest = candidate["artifact_sha256"].as_str().ok_or("missing reviewed artifact digest")?;
+    let smoke = smoke_candidate(state, work, digest, None, true)?;
+    Ok(json!({"build":build,"commit":candidate["commit"],"artifact_sha256":digest,
+        "schema_version":smoke["schema_version"],"migration_catalog":smoke["migration_catalog"],"smoke":smoke["receipt"]}))
+}
+
+fn smoke_candidate(state: &Path, work: &Work, digest: &str, schema: Option<u64>, isolate: bool)
+    -> Result<Value>
+{
     let staging = state.join("release-checks");
     fs::create_dir_all(&staging)?;
     let dir = staging.join(&work.id);
@@ -296,7 +325,7 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> 
         fs::copy(artifact(state, digest)?, &binary)?;
         verify(&binary, digest)?;
         let log = File::create(state.join("logs").join(format!("call-{}.log", work.id)))?;
-        let mut command = if work.participant {
+        let mut command = if isolate {
             let mut cmd = Command::new("/usr/bin/bwrap");
             cmd.args([
                 "--unshare-all",
@@ -334,12 +363,12 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> 
         };
         let output = command
             .args(["-I", "-c", include_str!("release_check.py")])
-            .arg(if work.participant {
+            .arg(if isolate {
                 Path::new("/candidate")
             } else {
                 &binary
             })
-            .arg(schema.to_string())
+            .arg(schema.map_or_else(|| "discover".to_owned(), |version| version.to_string()))
             .current_dir(&dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").ok_or("missing tool PATH")?)
@@ -355,11 +384,8 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> 
             )
             .into());
         }
-        let smoke: Value = serde_json::from_slice(&output.stdout)?;
-        Ok(
-            json!({"release_id":request.release_id,"manifest_sha256":record["manifest_sha256"],
-            "artifact_sha256":digest,"target":TARGET,"smoke":smoke}),
-        )
+        let smoke = serde_json::from_slice(&output.stdout)?;
+        Ok(smoke)
     })();
     fs::remove_dir_all(&dir)?;
     result
@@ -468,6 +494,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
         "release.check-edit.v1" => edit_check(db, state, work),
         PUBLISH => publish(db, state, work),
         "release.validate.v1" => validate(db, state, work),
+        "release.schema.v1" => candidate_schema(db, state, work),
         _ => Err("unknown release operation".into()),
     }
 }

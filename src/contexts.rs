@@ -96,7 +96,21 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         if !shared && !actor.receipt(&tx, id)? {
             return Err("receipt outside job authority".into());
         }
-        json!(store::receipt(&tx, id)?.ok_or("receipt unavailable")?)
+        let mut receipt = json!(store::receipt(&tx, id)?.ok_or("receipt unavailable")?);
+        if let Some(assignment) = assignment.filter(|_| shared) {
+            let continuation: Option<String> = tx.query_row(
+                "SELECT n.answer FROM continuations n
+                 JOIN occurrences previous ON previous.id=n.parent
+                 JOIN occurrences current ON current.id=?1 AND current.issue=previous.issue
+                     AND current.dispatcher=previous.dispatcher
+                 WHERE n.parent=?2",
+                params![assignment,id], |row| row.get(0),
+            ).optional()?;
+            if let Some(answer) = continuation {
+                receipt["case_continuation"] = json!({"parent":id,"answer":answer});
+            }
+        }
+        receipt
     };
     revisions::completed(&tx, &work.id, &result)?;
     tx.commit()?;

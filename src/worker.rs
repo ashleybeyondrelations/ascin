@@ -86,6 +86,26 @@ fn execute(
             return Ok((None, Some(result)));
         }
         Some(result)
+    } else if tool.id == "coordination.check.v1" {
+        let mut child = command.stdout(Stdio::piped()).spawn()?;
+        let mut log = log;
+        let mut tests = std::collections::BTreeMap::new();
+        let output = child.stdout.take().ok_or("missing test output")?;
+        for line in BufReader::new(output).lines() {
+            use std::io::Write;
+            let line = line?;
+            writeln!(log, "{line}")?;
+            if let Some((name, status)) = line.strip_prefix("test ").and_then(|line| line.rsplit_once(" ... ")) {
+                if tests.len() < 256 && name.len() <= 240 && matches!(status, "ok" | "ignored") {
+                    tests.insert(name.to_owned(), status.to_owned());
+                }
+            }
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(format!("process returned {status}; see logs/call-{id}.log").into());
+        }
+        Some(serde_json::json!({"passed":true,"tests":tests}))
     } else {
         let status = command.stdout(log).status()?;
         if !status.success() {

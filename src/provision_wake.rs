@@ -23,7 +23,7 @@ WITH context AS (
         WHEN o.role='production-acceptor.flow.v1'
           THEN json_extract(o.instructions,'$.production.batch')
         WHEN o.role IN ('batch-implementer.flow.v1','batch-implementer.flow.v2','batch-reviewer.flow.v1','batch-migrator.flow.v1',
-                        'batch-test-acceptor.flow.v1','batch-installer.flow.v1')
+                        'batch-test-acceptor.flow.v1','batch-test-deployer.flow.v1','batch-installer.flow.v1')
           THEN json_extract(o.instructions,'$.batch')
         WHEN parent.role='production-acceptor.flow.v1'
           THEN json_extract(parent.instructions,'$.production.batch')

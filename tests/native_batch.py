@@ -129,6 +129,27 @@ class BatchNative(unittest.TestCase):
             self.assertEqual(git(repo,"rev-parse","HEAD"), base)
             self.assertEqual(git(repo,"status","--porcelain"), "")
 
+    def test_production_checks_keep_independent_member_dispositions(self):
+        runtime = object.__new__(BatchTargets)
+        api = Mock()
+        def response(method, path):
+            if path == "/unavailable":
+                raise TimeoutError("waiting for the fixture")
+            return {"count":2}
+        api.call.side_effect = response
+        members = [{"issue":name} for name in ("pass","fail","blocked")]
+        probes = {
+            "pass":[{"path":"/pass","method":"GET","field":["count"],"equals":2}],
+            "fail":[{"path":"/fail","method":"GET","field":["count"],"equals":3}],
+            "blocked":[{"path":"/unavailable","method":"GET","field":["count"],"equals":2}],
+        }
+        selected = {"release":"released","generation":2,"commit":"candidate","artifact_sha256":"artifact"}
+        result = runtime.production_checks(api,members,selected,probes,approved=True)
+        self.assertEqual({issue:check["status"] for issue,check in result.items()},
+                         {"pass":"passed","fail":"failed","blocked":"blocked"})
+        self.assertEqual(result["pass"]["observations"][0]["observed"],2)
+        self.assertFalse(result["blocked"]["passed"])
+
     def test_migrator_supplies_paths_for_frozen_starts_under_receiver_policy(self):
         runtime = object.__new__(BatchTargets)
         runtime.host = Path("/disposable")

@@ -53,7 +53,7 @@ class Client:
 
 def batch_definitions():
     return [json.loads(Path(__file__).with_name(name).read_text())
-            for name in ("batch-delivery.json", "batch-delivery.v1.json")]
+            for name in ("batch-delivery.json", "batch-delivery.v1.json", "batch-delivery.v2.json")]
 
 
 def batch_route(definition):
@@ -110,6 +110,40 @@ def mediator_addenda(definition, history):
         for entry in history
         if entry["stage"] == mediator and entry["report"]["outcome"] == "passed"
     ]
+
+
+def mediation_route(spec, history, result):
+    """Accept a scoped repair route while preserving the normal approval chain."""
+    try:
+        plan = json.loads(result["report"]["detail"])
+    except ValueError:
+        return None
+    if not isinstance(plan, dict) or "next_stage" not in plan:
+        return None
+    if (set(plan) != {"next_stage", "return_stage", "reason", "work", "evidence"}
+            or any(not isinstance(plan[key], str) or not plan[key].strip()
+                   for key in ("next_stage", "reason", "work"))
+            or not isinstance(plan["evidence"], list)
+            or len(plan["evidence"]) > 16 or any(not isinstance(item, str) for item in plan["evidence"])):
+        raise ValueError("an approved routing request needs a destination, work, reason and case receipt IDs")
+    origin = next((entry for entry in reversed(history)
+                   if entry["stage"] != spec["mediate"]), None)
+    stage = plan["next_stage"]
+    scope = spec["mediation_routes"].get(origin["stage"] if origin else "", {})
+    if stage not in scope or stage not in spec["steps"] or not spec["steps"][stage].get("role"):
+        raise ValueError("the destination is outside Mediator's delegated route")
+    target = plan["return_stage"]
+    if target is not None:
+        if target not in scope[stage]:
+            raise ValueError("the requested return would bypass a required stage")
+        if not any(entry.get("installed_patch") for entry in history):
+            raise ValueError("returning directly to Reviewer requires the retained candidate patch")
+    available = {entry["id"]:entry for item in history for entry in item.get("exports", [])}
+    available.update({item["report_id"]:{"id":item["report_id"],"tool":"case.report.v1"}
+                      for item in history if item.get("report_id")})
+    if any(ref not in available for ref in plan["evidence"]):
+        raise ValueError("the routing request names a receipt outside this case")
+    return {**plan, "evidence":[{"id":ref,"tool":available[ref]["tool"]} for ref in plan["evidence"]]}
 
 
 class Flow:
@@ -317,7 +351,7 @@ class Flow:
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
-        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","verify","combined-accepting"))
+        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","verify","combined-accepting","planning-disposable-repair"))
         if not batch:
             return
         if decision:=batch.get("decision"):
@@ -333,13 +367,23 @@ class Flow:
                      "revision":batch["request"]["revision"],"prior":{"id":decision["prior"]["id"]},
                      "members":members,"source":batch["proof"].get("source"),
                      "previous":batch["proof"].get("previous"),"instruction":node["instruction"]}
-            if batch["request"].get("workflow_version") == 2:
+            if batch["request"].get("workflow_version") in (2,3):
                 context["batch_evidence"] = decision["evidence"]
                 context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
                 if decision["step"] == "migrator":
                     context["instruction"] += (
                         " Use the prior receipt for both starting releases. Inspect the composed source receipt too."
                         " Use the exact migration IDs in the candidate and name the paths from both starting releases."
+                    )
+                if decision["step"] == "test_deployer":
+                    context["instruction"] += " A mechanical retry uses the booked disposable target and retained plan."
+                if decision["step"] == "installer":
+                    context["instruction"] += (
+                        " For a mechanical retry that preserves writes, report passed with JSON detail"
+                        ' keys action ("retry-recovery"), operation (the failed recovery receipt ID),'
+                        " previous_generation (the approved baseline generation), preserve_writes (true), and reason."
+                        " The executor will reconcile that same signed transaction before any retry."
+                        " If a data decision or more authority is required, identify the specific owner decision."
                     )
             else:
                 context["prior"] = decision["prior"]
@@ -494,7 +538,8 @@ class Flow:
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
         history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
         if (len(history) >= 2 and history[-1]["stage"] == mediator
-                and history[-2].get("mediation_resume", history[-2]["stage"]) == stage):
+                and (history[-1].get("mediation_route", {}).get("next_stage") == stage
+                     or history[-2].get("mediation_resume", history[-2]["stage"]) == stage)):
             # A stage still blocked after mediation needs an owner decision.
             mediate_blocked = False
         saved=self.db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue["id"],issue["position"])).fetchone()
@@ -514,6 +559,17 @@ class Flow:
                                      **({"receipt":r["report_id"]} if r.get("report_id") else {})}
                                 for key,r in latest.items()},
                      "evidence":[e.copy() for e in evidence.values()]}
+            routing = history[-1].get("mediation_route") if history else None
+            if routing and routing["next_stage"] == stage:
+                context["mediation_route"] = routing
+                for reference in routing["evidence"]:
+                    if reference["id"] not in evidence:
+                        context["evidence"].append(reference.copy())
+                        evidence[reference["id"]] = reference
+                context["instruction"] += " Complete the work in mediation_route and keep the agreed acceptance criteria."
+            if history and history[-1].get("mediation_route_error") and stage == mediator:
+                context["mediation_route_error"] = history[-1]["mediation_route_error"]
+                context["instruction"] += " Correct the routing request or ask the owner for the specific decision."
             if checks_enabled:
                 self.installed_context(stage, history, latest, context, evidence, mediator)
                 if spec.get("rehearsal_case") and stage == "Tester":
@@ -616,7 +672,9 @@ class Flow:
                               and observed.get("publication_receipt") == checks["build"])
                 else:
                     deployed = next(r["observed"] for r in reversed(history) if r["stage"] == "Deploy")
-                    passed = installed.operation_match(observed, deployed, checks) and observed["passed"]
+                    passed = (installed.operation_match(observed, deployed, checks) and observed["passed"]
+                              and all(observed.get(key) == deployed.get(key)
+                                      for key in ("suite","schema_observation","schema_version","launcher")))
                     if passed and spec.get("rehearsal_case"):
                         witness = observed.get("rehearsal") or {}
                         challenge = next(r for r in reversed(history) if r["stage"] == "RehearsalTamper")
@@ -716,6 +774,23 @@ class Flow:
                 r.get("mediation_resume", r["stage"]) for r in reversed(history)
                 if r["stage"] != mediator
                 and (r.get("mediation_resume") or r["report"]["outcome"] in mediation_outcomes))
+        if spec.get("mediation_routes") and stage == mediator and outcome == "passed":
+            try:
+                plan = mediation_route(spec, history, result)
+            except ValueError as error:
+                result["mediation_route_error"] = str(error)
+                result["handoff_failure"] = str(error)
+                successor = None if history and history[-1].get("mediation_route_error") else mediator
+                if successor is None:
+                    outcome = "blocked"
+            else:
+                if plan:
+                    result["mediation_route"] = plan
+                    successor = plan["next_stage"]
+        if outcome == "passed" and history:
+            plan = history[-1].get("mediation_route")
+            if plan and plan["next_stage"] == stage and plan["return_stage"]:
+                successor = plan["return_stage"]
         if successor == "$production-eligible" or (
                 successor and spec["steps"][successor].get("operation") == "maintenance.promote.v1"):
             successor = None
@@ -740,6 +815,7 @@ class Flow:
                 " and fixture.job-open.v1 with receiver, job_type or commit. At most one fixture job is allowed."
                 " Where enrolled, fixture.manifest-history.v1 checks history_matches_publications and empty_history"
                 " on reusable disposable fixtures. Both fields are booleans."
+                " Where enrolled, fixture.managed-hints.v1 checks ordered_readback, identical_retry and unhinted_open."
                 ' An equality can use a bounded JSON scalar or {"bound":"commit"} with commit, generation,'
                 " release or artifact_sha256 bound to the serving build. Select checks that prove the scoped behavior."
                 " If the proposed operation or field is unavailable or its enrollment cannot be confirmed,"
@@ -777,6 +853,15 @@ class Flow:
                 "result": {key: observed[key] for key in (*identity_fields, "installed_checks", "probe_result")},
                 "deployed": {key: deployed[key] for key in identity_fields},
             }
+            if observed.get("schema_observation"):
+                context["installed_schema"] = {"observed":observed["schema_observation"],
+                    "serving":observed["schema_version"],"launcher":observed.get("launcher")}
+            if observed.get("suite"):
+                context["reviewed_release_suite"] = observed["suite"]
+                context["instruction"] += (
+                    " Independently inspect the release suite check with receipt.inspect.v1 and export the read."
+                    " It must be settled on the exact commit and release in reviewed_release_suite."
+                )
             if "Compile" in latest:
                 context["reviewed_build_receipt"] = latest["Compile"]["id"]
             context["instruction"] += (
@@ -824,6 +909,12 @@ class Flow:
             reads = {entry["result"]["reference"]["invocation"]: entry["result"] for entry in
                      installed.exported(result, "artifact.read.v1",
                          lambda e: installed.reference((e["result"] or {}).get("reference")))}
+            suite = observed.get("suite")
+            if suite and not installed.exported(result, "receipt.inspect.v1", lambda entry:
+                    (entry["result"] or {}).get("id") == suite["check"]
+                    and entry["result"].get("state") == "succeeded"
+                    and entry["result"].get("tool") == "coordination.check.v1"):
+                raise installed.HandoffError("Acceptor", "Inspect and export the passing suite receipt for the reviewed release.")
             required_refs = (ref, checks["recipe"])
             if any(reads.get(r["invocation"], {}).get("reference") != r for r in required_refs):
                 raise installed.HandoffError("Acceptor", "Export reads of the exact installed probe proof and Tester recipe.")
@@ -922,16 +1013,15 @@ def compact_handoff(context, history, evidence):
         return
     context["instruction"] += (
         " Read the referenced reports with receipt.inspect.v1 for complete findings before acting."
-        " Earlier owner decisions remain in the case history."
+        " Inspect earlier owner decision references to read their full case_continuation answers."
     )
     context["evidence"] = [{"id":entry["id"],"tool":entry["tool"]} for entry in evidence.values()]
     if "case_owner_decisions" in context:
         decisions = context["case_owner_decisions"]
         latest = decisions[-1]
-        context["case_owner_decisions"] = [
-            {"parent":item["parent"]} for item in decisions
-            if item != latest or context.get("owner_decision") == latest["decision"]
-        ]
+        context["case_owner_decisions"] = [{"parent":item["parent"]} for item in decisions]
+        for item in decisions:
+            evidence[item["parent"]] = {"id":item["parent"],"tool":"case.continuation"}
         if context.get("owner_decision") != latest["decision"]:
             context["owner_decision"] = latest["decision"]
     for entry in context.get("case_addenda", [])[:-1]:
@@ -948,6 +1038,10 @@ def compact_handoff(context, history, evidence):
         elif prior.get("detail") and "observed" in entry:
             prior["receipt"] = entry["id"]
             prior.pop("detail")
+    if not fits() and context.get("case_addenda"):
+        latest = context["case_addenda"][-1]
+        latest.pop("decision",None)
+        evidence[latest["receipt"]] = {"id":latest["receipt"],"tool":"case.report.v1"}
     if not fits():
         raise ValueError("required handoff fields exceed the assignment context limit")
 

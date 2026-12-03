@@ -10,6 +10,8 @@ HUB_FIELDS = ("draining", "generation", "release", "schema_version")
 FIXTURE_FIELDS = ("receiver", "job_type", "commit")
 MANIFEST_HISTORY = "fixture.manifest-history.v1"
 MANIFEST_HISTORY_FIELDS = ("history_matches_publications", "empty_history")
+MANAGED_HINTS = "fixture.managed-hints.v1"
+MANAGED_HINTS_FIELDS = ("ordered_readback", "identical_retry", "unhinted_open")
 BOUND_FIELDS = ("generation", "release", "artifact_sha256", "commit")
 _UNENROLLED_OPERATION = "requests an unenrolled operation."
 _UNENROLLED_FIELD = "requests a field outside receiver policy."
@@ -113,6 +115,8 @@ def enrolled_fields(reads, operation):
     enrollment = reads.get(operation)
     if operation == MANIFEST_HISTORY:
         return MANIFEST_HISTORY_FIELDS if enrollment else ()
+    if operation == MANAGED_HINTS:
+        return MANAGED_HINTS_FIELDS if enrollment else ()
     if enrollment:
         return tuple(enrollment["fields"])
     return ()

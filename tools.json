@@ -164,6 +164,19 @@
     }
   },
   {
+    "id": "release.schema.v1",
+    "description": "Observe the fresh dataset schema of the exact independently reviewed retained coordinator executable.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "release.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {"build": {"type": "string", "minLength": 1}},
+      "required": ["build"],
+      "additionalProperties": false
+    }
+  },
+  {
     "id": "release.validate.v1",
     "description": "Run the published coordinator executable on an isolated dataset and attach its smoke receipt.",
     "program": "@ascin",

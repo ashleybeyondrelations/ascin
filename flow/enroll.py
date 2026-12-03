@@ -90,7 +90,7 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
     if production_receiver:
         delivery_target("flow-native-production", production_receiver, "flow-production-batch-deployment",
                         PRODUCTION_BATCH_OPERATIONS)
-        for operation in ("batch-compose.v1", "batch-compose.v2", "batch-baselines.v1", "batch-readiness.v1", "batch-verify.v1"):
+        for operation in ("batch-compose.v1", "batch-compose.v2", "batch-baselines.v1", "batch-readiness.v1", "batch-prepare.v1", "batch-verify.v1"):
             admin.call("PUT",f"/dispatch-origins/flow-route/{receiver}/maintenance.{operation}")
         for operation in ("batch-generation","batch-recover"):
             admin.call("PUT",f"/dispatch-origins/flow-route/{production_receiver}/maintenance.{operation}.v1")
@@ -200,7 +200,8 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False):
         enrolled = set()
         for definition in batch_definitions():
             for key, name in (("implementer", "Implementer"), ("migrator", "Migrator"),
-                              ("review", "Reviewer"), ("accept_combined", "Batch Test Acceptor"),
+                              ("review", "Reviewer"), ("test_deployer", "Batch Test Deployer"),
+                              ("accept_combined", "Batch Test Acceptor"),
                               ("installer", "Installer")):
                 node = definition.get(key)
                 if node is None or node["role"] in enrolled:

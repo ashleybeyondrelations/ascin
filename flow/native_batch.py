@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 import installed_checks as installed
 from ascin_flow import Client, digest, encode
 from native_release import invoke, snapshot_input
-from native_receiver import identifier, install_staged_file, read
+from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read
 
 
 OPERATIONS = {
@@ -19,6 +19,10 @@ OPERATIONS = {
     "production": {"batch-generation", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
 }
 MAIN = "refs/heads/main"
+
+
+class ProbeMismatch(ValueError):
+    pass
 
 
 def oid(value):
@@ -134,7 +138,7 @@ class BatchTargets:
         if not batch["request"].get("batch_job"):
             raise ValueError("native delivery requires an explicit batch job revision")
         if operation == "batch-compose" and work["tool"].endswith(".v2") != (
-                batch["request"].get("workflow_version") == 2):
+                batch["request"].get("workflow_version") in (2,3)):
             raise ValueError("composition operation does not match the frozen workflow version")
         action = {
             "batch-generation": self.generation, "batch-compose": self.compose, "batch-baselines": self.baselines,
@@ -167,17 +171,13 @@ class BatchTargets:
             switch=self.confirmed(self.host,self.transaction(promoted["id"]),promoted["result"]["selected"]["release"])
             _, selected = self.current(self.host,promoted["id"])
             result = {"selected":selected,"migration":switch.get("migration")}
-            if batch.get("request", {}).get("workflow_version") == 2:
+            if batch.get("request", {}).get("workflow_version") in (2,3):
                 readiness = batch["proof"]["publication-readiness"]["result"]
-                if readiness["probe_policy_sha256"] != digest(self.policy["production_probes"]):
-                    raise ValueError("production check policy changed after approval")
+                probes = self.policy.get("production_probes", {})
                 api, _ = self.current(self.host,promoted["id"])
-                values = self.serving_values(selected)
-                result["member_checks"] = {
-                    member["issue"]: {"passed": True, "observations": self.acceptance(
-                        api, self.policy["production_probes"][member["issue"]], values)}
-                    for member in batch["members"]
-                }
+                result["member_checks"] = self.production_checks(
+                    api, batch["members"], selected, probes,
+                    approved=readiness["probe_policy_sha256"] == self.production_policy_digest())
                 if self.current(self.host,promoted["id"])[1] != selected:
                     raise ValueError("production changed during member checks")
             return result
@@ -206,12 +206,15 @@ class BatchTargets:
                 if not isinstance(checks,list) or not checks:
                     raise ValueError("missing production behavioral verification for " + issue)
                 for check in checks:
-                    self.validate_probe(check)
-                if all(check["path"] == "/hub" for check in checks):
+                    if check == {"operation":installed.MANAGED_HINTS}:
+                        managed_hints_policy(self.policy.get("managed_hints_fixture"))
+                    else:
+                        self.validate_probe(check)
+                if all(check.get("path") == "/hub" for check in checks):
                     raise ValueError("a serving identity check cannot prove member behavior for " + issue)
                 readiness[issue] = {"passed":True}
             return {"selected":selected,"main":main,"member_checks":readiness,
-                    "probe_policy_sha256":digest(probes), "disposable_verification":verified["id"],
+                    "probe_policy_sha256":self.production_policy_digest(), "disposable_verification":verified["id"],
                     "artifact_sha256":target["artifact_sha256"]}
         if main == input["expected_main"]:
             self.git.retain(main)
@@ -231,7 +234,7 @@ class BatchTargets:
             raise ValueError("canonical main moved before batch composition")
         pairs=[(m["publication"]["base"],m["publication"]["commit"]) for m in input["members"]]
         payload = {"head":input["main"], "serving":input["previous"]["commit"], "members":pairs}
-        managed = batch.get("request", {}).get("workflow_version") == 2
+        managed = batch.get("request", {}).get("workflow_version") in (2,3)
         if managed:
             records = batch["proof"].get("repairs") or []
             if input["repairs"] != records:
@@ -315,7 +318,7 @@ class BatchTargets:
                 or not isinstance(migration["intent"],str) or not migration["intent"].strip()
                 or type(migration["schema_version"]) is not int or not isinstance(migration["paths"],dict)):
             raise ValueError("Migrator must report the target schema, paths and data intent")
-        managed = batch.get("request", {}).get("workflow_version") == 2
+        managed = batch.get("request", {}).get("workflow_version") in (2,3)
         if managed:
             observed = batch["proof"]["migration-baselines"]["result"]["disposable"]
             if self.current(self.host,observed["deployment"])[1] != observed:
@@ -399,7 +402,7 @@ class BatchTargets:
             plan = read(folder)
         else:
             proof = batch["proof"]
-            if batch.get("request", {}).get("workflow_version") == 2:
+            if batch.get("request", {}).get("workflow_version") in (2,3):
                 readiness = proof["disposable-readiness"]
                 approved = self.readiness(readiness["id"], input, batch)
                 if {**approved, "batch":batch["id"]} != readiness["result"]:
@@ -458,6 +461,8 @@ class BatchTargets:
             build_dataset=read(self.coordinator/"journal.json")["selected"]["dataset_id"]
             plan={"source":input["source"],"build":built["id"],"build_dataset":build_dataset,"membership_sha256":input["membership_sha256"],
                   "targets":stages,"artifact_sha256":built["artifact_sha256"],"regressions":checks}
+            if batch.get("request",{}).get("workflow_version") == 3:
+                plan["activation"] = ident
             if recipes:
                 plan["recipes"]=recipes
                 plan["launchers"]=approved["launchers"]
@@ -469,7 +474,7 @@ class BatchTargets:
         if "launchers" in plan and self.launcher_for(self.host, target["baseline"]["schema_version"],
                                                      target["stage"]["schema_version"]) != plan["launchers"]["disposable"]:
             raise ValueError("disposable launcher changed after Reviewer approval")
-        selected=self.install(ident,target["stage"],target["baseline"])
+        selected=self.install(plan.get("activation",ident),target["stage"],target["baseline"])
         return {"commit":plan["source"],"artifact_sha256":plan["artifact_sha256"],
                 "membership_sha256":plan["membership_sha256"],"selected":selected}
 
@@ -496,8 +501,40 @@ class BatchTargets:
                 value=value[field]
             wanted=values.get(request["equals"],request["equals"]) if isinstance(request["equals"],str) else request["equals"]
             if value!=wanted:
-                raise ValueError("installed batch acceptance failed at "+path)
+                raise ProbeMismatch("installed batch acceptance failed at "+path)
             results.append({"path":path,"observed":value})
+        return results
+
+    def production_policy_digest(self):
+        probes = self.policy.get("production_probes", {})
+        fixture = self.policy.get("managed_hints_fixture")
+        return digest(probes if fixture is None else {"probes":probes,"managed_hints_fixture":fixture})
+
+    def production_checks(self, api, members, selected, probes, *, approved):
+        results = {}
+        values = self.serving_values(selected)
+        for member in members:
+            issue = member["issue"]
+            requests = probes.get(issue)
+            if not approved or not requests:
+                results[issue] = {"passed":False,"status":"blocked","detail":"Approved production check is unavailable."}
+                continue
+            try:
+                observations = []
+                for request in requests:
+                    if request == {"operation":installed.MANAGED_HINTS}:
+                        flags, evidence = managed_hints(api, self.policy.get("managed_hints_fixture"), selected, issue)
+                        if not all(flags.values()):
+                            raise ProbeMismatch("managed job-open behavior differed from the approved check")
+                        observations.append({"operation":installed.MANAGED_HINTS,"observed":flags,**evidence})
+                    else:
+                        observations.extend(self.acceptance(api, [request], values))
+            except ProbeMismatch as error:
+                results[issue] = {"passed":False,"status":"failed","detail":str(error)}
+            except (HTTPError, ConnectionError, TimeoutError, KeyError, ValueError, TypeError, OSError, RuntimeError) as error:
+                results[issue] = {"passed":False,"status":"blocked","detail":str(error)[:512]}
+            else:
+                results[issue] = {"passed":True,"status":"passed","observations":observations}
         return results
 
     def verify(self, ident, input, batch):
@@ -507,7 +544,8 @@ class BatchTargets:
                 or plan["membership_sha256"]!=input["membership_sha256"]
                 or plan["artifact_sha256"]!=input["artifact_sha256"]):
             raise ValueError("batch verification must reuse the prepared artifact")
-        api, selected=self.current(self.host,prepared["id"])
+        selection_id = plan.get("activation",prepared["id"])
+        api, selected=self.current(self.host,selection_id)
         if selected!=prepared["result"]["selected"]:
             raise ValueError("disposable selected a different batch candidate")
         values = self.serving_values(selected)
@@ -536,7 +574,7 @@ class BatchTargets:
                             self.acceptance(api,self.policy["probes"][issue],values))
             results[issue]={"passed":True,"regression":plan["regressions"][issue],
                             "observations":observations}
-        if self.current(self.host,prepared["id"])[1]!=selected:
+        if self.current(self.host,selection_id)[1]!=selected:
             raise ValueError("disposable changed during batch acceptance")
         stage=plan["targets"]["production"]["stage"]
         release={"release_id":stage["publication"],"manifest_sha256":stage["manifest_sha256"]}
@@ -558,11 +596,11 @@ class BatchTargets:
                 or verified["result"]["commit"]!=input["source"]
                 or input["expected_main"]!=batch["request"]["expected_main"]):
             raise ValueError("Git publication requires the exact tested release")
-        if batch.get("request", {}).get("workflow_version") == 2:
+        if batch.get("request", {}).get("workflow_version") in (2,3):
             readiness = batch["proof"]["publication-readiness"]["result"]
             if (readiness["disposable_verification"] != verified["id"]
                     or readiness["artifact_sha256"] != input["artifact_sha256"]
-                    or readiness["probe_policy_sha256"] != digest(self.policy["production_probes"])
+                    or readiness["probe_policy_sha256"] != self.production_policy_digest()
                     or self.current(self.host, readiness["selected"]["deployment"])[1] != readiness["selected"]):
                 raise ValueError("production readiness changed after combined acceptance")
         self.git.publish(input["expected_main"],input["source"])
@@ -652,9 +690,13 @@ class BatchTargets:
 
     def recover(self, ident, input, batch):
         prior=input["previous"]
-        previous_recovery=read(self.host/"journal.json")["transactions"].get(self.transaction(ident))
+        reconciliation = batch["proof"].get("routine_recovery")
+        effect = ident
+        if reconciliation and reconciliation["request"] == batch["proof"]["recovery_request"]:
+            effect = identifier(reconciliation["operation"])
+        previous_recovery=read(self.host/"journal.json")["transactions"].get(self.transaction(effect))
         if previous_recovery and previous_recovery["phase"]=="confirmed":
-            self.confirmed(self.host,self.transaction(ident),prior["release"])
+            self.confirmed(self.host,self.transaction(effect),prior["release"])
             return {"resolution":"restored","selected":self.current(self.host,ident)[1]}
         _, selected=self.current(self.host,ident)
         if all(selected[k]==prior[k] for k in ("generation","release","artifact_sha256","commit")):
@@ -669,7 +711,7 @@ class BatchTargets:
         target=switched["previous"]
         stage={"publication":target["release_id"], "manifest_sha256":target["manifest_sha256"],
                "release_evidence_sha256":target["release_evidence_sha256"],"artifact_sha256":target["artifact_sha256"]}
-        restored=self.install(ident,stage,selected,rollback=True)
+        restored=self.install(effect,stage,selected,rollback=True)
         return {"resolution":"restored","selected":restored}
 
 

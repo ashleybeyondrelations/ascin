@@ -33,7 +33,7 @@ const TERMINAL: &str = "'accepted','recovered','rejected'";
 
 pub(crate) fn disposable_reserved(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM production_batches
-        WHERE stage IN ('migration-baselines','planning-migration','disposable-readiness','planning-review','prepare','verify','combined-accepting') AND json_type(request,'$.batch_job')='text')",
+        WHERE stage IN ('migration-baselines','planning-migration','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-disposable-repair') AND json_type(request,'$.batch_job')='text')",
         [], |r| r.get(0))
 }
 
@@ -58,6 +58,7 @@ pub struct Trigger {
     batch_job: Option<String>,
     revision: Option<u64>,
     expected_main: Option<String>,
+    expected_release: Option<String>,
     definition: Option<String>,
 }
 
@@ -100,7 +101,7 @@ fn settled(db: &Connection, id: &str, tool: &str) -> Result<Value, HttpError> {
 
 // These role stages are pinned independently of the individual authoring route.
 fn versioned(batch: &Value) -> bool {
-    batch["request"]["workflow_version"] == 2
+    matches!(batch["request"]["workflow_version"].as_u64(), Some(2 | 3))
 }
 
 fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static str)> {
@@ -114,6 +115,7 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
         "planning-migration" if versioned(batch) =>
             Some(("migrator","batch-migrator.flow.v1","migration-baselines")),
         "planning-migration" => Some(("migrator","batch-migrator.flow.v1","compose")),
+        "planning-disposable-repair" => Some(("test_deployer","batch-test-deployer.flow.v1","disposable_failure")),
         "combined-accepting" => Some(("accept_combined","batch-test-acceptor.flow.v1","verify")),
         "planning-recovery" => Some(("installer","batch-installer.flow.v1","recovery_failure")),
         _ => None,
@@ -122,7 +124,7 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
 
 pub(crate) fn is_batch_role(role: &str) -> bool {
     matches!(role,"batch-implementer.flow.v1"|"batch-implementer.flow.v2"|"batch-reviewer.flow.v1"|"batch-migrator.flow.v1"|
-        "batch-test-acceptor.flow.v1"|"batch-installer.flow.v1")
+        "batch-test-acceptor.flow.v1"|"batch-test-deployer.flow.v1"|"batch-installer.flow.v1")
 }
 
 pub async fn eligible(
@@ -277,18 +279,27 @@ fn admit_in(db: &Connection, actor: &Actor, id: &str, input: Trigger) -> Result<
             validate_id(job)?;
             request["batch_job"]=json!(job);
             request["definition"]=json!(definition);
-            static DEFINITION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                let definition: Value = serde_json::from_str(include_str!("../flow/batch-delivery.json"))
-                    .expect("valid built-in batch definition");
-                format!("{:x}", Sha256::digest(definition.to_string().as_bytes()))
+            static DEFINITIONS: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock::new(|| {
+                [include_str!("../flow/batch-delivery.v2.json"),include_str!("../flow/batch-delivery.json")]
+                    .map(|raw| {
+                        let definition: Value = serde_json::from_str(raw).expect("valid built-in batch definition");
+                        format!("{:x}", Sha256::digest(definition.to_string().as_bytes()))
+                    })
             });
-            if definition == &*DEFINITION {
-                request["workflow_version"] = json!(2);
+            if let Some(index) = DEFINITIONS.iter().position(|known| known == definition) {
+                request["workflow_version"] = json!(index + 2);
             }
             request["revision"]=json!(revision);
             request["expected_main"]=json!(head);
         }
         _ => return Err(conflict("a batch request requires a job, revision, definition digest and exact main commit")),
+    }
+    if let Some(release) = &input.expected_release {
+        if input.batch_job.is_none() {
+            return Err(conflict("a release baseline requires an explicit batch job"));
+        }
+        validate_id(release)?;
+        request["expected_release"] = json!(release);
     }
     if let Some(prior) = get_in(db, id)? {
         return if prior["request"] == request {
@@ -418,6 +429,8 @@ fn call(
         batch["proof"]["recovery_request"].as_str().unwrap_or("")
     } else if stage == "compose" && batch["proof"]["repairs"].is_array() {
         batch["proof"]["repair_conflict"]["id"].as_str().unwrap_or("")
+    } else if matches!(stage,"prepare"|"verify") {
+        batch["proof"]["disposable_retries"][stage].as_str().unwrap_or("")
     } else if stage=="cleanup" {
         batch["proof"]["cleanup_request"].as_str().unwrap_or("")
     } else {
@@ -502,6 +515,16 @@ fn member_receipts(db: &Connection, batch: &mut Value) -> Result<bool, HttpError
         {
             json!({"outcome":"blocked","detail":"Test Acceptor must inspect the exact serving observation receipt."})
         } else { report };
+        let report = if versioned(batch) && report["outcome"] == "passed" {
+            let behavioral = &batch["proof"]["production"]["member_checks"][issue];
+            match behavioral["status"].as_str() {
+                Some("failed") => json!({"outcome":"failed","detail":behavioral["detail"]}),
+                _ if behavioral["passed"] != true => json!({"outcome":"blocked","detail":behavioral["detail"]}),
+                _ => report,
+            }
+        } else {
+            report
+        };
         receipts.insert(issue.into(), json!({
             "id":id,"occurrence":key,"batch":batch["id"],
             "generation":batch["proof"]["production"]["generation"],
@@ -612,11 +635,10 @@ fn required_inspections(batch: &Value, step: &str) -> Vec<String> {
     required.into_iter().filter_map(|id| id.as_str().map(str::to_owned)).collect()
 }
 
-fn all_members_pass(batch: &Value, results: &Value) -> bool {
+fn checks_cover_members(batch: &Value, results: &Value, expected: impl Fn(&Value) -> bool) -> bool {
     let members = batch["members"].as_array().expect("admitted batch members");
     results.as_object().is_some_and(|checks| checks.len() == members.len() && members.iter().all(|member| {
-        member["issue"].as_str().and_then(|issue| checks.get(issue))
-            .is_some_and(|check| check["passed"] == true)
+        member["issue"].as_str().and_then(|issue| checks.get(issue)).is_some_and(&expected)
     }))
 }
 
@@ -626,7 +648,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     if stage == "queued" {
         return set(db, batch, "generation", "");
     }
-    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "disposable-readiness" | "planning-review" | "prepare" | "verify" | "combined-accepting" | "publication-readiness" | "publish" | "promote")
+    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "disposable-readiness" | "planning-review" | "prepare" | "verify" | "planning-disposable-repair" | "combined-accepting" | "publication-readiness" | "publish" | "promote")
         && member_cancelled(db, &stage, batch)?
     {
         return set(db, batch, "rejected", "selected issue cancelled before production dispatch");
@@ -673,10 +695,41 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     }
                 }
                 batch["proof"][key] = decision;
+                if stage == "planning-disposable-repair" {
+                    let failed_stage = batch["proof"]["disposable_failure"]["stage"].as_str().ok_or_else(missing)?.to_owned();
+                    let retry = outcome["detail"].as_str().and_then(|detail| decode(detail).ok());
+                    if passed && batch["proof"]["disposable_retries"][&failed_stage].is_null()
+                        && retry.as_ref().is_some_and(|retry|
+                            retry.as_object().is_some_and(|fields| fields.len()==3)
+                            && retry["action"] == "retry" && retry["operation"] == reference
+                            && retry["reason"].as_str().is_some_and(|reason| !reason.trim().is_empty()))
+                    {
+                        batch["proof"]["disposable_retries"][&failed_stage] = json!(report);
+                        return set(db,batch,&failed_stage,"Test Deployer approved reconciliation of the same disposable plan");
+                    }
+                    return set(db,batch,"rejected","disposable repair requires the saved specialist finding");
+                }
                 if stage=="planning-recovery" {
+                    let plan = outcome["detail"].as_str().and_then(|detail| decode(detail).ok());
+                    if versioned(batch) && passed && batch["proof"]["routine_recovery"].is_null()
+                        && plan.as_ref().is_some_and(|plan| {
+                            plan.as_object().is_some_and(|fields| fields.len() == 5)
+                            && plan["action"] == "retry-recovery" && plan["operation"] == reference
+                            && plan["previous_generation"] == batch["proof"]["previous"]["generation"]
+                            && plan["preserve_writes"] == true
+                            && plan["reason"].as_str().is_some_and(|reason| !reason.trim().is_empty())
+                        })
+                    {
+                        batch["proof"]["routine_recovery"] = json!({"request":report,
+                            "operation":reference,"plan":plan});
+                        batch["proof"]["recovery_request"] = json!(report);
+                        batch["proof"]["recovery_error"] = json!(false);
+                        return set(db,batch,"recover","Installer authorized reconciliation of the original recovery");
+                    }
                     batch["proof"]["recovery_error"]=json!(true);
                     return set(db,batch,"recover","Installer recorded a recovery hold for owner review");
                 }
+
                 if passed {
                     let next=match stage.as_str() {
                         "planning-source" | "planning-repair" => "compose",
@@ -802,8 +855,11 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     match stage.as_str() {
         "generation" if success && selected(&result["selected"]) => {
             let selection = &result["selected"];
-            if selection["generation"] != expected {
-                return set(db, batch, "rejected", "stale expected generation; submit a fresh explicit trigger");
+            if selection["generation"] != expected
+                || batch["request"]["expected_release"].is_string()
+                   && selection["release"] != batch["request"]["expected_release"]
+            {
+                return set(db, batch, "rejected", "production baseline changed; approve the current release");
             }
             batch["proof"]["previous"] = selection.clone();
             let members = batch["members"].as_array().ok_or_else(missing)?.iter().map(|m| {
@@ -848,7 +904,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             && result["main"] == batch["request"]["expected_main"]
             && result["disposable_verification"] == verified["id"]
             && result["artifact_sha256"] == *artifact
-            && all_members_pass(batch, &result["member_checks"]) =>
+            && checks_cover_members(batch, &result["member_checks"], |check| check["passed"] == true) =>
             set(db,batch,"publish",""),
         "compose" if versioned(batch) && success && result["main"] == batch["request"]["expected_main"]
             && result["membership_sha256"] == manifest && hex(&result["checkpoint"], &[40,64])
@@ -894,6 +950,12 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 set(db, batch, "promote", "")
             }
         }
+        "prepare" | "verify" if batch["request"]["workflow_version"] == 3 => {
+            let detail = receipt["detail"].as_str().unwrap_or("disposable operation did not match the reviewed batch");
+            batch["proof"]["disposable_failures"][receipt["id"].as_str().ok_or_else(missing)?] = receipt.clone();
+            batch["proof"]["disposable_failure"] = json!({"stage":stage,"id":receipt["id"],"detail":detail});
+            set(db,batch,"planning-disposable-repair",detail)
+        }
         "publish" if success && result["old"]==batch["request"]["expected_main"]
             && result["new"]==source && result["artifact_sha256"]==*artifact
             && result["release"]==verified["result"]["release"]
@@ -910,7 +972,10 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             set(db, batch, "observe", "")
         }
         "observe" if success && result["selected"] == promotion["result"]["selected"]
-            && (!versioned(batch) || all_members_pass(batch,&result["member_checks"])) => {
+            && (!versioned(batch) || checks_cover_members(batch,&result["member_checks"], |check| {
+                check["passed"] == true && check["observations"].as_array().is_some_and(|items| !items.is_empty())
+                || check["passed"] == false && matches!(check["status"].as_str(),Some("failed"|"blocked"))
+            })) => {
             batch["proof"]["production"] = json!({"batch":id,"observation":receipt["id"],
                 "generation":result["selected"]["generation"],"commit":source,"artifact_sha256":artifact,
                 "deployment":promotion["id"]});
@@ -1207,7 +1272,7 @@ mod tests {
 
     fn trigger(issues: &[&str], generation: u64) -> Trigger {
         Trigger { issues: issues.iter().map(|s| (*s).into()).collect(), expected_generation: generation,
-            batch_job:None, revision:None, expected_main:None, definition:None }
+            batch_job:None, revision:None, expected_main:None, expected_release:None, definition:None }
     }
 
     #[test]

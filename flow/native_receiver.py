@@ -13,11 +13,12 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
+from zipfile import ZipFile
 
 import handoff_rehearsal as rehearsal
 import installed_checks as installed
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
-from native_release import invoke, prepare, reviewed_candidate, snapshot_input
+from native_release import invoke, prepare, reviewed_candidate, reviewed_schema, snapshot_input
 
 
 OPERATIONS = {
@@ -54,6 +55,129 @@ def install_staged_file(source, destination, expected):
         temporary.replace(destination)
 
 
+def launcher_selection(host):
+    path = host/"launcher-selection.json"
+    return read(path) if path.exists() else {"generation":0,"pending":None,"default":None,"trials":{}}
+
+
+def compatible_launcher(host, current, target):
+    selection = launcher_selection(host)
+    if selection.get("pending"):
+        raise TimeoutError("wait for the enrolled launcher trial to settle")
+    selected = selection["default"]
+    if selected is None:
+        return None
+    if not isinstance(selected,str) or not re.fullmatch(r"[0-9a-f]{64}",selected):
+        raise ValueError("invalid selected launcher digest")
+    bundle = host/"launchers"/selected
+    if (bundle/"archive.sha256").read_text().strip() != selected:
+        raise ValueError("installed launcher differs from its selection")
+    supports = read(bundle/"launcher.json")["coordinator_schemas"]
+    return selected if current in supports and target in supports else None
+
+
+def prepare_disposable_launcher(core, host, staging, key, publication, commit, current, target):
+    run = "disposable-launcher-" + digest(publication)[:26]
+    selected = compatible_launcher(host, current, target)
+    if selected is not None:
+        previous = launcher_selection(host)["trials"].get(run)
+        if previous and previous["phase"] == "confirmed" and previous["approval"]["launcher_sha256"] == selected:
+            return {"launcher_sha256":selected,"trial":run,"build":run+"-build","stage":run+"-stage"}
+        return {"launcher_sha256":selected}
+    job = core.call("PUT", "/jobs/" + run, {"receiver":"ascin.coordination",
+                    "job_type":"ascin.launcher-release.v1","candidate":publication})
+    if job["source_commits"]["coordination-source"] != commit:
+        raise ValueError("launcher build selected different source from the reviewed release")
+    core.call("PUT", "/jobs/" + run + "-stage", {"receiver":"ascin.coordination",
+              "job_type":"ascin.deployment.v1"})
+    try:
+        built = invoke(core, run + "-build", run, "launcher.build.v1")
+        staged = invoke(core, run + "-stage", run + "-stage", "release.stage.v1", {"publication":built["id"]})
+    except RuntimeError as error:
+        raise installed.HandoffError("Deployer", f"Could not stage the reviewed disposable launcher. {error}") from error
+    artifact = staged["result"]["artifact_sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", artifact) or artifact != built["artifact_sha256"]:
+        raise ValueError("staged launcher differs from the reviewed build")
+    archive = staging/"launcher-artifacts"/artifact
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != artifact:
+            raise ValueError("launcher archive differs from its stage receipt")
+        stream.seek(0)
+        with ZipFile(stream) as bundle:
+            if bundle.getinfo("launcher.json").file_size > 65536:
+                raise ValueError("launcher manifest exceeds its allowed size")
+            manifest = json.loads(bundle.read("launcher.json"))
+    if any(schema not in manifest["coordinator_schemas"] for schema in (current,target)):
+        raise installed.HandoffError("Coder", f"Reviewed launcher must support schemas {current} and {target}.")
+    install_staged_file(archive, host/"launcher-artifacts"/artifact, artifact)
+    selection = launcher_selection(host)
+    saved = selection["trials"].get(run)
+    config = read(host/"host.json")
+    approval = {"action":"launcher.activate.v1","transaction_id":run,"launcher_sha256":artifact,
+                "expected_generation":selection["generation"],"host_id":config["host_id"],"hub_id":config["hub_id"]}
+    if saved:
+        if saved["approval"]["launcher_sha256"] != artifact:
+            raise ValueError("launcher trial belongs to a different reviewed package")
+        approval = saved["approval"]
+    with tempfile.TemporaryDirectory(dir=host) as directory:
+        doc, sig = Path(directory)/"approval.json", Path(directory)/"approval.sig"
+        doc.write_text(encode(approval))
+        subprocess.run(["openssl","pkeyutl","-sign","-rawin","-inkey",key,"-in",doc,"-out",sig],
+                       check=True,timeout=5)
+        trial = subprocess.run(["/usr/bin/python3","-B",host/"bootstrap"/"launcher_bootstrap.py",host,
+                                "upgrade",doc,sig],check=True,capture_output=True,text=True,timeout=60)
+    outcome = json.loads(trial.stdout)
+    if outcome["phase"] == "waiting":
+        raise TimeoutError("the enrolled disposable launcher trial is pending")
+    if outcome["phase"] != "confirmed" or compatible_launcher(host,current,target) != artifact:
+        raise installed.HandoffError("Deployer", "Disposable launcher trial failed: " + outcome.get("detail","missing confirmation"))
+    return {"launcher_sha256":artifact,"trial":run,"build":built["id"],"stage":staged["id"]}
+
+
+def managed_hints_policy(config):
+    if (not isinstance(config,dict) or set(config) != {"credential_file","source_path"}
+            or not isinstance(config["credential_file"],str) or not Path(config["credential_file"]).is_absolute()
+            or not isinstance(config["source_path"],str)
+            or any(part in ("",".","..") or not re.fullmatch(r"[A-Za-z0-9_.-]+",part)
+                   for part in config["source_path"].split("/"))):
+        raise ValueError("managed fixture needs an enrolled participant credential and fixed source path")
+    return config
+
+
+def managed_hints(api, config, deployed, issue):
+    config = managed_hints_policy(config)
+    fixture = Client(api.url, Path(config["credential_file"]).read_text().strip())
+    prefix = "managed-hints-" + digest([issue,deployed["release"],deployed["generation"],
+                                        deployed["artifact_sha256"]])[:28]
+    kind = "ascin.development.v1"
+    origin = prefix + "-scope"
+    binding = {"job_type":kind,"receiver":"ascin.coordination"}
+    scope = fixture.call("PUT", "/jobs/" + origin, binding)
+    commit = deployed["commit"]
+    if scope["source_commits"]["coordination-source"] != commit:
+        raise ValueError("managed fixture opened outside the installed source pin")
+    base = {"source_set":scope["source_set"],"role":"coordination-source",
+            "path":config["source_path"],"commit":commit}
+    hints = [{**base,"start_line":line,"end_line":line} for line in (2,1)]
+    hinted, unhinted = prefix + "-hinted", prefix + "-empty"
+    inputs = {"job":hinted,"start_here":hints}
+    first = invoke(fixture,prefix+"-open",origin,"job.open.v1",inputs)
+    again = invoke(fixture,prefix+"-retry",origin,"job.open.v1",inputs)
+    empty = invoke(fixture,prefix+"-plain",origin,"job.open.v1",{"job":unhinted})
+    readback = fixture.call("GET","/jobs/" + hinted)
+    observed_empty = fixture.call("GET","/jobs/" + unhinted)
+    def matches(job, ident):
+        return job["id"] == ident and job["source_commits"]["coordination-source"] == commit
+    return (
+        {"ordered_readback":matches(readback,hinted) and readback == first["result"]
+                            and readback.get("start_here") == hints,
+         "identical_retry":again["result"] == first["result"],
+         "unhinted_open":matches(observed_empty,unhinted) and observed_empty == empty["result"]
+                         and observed_empty.get("start_here",[]) == []},
+        {"job":hinted,"unhinted_job":unhinted,"receipts":[first["id"],again["id"],empty["id"]]},
+    )
+
+
 class DisposablePreparation:
     def __init__(self, policy, host, production, clients):
         self.policy, self.host, self.clients = policy, host, clients
@@ -62,6 +186,9 @@ class DisposablePreparation:
         self.key = Path(policy["approval_key"]).resolve()
         self.installed_reads = policy.get("installed_reads", {})
         for name, entry in self.installed_reads.items():
+            if name == installed.MANAGED_HINTS:
+                managed_hints_policy(entry)
+                continue
             if name == installed.MANIFEST_HISTORY:
                 if entry != {"prepare": True} or type(entry.get("prepare")) is not bool:
                     raise ValueError("manifest history fixture requires automatic preparation")
@@ -85,6 +212,18 @@ class DisposablePreparation:
                 production_key.exists() and public_key == production_key.read_bytes()):
             raise ValueError("automatic preparation requires the disposable-only signing key")
 
+    def transfer_staged(self, stage):
+        evidence, artifact = stage["release_evidence_sha256"], stage["artifact_sha256"]
+        if any(not isinstance(value,str) or not re.fullmatch(r"[0-9a-f]{64}",value)
+               for value in (evidence,artifact)):
+            raise ValueError("invalid staged release or artifact digest")
+        for folder, name, checksum in (("artifacts",artifact,artifact),
+                                      ("releases",evidence+".json",evidence)):
+            try:
+                install_staged_file(self.staging/folder/name,self.host/folder/name,checksum)
+            except ValueError as error:
+                raise ValueError(f"staged {folder}/{name} differs from its release receipt") from error
+
     def package(self, directory, publication, receipt, issue, *, attempt=None, checks=None, raw_recipe=None):
         config = self.policy
         journal = read(self.host/"journal.json")
@@ -93,9 +232,30 @@ class DisposablePreparation:
             raise TimeoutError("waiting for a confirmed disposable baseline")
         if (previous["host_id"], journal["hub_id"]) != (config["host_id"], config["hub_id"]):
             raise ValueError("disposable baseline differs from the enrolled policy")
+        schema_proof = None
         if checks:
-            schema = previous["schema_version"]
+            try:
+                schema_proof = reviewed_schema(self.clients[0], publication, receipt)
+            except RuntimeError as error:
+                raise installed.HandoffError("Deployer", f"Could not observe the reviewed executable schema. {error}") from error
+            schema = schema_proof["schema_version"]
             migrations = requests = None
+            if schema < previous["schema_version"]:
+                raise installed.HandoffError("Deployer", "The reviewed build would downgrade the disposable schema.")
+            if schema != previous["schema_version"]:
+                paths = config.get("migration_paths", {})
+                migrations = paths.get(previous["release_id"])
+                if migrations is None:
+                    catalog = schema_proof.get("migration_catalog")
+                    allowed = config.get("allowed_migrations")
+                    if (isinstance(catalog,list) and len(catalog) == schema and isinstance(allowed,list)
+                            and all(isinstance(item,str) for item in catalog)):
+                        proposed = catalog[previous["schema_version"]:]
+                        if all(item in allowed for item in proposed):
+                            migrations = proposed
+                if not isinstance(migrations,list) or not migrations:
+                    raise installed.HandoffError("Deployer",
+                        f"Migrator must prepare the path from {previous['release_id']} at schema {previous['schema_version']} to {schema}.")
         else:
             recipe = config["cases"].get(issue, config.get("default"))
             if not recipe:
@@ -128,19 +288,23 @@ class DisposablePreparation:
             raise ValueError(str(error)) from error
         if stage["artifact_sha256"] != artifact or stage["commit"] != receipt["commit"]:
             raise ValueError("prepared release differs from the independent review and build")
-        evidence = stage["release_evidence_sha256"]
-        if not re.fullmatch(r"[0-9a-f]{64}", evidence):
-            raise ValueError("invalid staged release evidence digest")
-        for subdir, name, checksum in (("artifacts", artifact, artifact),
-                                      ("releases", evidence+".json", evidence)):
-            install_staged_file(self.staging/subdir/name, self.host/subdir/name, checksum)
+        if schema_proof:
+            if stage["schema_version"] != schema_proof["schema_version"]:
+                raise ValueError("prepared release used a different schema than the reviewed build")
+            stage["schema_observation"] = schema_proof
+            if changes_schema:
+                stage["launcher"] = prepare_disposable_launcher(self.clients[0], self.host, self.staging,
+                    self.key, publication, receipt["commit"], previous["schema_version"], schema)
+        self.transfer_staged(stage)
         signed = {
             "version": 1, "action": "activate", "transaction_id": "test-" + digest(publication)[:40],
             "host_id": config["host_id"], "hub_id": config["hub_id"],
             "expected_generation": previous["generation"], "release_id": stage["publication"],
-            "manifest_sha256": stage["manifest_sha256"], "release_evidence_sha256": evidence,
+            "manifest_sha256": stage["manifest_sha256"], "release_evidence_sha256": stage["release_evidence_sha256"],
             "dataset_id": previous["dataset_id"],
         }
+        if "launcher" in stage:
+            signed["required_launcher_sha256"] = stage["launcher"]["launcher_sha256"]
         if changes_schema:
             signed["dataset_id"]="individual-data-"+digest(publication)[:32]
             signed["drain_seconds"]=config.get("drain_seconds",30)
@@ -268,6 +432,8 @@ class NativeTargets:
                 or verified["artifact_sha256"]!=inputs["accepted_artifact"]
                 or inputs["accepted_artifact"]!=stage["artifact_sha256"]):
                 raise ValueError("production requires passing disposable evidence for the same artifact")
+        if target == "disposable" and self.disposable:
+            self.disposable.transfer_staged(stage)
         request=directory/(target+".json")
         signature=directory/(target+".sig")
         signed=read(request)
@@ -276,8 +442,9 @@ class NativeTargets:
         if checks:
             if signed.get("hub_id") != self.disposable.policy["hub_id"]:
                 raise installed.HandoffError("Deployer", "Signed activation names a different disposable launcher hub.")
-            if "drain_seconds" in signed or stage["schema_version"] != read(host/"journal.json")["selected"]["schema_version"]:
-                raise installed.HandoffError("Deployer", "Recipe delivery requires the same schema as the enrolled disposable target.")
+            if not stage.get("schema_observation") and ("drain_seconds" in signed
+                    or stage["schema_version"] != read(host/"journal.json")["selected"]["schema_version"]):
+                raise installed.HandoffError("Deployer", "Schema-changing recipe delivery requires a reviewed schema observation.")
         if target == "production" or "drain_seconds" in signed:
             tx=identifier(signed["transaction_id"])
             incoming=host/"approvals"
@@ -316,6 +483,15 @@ class NativeTargets:
                                      "dataset_id":transaction["target"]["dataset_id"],
                                      **transaction["migration"]}
         if checks:
+            if "suite" in stage:
+                result["suite"] = stage["suite"]
+            if stage.get("schema_observation"):
+                if state["schema_version"] != stage["schema_observation"]["schema_version"]:
+                    raise installed.HandoffError("Deployer", "Serving schema differs from the reviewed executable.")
+                result["schema_observation"] = stage["schema_observation"]
+                if stage.get("launcher"):
+                    result["launcher"] = stage["launcher"]
+                result["schema_version"] = state["schema_version"]
             # The signed launcher hub name and the serving database identity are separate.
             # Verify uses the Core identity observed on this confirmed service.
             if not state.get("hub") or state["generation"] != signed["expected_generation"] + 1:
@@ -617,6 +793,7 @@ class NativeTargets:
         operation, field = step["operation"], step["field"]
         fixture = None
         publications = None
+        managed_evidence = None
         if operation in ("hub.field.v1", "fixture.handoff-marker.v1"):
             observed = state.get(field)
         elif operation == "fixture.job-open.v1":
@@ -639,6 +816,13 @@ class NativeTargets:
             if job.get("id") != fixture or any(job.get(k) != v for k, v in binding.items()):
                 raise installed.HandoffError("Deployer", "The installed fixture job differs from its enrolled scope.")
             observed = (job.get("source_commits", {}).get("coordination-source", []) if field == "commit" else job[field])
+        elif operation == installed.MANAGED_HINTS:
+            try:
+                fields, managed_evidence = managed_hints(
+                    api, self.disposable.installed_reads[operation], deployed, checks["issue"])
+            except RuntimeError as error:
+                raise installed.HandoffError("Deployer", f"Managed fixture could not open its case. {error}") from error
+            observed, fixture = fields[field], managed_evidence["job"]
         elif operation == installed.MANIFEST_HISTORY:
             observed, fixture, publications = self.manifest_history(api, state, deployed, field)
         else:
@@ -656,6 +840,8 @@ class NativeTargets:
             result["fixture_job"] = fixture
         if publications is not None:
             result["fixture_publications"] = publications
+        if managed_evidence is not None:
+            result["fixture_receipts"] = managed_evidence["receipts"]
         return result
 
     def observe_checks(self, work, host, deployed, checks, steps):

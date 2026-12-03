@@ -1,0 +1,50 @@
+{
+  "accept_combined": {
+    "instruction": "Independently inspect the supplied verification receipt with receipt.inspect.v1. Assess each included member's original regression, its installed observations, the combined interaction checks and the migration rehearsal. Verify that every check describes the same installed artifact as the release being considered. Report passed only with this evidence. Report failed for a source defect, or blocked with the missing evidence. Include the receipt inspection in your case.report evidence.",
+    "profile": "terra-6.1-high.v1",
+    "role": "batch-test-acceptor.flow.v1",
+    "worker": "flow-batch-test-acceptor"
+  },
+  "batcher": {
+    "instruction": "Place the exact accepted whole job. Review the accepted member and the offered batch revisions. Choose an offered batch only when the changes are compatible. Otherwise open a separate batch. Report passed with JSON detail containing exactly batch (an offered ID or null for a new batch) and reason (a nonempty explanation). For an unvalidated split or dependency, report mediate with the required evidence. Never publish or install. Finish with case.report.v1.",
+    "passed": "$production-eligible",
+    "role": "batcher.flow.v1",
+    "worker": "flow-batcher"
+  },
+  "implementer": {
+    "instruction": "Inspect the production generation, and each frozen member publication and disposable acceptance with receipt.inspect.v1. Report whether the reviewed commits can be composed. Flow runs composition after a passing report. Do not run it in this assignment.",
+    "profile": "sol-6.1-medium.v1",
+    "role": "batch-implementer.flow.v2",
+    "worker": "flow-batch-implementer-v2"
+  },
+  "installer": {
+    "instruction": "Inspect the unresolved installation or recovery receipt, previous release and recorded target. Report the needed intervention and whether the effect is known. Identify a compatible rollback only when the dataset can preserve subsequent writes. For other cases request the specific forward-recovery plan or owner decision. Never mutate the target from this assignment.",
+    "profile": "astra-6.2-medium.v1",
+    "role": "batch-installer.flow.v1",
+    "worker": "flow-batch-installer"
+  },
+  "migrator": {
+    "instruction": "Inspect the composed candidate and actual serving baseline in the handoff. Record the supported starting releases, data intent, migration scripts and expected result. A change to the candidate or missing migration path is a blocker. The receiver will rehearse the enrolled Git-tracked path against each target. Report passed with the exact composition receipt inspection when the candidate is ready to rehearse. Put the proposed plan in JSON detail as schema_version, paths (object mapping starting release IDs to ordered applied migration IDs), and intent (nonempty string). For a same-schema release, use the current schema and an empty paths object. Never approve installation.",
+    "profile": "sol-6.2-high.v1",
+    "role": "batch-migrator.flow.v1",
+    "worker": "flow-batch-migrator"
+  },
+  "plan_checks": {
+    "instruction": "Inspect the exact composed source receipt. Preserve each member approved installed recipe and evidence stage. Author a combined recipe as JSON with schema ascin.installed-check-recipe.v1 and one to seven steps. Each step contains id, operation, field and equals. Use only enrolled operations, such as hub.field.v1 and fixture.job-open.v1, and add an interaction assertion covering the combined changes. Export exactly one artifact.put.v1 receipt for it. Record any missing capability and report blocked when a required check cannot run. Report passing only with the composition inspection and combined recipe artifact.",
+    "profile": "sol-6.1-medium.v1",
+    "role": "batch-implementer.flow.v2",
+    "worker": "flow-batch-implementer-v2"
+  },
+  "repair": {
+    "instruction": "Inspect the conflict receipt with receipt.inspect.v1. Your source pin is the exact conflict checkpoint. Read each listed file, reconcile both member changes, and preserve all other behavior. Export one artifact.put.v1 with a JSON object containing checkpoint (the exact source commit) and files (an object from every conflicted path to its complete resolved text, with no other paths). Include the inspection and artifact in your case.report evidence. Report blocked if the behavior cannot be reconciled within scope. Flow will compose again and send the resulting repair and test plan through Reviewer.",
+    "profile": "sol-6.1-medium.v1",
+    "role": "batch-implementer.flow.v2",
+    "worker": "flow-batch-implementer-v2"
+  },
+  "review": {
+    "instruction": "Inspect the disposable readiness receipt, exact composed source, migration plan, the combined recipe and each member evidence scope. Check that the approved inputs match the frozen members, exact candidate and observed targets. Report passed only when the receiver can run the plan and the source and evidence agree. Report blocked with the missing prerequisite. Include the readiness inspection.",
+    "profile": "terra-6.1-high.v1",
+    "role": "batch-reviewer.flow.v1",
+    "worker": "flow-batch-reviewer"
+  }
+}

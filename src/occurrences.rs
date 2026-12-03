@@ -240,8 +240,10 @@ pub async fn start(
     writable(&tx)?;
     let origin:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM calls c JOIN call_context j ON j.id=c.id
         JOIN dispatch_origins d ON d.receiver=j.receiver AND d.tool=c.tool WHERE c.id=?1 AND d.dispatcher=?2 AND
-        (c.state='succeeded' OR (?3 AND c.tool='maintenance.batch-recover.v1' AND c.state='failed'))
-        AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job))",params![req.issue,dispatcher,req.role=="batch-installer.flow.v1"],|r|r.get(0)).map_err(internal)?;
+        (c.state='succeeded' OR (c.state='failed' AND (
+            (?3='batch-installer.flow.v1' AND c.tool='maintenance.batch-recover.v1')
+            OR (?3='batch-test-deployer.flow.v1' AND c.tool IN ('maintenance.batch-prepare.v1','maintenance.batch-verify.v1')))))
+        AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job))",params![req.issue,dispatcher,req.role],|r|r.get(0)).map_err(internal)?;
     if !origin {
         return Err(forbidden());
     }
@@ -306,6 +308,41 @@ pub async fn start(
                 .map_err(internal)?;
         }
     }
+    if req.role == "acceptor.flow.v1" {
+        let context: Value = serde_json::from_str(&req.instructions).unwrap_or(Value::Null);
+        let verification = &context["installed_verification"];
+        if let Some(check) = context["reviewed_release_suite"]["check"].as_str() {
+            let suite = &context["reviewed_release_suite"];
+            let allowed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM calls v
+                   JOIN calls d ON d.id=json_extract(v.input,'$.deployment_receipt')
+                   JOIN calls p ON p.id=json_extract(v.result,'$.suite.release')
+                   JOIN calls t ON t.id=?4
+                   WHERE v.id=?1 AND d.id=?2 AND v.job='flow-deployment' AND d.job=v.job
+                     AND v.tool='maintenance.observe.v1' AND d.tool='maintenance.deploy.v1'
+                     AND v.state='succeeded' AND d.state='succeeded'
+                     AND json_extract(v.result,'$.passed')=1
+                     AND json_extract(v.result,'$.installed_checks.issue')=?3
+                     AND json_extract(v.result,'$.installed_checks.definition')=?5
+                     AND json_extract(v.result,'$.suite')=json(?6)
+                     AND json_extract(v.result,'$.suite')=json_extract(d.result,'$.suite')
+                     AND json_extract(v.result,'$.release')=p.id
+                     AND json_extract(v.result,'$.artifact_sha256')=json_extract(p.result,'$.manifest.artifact_sha256')
+                     AND json_extract(v.result,'$.commit')=json_extract(p.result,'$.manifest.source.commit')
+                     AND p.tool='release.publish.v1' AND p.state='succeeded'
+                     AND t.tool='coordination.check.v1' AND t.state='succeeded'
+                     AND t.id=json_extract(p.result,'$.manifest.check')
+                     AND json_extract(v.result,'$.installed_checks.build')=json_extract(p.result,'$.manifest.build'))",
+                params![verification["verification"].as_str(),verification["deployment"].as_str(),
+                    req.issue,check,req.definition,suite.to_string()], |row| row.get(0),
+            ).map_err(internal)?;
+            if !allowed {
+                return Err(forbidden());
+            }
+            tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![check,req.worker])
+                .map_err(internal)?;
+        }
+    }
     if req.role == "production-acceptor.flow.v1" {
         let observation = crate::production_batch::acceptance_context(
             &tx,
@@ -359,7 +396,8 @@ pub async fn start(
                 "SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls report ON report.id=o.report
             JOIN calls a ON a.id=o.id
             WHERE o.issue=?1 AND o.dispatcher=?2 AND a.state='succeeded' AND report.state='succeeded'
-            AND (report.id=?3 OR EXISTS(SELECT 1 FROM json_each(report.result,'$.evidence') WHERE value=?3)))",
+            AND (report.id=?3 OR EXISTS(SELECT 1 FROM json_each(report.result,'$.evidence') WHERE value=?3)
+              OR (o.id=?3 AND EXISTS(SELECT 1 FROM continuations WHERE parent=o.id))))",
                 params![req.issue, dispatcher, reference],
                 |r| r.get(0),
             )

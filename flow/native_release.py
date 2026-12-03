@@ -64,6 +64,21 @@ def snapshot_input(coordinator, target, snapshot_id):
     return snapshot_id
 
 
+def reviewed_schema(core, publication, candidate):
+    run = "reviewed-schema-" + digest(publication)[:28]
+    job = core.call("PUT", "/jobs/" + run, {"receiver":"ascin.coordination",
+                   "job_type":"ascin.build-release.v1", "candidate":publication})
+    if job["source_commits"]["coordination-source"] != candidate["commit"]:
+        raise ValueError("schema inspection opened on a different reviewed candidate")
+    receipt = invoke(core, run + "-smoke", run, "release.schema.v1", {"build":candidate["build"]})
+    result = receipt["result"]
+    if (any(result[key] != candidate[key] for key in ("commit", "artifact_sha256", "build"))
+            or type(result["schema_version"]) is not int or result["schema_version"] < 1):
+        raise ValueError("fresh schema observation differs from the reviewed executable")
+    return {"receipt":receipt["id"], **{key:result[key] for key in
+            ("commit", "artifact_sha256", "build", "schema_version", "migration_catalog")}}
+
+
 def prepare(operator, builder, tester, deployer, publication, schema, previous, *,
             attempt=None, migrations=None, snapshot=None):
     _, candidate = reviewed_candidate(operator, publication, allow_preflight=True)
@@ -118,7 +133,9 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous, 
         invoke(tester, rehearsal, test_job, "migration.rehearse.v1", inputs)
     stage = invoke(deployer, run + "-stage", deploy_job, "release.stage.v1",
                    {"publication": release["id"]})["result"]
-    return dict(stage, commit=commit, schema_version=schema, previous_release=previous["release"])
+    suite = {"check":checked["id"], "build":build, "commit":commit, "release":release["id"],
+             "artifact_sha256":stage["artifact_sha256"]}
+    return dict(stage, commit=commit, schema_version=schema, previous_release=previous["release"], suite=suite)
 
 
 def main():

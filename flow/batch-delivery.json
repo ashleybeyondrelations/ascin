@@ -46,5 +46,11 @@
     "profile": "terra-6.1-high.v1",
     "role": "batch-reviewer.flow.v1",
     "worker": "flow-batch-reviewer"
+  },
+  "test_deployer": {
+    "instruction": "Inspect the exact failed disposable prepare or Verify receipt, last serving selection and reviewed candidate. For a transient staging or target failure, report passed with JSON keys action (retry), operation (the exact failed receipt) and reason. Flow will reconcile the original Prepare transaction and retain the same candidate and checks. For source, migration or evidence defects, report blocked with the responsible role and the exact finding. Do not request a retry for a genuine failed test or a changed candidate, schema, migration path or recipe.",
+    "profile": "sol-6.1-medium.v1",
+    "role": "batch-test-deployer.flow.v1",
+    "worker": "flow-batch-test-deployer"
   }
 }

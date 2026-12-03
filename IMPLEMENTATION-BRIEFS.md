@@ -411,6 +411,8 @@ Batcher uses the accepted case and recipe references for placement. After compos
 
 **Stop point.** Begin with disposable on schema 37 and a reviewed build that initializes schema 38. Show that publishing it as 37 is rejected before activation, then prove the automatic fresh-target path reaches Test Acceptor on schema 38. Keep the previous target available while the case runs. Verify the production migration separately against a copy of its actual starting dataset. When migration behavior itself is an acceptance criterion, use the dedicated [Migrator and Verifier path](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a1d-verify-a-schema-change-before-disposable-acceptance).
 
+**Source implementation.** The receiver now discovers the target schema from the independently reviewed executable, retains that receipt, and pins a confirmed compatible launcher when moving the enrolled disposable through a rehearsed schema change. The available path preserves the existing disposable dataset. Fresh isolated target enrollment remains open. Disposable deployment also reconciles missing staged files before activation, and Test Acceptor receives independent suite receipts with the available named Cargo outcomes.
+
 #### Production batch follow-on
 
 The active [batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md) extend the single-job path at Test Acceptor. P3-07A.1c–1d prepare and consume migration scripts, 2a–2e cover Batcher placement through Implementer’s combined candidate, 3a–3e cover shared testing through production observation, recovery and member status, and 4 proves the installed path. The two-job concurrency pilot consumes this delivery path after its first rollout. [Role handoffs](DESIGN.md#maintenance-and-batch-delivery)

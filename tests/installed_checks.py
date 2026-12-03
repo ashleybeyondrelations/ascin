@@ -71,7 +71,7 @@ class InstalledChecks(unittest.TestCase):
         self.flow = Flow(self.db, self, None, definition, self, self)
         reads = {"fixture.marker.v1": {"path": "/fixture-marker", "fields": ["value"]}}
         policy = SimpleNamespace(host=self.host, policy={"hub_id": "launcher-fixture"}, installed_reads=reads,
-                                 package=self.package)
+                                 package=self.package, transfer_staged=lambda _: None)
         hosts = {"disposable": self.host, "production": self.root / "production"}
         self.targets = native.NativeTargets(self, hosts, self.local, policy, receiver="native-disposable")
         self.targets.inspect = self.inspect
@@ -298,6 +298,35 @@ class InstalledChecks(unittest.TestCase):
             self.flow.advance(self.current())
         self.fail("did not reach " + stage)
 
+    def test_reviewer_routes_through_mediator_to_tester_and_back(self):
+        original = self.occurrence
+        sent = set()
+
+        def route(ident, body):
+            context = json.loads(body["instructions"])
+            result = original(ident, body)
+            if context["stage"] == "Reviewer" and "asked" not in sent:
+                sent.add("asked")
+                result["report"].update(outcome="mediate", detail="Tester must confirm the recipe.")
+            elif context["stage"] == "Mediator":
+                result["report"]["detail"] = encode({"next_stage":"Tester","return_stage":"Reviewer",
+                    "reason":"Confirm the existing recipe.", "work":"Verify the readback step.",
+                    "evidence":["review-check"]})
+            return result
+
+        with patch.object(self, "occurrence", side_effect=route):
+            self.advance_to("Reviewer")
+            self.flow.advance(self.current())
+            self.assertEqual(self.current()["stage"], "Mediator")
+            self.flow.advance(self.current())
+            self.assertEqual(self.current()["stage"], "Tester")
+            self.flow.advance(self.current())
+            self.assertEqual(self.current()["stage"], "Reviewer")
+            step = json.loads(self.assignments[self.current()["parent"]]["instructions"])
+            self.assertEqual(step["mediation_route"]["work"], "Verify the readback step.")
+            self.flow.advance(self.current())
+            self.assertEqual(self.current()["stage"], "Compile")
+
     def test_fresh_handoff_and_interrupted_effects(self):
         self.advance_to("Deploy")
         compile_step = self.db.execute("SELECT result FROM steps WHERE stage='Compile'").fetchone()
@@ -338,6 +367,33 @@ class InstalledChecks(unittest.TestCase):
             {"id": "empty", "operation": installed.MANIFEST_HISTORY,
              "field": "empty_history", "equals": True},
         ]
+
+    def test_suite_proof_must_be_inspected_by_test_acceptor(self):
+        self.advance_to("Verify")
+        row = self.db.execute("SELECT position,result FROM steps WHERE stage='Deploy'").fetchone()
+        deployment = json.loads(row["result"])
+        suite = {"check":"settled-suite","release":"release-new","artifact_sha256":ARTIFACT,
+                 "commit":COMMIT,"build":deployment["observed"]["installed_checks"]["build"]}
+        deployment["observed"]["suite"] = suite
+        self.receipts[deployment["id"]]["result"]["suite"] = suite
+        with self.db:
+            self.db.execute("UPDATE steps SET result=? WHERE position=?",
+                            (encode(deployment),row["position"]))
+        self.flow.advance(self.current())
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Acceptor")
+        self.assertIn("passing suite receipt",self.current()["detail"])
+        original = self.occurrence
+        def with_suite(ident, body):
+            result = original(ident,body)
+            context = json.loads(body["instructions"])
+            self.assertEqual(context["reviewed_release_suite"],suite)
+            result["exports"].append(entry("inspect-suite","receipt.inspect.v1",
+                {"id":"settled-suite","state":"succeeded","tool":"coordination.check.v1"}))
+            return result
+        with patch.object(self,"occurrence",side_effect=with_suite):
+            self.flow.advance(self.current())
+        self.assertEqual(self.current()["state"], "eligible")
 
     def test_manifest_history_creates_and_reuses_its_own_receipts(self):
         self.enable_manifest_history_fixture()

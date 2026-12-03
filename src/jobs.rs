@@ -313,7 +313,7 @@ pub(crate) fn open_with_batch_source(
              JOIN jobs parent ON parent.id=c.job JOIN job_tool_sources s ON s.job=c.job AND s.tool=c.tool
              WHERE c.id=?1 AND c.state='succeeded' AND (
                 (?2<>'ascin.preflight.v1' AND c.tool IN ('source.apply.v1','case.publish.v1'))
-                OR (?2='ascin.build-release.v1' AND c.tool='coordination.preflight-build.v1'
+                OR (?2 IN ('ascin.build-release.v1','ascin.launcher-release.v1') AND c.tool='coordination.preflight-build.v1'
                     AND json_extract(c.result,'$.passed')=1)
                 OR (?2='ascin.preflight.v1' AND c.tool='case.check.v1' AND EXISTS (
                     SELECT 1 FROM assignment_calls ac JOIN occurrences o ON o.id=ac.assignment
@@ -328,7 +328,7 @@ pub(crate) fn open_with_batch_source(
             "ascin.build-release.v1" | crate::batch_jobs::JOB_TYPE)))
         {
             found=tx.query_row("SELECT 'ascin.coordination',w.path,json_extract(b.proof,'$.source')
-                FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=? AND b.stage IN ('planning-checks','planning-migration','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-recovery')
+                FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=? AND b.stage IN ('planning-checks','planning-migration','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-recovery','planning-disposable-repair')
                 AND json_type(b.request,'$.batch_job')='text' AND json_type(b.proof,'$.source')='text'",
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }
@@ -344,7 +344,7 @@ pub(crate) fn open_with_batch_source(
         if receiver != request.receiver {
             return Ok(Opening::Unbound);
         }
-        if request.job_type == "ascin.build-release.v1"
+        if matches!(request.job_type.as_str(), "ascin.build-release.v1" | "ascin.launcher-release.v1")
             && tx.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE id=? AND tool='coordination.preflight-build.v1')", [call], |row| row.get::<_, bool>(0))?
             && crate::case_check::disposable_build(tx, call)
                 .map_err(rusqlite::Error::ToSqlConversionFailure)?.is_none()

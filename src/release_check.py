@@ -26,7 +26,7 @@ def smoke(binary, expected_schema):
     git(repo, "-c", "user.name=ascin smoke", "-c", "user.email=smoke@localhost", "commit", "-qm", "fixture")
     commit = git(repo, "rev-parse", "HEAD")
     token = secrets.token_hex(32)
-    env = dict(os.environ, ASCIN_TOKEN=token, ASCIN_PORT="0")
+    env = dict(os.environ, ASCIN_TOKEN=token, ASCIN_PORT="0", ASCIN_RELEASE_SMOKE="1")
     with subprocess.Popen([binary, repo, state], env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, start_new_session=True) as candidate:
         try:
@@ -54,7 +54,7 @@ def smoke(binary, expected_schema):
 
             with sqlite3.connect((state / "coordination.sqlite").as_uri() + "?mode=ro", uri=True) as db:
                 schema, = db.execute("PRAGMA user_version").fetchone()
-            if schema != expected_schema:
+            if schema < 1 or (expected_schema is not None and schema != expected_schema):
                 raise RuntimeError(f"fresh database schema {schema} differs from declared {expected_schema}")
             call("/jobs/smoke", {"receiver": "ascin.coordination", "job_type": "ascin.maintenance.v2"})
             route = "/invocations/smoke-read"
@@ -66,7 +66,13 @@ def smoke(binary, expected_schema):
             expected = {"commit": commit, "path": "README.md", "content": "release smoke fixture\n"}
             if receipt["state"] != "succeeded" or receipt.get("result") != expected:
                 raise RuntimeError(f"unexpected smoke receipt: {receipt}")
-            print(json.dumps({"schema_version": schema, "receipt": receipt}))
+            result = {"schema_version": schema, "receipt": receipt}
+            if expected_schema is None:
+                hub = call("/hub")
+                if hub["schema_version"] != schema:
+                    raise RuntimeError("serving schema differs from the initialized database")
+                result["migration_catalog"] = hub.get("migration_catalog")
+            print(json.dumps(result))
         finally:
             try:
                 os.killpg(candidate.pid, signal.SIGKILL)
@@ -81,4 +87,4 @@ def expired(signum, frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGALRM, expired)
     signal.alarm(35)
-    smoke(sys.argv[1], int(sys.argv[2]))
+    smoke(sys.argv[1], None if sys.argv[2] == "discover" else int(sys.argv[2]))

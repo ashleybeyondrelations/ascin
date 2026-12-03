@@ -72,8 +72,38 @@ class TestBatchFlow(unittest.TestCase):
         self.assertNotIn("detail", context["history"]["Reviewer"])
         self.assertIn("review-report", evidence)
         self.assertIn("early-mediator-report", evidence)
+        self.assertIn("old", evidence)
+        self.assertIn("recent", evidence)
         self.assertEqual(context["owner_decision"],"Keep live verification at acceptance.")
         self.assertEqual(context["case_addenda"][1]["decision"],"Preserve this finding.")
+
+    def test_approval_by_job_binds_members_and_confirmed_production_release(self):
+        from batch_approval import approve
+        from ascin_flow import batch_definitions, digest
+        from unittest.mock import Mock
+        core = Mock()
+        canonical = Mock()
+        canonical.head.return_value = "a"*40
+        draft = {"job":"batch-1","attempt":None,"revision":5,"issues":["first","second"]}
+        serving = {"hub":"configured-production","release":"production-release","generation":9,"draining":False}
+        def request(method, path, body=None):
+            if path == "/batch-jobs/batch-1":
+                return draft
+            if path == "/hub":
+                return serving
+            if method == "PUT":
+                return {"id":path.split("/")[-1],"request":body}
+            return {"id":path.split("/")[-1]}
+        core.call.side_effect = request
+        batch = approve(core,canonical,"batch-1","configured-production")
+        self.assertEqual(batch["request"], {"batch_job":"batch-1","revision":5,"issues":["first","second"],
+            "expected_main":"a"*40,"expected_generation":9,"expected_release":"production-release",
+            "definition":digest(batch_definitions()[0])})
+        draft["attempt"] = batch["id"]
+        self.assertEqual(approve(core,canonical,"batch-1","configured-production")["id"], batch["id"])
+        canonical.head.assert_called_once()
+        with self.assertRaisesRegex(ValueError,"different production hub"):
+            approve(core,canonical,"batch-1","other-production")
 
     def test_automatic_package_signs_the_exact_disposable_artifact(self):
         with tempfile.TemporaryDirectory() as root:
@@ -116,6 +146,14 @@ class TestBatchFlow(unittest.TestCase):
                 authorizer.package(output, "pub", receipt, "case")
                 prepare.assert_called_once_with("pub",33,{"release":"before", "schema_version":33})
             self.assertEqual((host/"artifacts"/artifact).read_bytes(), files["artifacts"])
+            (host/"artifacts"/artifact).unlink()
+            authorizer.transfer_staged(stage)
+            self.assertEqual((host/"artifacts"/artifact).read_bytes(),files["artifacts"])
+            (host/"artifacts"/artifact).write_bytes(b"different bytes")
+            with self.assertRaisesRegex(ValueError,"staged artifacts/"):
+                authorizer.transfer_staged(stage)
+            (host/"artifacts"/artifact).unlink()
+            authorizer.transfer_staged(stage)
             request = output/"disposable.json"
             document = json.loads(request.read_text())
             self.assertEqual((document["host_id"], document["release_id"], document["expected_generation"]),
@@ -140,6 +178,27 @@ class TestBatchFlow(unittest.TestCase):
             managed=json.loads((changed/"disposable.json").read_text())
             self.assertNotEqual(managed["dataset_id"],"current")
             self.assertEqual(managed["drain_seconds"],30)
+            # The reviewed-build path predicts its target from the actual executable,
+            # before issuing any release publication or launcher trial.
+            modern = root/"approvals"/"reviewed-schema-change"
+            schema = {"schema_version":35, "receipt":"schema-smoke", "migration_catalog":[
+                *(f"prior-{index}" for index in range(33)),"originating-thread.v34","batch-jobs.v35"]}
+            policy["allowed_migrations"] = ["originating-thread.v34","batch-jobs.v35"]
+            authorizer.clients = [object()]
+            with (patch("native_receiver.reviewed_schema",return_value=schema),
+                  patch("native_receiver.snapshot_input",return_value="isolated-snapshot"),
+                  patch("native_receiver.prepare",return_value={**stage,"schema_version":35}) as prepared,
+                  patch("native_receiver.prepare_disposable_launcher",
+                        return_value={"launcher_sha256":"d"*64,"trial":"launcher-trial"}) as launcher):
+                authorizer.package(modern,"reviewed-pub",receipt,"case",checks={"fixture":True},raw_recipe=b"{}")
+                self.assertEqual(prepared.call_args.args[-2],35)
+                self.assertEqual(prepared.call_args.kwargs["migrations"],policy["allowed_migrations"])
+                launcher.assert_called_once()
+            self.assertEqual(json.loads((modern/"stage.json").read_text())["schema_observation"],schema)
+            signed = json.loads((modern/"disposable.json").read_text())
+            self.assertEqual(signed["required_launcher_sha256"],"d"*64)
+            self.assertNotEqual(signed["dataset_id"],"current")
+
             self.assertEqual(managed["expected_generation"],1)
 
     def test_describe_adds_waiting_details_to_the_eligible_status(self):

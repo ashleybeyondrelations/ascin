@@ -43,7 +43,7 @@ pub struct Receipt {
     pub result: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 38] = [
+const MIGRATIONS: [(&str, &str); 39] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -103,6 +103,7 @@ const MIGRATIONS: [(&str, &str); 38] = [
     ),
     ("job-start-here.v37", include_str!("job_start_here.sql")),
     ("managed-job-start-here.v38", include_str!("managed_job_start_here.sql")),
+    ("reviewed-release-schema.v39", include_str!("smoke_reviewed_schema.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {

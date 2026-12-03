@@ -183,6 +183,11 @@ def exercise(root):
         # Re-create the exact prior catalog row on the populated fixture.
         db.execute("UPDATE tools SET definition=json_remove(definition,'$.input_schema.properties.start_here') "
                    "WHERE id='job.open.v1'")
+        db.execute("DELETE FROM role_completion WHERE role='managed-hints-fixture.v1'")
+        db.execute("DELETE FROM agent_actions WHERE role='managed-hints-fixture.v1'")
+        db.execute("DELETE FROM agent_roles WHERE id='managed-hints-fixture.v1'")
+        db.execute("DELETE FROM job_actions WHERE tool='release.schema.v1'")
+        db.execute("DELETE FROM tools WHERE id='release.schema.v1'")
         db.execute("PRAGMA user_version=37")
     with hub(repo, state) as admin:
         assert admin("/jobs/direct") == direct
@@ -191,6 +196,26 @@ def exercise(root):
         job_open = next(tool for tool in admin("/tools") if tool["id"] == TOOL)
         assert job_open["input_schema"]["properties"]["start_here"]["type"] == "array"
     assert job_records(state) == before
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"flow"))
+    from native_receiver import managed_hints
+    from types import SimpleNamespace
+    fixture_key = secrets.token_hex(32)
+    credential = root/"managed-fixture.token"
+    credential.write_text(fixture_key)
+    fixture_source = repo/"managed-fixture.txt"
+    fixture_source.write_text("First pinned line.\nSecond pinned line.\n")
+    git("add",fixture_source.name)
+    git("commit","-qm","Fixture source for installed checks")
+    policy = {"credential_file":str(credential),"source_path":fixture_source.name}
+    deployed = {"commit":git("rev-parse","HEAD"),"release":"fixture","generation":1,"artifact_sha256":"a"*64}
+    with hub(repo, state) as admin:
+        admin("/participants/managed-fixture", {"role":"managed-hints-fixture.v1","receiver":RECEIVER,
+              "token_sha256":hashlib.sha256(fixture_key.encode()).hexdigest()})
+        api = SimpleNamespace(url=admin.url)
+        checked = managed_hints(api,policy,deployed,"fixture-case")
+        assert all(checked[0].values()), checked
+        assert checked == managed_hints(api,policy,deployed,"fixture-case")
 
 
 if __name__ == "__main__":

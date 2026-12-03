@@ -69,14 +69,18 @@ pub async fn local(State(hub): State<Hub>) -> Result<Json<Value>, HttpError> {
         .and_then(|p| std::fs::read(p.join("journal.json")).ok())
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .unwrap_or(Value::Null);
-    Ok(Json(json!({
+    let mut observation = json!({
         "hub": identity(&db).map_err(internal)?,
         "schema_version": schema,
         "release": journal["selected"]["release_id"],
         "generation": journal["selected"]["generation"],
         "dataset": journal["selected"]["dataset_id"],
         "draining": crate::rollout::paused(&db).map_err(internal)?,
-    })))
+    });
+    if std::env::var_os("ASCIN_RELEASE_SMOKE").is_some() {
+        observation["migration_catalog"] = json!(crate::store::migration_names(0, schema as usize));
+    }
+    Ok(Json(observation))
 }
 pub async fn register(
     State(hub): State<Hub>,

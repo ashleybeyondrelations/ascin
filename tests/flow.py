@@ -441,7 +441,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                      "definition":definition_digest(batch_definitions()[1 if legacy_batch else 0])}
             admitted = admin.call("PUT","/production-batches/attempt-one",trigger)
             assert admitted["stage"] == "queued"
-            assert admitted["request"].get("workflow_version") == (None if legacy_batch else 2)
+            assert admitted["request"].get("workflow_version") == (None if legacy_batch else 3)
             deadline=time.monotonic()+30
             remote=root/"bare-remote"
             remote.mkdir()
@@ -456,6 +456,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             publisher.current=lambda *_:(None,main_selection)
             observed=[]
             selected=None
+            verify_failure=None
             def settle(target,work,result):
                 target.call("PUT","/outcomes/"+work["id"],{"attempt":work["attempt"],"outcome":
                     {"batch":"attempt-one",**result}})
@@ -527,6 +528,16 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                             "check":check["id"],"build":build["id"],"target":"linux-x86_64","schema_version":35})["result"]
                         settle(target,work,{"commit":candidate,"artifact_sha256":digest_value,"membership_sha256":args["membership_sha256"]})
                     elif work["tool"]=="maintenance.batch-verify.v1":
+                        if not legacy_batch and verify_failure is None:
+                            verify_failure=work["id"]
+                            observed.append("verify-attempt")
+                            settle(target,work,{"error":"fixture verification endpoint was temporarily unavailable"})
+                            continue
+                        if not legacy_batch:
+                            assert work["id"] != verify_failure
+                            proof=admin.call("GET","/production-batches/attempt-one")["proof"]
+                            assert args["deployment"]==proof["prepare"]["id"]
+                            assert proof["disposable_failures"][verify_failure]["state"]=="failed"
                         observed.append("verify")
                         assert publisher.git.head()==canonical
                         assert args["artifact_sha256"]==digest_value
@@ -555,14 +566,17 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             expected=["generation","compose"]
             if not legacy_batch:
                 expected.extend(("migration-baselines", "disposable-readiness"))
-            expected.extend(("prepare","verify"))
+            expected.append("prepare")
+            if not legacy_batch:
+                expected.append("verify-attempt")
+            expected.append("verify")
             if not legacy_batch:
                 expected.append("publication-readiness")
             expected.extend(("publish","promote","observe","clean"))
             assert observed==expected,(observed,delivery)
             decisions=["implementer","migrator","accept_combined"]
             if not legacy_batch:
-                decisions.extend(("plan_checks","review"))
+                decisions.extend(("plan_checks","review","test_deployer"))
             for decision in decisions:
                 assert delivery["proof"][decision]["outcome"]["outcome"]=="passed"
             assert delivery["proof"]["source"]==candidate
