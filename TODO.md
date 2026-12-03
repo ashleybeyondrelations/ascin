@@ -9,6 +9,14 @@
 
 ## Next end-to-end batch
 
+### Manual handoffs to close before the retry
+
+1. [P3-08.8 handoff size](IMPLEMENTATION-BRIEFS.md#p3-088-keep-handoff-overflow-in-the-case-sourceset). Keep the requested action and exact evidence references in the handoff. Save the full decision, recipe and test receipts in the case SourceSet and verify the receiving role can open them.
+2. [P3-07A.1b.5 release staging](IMPLEMENTATION-BRIEFS.md#p3-07a1b5-deliver-staged-release-files-to-disposable). Have the release stager deliver and verify the executable, release evidence and any launcher archive required by the receiver. Rehearse with the systemd watcher inactive, then retire the watcher after the hook proves delivery and replay.
+3. [P3-07A.3a.1 Tester-authored recipes and Batch Test Acceptance](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3a1-carry-member-and-interaction-checks-into-the-batch). Give two different case recipes the same disposable runner. Have Verify confirm the serving build and Batch Test Acceptor collect and evaluate evidence for any deferred assertions before publication.
+
+### Cases for the rehearsal
+
 1. [P3-08.3 owner-gate callback](IMPLEMENTATION-BRIEFS.md#p3-083-route-callbacks-to-the-job-owner). Limit the first case to a scope decision delivered once to the originating thread, one authenticated continuation of the same case, and a passing Test Acceptor notice. Verify inbox delivery and continuation on the installed disposable Flow runtime, including replay after restart. Verify actual desktop display separately.
 2. [P3-07A.3e batch status](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3e-report-the-batch-and-member-lifecycle). From the existing owner interface, look up a batch by job number and show its revision, members, current stage, reason for a hold and the receipts for acceptance and the serving release. Use the live run to compare the reported state with Coordination's receipts.
 
@@ -16,7 +24,24 @@ Provision the durable callback inbox and behavior verifier on disposable with th
 
 The first callback case `p3-08-3-owner-gate-callback` reached Tester. Its source regression reproduced the missing Test Acceptor follow-up. Tester and Mediator found that disposable had no enrolled check that could observe callback delivery, authenticated continuation and the acceptance follow-up. Mediator permitted source work, but Flow returned the case to Tester, which required an installed recipe before it could pass. The owner closed the case at gate `occ-21c1a34beb78c72471b5e27e1a7612435e7c` before Coder. Keep the regression and require installed evidence for a fresh case after rollout.
 
-The maintenance route carries a Mediator-approved requirement through source review and individual acceptance to Batch Test Acceptor. The batch runner executes reviewed scenarios with enrolled disposable actions. The callback scenario uses the scoped disposable inbox. The fresh case still needs installed evidence.
+The resubmitted case `p3-08-3-owner-gate-callback-v2` passed independent source review and compile after an automatic repair. Mediator's shorter plan was accepted on retry and carries eight live assertions into Batch Test Acceptance. Shared disposable has a working inbox and verifier. Test Deploy observed schema 41 from the reviewed build. The live receiver routed to the shared dataset and stopped before installation at its schema 40-to-41 migration prerequisite. Shared disposable remained at schema 40, generation 17. After the owner continuation, Mediator clarified that Deployer authorizes the retry and Flow dispatches it. The live receiver reserved a fresh slot, confirmed a compatible launcher, and deployed the retained schema 41 build. The launcher archive and release files required a digest-verified staging transfer. Verify passed, and Mediator reconciled the Repair check reference with the exact Reviewer-approved commit before individual Test Acceptor passed (`agent-d56ff5a62abe6bc871a9179c14bb3e8d`). Batcher placed the case in draft `batch-60d0b40f2f54206a4e46cc9d94dc0a4adb59d3cd` revision 8 with all eight live assertions still due at combined Batch Test Acceptance. Flow reclaimed the case's slot automatically.
+
+- [x] Enroll one live fresh slot and prove schema 41 individual acceptance with the retained callback build. [P3-07A.1b.7](IMPLEMENTATION-BRIEFS.md#p3-07a1b7-prepare-disposable-at-the-reviewed-target-schema) · [Launcher upgrade](IMPLEMENTATION-BRIEFS.md#p3-07a1b6-upgrade-the-disposable-launcher-before-a-schema-change)
+- [ ] Deliver staged launcher archives and release files automatically under the original deployment attempt. [Disposable staging hook](IMPLEMENTATION-BRIEFS.md#p3-07a1b5-deliver-staged-release-files-to-disposable)
+- [ ] Give Deployer scoped access to the failed deployment and target observation, and preserve the type of each receipt in the handoff. [Routine deployment failures](IMPLEMENTATION-BRIEFS.md#make-routine-failures-and-case-status-visible)
+- [ ] Give Mediator the acceptance plan field limits before it writes its report. [P3-08.8](IMPLEMENTATION-BRIEFS.md#p3-088-keep-handoff-overflow-in-the-case-sourceset)
+
+## Revision 8 walkthrough
+
+The owner approved the single callback member. Attempt `approved-batch-0f18bc8f33e99b2a0f58ebcb4daeae15608a` froze revision 8 by job number. Implementer verified the frozen member evidence and Flow composed `dbfa455febf219ef266040785fff7829406fc87e`. The attempt stopped at combined test planning. Implementer saved a partial recipe (`agent-62c7c6c192e4a2f3cb425f1779a6e408`) and identified the missing action capabilities in report `agent-3278f176ddf805e1399f55d26633c7e5`. The existing inbox and fixture enrollment are available. Combined verification and production activation have yet to run.
+
+Shared disposable now serves the utility registry release `69d25128f15f` at generation 18, schema 40. Flow passed its health check. The observation comparison utility completed independent validation, signed activation, and two calls pinned to the registered revision. An isolated replay used revision 8's frozen source and partial recipe with a structured missing-utility report. Core opened a linked utility case, resumed the same revision after enrollment, and Flow dispatched Implementer again. The replay stopped at dispatch. The live attempt is still rejected, and the full callback scenario needs its remaining installed actions.
+
+The separate rollout candidate `25d40f806d6f` combines the retained callback code with utility enrollment. It passed the original callback regression and all 25 standard tests. The candidate served schema 41 against an isolated copy of the current production dataset and passed history continuity. A schema 40 and 41 launcher package was built and verified locally. The live installed callback assertions and production launcher activation remain pending.
+
+- [ ] Prove denial, evidence preservation, installed artifact binding and restart replay through the Tester-authored callback recipe on the shared runner. [Combined scenarios](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3a1-carry-member-and-interaction-checks-into-the-batch)
+- [ ] Route missing test actions to a managed hold and resume with the saved recipe and frozen membership. [Combined recovery](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3a2-recover-combined-preparation-and-acceptance-failures)
+- [ ] Close the two prerequisites observed in preflight for later gates. Confirm a schema 41 launcher on production and enroll the scoped production callback verification. [Launcher prerequisite](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3c-install-and-reconcile-the-production-release) · [Publication readiness](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3b-publish-the-tested-commit-to-github-main)
 
 ## Revision 6 rehearsal
 
@@ -31,8 +56,6 @@ The scratch publication was limited to the rehearsal remote. The live attempt ha
 Batcher originally placed managed hints in a separate draft after flagging a potential overlap in `src/jobs.rs`. The owner moved it into the original draft to let composition assess that overlap. The separate draft is empty at revision 2.
 
 - [ ] Prioritize handoff overflow. Managed job-open hints completed through a temporary compact handoff and manual transfer of the Core test result. [P3-08.8](IMPLEMENTATION-BRIEFS.md#p3-088-keep-handoff-overflow-in-the-case-sourceset) · [Core suite handoff](IMPLEMENTATION-BRIEFS.md#carry-the-installed-check-from-tester-to-test-acceptor)
-- [ ] After the managed job-open hints gate clears, run the launcher automation brief next. [P3-07A.1b.6](IMPLEMENTATION-BRIEFS.md#p3-07a1b6-upgrade-the-disposable-launcher-before-a-schema-change)
-- [ ] Follow with automatic target-schema selection and fresh disposable setup. [P3-07A.1b.7](IMPLEMENTATION-BRIEFS.md#p3-07a1b7-prepare-disposable-at-the-reviewed-target-schema)
 - [x] Run managed job-open hints through individual Test Acceptor. [P3-05](IMPLEMENTATION-BRIEFS.md#p3-05-have-the-flow-agents-build-start-here-excerpts)
 - [ ] Reconcile the overlapping `src/jobs.rs` changes during composition and independently review the resulting candidate. [Composition repair](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a2e1-route-composition-conflicts-to-managed-repair)
 - [ ] For managed job-open hints, use the Core behavioral regression and serving-build verification in disposable acceptance. Verify live managed open, hint readback, identical retry, and unhinted open at Production Acceptance after the approved release is installed. [Scope-decision brief](IMPLEMENTATION-BRIEFS.md#p3-07a1b4-resolve-missing-installed-check-capabilities-before-review) · [Production evidence](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3d1-require-behavioral-evidence-in-production-acceptance)
