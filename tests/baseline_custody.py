@@ -1,8 +1,10 @@
 """Exercise signed baseline custody and tamper rejection without live services."""
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -60,7 +62,12 @@ class Custody(unittest.TestCase):
             (host/"service.token").write_text("fixture")
             write(coordinator/"journal.json",{"selected":{"dataset_id":"coordinator-data"},"pending":None})
             expected={**selected,"release":selected["release_id"]}
-            serving={"hub":"fixture-hub","release":"fixture-release","generation":2,"dataset":"fixture-data",
+            database = host/"datasets/fixture-data/coordination.sqlite"
+            database.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("CREATE TABLE hub_identity (id TEXT PRIMARY KEY)")
+                db.execute("INSERT INTO hub_identity VALUES ('fixture-core-identity')")
+            serving={"hub":"fixture-core-identity","release":"fixture-release","generation":2,"dataset":"fixture-data",
                      "schema_version":42,"draining":False}
             class Core:
                 retained=None
@@ -84,6 +91,10 @@ class Custody(unittest.TestCase):
                 retained=core.retained
                 self.assertEqual(reconcile_selected_baseline(core,coordinator,host,expected),record)
                 self.assertIs(core.retained,retained)
+                client.return_value.call.return_value={**serving,"hub":"fixture-hub"}
+                with self.assertRaisesRegex(ValueError,"not the serving target"):
+                    reconcile_selected_baseline(core,coordinator,host,expected)
+                client.return_value.call.return_value=serving
                 core.miss_once=True
                 self.assertEqual(reconcile_selected_baseline(core,coordinator,host,expected),record)
                 self.assertIs(core.retained,retained)

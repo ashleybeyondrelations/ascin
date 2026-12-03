@@ -60,6 +60,23 @@ def install_staged_file(source, destination, expected):
 def reconcile_selected_baseline(core, coordinator, host, expected):
     """Retain an enrolled host's signed baseline without inventing tool history."""
     release_id = expected["release"]
+
+    def verify_serving(config, selected):
+        # The launcher signs its enrolled host label. Core reports the stable
+        # identity from the selected dataset, which can differ from that label.
+        database = host/"datasets"/identifier(selected["dataset_id"])/"coordination.sqlite"
+        try:
+            with closing(sqlite3.connect(database.resolve().as_uri()+"?mode=ro", uri=True, timeout=5)) as db:
+                core_identity, = db.execute("SELECT id FROM hub_identity").fetchone()
+        except (sqlite3.Error, TypeError) as error:
+            raise ValueError("selected baseline has no readable Core identity") from error
+        api = Client("http://127.0.0.1:"+str(config["port"]), (host/"service.token").read_text().strip())
+        serving = api.call("GET", "/hub")
+        if serving["draining"] or any(serving[key] != value for key,value in {
+                "hub":core_identity, "release":release_id, "generation":selected["generation"],
+                "schema_version":selected["schema_version"], "dataset":selected["dataset_id"]}.items()):
+            raise ValueError("signed baseline is not the serving target")
+
     def check(record):
         manifest = record["manifest"]
         sha = hashlib.sha256(encode(manifest).encode()).hexdigest()
@@ -85,12 +102,7 @@ def reconcile_selected_baseline(core, coordinator, host, expected):
                 or selected["manifest_sha256"] != record["manifest_sha256"]
                 or selected["host_id"] != config["host_id"] or journal["hub_id"] != config["hub_id"]):
             raise ValueError("verified baseline differs from the selected target")
-        api = Client("http://127.0.0.1:"+str(config["port"]), (host/"service.token").read_text().strip())
-        serving = api.call("GET", "/hub")
-        if serving["draining"] or any(serving[key] != value for key,value in {
-                "hub":config["hub_id"], "release":release_id, "generation":selected["generation"],
-                "schema_version":selected["schema_version"], "dataset":selected["dataset_id"]}.items()):
-            raise ValueError("verified baseline is not the serving target")
+        verify_serving(config, selected)
         artifact = expected["artifact_sha256"]
         if not re.fullmatch(r"[0-9a-f]{64}", artifact) or not os.access(host/"artifacts"/artifact, os.X_OK):
             raise ValueError("baseline executable is unavailable")
@@ -153,12 +165,7 @@ def reconcile_selected_baseline(core, coordinator, host, expected):
     record = check(json.loads(evidence))
     if record["manifest_sha256"] != approval["manifest_sha256"]:
         raise ValueError("signed baseline manifest differs")
-    api = Client("http://127.0.0.1:"+str(config["port"]), (host/"service.token").read_text().strip())
-    serving = api.call("GET", "/hub")
-    if serving["draining"] or any(serving[key] != value for key,value in {
-            "hub":config["hub_id"], "release":release_id, "generation":selected["generation"],
-            "schema_version":selected["schema_version"], "dataset":selected["dataset_id"]}.items()):
-        raise ValueError("signed baseline is not the serving target")
+    verify_serving(config, selected)
     artifact = expected["artifact_sha256"]
     if not re.fullmatch(r"[0-9a-f]{64}", artifact) or not os.access(host/"artifacts"/artifact, os.X_OK):
         raise ValueError("baseline executable is unavailable")
