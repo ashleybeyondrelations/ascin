@@ -16,7 +16,7 @@ import batch_scenario
 import acceptance_program
 from ascin_flow import Client, digest, encode
 from native_release import invoke, snapshot_input
-from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read
+from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read, reconcile_selected_baseline
 
 
 OPERATIONS = {
@@ -24,7 +24,7 @@ OPERATIONS = {
     "production": {"batch-generation", "batch-runtime", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
 }
 MAIN = "refs/heads/main"
-FLOW_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json")
+FLOW_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json", *runtime.ENROLLMENT_CATALOGS)
 
 
 class ProbeMismatch(ValueError):
@@ -116,7 +116,7 @@ class CanonicalGit:
 
 
 class BatchTargets:
-    def __init__(self, native, side, policy, directory):
+    def __init__(self, native, side, policy, directory, *, rehearsal_status=False):
         self.native = native
         self.core = native.core
         self.side = side
@@ -124,6 +124,7 @@ class BatchTargets:
         self.coordinator = native.hosts["production"]
         self.config = read(self.host/"host.json")
         self.policy = policy
+        self.rehearsal_status = rehearsal_status
         self.ledger = directory
         self.git = CanonicalGit(self.config["repository"], policy["canonical_remote"])
         self.key = Path(policy["signing_key"]).resolve(strict=True)
@@ -143,7 +144,9 @@ class BatchTargets:
             actions = enrollment["batch_scenario_actions"]
             self.policy = {**policy, "batch_scenario_actions":{**actions, **policy.get("batch_scenario_actions", {})}}
             if "runtime_verifier" in enrollment and "flow_runtime" in policy:
-                self.policy["flow_runtime"] = {**enrollment["runtime_verifier"], **policy["flow_runtime"]}
+                self.policy["flow_runtime"] = {**policy["flow_runtime"], **{
+                    name:enrollment["runtime_verifier"][name] for name in ("verification_program", "verification_config")
+                }}
 
     def run(self, work):
         operation = work["tool"].removeprefix("maintenance.").removesuffix(".v1").removesuffix(".v2")
@@ -205,7 +208,7 @@ class BatchTargets:
                 result["flow_runtime"] = evidence
             if batch.get("request", {}).get("workflow_version") in (2,3,4):
                 readiness = batch["proof"]["publication-readiness"]["result"]
-                probes = self.policy.get("production_probes", {})
+                probes = self.production_requests(plan, batch)
                 api, _ = self.current(self.host,promoted["id"])
                 result["member_checks"] = self.production_checks(
                     api, batch["members"], selected, probes,
@@ -238,7 +241,7 @@ class BatchTargets:
                 if not plan.get("flow_runtime") or proof.get("component") != plan["flow_runtime"]["sha256"] or proof.get("passed") is not True:
                     raise ValueError("production publication requires installed disposable proof for the changed Flow runtime")
                 self.runtime_policy()
-            probes = self.policy.get("production_probes", {})
+            probes = self.production_requests(plan, batch)
             readiness = {}
             for member in batch["members"]:
                 issue = member["issue"]
@@ -327,6 +330,12 @@ class BatchTargets:
                     "fixture_actions":program_policy.get("fixture", {}).get("actions", []),
                     "restart":bool(program_policy.get("restart")),
                 }
+                if "batch-status" in composition["program_capabilities"]["fixture_actions"]:
+                    composition["program_capabilities"]["batch_status"] = {
+                        "arguments":{"as":["observer","unrelated"]},
+                        "result":"fields.status from the batch containing only the started fixture case"}
+        if "production_observation_reads" in self.policy:
+            composition["production_observation_reads"] = self.policy["production_observation_reads"]
         return {**composition,"main":input["main"],"membership_sha256":input["membership_sha256"]}
 
     def scenario_utilities(self):
@@ -444,6 +453,8 @@ class BatchTargets:
     def baselines(self, ident, input, batch):
         _, disposable = self.current(self.host, ident)
         production = batch["proof"]["previous"]
+        reconcile_selected_baseline(self.core, self.coordinator, self.host, disposable)
+        reconcile_selected_baseline(self.core, self.coordinator, self.coordinator, production)
         result = {"commit":input["source"], "disposable":disposable, "production":production}
         if self.policy.get("allow_reviewed_migrations") is True:
             repository = self.git.repository
@@ -516,6 +527,20 @@ class BatchTargets:
                 or not isinstance(config["unit"],str) or not isinstance(config["hub"],str)):
             raise ValueError("changed Flow runtime requires an enrolled component installer")
         return config
+
+    def program_restart_unit(self, policy, requirements):
+        if not policy.get("restart") or (requirements is not None and {"operation":"restart"} not in requirements):
+            return None
+        if requirements is None and not self.policy.get("flow_runtime"):
+            # Historical programs can still use their other enrolled operations.
+            return None
+        try:
+            config = self.runtime_policy()
+            if config["hub"] == policy["hub"] and config["unit"].strip():
+                return config["unit"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise ValueError("Program readiness: restarting Flow requires an enrolled service unit for this disposable hub")
 
     def runtime_baseline(self, selected):
         if "flow_runtime" not in self.policy:
@@ -593,7 +618,8 @@ class BatchTargets:
         if not isinstance(probe,str) or not Path(probe).is_absolute():
             raise ValueError("enroll an installed Flow behavior verifier")
         inputs = {"batch":batch["id"],"component":component["sha256"],"source":component["source"],
-                  "hub":policy["hub"],"generation":selected["generation"],"members":[m["issue"] for m in batch["members"]]}
+                  "hub":policy["hub"],"generation":selected["generation"],"release":selected["release"],
+                  "members":[m["issue"] for m in batch["members"]]}
         command = [probe]
         if config_file := policy.get("verification_config"):
             if not Path(config_file).is_absolute():
@@ -651,24 +677,44 @@ class BatchTargets:
         combined_recipe, decoded = recipe(combined, "combined", combined=True)
         scenarios, programs = decoded.get("scenarios", {}), decoded.get("programs", [])
         recipes = {"members":{}, "combined":combined_recipe}
+        production_observations = self.enroll_production_observations(
+            decoded.get("production_observations"), input["members"], batch["proof"]["previous"])
         obligations = {member["issue"]:member["batch_acceptance"] for member in input["members"]
                        if member.get("batch_acceptance")}
         if set(scenarios) & set(programs) or set(scenarios) | set(programs) != set(obligations):
-            raise ValueError("the combined recipe must cover exactly the members with required batch scenarios")
-        if programs and not self.program_policy():
+            raise ValueError("Program readiness: the combined recipe must cover exactly the members with batch obligations")
+        policy = self.program_policy() if programs else None
+        if programs and not policy:
             raise ValueError("Program readiness: disposable test programs require an enrolled fixture policy")
         utilities = self.scenario_utilities() if obligations else {}
         for name, request in batch["proof"].get("utility_requests", {}).items():
             if request.get("implementation") and utilities.get(name, {}).get("implementation") != request["implementation"]:
                 raise ValueError(f"Program readiness: the reviewed utility {name} is no longer selected")
-        if names := decoded.get("program_actions"):
+        requirements_by_member = {}
+        for issue in programs:
+            approved = obligations[issue].get("program_requirements")
+            declared = decoded.get("program_requirements", {}).get(issue)
+            if approved is not None and declared is not None and approved != declared:
+                raise ValueError("Program readiness: combined recipe changed Tester program requirements for " + issue)
+            requirements = approved if approved is not None else declared
+            if requirements is None:
+                # Programs saved before declarations were introduced can declare them in combined review.
+                raise ValueError("Program readiness: declare program_requirements in the combined recipe for " + issue)
+            try:
+                requirements_by_member[issue] = installed.program_requirements(requirements)
+            except installed.HandoffError as error:
+                raise ValueError(f"Program readiness: invalid operations for {issue}: {error}") from error
+        names = set(decoded.get("program_actions", [])) | {
+            item["action"] for items in requirements_by_member.values() for item in items if item["operation"] == "action"}
+        if names:
             actions = self.policy.get("batch_scenario_actions", {})
-            recipes["program_actions"] = {name:batch_scenario.checked_action(actions, name) for name in names}
-        selected_utilities = decoded.get("program_utilities", [])
-        if not set(selected_utilities) <= utilities.keys():
+            recipes["program_actions"] = {name:batch_scenario.checked_action(actions, name) for name in sorted(names)}
+        selected_utilities = set(decoded.get("program_utilities", [])) | {
+            item["tool"] for items in requirements_by_member.values() for item in items if item["operation"] == "utility"}
+        if not selected_utilities <= utilities.keys():
             raise ValueError("Program readiness: register the selected Batch Test Acceptor utilities before review")
         if selected_utilities:
-            recipes["program_utilities"] = {name:utilities[name] for name in selected_utilities}
+            recipes["program_utilities"] = {name:utilities[name] for name in sorted(selected_utilities)}
         for member in input["members"]:
             issue = member["issue"]
             verify = self.core.call("GET","/invocations/"+member["disposable_verification"])
@@ -696,17 +742,13 @@ class BatchTargets:
                 binding = {"batch_acceptance":obligation}
                 if issue in programs:
                     binding["program"] = obligation.get("program")
-                    declared = decoded.get("program_requirements", {}).get(issue)
-                    original = obligation.get("program_requirements")
-                    if original is not None and declared is not None and original != declared:
-                        raise ValueError("combined recipe changed Tester program requirements for " + issue)
-                    requirements = original if original is not None else declared
-                    if requirements is None:
-                        # Saved programs may acquire declarations during combined review.
-                        raise ValueError("Program readiness: declare program_requirements in the combined recipe for " + issue)
+                    requirements = requirements_by_member[issue]
                     binding["program_requirements"] = acceptance_program.validate_requirements(
-                        requirements, self.program_policy(), recipes.get("program_actions", {}),
+                        requirements, policy, recipes.get("program_actions", {}),
                         recipes.get("program_utilities", {}))
+                    acceptance_program.check_fixture_readiness(policy, requirements)
+                    if unit := self.program_restart_unit(policy, requirements):
+                        binding["restart_unit"] = unit
                 else:
                     binding["scenario"] = batch_scenario.prepare(scenarios[issue], obligation["plan"]["assertions"],
                                                               self.policy.get("batch_scenario_actions", {}), utilities)
@@ -722,9 +764,11 @@ class BatchTargets:
                 **({"runtime_baselines":runtime_baselines} if runtime_baselines else {}),
                 "flow_runtime":component,
                 "combined_recipe":combined,"recipes":recipes,"disposable":disposable,
+                **({"production_observations":production_observations} if production_observations else {}),
                 "schema_version":schema,"migration_paths":paths,"runner_policy_sha256":digest(reads),
                 **({"migration_package":migration_package} if migration_package else {}),
-                **({"program_policy_sha256":digest(self.program_policy())} if programs else {})}
+                **({"program_policy_sha256":digest(acceptance_program.checked_fixture_policy(policy,
+                    [item for requirements in requirements_by_member.values() for item in requirements]))} if programs else {})}
 
     def prepare(self, ident, input, batch):
         folder = self.plan_path(batch)
@@ -841,6 +885,8 @@ class BatchTargets:
                 if approved.get("migration_package"):
                     plan["migration_package"] = approved["migration_package"]
                 plan["recipes"]=recipes
+                if "production_observations" in approved:
+                    plan["production_observations"] = approved["production_observations"]
                 plan["launchers"]=approved["launchers"]
                 plan["runner_policy_sha256"]=approved["runner_policy_sha256"]
                 if "runtime_baselines" in approved:
@@ -895,10 +941,50 @@ class BatchTargets:
             results.append({"path":path,"observed":value})
         return results
 
+    def enroll_production_observations(self, declarations, members, baseline):
+        """Freeze case-authored assertions before Reviewer approval; never execute code."""
+        if declarations is None:
+            return None
+        issues = {member["issue"] for member in members}
+        if not isinstance(declarations, dict) or set(declarations) != issues:
+            raise ValueError("production observations must cover exactly the frozen members")
+        reads = self.policy.get("production_observation_reads", {})
+        for issue, checks in declarations.items():
+            if not isinstance(checks, list) or not 1 <= len(checks) <= 16:
+                raise ValueError("production observation needs one to sixteen bounded reads for " + issue)
+            for check in checks:
+                if not isinstance(check, dict) or set(check) != {"method", "path", "field", "equals"}:
+                    raise ValueError("production observations require exact GET assertions")
+                path = self.validate_probe(check)
+                if (path == "/hub" or len(path) > 1024 or path not in reads
+                        or check["field"] not in reads[path]
+                        or not 1 <= len(check["field"]) <= 16
+                        or not all(isinstance(field, str) and 0 < len(field) <= 128 for field in check["field"])):
+                    raise ValueError("production observation exceeds enrolled read scope for " + issue)
+            if len(encode(checks)) > 16384:
+                raise ValueError("production observation exceeds declaration bound")
+        return {"members":declarations,"baseline":baseline,"reads_sha256":digest(reads)}
+
+    def production_requests(self, plan, batch):
+        enrollment = plan.get("production_observations")
+        reviewed = batch.get("proof", {}).get("disposable-readiness", {}).get("result", {}).get("production_observations")
+        if enrollment is None:
+            if reviewed is not None:
+                raise ValueError("the reviewed production observations are missing from the retained plan")
+            return self.policy.get("production_probes", {})
+        if (enrollment != reviewed or enrollment.get("baseline") != batch["proof"]["previous"]
+                or enrollment != self.enroll_production_observations(
+                    enrollment.get("members"), batch["members"], batch["proof"]["previous"])):
+            raise ValueError("production observations differ from the reviewed baseline or permitted reads")
+        return enrollment["members"]
+
     def production_policy_digest(self):
         probes = self.policy.get("production_probes", {})
         fixture = self.policy.get("managed_hints_fixture")
-        return digest(probes if fixture is None else {"probes":probes,"managed_hints_fixture":fixture})
+        policy = probes if fixture is None else {"probes":probes,"managed_hints_fixture":fixture}
+        if "production_observation_reads" in self.policy:
+            policy = {"legacy":policy,"production_observation_reads":self.policy["production_observation_reads"]}
+        return digest(policy)
 
     def production_checks(self, api, members, selected, probes, *, approved):
         results = {}
@@ -924,7 +1010,7 @@ class BatchTargets:
             except (HTTPError, ConnectionError, TimeoutError, KeyError, ValueError, TypeError, OSError, RuntimeError) as error:
                 results[issue] = {"passed":False,"status":"blocked","detail":str(error)[:512]}
             else:
-                results[issue] = {"passed":True,"status":"passed","observations":observations}
+                results[issue] = {"passed":True,"status":"passed","observations":observations,"selected":selected}
         return results
 
     def verify(self, ident, input, batch):
@@ -1019,10 +1105,12 @@ class BatchTargets:
 
     def program_policy(self):
         explicit = self.policy.get("test_programs")
-        if explicit:
-            return explicit
         path = self.host/"flow"/thread.DISPOSABLE_SETUP/"programs.json"
-        return read(path) if path.is_file() else None
+        policy = explicit or (read(path) if path.is_file() else None)
+        if policy and getattr(self,"rehearsal_status",False) and "start-flow" in policy.get("fixture",{}).get("actions",[]):
+            fixture = policy["fixture"]
+            return {**policy,"fixture":{**fixture,"actions":[*fixture["actions"],"batch-status"]}}
+        return policy
 
     def test_program(self, ident, input, batch):
         plan = read(self.plan_path(batch))
@@ -1031,8 +1119,34 @@ class BatchTargets:
         if input["verification"] != verified["id"] or issue not in verified["result"]["deferred_programs"]:
             raise ValueError("test program must belong to the verified disposable batch")
         policy = self.program_policy()
-        if not policy or digest(policy) != plan.get("program_policy_sha256"):
-            raise ValueError("disposable program policy differs from the reviewed policy")
+        reviewed_requirements = [item for member in plan["recipes"].get("members", {}).values()
+                                 for item in (member.get("program_requirements") or [])]
+        reviewed_policy = acceptance_program.checked_fixture_policy(policy, reviewed_requirements) if policy else None
+        if policy and digest(reviewed_policy) != plan.get("program_policy_sha256"):
+            # Preserve an earlier fully pinned policy only if its original
+            # effective configuration still verifies under the old digest.
+            try:
+                older = acceptance_program.checked_fixture_policy(policy)
+            except (OSError, ValueError):
+                older = None
+            if older is not None and digest(older) == plan.get("program_policy_sha256"):
+                reviewed_policy = older
+        if not policy or digest(reviewed_policy) != plan.get("program_policy_sha256"):
+            # Older plans without fixture operations have no mutable fixture
+            # dependency and remain valid under their original policy digest.
+            requirements = plan["recipes"].get("members", {}).get(issue, {}).get("program_requirements")
+            if (not policy or digest(policy) != plan.get("program_policy_sha256")
+                    or requirements is None
+                    or any(item.get("operation") == "fixture" for item in requirements)
+                    or any(item.get("operation") == "fixture" for member in plan["recipes"].get("members", {}).values()
+                           for item in (member.get("program_requirements") or []))):
+                raise ValueError("disposable program policy differs from the reviewed policy; recheck fixture readiness")
+        policy = reviewed_policy
+        member_recipe = plan["recipes"].get("members", {}).get(issue, {})
+        requirements = member_recipe.get("program_requirements")
+        restart_unit = self.program_restart_unit(policy, requirements)
+        if "restart_unit" in member_recipe and restart_unit != member_recipe["restart_unit"]:
+            raise ValueError("The disposable Flow restart unit changed after program readiness")
         selection_id = plan.get("activation",batch["proof"]["prepare"]["id"])
         api, selection = self.current(self.host,selection_id)
         observed = api.call("GET","/hub")
@@ -1043,16 +1157,16 @@ class BatchTargets:
         source = self.native.read_probe_artifact(job,ref,"recipe","Batch Test Acceptor").decode()
         member = next(member for member in batch["members"] if member["issue"] == issue)
         binding = {"issue":issue,"batch":batch["id"],"hub":observed["hub"],"target":selection,"recipe":ref}
-        requirements = plan["recipes"].get("members", {}).get(issue, {}).get("program_requirements")
         if requirements is not None:
             acceptance_program.validate_requirements(requirements, policy,
                 plan["recipes"].get("program_actions", {}), plan["recipes"].get("program_utilities", {}))
+            acceptance_program.check_fixture_readiness(policy, requirements)
         original = batch["proof"].get("program_retries", {}).get(issue)
         ledger_id = identifier(original["id"]) if original and (
             original["verification"] == verified["id"] and original["recipe"] == ref) else ident
         ledger = self.plan_path(batch).parent/"programs"/ledger_id
         broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
-                                      restart_unit=self.runtime_policy()["unit"] if policy.get("restart") else None,
+                                      restart_unit=restart_unit,
                                       actions=plan["recipes"].get("program_actions"), requirements=requirements)
         utilities = plan["recipes"].get("program_utilities", {})
         def utility(ident, request, completed):

@@ -86,6 +86,8 @@ def batch_route(definition):
         raise ValueError("batch placement requires the accepted disposable maintenance route")
     batcher = route["batcher"]
     steps={**definition["steps"],"Batcher":{**batcher,"instruction":batcher["instruction"] + (
+        " Use accepted_member and open_batches in this assignment to place the accepted change."
+        " If an optional receipt is unavailable, continue with this evidence when it establishes compatibility."
         " Treat overlapping source paths as integration work for Implementer. Keep otherwise compatible changes together"
         " unless the intended behaviors conflict or an identified dependency requires a different batch."
         " When the intended scope explicitly permits independently deliverable units, propose a split with JSON keys"
@@ -312,6 +314,15 @@ class Flow:
             definition = {**definition, "steps":steps, "installed_checks":False,
                           "batch_acceptance_plans":False, "batch_placement":False,
                           "automatic_disposable":False, "utility_case":True}
+        if ident.startswith("batch-repair-case-"):
+            try:
+                managed = json.loads(text)
+                repair = managed["batch_disposable_repair"]
+                if not isinstance(repair, dict):
+                    raise ValueError("missing frozen repair context")
+            except (ValueError, KeyError, TypeError):
+                return {"error":"managed repair requires its frozen batch context"}
+            definition = {**definition,"batch_disposable_repair":repair}
         if definition.get("handoff_rehearsal"):
             if not rehearsal.selected(ident, text):
                 return {"error": "this disposable route accepts the fixed handoff rehearsal brief"}
@@ -607,6 +618,12 @@ class Flow:
             if batch["request"].get("workflow_version") in (2,3,4):
                 context["batch_evidence"] = decision["evidence"]
                 context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
+                if decision["step"] == "plan_checks" and "production_observation_reads" in (decision["prior"].get("result") or {}):
+                    context["instruction"] += (
+                        " Include production_observations keyed by each frozen issue. For each, declare a "
+                        "behavioral GET with path, field (list of keys) and equals, using the composition "
+                        "receipt's production_observation_reads catalog. Production Acceptor runs these "
+                        "after installation. Record the check to perform here.")
                 if any(member.get("batch_acceptance") for member in batch["members"]):
                     if decision["step"] == "plan_checks":
                         if decision["evidence"].get("program_readiness_failure"):
@@ -633,8 +650,8 @@ class Flow:
                             "the runner can already collect, report blocked with this JSON detail shape: "
                             '{"utility":"utility.compare-observation.v1","issue":"member issue",'
                             '"assertion":"approved assertion ID","purpose":"inputs and expected comparison"}. '
-                            "Read utility_requests retained in each member's approved batch acceptance obligation "
-                            "and resolve that missing computation before any effects. "
+                            "Use the activated revisions in batch_evidence.utility_requests for dependencies "
+                            "already declared by Tester. "
                             "Use exactly one request and cite the composition inspection and any partial "
                             "recipe artifact. Flow will open the utility case and resume this plan after "
                             "enrollment. Missing authority or data collection belongs to the disposable "
@@ -672,7 +689,18 @@ class Flow:
                             " Flow appends the scripts and runs independent review and both rehearsals."
                         )
                 if decision["step"] == "test_deployer":
-                    context["instruction"] += " A mechanical retry uses the booked disposable target and retained plan."
+                    context["instruction"] += (
+                        " A mechanical retry uses the booked disposable target and retained plan."
+                        " For an actionable failed combined source suite, report blocked or failed with JSON"
+                        ' detail {"action":"repair","operation":"failed Prepare receipt",'
+                        '"suite":"failed coordination.check.v1 receipt","role":"Coder",'
+                        '"members":["affected frozen issue"],"diagnostics":"exact failure and correction needed"}.'
+                        " role may be Tester, Coder, Migrator or Deployer. Inspect the failed operation first. "
+                        "The readable exact failed suite receipts are listed in batch_evidence.disposable_suite_failures."
+                        " Flow opens a linked successor on the exact combined source with independent tests and review."
+                        " A replacement needs new batch placement and approval; this frozen attempt stays rejected."
+                        " Pending or uncertain target writes require reconciliation of the original operation."
+                    )
                 if decision["step"] == "installer":
                     context["instruction"] += (
                         " For a mechanical retry that preserves writes, report passed with JSON detail"
@@ -814,7 +842,13 @@ class Flow:
                 self.db.execute("UPDATE issues SET state=?,detail=? WHERE id=?",(state,reason,issue["id"]))
 
     def enroll_utility(self, issue):
-        implementation = self.utility_enrollment.advance(issue["id"]) if self.utility_enrollment else None
+        from utility_enrollment import EnrollmentUnavailable
+        try:
+            implementation = self.utility_enrollment.advance(issue["id"]) if self.utility_enrollment else None
+        except EnrollmentUnavailable as error:
+            with self.db:
+                self.db.execute("UPDATE issues SET state='waiting',detail=? WHERE id=?",(str(error),issue["id"]))
+            return
         if implementation:
             state, detail = "accepted", "Enrolled utility revision " + implementation["revision"]
         elif self.utility_enrollment:
@@ -1035,6 +1069,13 @@ class Flow:
             if stage in ("Repair", "Implementer") and "Compile" in latest:
                 context["compile_receipt"] = latest["Compile"]["id"]
                 context["compile_diagnostic"] = latest["Compile"]["report"]["detail"]
+            if spec.get("batch_disposable_repair"):
+                context["batch_disposable_repair"] = spec["batch_disposable_repair"]
+                context["instruction"] += (
+                    " Inspect the exact failed operation, source suite, specialist report and composition in"
+                    " batch_disposable_repair.references. These receipts are explicitly available to this case."
+                    " Reproduce on the pinned combined source, preserve the frozen members' requirements and"
+                    " independently test and review the correction. A fresh batch placement and approval are required.")
             if spec.get("managed_followup"):
                 context["managed_followup"] = spec["managed_followup"]
             if stage == "Batcher":
@@ -1226,9 +1267,9 @@ class Flow:
         if checks_enabled and (tester_mediates or (
                 outcome == "passed" and stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor"))):
             try:
-                self.settle_installed_stage(stage, history, result)
+                self.settle_installed_stage(stage, history, result, issue=issue["id"])
             except installed.HandoffError as error:
-                handoff_role = error.role
+                handoff_role = self.installed_handoff_recovery(stage, history, result, error, mediator)
                 result["handoff_failure"] = str(error)
                 outcome = "failed"
         if outcome == "passed":
@@ -1364,6 +1405,18 @@ class Flow:
                         (successor or issue["stage"],state,detail,parent,issue["id"],issue["position"]))
 
     @staticmethod
+    def installed_handoff_recovery(stage, history, result, error, mediator):
+        rejection = result.get("installed_handoff_rejection")
+        if stage in ("Coder", "Repair") and rejection:
+            previous = next((entry for entry in reversed(history) if entry["stage"] == stage), None)
+            prior = (previous or {}).get("installed_handoff_rejection", {})
+            if (mediator and prior.get("kind") == rejection["kind"]
+                    and prior.get("expected_regression") == rejection["expected_regression"]):
+                result["mediation_resume"] = stage
+                return mediator
+        return error.role
+
+    @staticmethod
     def installed_context(stage, history, latest, context, evidence):
         batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
         if batch:
@@ -1380,14 +1433,15 @@ class Flow:
                 "Read flow/acceptance_program.py for the protocol. Declare program_requirements in the same JSON "
                 "report detail: a bounded list of request (identity, method, exact path or enrolled route), action/fixture (action), "
                 "utility (tool), or restart operations. Declarations require no future live evidence. "
+                "For a flow-stage fixture, name the stage it must reach. For owner-notice, name the kind (scope or acceptance). "
                 "When exporting a separate installed program, "
                 'name its artifact ID in JSON report detail as {"program":"artifact invocation ID"}. '
                 "Retain saved source regression references after mediation without exporting copies. "
                 "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
                 "finish any deferred test steps when the combined candidate is running. "
                 "If an approved assertion needs a reusable computational utility, record utility_requests "
-                "in JSON report detail as a one-item list with utility, issue, assertion and purpose. "
-                "Use its exact approved assertion ID and describe only computation over observations "
+                "in JSON report detail as a list with one entry per missing utility. Give each entry "
+                "its utility, issue, approved assertion ID and purpose. Describe the computation over observations "
                 "the broker is already permitted to collect. Flow retains the request for batch planning "
                 "and independently enrolls the utility before the combined test. Missing observation "
                 "authority remains a broker prerequisite.")
@@ -1419,6 +1473,22 @@ class Flow:
             context["installed_baseline"] = original
             report = original["tester"]["report"]
             evidence[report] = {"id":report,"tool":"case.report.v1"}
+        if stage == "Tester":
+            context["tester_evidence"] = {
+                "retained": {"context":"installed_baseline"} if original else {},
+                "current_report": {"scope":"current-job", "state":"succeeded",
+                                   "retained_references_are_exports":False},
+            }
+            context["instruction"] += (
+                " Reuse the original baseline and regression in installed_baseline when present. "
+                "Flow carries them forward automatically. In case.report.v1 evidence, list only "
+                "succeeded current-job receipts, including new artifacts or authorized reads of retained evidence.")
+        if original and stage in ("Coder", "Repair"):
+            context["instruction"] += (
+                " Run case.check.v1 with regression set to the exact full installed_baseline.regression reference "
+                "and patch set to your exported patch; export the passing check and that patch. "
+                "A byte-identical re-export or supplemental regression does not replace the original receipt. "
+                "Reuse the retained patch when correcting a rejected handoff.")
         routing = context.get("mediation_route", {})
         correction = stage == "Tester" and routing.get("return_stage") == "Reviewer"
         if stage == "Reviewer" or correction:
@@ -1496,7 +1566,7 @@ class Flow:
                 context["instruction"] += " Read the Tester recipe too, export its read and verify all observations."
 
     @staticmethod
-    def settle_installed_stage(stage, history, result):
+    def settle_installed_stage(stage, history, result, *, issue=None):
         if stage == "Tester":
             passed = result["report"]["outcome"] == "passed"
             original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
@@ -1525,13 +1595,8 @@ class Flow:
                     except (ValueError, TypeError):
                         detail = {}
                     if isinstance(detail, dict) and "utility_requests" in detail:
-                        requests = detail["utility_requests"]
-                        if (not isinstance(requests, list) or len(requests) != 1
-                                or not isinstance(requests[0], dict)
-                                or set(requests[0]) != {"utility", "issue", "assertion", "purpose"}
-                                or requests[0]["assertion"] not in batch["plan"]["assertions"]):
-                            raise installed.HandoffError(stage, "Tie one utility request to this case's approved assertion.")
-                        batch = {**batch, "utility_requests":requests}
+                        batch = {**batch, "utility_requests":installed.utility_requests(
+                            detail["utility_requests"], issue or result.get("issue"), batch["plan"]["assertions"])}
                 result["installed_tester"] = {
                     "original": original,
                     "recipe": None if batch else installed.recipe_reference(result, original, saved=previous.get("recipe")),
@@ -1541,12 +1606,30 @@ class Flow:
             original = next(r["installed_baseline"] for r in history if r.get("installed_baseline"))
             patches = [e["result"] for e in installed.exported(result, "artifact.put.v1",
                        lambda e: installed.reference(e["result"]))]
-            candidates = [patch for patch in patches if installed.exported(result, "case.check.v1",
-                          lambda e: (e["result"] or {}).get("passed") is True
-                          and e["result"].get("regression") == original["regression"]
-                          and e["result"].get("patch") == patch)]
+            checks = [{"check":entry["id"], **{field:(entry.get("result") or {}).get(field)
+                                               for field in ("passed","regression","patch")}}
+                      for entry in installed.exported(result, "case.check.v1", lambda _: True)]
+            passed = [check for check in checks if check["passed"] is True and check["patch"] in patches]
+            candidates = [patch for patch in patches if any(
+                check["patch"] == patch and check["regression"] == original["regression"] for check in passed)]
             if len(candidates) != 1:
-                raise installed.HandoffError(stage, "Export the exact passing patch and its original regression check.")
+                if passed and not candidates:
+                    kind = "wrong-regression-reference"
+                    correction = "A byte-identical copy does not preserve the original receipt."
+                elif len(candidates) > 1:
+                    kind = "multiple-reviewed-patches"
+                    correction = "Select one patch and its passing check for independent review."
+                else:
+                    kind = "missing-passing-check"
+                    correction = "The handoff needs a passing check bound to the exported patch."
+                result["installed_handoff_rejection"] = {
+                    "kind":kind,"expected_regression":original["regression"],
+                    "checks":checks,"retained_patches":patches}
+                patch = patches[0] if len(patches) == 1 else "the selected patch"
+                raise installed.HandoffError(stage,
+                    "Run case.check.v1 with regression=" + encode(original["regression"]) +
+                    " and patch=" + encode(patch) + " then export that passing check and patch. " +
+                    correction + " Recent check receipts=" + encode([check["check"] for check in checks[-3:]]) + ".")
             result["installed_patch"] = candidates[0]
         if stage == "Reviewer":
             tester = next(r for r in reversed(history) if r.get("installed_tester"))
@@ -1597,8 +1680,8 @@ class Flow:
         path="/batch-placements/"+issue["id"]
         if plan["batch"] is None:
             return self.core.call("PUT",path,{"new_batch":True})
-        context=json.loads(assignment["instructions"])
-        choice=next((b for b in context["open_batches"] if b["batch"]==plan["batch"]),None)
+        context = assignment.get("handoff_overflow") or json.loads(assignment["instructions"])
+        choice=next((b for b in context.get("open_batches", []) if b["batch"]==plan["batch"]),None)
         if choice is None:
             raise ValueError("Batcher chose a batch outside the assignment")
         try:
@@ -1716,7 +1799,8 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
         if halt := context.get("unexpected_halt"):
             halt.pop("reason", None)
         for key in ("evidence", "history", "case_owner_decisions", "case_addenda", "handoff_failure",
-                    "compile_diagnostic", "installed_verification", "reviewed_release_suite", "open_batches"):
+                    "compile_diagnostic", "installed_verification", "reviewed_release_suite", "open_batches",
+                    "accepted_member"):
             if fits():
                 break
             context.pop(key, None)
@@ -1764,14 +1848,33 @@ def main():
     if args.thread_public_key and not thread_token:
         parser.error("--thread-public-key requires ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
     os.umask(0o077)
-    core=Client(args.core,os.environ["ASCIN_FLOW_TOKEN"])
+    setup = os.environ.get("ASCIN_BATCH_REHEARSAL_PROFILE")
+    rehearsal = None
+    if setup:
+        if not args.batch_delivery or not args.automatic_disposable or args.receiver != "flow":
+            parser.error("rehearsal provisioning requires the automatic disposable batch Flow route")
+        from rehearsal_setup import Rehearsal
+        from enroll import credential
+        rehearsal = Rehearsal(Path(setup),args.core)
+        rehearsal.local(args.state.resolve())
+        flow_token = credential(rehearsal.keys,"flow-route")
+        receiver_token = credential(rehearsal.keys,"flow-receiver")
+        compiler_token = credential(rehearsal.keys,"flow-compile")
+        delivery_token = credential(rehearsal.keys,"flow-native-delivery")
+    else:
+        flow_token = os.environ["ASCIN_FLOW_TOKEN"]
+        receiver_token = os.environ["ASCIN_RECEIVER_TOKEN"]
+        compiler_token = os.environ.get("ASCIN_FLOW_COMPILER_TOKEN")
+        delivery_token = os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",flow_token)
+    core = Client(args.core,flow_token)
     thread_public_key = args.thread_public_key
     thread_job = thread.JOB
     acceptance_job = acceptance_delivery = None
     fixture = args.state.parent/thread.DISPOSABLE_SETUP/"flow.json"
     if not thread_public_key and fixture.is_file():
         enrollment = json.loads(fixture.read_text())
-        if enrollment["core"] != args.core.rstrip("/") or enrollment["hub"] != core.call("GET","/hub")["hub"]:
+        control = rehearsal.admin if rehearsal else core
+        if enrollment["core"] != args.core.rstrip("/") or enrollment["hub"] != control.call("GET","/hub")["hub"]:
             parser.error("disposable callback enrollment belongs to another hub")
         thread_public_key = Path(enrollment["public_key"])
         thread_job = enrollment["scope_job"]
@@ -1780,13 +1883,14 @@ def main():
         acceptance_token = Path(enrollment["acceptance_credential_file"]).read_text().strip()
         acceptance_delivery = Client(args.core, acceptance_token)
     thread_delivery = Client(args.core, thread_token) if thread_public_key else None
-    receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
+    receiver=Client(args.core+"/receivers/"+args.receiver,receiver_token)
     definition=json.loads(args.definition.read_text())
     if args.batch_delivery:
         definition=batch_route(definition)
     approver_token = os.environ.get("ASCIN_DISPOSABLE_APPROVER_TOKEN")
     if args.automatic_disposable:
-        if not approver_token or definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1":
+        if (not (approver_token or setup)
+                or definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1"):
             parser.error("automatic disposable requires a native maintenance route and its delegated approver")
         definition["automatic_disposable"] = True
     if args.handoff_rehearsal:
@@ -1796,9 +1900,8 @@ def main():
     import fcntl
     with open(str(args.state)+".lock","a") as lock, closing(open_store(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        compiler_token = os.environ.get("ASCIN_FLOW_COMPILER_TOKEN")
         compiler = Client(args.core, compiler_token) if compiler_token else None
-        delivery = Client(args.core, os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"]))
+        delivery = Client(args.core,delivery_token)
         flow = Flow(db, core, receiver, definition, delivery, compiler,
                     thread_delivery=thread_delivery, thread_public_key=thread_public_key, thread_job=thread_job,
                     acceptance_delivery=acceptance_delivery, acceptance_job=acceptance_job)
@@ -1806,7 +1909,7 @@ def main():
             flow.disposable_approver = Client(args.core, approver_token)
         utility_settings = [os.environ.get(name) for name in
                             ("ASCIN_UTILITY_MANAGER_TOKEN", "ASCIN_UTILITY_TESTER_TOKEN", "ASCIN_UTILITY_APPROVAL_KEY")]
-        if any(utility_settings):
+        if not rehearsal and any(utility_settings):
             if not all(utility_settings) or utility_settings[0] == utility_settings[1]:
                 parser.error("utility enrollment requires manager and independent tester tokens and an approval key")
             from utility_enrollment import Enrollment
@@ -1816,7 +1919,11 @@ def main():
         health_at=0
         while True:
             try:
-                if time.monotonic()>=health_at:
+                if time.monotonic()>=health_at or (rehearsal and rehearsal.changed()):
+                    if rehearsal:
+                        flow.utility_enrollment = rehearsal.reconcile(definition)
+                        token = (rehearsal.keys/"flow-disposable-approver").read_text().strip()
+                        flow.disposable_approver = Client(args.core, token)
                     flow.health()
                     if runtime_status:
                         from runtime_install import health
@@ -1827,6 +1934,8 @@ def main():
             except (URLError, TimeoutError, ConnectionError) as e:
                 if args.once: raise
                 print(f"Core communication: {e}",file=sys.stderr,flush=True)
+                if rehearsal:
+                    time.sleep(2)
             if args.once:break
             time.sleep(.2)
 

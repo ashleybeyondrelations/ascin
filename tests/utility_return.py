@@ -34,14 +34,34 @@ class UtilityReturn(unittest.TestCase):
         result = {"report":{"outcome":"passed", "detail":json.dumps({"utility_requests":[request]})}}
         with patch("ascin_flow.installed.regression_digests", return_value=[]), \
              patch("ascin_flow.installed.program_reference", return_value=None):
-            Flow.settle_installed_stage("Tester", history, result)
+            Flow.settle_installed_stage("Tester", history, result, issue="case")
         self.assertEqual(result["installed_tester"]["batch_acceptance"]["utility_requests"], [request])
         request["assertion"] = "unapproved"
         result = {"report":{"outcome":"passed", "detail":json.dumps({"utility_requests":[request]})}}
         with patch("ascin_flow.installed.regression_digests", return_value=[]), \
              patch("ascin_flow.installed.program_reference", return_value=None):
             with self.assertRaisesRegex(ValueError, "approved assertion"):
-                Flow.settle_installed_stage("Tester", history, result)
+                Flow.settle_installed_stage("Tester", history, result, issue="case")
+
+    def test_multiple_tester_tools_survive_return_with_original_case_binding(self):
+        plan = {"mediator":{"report":"approval"}, "plan":{"assertions":["first", "second"]}}
+        history = [{"installed_baseline":{"regression":{"invocation":"baseline"}}, "batch_acceptance":plan}]
+        first = {"issue":"case", "assertion":"first", "utility":"utility.first.v1", "purpose":"Compare receipt fields"}
+        second = {**first, "assertion":"second", "utility":"utility.second.v2"}
+
+        def settle(detail):
+            result = {"report":{"outcome":"passed", "detail":json.dumps(detail)}}
+            Flow.settle_installed_stage("Tester", history, result, issue="case")
+            return result
+
+        with patch("ascin_flow.installed.regression_digests", return_value=[]), \
+             patch("ascin_flow.installed.program_reference", return_value=None):
+            history.append(settle({"utility_requests":[first, second]}))
+            self.assertEqual(settle({})["installed_tester"]["batch_acceptance"]["utility_requests"], [first, second])
+            for requests in ([first, {**second, "issue":"another-case"}], [first, first],
+                             [{**first, "utility":"utility.invalid"}], [{**first, "purpose":"a"*1025}]):
+                with self.subTest(requests=requests), self.assertRaises(ValueError):
+                    settle({"utility_requests":requests})
 
 
 if __name__ == "__main__":

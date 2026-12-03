@@ -135,7 +135,12 @@ fn execute(
 
 fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Value> {
     let program = if tool.program == "@ascin" {
-        std::env::current_exe()?
+        // Keep the serving image across atomic replacement, including when an
+        // intermediate timeout executable launches this tool.
+        #[cfg(target_os = "linux")]
+        { PathBuf::from(format!("/proc/{}/exe", std::process::id())) }
+        #[cfg(not(target_os = "linux"))]
+        { std::env::current_exe()? }
     } else {
         PathBuf::from(&tool.program)
     };

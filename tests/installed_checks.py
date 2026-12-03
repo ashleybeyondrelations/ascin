@@ -348,10 +348,22 @@ class InstalledChecks(unittest.TestCase):
             self.assertEqual(self.current()["stage"], "Compile")
 
     def test_mediator_assigns_live_behavior_to_batch_acceptance(self):
+        self.exercise_deferred_program(authored=False)
+
+    def test_tester_program_and_utility_request_survive_individual_acceptance(self):
+        self.exercise_deferred_program(authored=True)
+
+    def exercise_deferred_program(self, *, authored):
         original = self.occurrence
         plan = {"criterion":"The originating thread receives a confirmed notice.",
                 "reason":"The reviewed Flow runtime is installed during batch delivery.",
                 "assertions":["scope-notice", "owner-resumed", "acceptance-notice"]}
+        tool = "utility.match-observation.v1"
+        requirements = [{"operation":"fixture","action":"owner-notice","kind":"acceptance"},
+                        {"operation":"utility","tool":tool}]
+        utility = {"utility":tool,"issue":self.issue,"assertion":"acceptance-notice",
+                   "purpose":"Compare the delivered notice with its reviewed reference."}
+        program = None
         definition = json.loads(self.current()["definition"])
         definition["batch_placement"] = True
         with self.db:
@@ -360,7 +372,7 @@ class InstalledChecks(unittest.TestCase):
         mediator_report = None
 
         def route(ident, body):
-            nonlocal first_tester, mediator_report
+            nonlocal first_tester, mediator_report, program
             context = json.loads(body["instructions"])
             stage = context["stage"]
             if stage == "Acceptor" or stage == "Tester" and not first_tester:
@@ -374,7 +386,19 @@ class InstalledChecks(unittest.TestCase):
                     result["report"].update(outcome="mediate", detail="The installed operation is unavailable.")
                 else:
                     self.assertEqual(context["batch_acceptance"]["plan"], plan)
+                    self.assertEqual(context["installed_baseline"]["regression"], self.regression)
+                    self.assertEqual(context["tester_evidence"]["retained"], {"context":"installed_baseline"})
+                    self.assertEqual(context["tester_evidence"]["current_report"],
+                                     {"scope":"current-job","state":"succeeded",
+                                      "retained_references_are_exports":False})
                     self.assertNotIn("export exactly one additional artifact", context["instruction"])
+                    if authored:
+                        # This sentinel would fail immediately if an individual gate ran it.
+                        program = self.put_artifact("work-"+ident,"deferred-notice-program",
+                            "raise AssertionError('This evidence is due on the combined build.')\n")
+                        result["exports"].append(entry(program["invocation"],"artifact.put.v1",program))
+                        result["report"]["detail"] = encode({"program":program["invocation"],
+                            "program_requirements":requirements,"utility_requests":[utility]})
             if stage == "Mediator":
                 result["report"]["detail"] = encode({"batch_acceptance":plan})
                 mediator_report = result["report_id"]
@@ -382,6 +406,14 @@ class InstalledChecks(unittest.TestCase):
                 report = json.loads(result["report"]["detail"])
                 report.pop("recipe_sha256")
                 report["batch_plan"] = mediator_report
+                if authored:
+                    obligation = context["installed_tester"]["batch_acceptance"]
+                    self.assertEqual(obligation["program"],program)
+                    self.assertEqual(obligation["program_requirements"],requirements)
+                    result["exports"].append(entry("read-tester-program","artifact.read.v1",
+                        {"reference":program, "content":self.contents[program["invocation"]]}))
+                    report.update(program_sha256=program["sha256"],
+                                  program_requirements_sha256=hashlib.sha256(encode(requirements).encode()).hexdigest())
                 result["report"]["detail"] = encode(report)
             if stage == "Acceptor":
                 proof = context["installed_verification"]["result"]["probe_result"]
@@ -401,6 +433,10 @@ class InstalledChecks(unittest.TestCase):
         self.assertIsNone(proof["installed_checks"]["recipe"])
         self.assertEqual(proof["installed_checks"]["batch_acceptance"]["plan"], plan)
         self.assertEqual([step["id"] for step in proof["api_evidence"]], ["serving-generation"])
+        if authored:
+            obligation = proof["installed_checks"]["batch_acceptance"]
+            self.assertEqual((obligation["program"],obligation["program_requirements"],obligation["utility_requests"]),
+                             (program,requirements,[utility]))
 
     def test_fresh_handoff_and_interrupted_effects(self):
         self.advance_to("Deploy")
@@ -518,9 +554,38 @@ class InstalledChecks(unittest.TestCase):
         before = self.inspections
         self.flow.advance(self.current())
         self.assertEqual(self.current()["stage"], "Reviewer")
+
         self.assertIn("reviewed digest", self.current()["detail"])
         self.assertEqual(self.inspections, before)
         self.assertEqual(self.opens, 0)
+
+    def test_repeated_coder_reexport_routes_to_mediator(self):
+        report = self.occurrence
+
+        def substitute_regression(ident, body):
+            result = report(ident, body)
+            if json.loads(body["instructions"])["stage"] == "Coder":
+                for item in result["exports"]:
+                    if item["tool"] == "case.check.v1":
+                        original = item["result"]["regression"]
+                        item["result"]["regression"] = {**original, "invocation":"identical-copy"}
+            return result
+
+        self.occurrence = substitute_regression
+        self.advance_to("Coder")
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Coder")
+        self.assertIn("preserve the original receipt", self.current()["detail"])
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Mediator")
+        rows = self.db.execute("SELECT result FROM steps WHERE stage='Coder' ORDER BY position").fetchall()
+        first, second = (json.loads(row["result"]) for row in rows)
+        for rejected in (first, second):
+            failure = rejected["installed_handoff_rejection"]
+            self.assertEqual(failure["expected_regression"], self.regression)
+            self.assertEqual(failure["retained_patches"], [self.candidate_patch])
+            self.assertNotIn("installed_patch", rejected)
+        self.assertEqual(second["mediation_resume"], "Coder")
 
     def test_unenrolled_operation_mediates_before_install(self):
         self.recipe_steps[-1]["operation"] = "fixture.unenrolled.v1"

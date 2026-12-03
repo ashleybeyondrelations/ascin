@@ -141,10 +141,16 @@ def program_requirements(value):
         fields = ({"operation", "identity", "method", "route" if "route" in item else "path"} if operation == "request" else
                   {"operation"} if operation == "restart" else
                   {"operation", "tool"} if operation == "utility" else {"operation", "action"})
+        if operation == "fixture" and item.get("action") == "flow-stage" and "stage" in item:
+            fields.add("stage")
+        if operation == "fixture" and item.get("action") == "owner-notice" and "kind" in item:
+            fields.add("kind")
         if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture"):
             raise HandoffError("Tester", "Invalid program operation declaration.")
         if any(not isinstance(v, str) or not v or len(v) > 256 for v in item.values()):
             raise HandoffError("Tester", "Program declarations need bounded string values.")
+        if "kind" in item and item["kind"] not in ("scope", "acceptance"):
+            raise HandoffError("Tester", "Declare the owner notice kind as scope or acceptance.")
         if operation == "request" and (item["method"] not in ("GET", "PUT") or
                 ("path" in item and not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", item["path"]))):
             raise HandoffError("Tester", "Declare a disposable API method and an exact path or enrolled route.")
@@ -163,6 +169,24 @@ def tester_program_requirements(tester, saved=None):
     if isinstance(detail, dict) and "program_requirements" in detail:
         return program_requirements(detail["program_requirements"])
     return saved
+
+
+def utility_requests(value, issue, assertions):
+    if not isinstance(value, list) or not 1 <= len(value) <= 16:
+        raise HandoffError("Tester", "List one request per missing utility, up to 16 per case.")
+    tools = set()
+    for request in value:
+        if (not isinstance(request, dict) or set(request) != {"utility", "issue", "assertion", "purpose"}
+                or not issue or request["issue"] != issue or request["assertion"] not in assertions):
+            raise HandoffError("Tester", "Tie each utility request to this case's approved assertion.")
+        tool, purpose = request["utility"], request["purpose"]
+        if (not isinstance(tool, str) or len(tool) > 80 or
+                not re.fullmatch(r"utility\.[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.v[0-9]+", tool)):
+            raise HandoffError("Tester", "Use a versioned utility ID for each requested tool.")
+        if tool in tools or not isinstance(purpose, str) or not purpose.strip() or len(purpose.encode()) > 1024:
+            raise HandoffError("Tester", "Give each distinct utility one bounded purpose.")
+        tools.add(tool)
+    return value
 
 
 def reviewed(reviewer, original, tester, recipe, patch, batch=None):
@@ -258,7 +282,7 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
         recipe = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     except (ValueError, RecursionError) as error:
         raise HandoffError("Tester", "Recipe must contain valid UTF-8 JSON with unique fields.") from error
-    optional = {"scenarios", "programs", "program_utilities", "program_actions", "program_requirements"} if combined else set()
+    optional = {"scenarios", "programs", "program_utilities", "program_actions", "program_requirements", "production_observations"} if combined else set()
     if (not isinstance(recipe, dict) or not {"schema", "steps"} <= set(recipe)
             or set(recipe)-{"schema", "steps"}-optional or recipe["schema"] != SCHEMA
             or ("scenarios" in recipe and not isinstance(recipe["scenarios"], dict))

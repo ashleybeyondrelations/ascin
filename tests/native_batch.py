@@ -20,6 +20,37 @@ def git(repo, *args):
 
 
 class BatchNative(unittest.TestCase):
+    def test_batch_status_observation_uses_only_the_started_fixture(self):
+        from scenario_flow import Fixture
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = object.__new__(Fixture)
+            fixture.issue = "fixture-one"
+            fixture.job = "fixture-monitor"
+            fixture.state = Path(folder)
+            (fixture.state/"fixture-one.json").write_text("{}")
+            fixture.request = {"arguments":{"as":"observer"},"request_id":"test-observation"}
+            fixture.status = Mock(return_value=({"production_waiting":{"placement":{"job":"batch-one"}}},"source"))
+            fixture.owner = Mock(url="http://127.0.0.1:5000")
+            control = Mock(url=fixture.owner.url)
+            control.call.return_value = {"job":"batch-one","issues":["fixture-one"]}
+            result = {"kind":"batch","job":"batch-one","members":["fixture-one"],"revision":1}
+            with patch("scenario_flow.operation_receipt", return_value={"id":"status","state":"succeeded",
+                                                                      "result":result}) as invoke:
+                self.assertEqual(fixture.batch_status(control),({"status":result},["source","status"]))
+                invoke.assert_called_once_with(control,"test-observation","fixture-monitor","flow.status.v1",
+                                               {"issue":"batch-one"}, failure=None)
+                fixture.request["arguments"] = {"as":"unrelated"}
+                invoke.return_value = {"id":"denied","state":"failed","detail":"issue outside caller job"}
+                self.assertEqual(fixture.batch_status(control)[0]["status"],{"error":"issue outside caller job"})
+                self.assertIs(invoke.call_args.args[0],fixture.owner)
+                self.assertEqual(invoke.call_args.kwargs["failure"],"issue outside caller job")
+                control.call.return_value["issues"].append("another-case")
+                with self.assertRaisesRegex(ValueError,"this fixture alone"):
+                    fixture.batch_status(control)
+                fixture.request["arguments"]["batch"] = "other-batch"
+                with self.assertRaisesRegex(ValueError,"current fixture's placement"):
+                    fixture.batch_status(control)
+
     def test_program_requirements_check_enrollment_and_broker_scope(self):
         from acceptance_program import FixtureBroker, validate_requirements
         from installed_checks import HandoffError, program_requirements
@@ -741,6 +772,15 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             self.assertEqual(deferred["recipes"]["members"]["member"], {"batch_acceptance":plan,"program":None,"program_requirements":[]})
             self.assertEqual(deferred["recipes"]["program_utilities"], {tool:utility})
             self.assertEqual(deferred["recipes"]["program_actions"]["observe"]["receipt_tools"], ["flow.notice.v1"])
+            plan["program_requirements"] = [{"operation":"utility", "tool":tool}]
+            combined_artifact({**combined, "programs":["member"]})
+            from_tester = runtime.readiness("ready", inputs, batch)
+            self.assertEqual(from_tester["recipes"]["program_utilities"], {tool:utility})
+            self.assertEqual(from_tester["recipes"]["members"]["member"]["program_requirements"], plan["program_requirements"])
+            combined_artifact({**combined, "programs":["member"], "program_requirements":{"member":[]}})
+            with self.assertRaisesRegex(ValueError, "changed Tester program requirements"):
+                runtime.readiness("ready", inputs, batch)
+            del plan["program_requirements"]
             combined_artifact({**combined, "programs":["member"]})
             with self.assertRaisesRegex(ValueError, "Program readiness:"):
                 runtime.readiness("ready", inputs, batch)
@@ -753,6 +793,25 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
                 "reader":{"routes":[{"method":"GET", "path":"/absent"}]}}
             ready = runtime.readiness("ready", inputs, batch)
             self.assertEqual(ready["recipes"]["members"]["member"]["program_requirements"], [request])
+            runtime.policy["test_programs"].update(hub="fixture",restart=True)
+            self.assertNotIn("restart_unit", runtime.readiness("ready", inputs, batch)["recipes"]["members"]["member"])
+            combined_artifact({**combined, "programs":["member"], "program_requirements":{"member":[{"operation":"restart"}]}})
+            with self.assertRaisesRegex(ValueError, "requires an enrolled service unit"):
+                runtime.readiness("ready", inputs, batch)
+            runtime.policy["flow_runtime"] = {"root":str(target),"unit":"fixture-flow.service","hub":"fixture"}
+            restart_ready = runtime.readiness("ready", inputs, batch)
+            restart_recipe = restart_ready["recipes"]["members"]["member"]
+            self.assertEqual(restart_recipe["restart_unit"], "fixture-flow.service")
+            restart_plan = target/"restart-readiness.json"
+            write_once(restart_plan,{"program_policy_sha256":restart_ready["program_policy_sha256"],
+                                     "recipes":{"members":{"member":restart_recipe}}})
+            runtime.policy["flow_runtime"]["unit"] = "different-flow.service"
+            with patch.object(runtime,"plan_path",return_value=restart_plan), patch.object(runtime,"current") as serving:
+                with self.assertRaisesRegex(ValueError,"restart unit changed"):
+                    runtime.test_program("execute",{"member":"member","verification":"verified","recipe":{}},
+                        {"proof":{"verify":{"id":"verified","result":{"deferred_programs":{"member":restart_recipe}}}}})
+                serving.assert_not_called()
+            del runtime.policy["flow_runtime"]
             combined_artifact({**combined, "scenarios":{"member":steps}})
             with self.assertRaisesRegex(ValueError,"outside the action policy"):
                 batch_scenario.prepare([{**steps[0],"arguments":{"url":"https://invalid"}}, steps[1]],
@@ -859,8 +918,7 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
         fixture.issue, fixture.job = "test-issue", "test-job"
         fixture.owner = Mock()
         reader = Mock()
-        fixture.notice_readers = {"scope":reader}
-        fixture.policy = {"answer":"Continue on disposable.",
+        fixture.policy = {"answer":"Continue on disposable.", "core":"http://127.0.0.1:1", "observer_file":"reader",
             "originating_thread":{"thread":"test-thread"},
             "notices":{"scope":{"transport":"inbox","job":"relay","topic":"owner-scope","sender":"relay-sender",
                 "reference_field":"gate","subscription":"owner-scope","tool":"scope-notice.v1"}}}
@@ -884,12 +942,13 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
         delivery = {"state":"succeeded","job":{"id":"relay"},"tool":"scope-notice.v1",
                     "result":{"notice":"notice-one","destination":"test-thread","stored":True,
                               "issue":"test-issue","reference":"gate-one"}}
-        reader.call.side_effect = [[packet], delivery]
-        self.assertEqual(fixture.notice(), ({"delivered":True,"notice":"notice-one"},
-                                            ["cb-"+digest(["owner-scope",4])[:56]]))
-        reader.call.side_effect = [[packet], {**delivery,"result":{**delivery["result"],"destination":"neighbor"}}]
-        with self.assertRaisesRegex(ValueError,"intended destination"):
-            fixture.notice()
+        with patch("scenario_flow.Client", return_value=reader), patch.object(Path, "read_text", return_value="fixture"):
+            reader.call.side_effect = [[packet], delivery]
+            self.assertEqual(fixture.notice(), ({"delivered":True,"notice":"notice-one"},
+                                                ["cb-"+digest(["owner-scope",4])[:56]]))
+            reader.call.side_effect = [[packet], {**delivery,"result":{**delivery["result"],"destination":"neighbor"}}]
+            with self.assertRaisesRegex(ValueError,"intended destination"):
+                fixture.notice()
 
     def test_one_build_and_both_installed_acceptance_checks(self):
         with tempfile.TemporaryDirectory() as directory:

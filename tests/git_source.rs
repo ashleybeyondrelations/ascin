@@ -136,6 +136,41 @@ fn enrolled_linux_host_validates_composed_tools() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
+    let binary = env!("CARGO_BIN_EXE_ascin");
+    for script in [
+        "tests/enrollment_reconcile.py",
+        "tests/baseline_custody.py",
+        "tests/disposable_program_scope.py",
+        "tests/inbox_readiness.py",
+        "tests/utility_enrollment_integration.py",
+        "tests/utility_failure.py",
+        "tests/provision_reexec.py",
+        "tests/nested_fixture_launch.py",
+    ] {
+        let status = Command::new("python3")
+            .args(["-B", script, binary])
+            .status()
+            .expect("Python is required for the batch acceptance regressions");
+        assert!(status.success(), "{script} failed");
+    }
+    for script in [
+        "tests/installed_checks.py",
+        "tests/production_batch_flow.py",
+        "tests/utility_return.py",
+        "tests/fixture_policy_readiness.py",
+        "tests/production_observations.py",
+    ] {
+        let status = Command::new("python3")
+            .args(["-B", script])
+            .status()
+            .expect("Python is required for the acceptance policy regressions");
+        assert!(status.success(), "{script} failed");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn enrolled_linux_host_flow_rehearses_a_feature() {
     assert!(Command::new("python3")
         .args(["-B", "tests/native_batch.py", env!("CARGO_BIN_EXE_ascin")])

@@ -94,6 +94,56 @@ pub async fn remove_manager(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Inspect only the caller's existing delegated grant authority.
+pub async fn managers(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Vec<Value>>, HttpError> {
+    let db = hub.db.lock().expect("database lock");
+    visible_managers(&db, &actor).map(Json)
+}
+
+fn visible_managers(db: &Connection, actor: &Actor) -> Result<Vec<Value>, HttpError> {
+    let participant = match actor {
+        Actor::Participant(id) => Some(id.as_str()),
+        Actor::Operator => None,
+        Actor::Assignment(_) => return Err(forbidden()),
+    };
+    let mut stmt = db.prepare("SELECT id,participant,role,receiver,tool,input,registration_kind,active
+        FROM grant_managers WHERE (?1 IS NULL OR participant=?1) ORDER BY id").map_err(internal)?;
+    let rows = stmt.query_map([participant], |r| Ok(json!({
+        "id":r.get::<_,String>(0)?, "participant":r.get::<_,String>(1)?,
+        "role":r.get::<_,String>(2)?, "receiver":r.get::<_,String>(3)?,
+        "tool":r.get::<_,String>(4)?, "input":r.get::<_,Option<String>>(5)?
+            .map(|raw| serde_json::from_str::<Value>(&raw)).transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        "registration_kind":r.get::<_,Option<String>>(6)?, "active":r.get::<_,bool>(7)?
+    }))).map_err(internal)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)
+}
+
+#[cfg(test)]
+mod manager_read_tests {
+    use super::*;
+
+    #[test]
+    fn delegated_authority_reads_are_actor_scoped_and_read_only() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE grant_managers(id TEXT,participant TEXT,role TEXT,receiver TEXT,
+            tool TEXT,input TEXT,registration_kind TEXT,active INTEGER);
+            INSERT INTO grant_managers VALUES('one','owner','monitor.v1','local','maintenance.deploy.v1',NULL,NULL,1),
+                ('two','neighbor','monitor.v1','other','maintenance.deploy.v1',NULL,NULL,1);").unwrap();
+        let before = db.total_changes();
+        let own = visible_managers(&db, &Actor::Participant("owner".into())).unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0]["participant"], "owner");
+        assert!(visible_managers(&db, &Actor::Participant("unrelated".into())).unwrap().is_empty());
+        assert!(visible_managers(&db, &Actor::Assignment("worker".into())).is_err());
+        assert_eq!(visible_managers(&db, &Actor::Operator).unwrap().len(), 2);
+        assert_eq!(db.total_changes(), before);
+    }
+}
+
 fn authority(
     db: &Connection,
     actor: &Actor,

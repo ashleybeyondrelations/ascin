@@ -125,8 +125,10 @@ pub async fn bindings(
 ) -> Result<Json<Vec<Value>>, HttpError> {
     let db = hub.db.lock().expect("database lock");
     receiver::authenticate(&db, &receiver, &headers)?;
-    let mut stmt=db.prepare("SELECT b.revision,b.spec,b.connected,b.reported_site,b.confirmation,b.revoked,r.serving,r.display_name FROM connector_bindings b JOIN connector_receivers r USING(receiver) WHERE receiver=? ORDER BY revision").map_err(internal)?;
-    let rows=stmt.query_map([receiver],|r|Ok((r.get::<_,String>(1)?,json!({"revision":r.get::<_,i64>(0)?,"connected":r.get::<_,bool>(2)?,"reported_site":r.get::<_,Option<String>>(3)?,"confirmation":r.get::<_,Option<String>>(4)?,"revoked":r.get::<_,bool>(5)?,"serving":r.get::<_,Option<i64>>(6)?,"display_name":r.get::<_,String>(7)?})))).map_err(internal)?;
+    let mut stmt=db.prepare("SELECT b.revision,b.spec,b.connected,b.reported_site,b.confirmation,b.revoked,r.serving,r.display_name,
+        b.connected AND coalesce(b.checked_until>unixepoch(),0) AND NOT b.revoked
+        FROM connector_bindings b JOIN connector_receivers r USING(receiver) WHERE receiver=? ORDER BY revision").map_err(internal)?;
+    let rows=stmt.query_map([receiver],|r|Ok((r.get::<_,String>(1)?,json!({"revision":r.get::<_,i64>(0)?,"connected":r.get::<_,bool>(2)?,"reported_site":r.get::<_,Option<String>>(3)?,"confirmation":r.get::<_,Option<String>>(4)?,"revoked":r.get::<_,bool>(5)?,"serving":r.get::<_,Option<i64>>(6)?,"display_name":r.get::<_,String>(7)?,"healthy":r.get::<_,bool>(8)?})))).map_err(internal)?;
     let mut out = Vec::new();
     for r in rows {
         let (raw, mut v) = r.map_err(internal)?;

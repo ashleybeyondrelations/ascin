@@ -17,7 +17,8 @@ from installed_checks import scalar, program_requirements
 
 MAX_MESSAGE = 32768
 MAX_OPERATIONS = 96
-HTTP_PATH = re.compile(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
+HTTP_PATH = re.compile(r"(?:/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*|"
+                       r"/jobs/[A-Za-z0-9_-]+/latest/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)")
 
 
 class RetryableRead(ValueError):
@@ -26,6 +27,175 @@ class RetryableRead(ValueError):
 
 class UncertainWrite(ValueError):
     """A disposable write has no settled outcome to reconcile automatically."""
+
+
+def checked_fixture_policy(policy, requirements=None):
+    """Freeze effective fixture policy without reading credentials or signing keys."""
+    enrollment = policy.get("fixture")
+    if not enrollment:
+        return policy
+    path = Path(enrollment["configuration"]).resolve(strict=True)
+    if not path.is_file() or path.stat().st_size > 131072:
+        raise ValueError("fixture configuration must be a bounded enrolled file")
+    configuration = json.loads(path.read_text())
+    # Configuration accepts capability references, never embedded secrets.
+    def no_secrets(value):
+        if isinstance(value, dict):
+            if set(value) & {"token", "password", "secret", "private_key_content", "credentials"}:
+                raise ValueError("fixture configuration must reference credentials, not embed them")
+            for item in value.values():
+                no_secrets(item)
+        elif isinstance(value, list):
+            for item in value:
+                no_secrets(item)
+    no_secrets(configuration)
+    snapshot = {"configuration_sha256":digest(configuration)}
+    starts_nested = requirements is None or any(item.get("operation") == "fixture"
+                    and item.get("action") == "start-flow" for item in requirements)
+    if starts_nested and (nested := configuration.get("nested_flow")):
+        from nested_fixture import NestedFixture
+        snapshot["nested_profile_sha256"] = NestedFixture(nested).fingerprint()
+    return {**policy,"fixture":{**enrollment, **snapshot}}
+
+
+def declared_inbox_readers(policy, requirements):
+    """Resolve positive inbox prerequisites from installer-owned route metadata."""
+    readers = set()
+    for item in requirements or []:
+        if item.get("operation") != "request" or item.get("method") != "GET":
+            continue
+        for route in enrolled_routes(policy, item):
+            if "path" in item and not re.fullmatch(route["path"], item["path"]):
+                continue
+            readiness = route.get("readiness")
+            if readiness is not None:
+                if not isinstance(readiness, dict) or set(readiness) != {"inbox"}:
+                    raise ValueError("Program readiness: invalid enrolled inbox prerequisite")
+                notice = readiness["inbox"]
+            elif (policy.get("fixture", {}).get("configuration") and route.get("fixture_case")
+                  and item["identity"] in ("scope", "acceptance")
+                  and route.get("name") == item["identity"]+"-inbox"):
+                # Recheck an older installed policy without changing its digest.
+                notice = item["identity"]
+            else:
+                continue
+            if notice not in ("scope", "acceptance"):
+                raise ValueError("Program readiness: invalid enrolled inbox kind")
+            readers.add((item["identity"], notice, route["path"], item.get("path")))
+    return readers
+
+
+def check_inbox_reader(configuration, kind, credential_file, *, route=None, requested_path=None):
+    notice = configuration.get("notices", {}).get(kind)
+    if not isinstance(notice, dict) or not all(isinstance(notice.get(key), str) for key in ("sender", "job")):
+        raise ValueError("Program readiness: configured inbox reader is missing: "+kind)
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", notice["job"]):
+        raise ValueError("Program readiness: invalid configured inbox job")
+    collection = "/jobs/"+notice["job"]+"/messages"
+    latest = "/jobs/"+notice["job"]+"/latest/"
+    if (route is not None and not re.fullmatch(route, collection)
+            and not route.startswith(collection+"/") and not route.startswith(latest)):
+        raise ValueError("Program readiness: inbox route differs from the configured job")
+    if (requested_path is not None and requested_path != collection
+            and not requested_path.startswith(collection+"/") and not requested_path.startswith(latest)):
+        raise ValueError("Program readiness: declared inbox path differs from the configured job")
+    reader = Client(configuration["core"], Path(credential_file).read_text().strip())
+    identity = reader.call("GET", "/registry")
+    if identity.get("participant") != notice["sender"]:
+        raise ValueError("Program readiness: callback reader has the wrong Core identity: "+kind)
+    # The normal history API authorizes job ownership before reading. An after
+    # position beyond every SQLite packet ID proves access without reading any
+    # past packet or waiting for a future notice. Never return packet contents.
+    packets = reader.call("GET", "/jobs/"+notice["job"]+"/messages?after=9223372036854775807")
+    if packets != []:
+        raise ValueError("Program readiness: inbox access probe must be empty")
+
+
+def notice_credential(configuration, kind):
+    notice = configuration.get("notices", {}).get(kind)
+    if not isinstance(notice, dict):
+        raise ValueError("Program readiness: configured callback reader is missing")
+    credential = notice.get("credential_file") or configuration.get("observer_file")
+    if not isinstance(credential, str) or not credential:
+        raise ValueError("Program readiness: configured callback credential is missing")
+    return credential
+
+
+def check_fixture_readiness(policy, requirements):
+    """Check live scoped prerequisites; this never enrolls or starts services."""
+    fixture_actions = {item.get("action") for item in requirements or [] if item.get("operation") == "fixture"}
+    inbox_readers = declared_inbox_readers(policy, requirements)
+    if not fixture_actions and not inbox_readers:
+        return
+    enrollment = policy.get("fixture")
+    if not enrollment:
+        raise ValueError("Program readiness: fixture prerequisites require enrolled configuration")
+    configuration = json.loads(Path(enrollment["configuration"]).read_text())
+    if configuration.get("hub") != policy.get("hub"):
+        raise ValueError("Program readiness: fixture belongs to a different hub")
+    stages = {item["stage"] for item in requirements if item.get("operation") == "fixture"
+              and item.get("action") == "flow-stage" and "stage" in item}
+    needs_delivery = bool(stages & {"Compile", "InspectMigration", "RehearseMigration", "Deploy", "Verify", "Acceptor", "Batcher"})
+    nested = configuration.get("nested_flow")
+    if needs_delivery and "start-flow" in fixture_actions and not nested:
+        raise ValueError("Program readiness: the declared nested Flow stage requires an enrolled compiler and delivery target")
+    if nested and "start-flow" in fixture_actions:
+        from nested_fixture import NestedFixture
+        selected = NestedFixture(nested)
+        if selected.core != configuration["core"] or selected.profile["hub"] != configuration["hub"]:
+            raise ValueError("Program readiness: nested fixture belongs to a different hub")
+        selected.ready()
+    owner_actions = fixture_actions & {"start-flow", "flow-stage", "continue-owner", "batch-status"}
+    if owner_actions:
+        actor = Client(configuration["core"],Path(configuration["credential_file"]).read_text().strip())
+        identity = actor.call("GET", "/registry")
+        if (identity.get("participant") != "disposable-callback-owner" or identity.get("receiver") != "flow"
+                or [role.get("id") for role in identity.get("agent_roles", [])] != ["monitor.v1"]):
+            raise ValueError("Program readiness: fixture owner has the wrong Core identity")
+        tools = []
+        if "start-flow" in fixture_actions:
+            tools.append("flow.start.v1")
+        if fixture_actions & {"flow-stage", "continue-owner", "batch-status"}:
+            tools.append("flow.status.v1")
+        grants = actor.call("GET", "/grants") if tools else []
+        now = time.time()
+        for tool in tools:
+            if not any(grant["recipient"] == "disposable-callback-owner" and grant["tool"] == tool
+                       and grant.get("job") in (None,configuration["fixture_job"])
+                       and grant.get("input") is None and not grant.get("revoked_by")
+                       and not grant.get("single_use") and not grant.get("used_by")
+                       and (grant.get("expires") is None or grant["expires"] > now) for grant in grants):
+                raise ValueError("Program readiness: fixture owner grant is unavailable: "+tool)
+    checked = set()
+    for identity,kind,route,requested_path in sorted(inbox_readers, key=repr):
+        credential = policy["identities"][identity]["credential_file"]
+        check_inbox_reader(configuration, kind, credential, route=route, requested_path=requested_path)
+        checked.add((kind, credential))
+    if "owner-notice" in fixture_actions:
+        notices = configuration.get("notices", {})
+        kinds = {item["kind"] for item in requirements if item.get("operation") == "fixture"
+                 and item.get("action") == "owner-notice" and "kind" in item}
+        if not kinds <= notices.keys():
+            raise ValueError("Program readiness: the declared callback reader is missing")
+        for kind in sorted(kinds):
+            credential = notice_credential(configuration, kind)
+            if (kind, credential) not in checked:
+                check_inbox_reader(configuration, kind, credential)
+                checked.add((kind, credential))
+        unqualified = any(item.get("operation") == "fixture" and item.get("action") == "owner-notice"
+                          and "kind" not in item for item in requirements)
+        if unqualified and not checked:
+            # Existing programs did not declare a kind. Prove at least one
+            # configured reader now; the concrete kind is checked before use.
+            for kind in sorted(set(notices) & {"scope", "acceptance"}):
+                try:
+                    credential = notice_credential(configuration, kind)
+                    check_inbox_reader(configuration, kind, credential)
+                except (OSError, ValueError, KeyError):
+                    continue
+                break
+            else:
+                raise ValueError("Program readiness: no enrolled callback reader is available")
 
 
 def enrolled_routes(policy, item):
@@ -60,7 +230,10 @@ def require_operation(requirements, request, policy=None):
     if requirements is None:
         return
     for requirement in requirements:
-        if not all(request.get(key) == value for key, value in requirement.items() if key != "route"):
+        if not all(request.get(key) == value for key, value in requirement.items() if key not in {"route", "stage", "kind"}):
+            continue
+        if not all(isinstance(request.get("arguments"), dict) and request["arguments"].get(key) == requirement[key]
+                   for key in ("stage", "kind") if key in requirement):
             continue
         if "route" not in requirement:
             return
@@ -114,7 +287,45 @@ class FixtureBroker:
             raise ValueError("test request path is outside the enrolled identity scope")
         actor = Client(self.api.url,Path(scope["credential_file"]).read_text().strip())
         try:
-            return {"status":200,"body":actor.call(method,path,request.get("body"))}
+            # These reusable identities own multiple fixtures. Enrolled case routes
+            # are narrowed again to this immutable recipe/case binding.
+            scoped = any(route.get("fixture_case") and method == route["method"]
+                         and re.fullmatch(route["path"], path) for route in scope["routes"])
+            issue = None
+            if scoped:
+                from scenario_flow import fixture_issue
+                issue = fixture_issue({**self.binding, "combined_recipe":self.binding["recipe"]})
+                if method != "GET":
+                    gate = actor.call("GET", path.rsplit("/", 1)[0])
+                    if gate.get("issue") != issue:
+                        return {"status":403,"body":"outside fixture case"}
+            inbox_query = scoped and method == "GET" and re.fullmatch(
+                r"/jobs/[A-Za-z0-9-]+/(?:messages|latest/[^/]+)", path)
+            read_path = path + "?issue=" + issue if inbox_query else path
+            body = actor.call(method,read_path,request.get("body"))
+            if scoped and method == "GET":
+                if path.startswith("/invocations/"):
+                    permitted = (body.get("tool") == "flow.status.v1"
+                                 and (body.get("result") or {}).get("id") == issue)
+                elif path.startswith("/occurrences/"):
+                    permitted = body.get("issue") == issue
+                elif isinstance(body, list):
+                    matches = []
+                    for page in range(10):
+                        matches.extend(message for message in body
+                                       if message.get("body", {}).get("issue") == issue)
+                        if len(body) < 100:
+                            break
+                        if page == 9:
+                            raise ValueError("the disposable inbox exceeds the fixture read scope")
+                        separator = "&" if inbox_query else "?"
+                        body = actor.call("GET", read_path+separator+"after="+str(int(body[-1]["position"])))
+                    body, permitted = matches, True
+                else:
+                    permitted = isinstance(body, dict) and body.get("body", {}).get("issue") == issue
+                if not permitted:
+                    return {"status":403,"body":"outside fixture case"}
+            return {"status":200,"body":body}
         except HTTPError as error:
             if error.code == 503:
                 if method == "GET":
@@ -152,15 +363,24 @@ class FixtureBroker:
         if (not enrollment or not isinstance(request["action"],str) or request["action"] not in enrollment["actions"]
                 or not isinstance(request["arguments"],dict)):
             raise ValueError("test fixture is outside the enrolled disposable policy")
+        if ("configuration_sha256" in enrollment and checked_fixture_policy(self.policy,
+                None if "nested_profile_sha256" in enrollment else []) != self.policy):
+            raise ValueError("fixture configuration changed after readiness")
+        if self.requirements is not None and request["action"] == "owner-notice":
+            concrete = {"operation":"fixture", "action":"owner-notice", "kind":request["arguments"].get("kind")}
+            check_fixture_readiness(self.policy, [concrete])
         from scenario_flow import Fixture
         policy = json.loads(Path(enrollment["configuration"]).read_text())
         if policy["core"] != self.api.url or policy["hub"] != self.policy["hub"]:
             raise ValueError("fixture belongs to a different disposable hub")
         fixture = Fixture(policy,{**self.binding,"request_id":ident,"arguments":request["arguments"],
-                                  "combined_recipe":self.binding["recipe"]})
+                                  "combined_recipe":self.binding["recipe"], "step":request["id"], "operation":request["action"]})
         actions = {"start-flow":fixture.start,"flow-stage":fixture.stage,
                    "continue-owner":fixture.continue_owner,"owner-notice":fixture.notice}
-        fields, receipts = actions[request["action"]]()
+        if request["action"] == "batch-status":
+            fields, receipts = fixture.batch_status(self.api)
+        else:
+            fields, receipts = actions[request["action"]]()
         return {"fields":fields,"receipts":receipts}
 
 

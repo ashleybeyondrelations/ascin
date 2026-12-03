@@ -57,6 +57,143 @@ def install_staged_file(source, destination, expected):
         temporary.replace(destination)
 
 
+def reconcile_selected_baseline(core, coordinator, host, expected):
+    """Retain an enrolled host's signed baseline without inventing tool history."""
+    release_id = expected["release"]
+    def check(record):
+        manifest = record["manifest"]
+        sha = hashlib.sha256(encode(manifest).encode()).hexdigest()
+        if (record["release_id"] != release_id or record["manifest_sha256"] != sha
+                or manifest["artifact_sha256"] != expected["artifact_sha256"]
+                or manifest["schema_version"] != expected["schema_version"]
+                or (expected.get("manifest_sha256") is not None and expected["manifest_sha256"] != sha)
+                or not any(row["state"] == "succeeded"
+                    and row["evidence"].get("manifest_sha256") == sha
+                    and row["evidence"].get("artifact_sha256") == expected["artifact_sha256"]
+                    for row in record["validations"])):
+            raise ValueError("baseline publication or matching smoke evidence differs")
+        return record
+    def restage_verified(record):
+        # Registry custody survives dataset switches; artifact storage belongs to
+        # the currently selected dataset and must be rechecked on every replay.
+        journal = read(host/"journal.json")
+        selected = journal["selected"]
+        config = read(host/"host.json")
+        if (journal["pending"] or not selected or selected["release_id"] != release_id
+                or any(selected[key] != expected[key] for key in
+                       ("generation", "artifact_sha256", "schema_version", "dataset_id"))
+                or selected["manifest_sha256"] != record["manifest_sha256"]
+                or selected["host_id"] != config["host_id"] or journal["hub_id"] != config["hub_id"]):
+            raise ValueError("verified baseline differs from the selected target")
+        api = Client("http://127.0.0.1:"+str(config["port"]), (host/"service.token").read_text().strip())
+        serving = api.call("GET", "/hub")
+        if serving["draining"] or any(serving[key] != value for key,value in {
+                "hub":config["hub_id"], "release":release_id, "generation":selected["generation"],
+                "schema_version":selected["schema_version"], "dataset":selected["dataset_id"]}.items()):
+            raise ValueError("verified baseline is not the serving target")
+        artifact = expected["artifact_sha256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", artifact) or not os.access(host/"artifacts"/artifact, os.X_OK):
+            raise ValueError("baseline executable is unavailable")
+        with (host/"artifacts"/artifact).open("rb") as executable:
+            if hashlib.file_digest(executable, "sha256").hexdigest() != artifact:
+                raise ValueError("verified baseline executable changed")
+        coordinating = read(coordinator/"journal.json")
+        if coordinating["pending"] or not coordinating["selected"]:
+            raise TimeoutError("wait for coordinating dataset selection")
+        destination = coordinator/"datasets"/identifier(coordinating["selected"]["dataset_id"])/"artifacts"/artifact
+        install_staged_file(host/"artifacts"/artifact, destination, artifact)
+        if not os.access(destination, os.X_OK):
+            raise ValueError("coordinating baseline executable lost its permissions")
+        if read(host/"journal.json") != journal or read(coordinator/"journal.json") != coordinating:
+            raise TimeoutError("baseline selection changed during artifact reconciliation")
+        return record
+    try:
+        retained = core.call("GET", "/releases/"+identifier(release_id))
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+    else:
+        return restage_verified(check(retained))
+    journal = read(host/"journal.json")
+    selected = journal["selected"]
+    config = read(host/"host.json")
+    if (journal["pending"] or not selected or selected["release_id"] != release_id
+            or any(selected[key] != expected[key] for key in
+                   ("generation", "artifact_sha256", "schema_version", "dataset_id"))
+            or selected["host_id"] != config["host_id"] or journal["hub_id"] != config["hub_id"]):
+        raise ValueError("signed baseline differs from the enrolled selected target")
+    transactions = [(ident,tx) for ident,tx in journal["transactions"].items()
+                    if tx["phase"] == "confirmed" and tx["target"] == selected]
+    if len(transactions) != 1:
+        raise ValueError("baseline requires one confirmed signed host transaction")
+    ident, tx = transactions[0]
+    document, signature = host/"approvals"/(identifier(ident)+".json"), host/"approvals"/(ident+".sig")
+    raw = document.read_bytes()
+    approval = json.loads(raw)
+    signer = hashlib.sha256((host/"approval.pub").read_bytes()).hexdigest()
+    approval_sha = hashlib.sha256(raw).hexdigest()
+    if (tx["approval"] != approval or tx["approval_sha256"] != approval_sha
+            or tx["signer_sha256"] != signer or approval["transaction_id"] != ident
+            or approval["host_id"] != config["host_id"] or approval["hub_id"] != config["hub_id"]
+            or approval["release_id"] != release_id or approval["dataset_id"] != selected["dataset_id"]
+            or approval["manifest_sha256"] != selected["manifest_sha256"]
+            or approval["version"] != 1 or approval["action"] not in ("activate", "rollback", "takeover")
+            or approval["expected_generation"] + 1 != selected["generation"]
+            or selected.get("release_evidence_sha256", approval["release_evidence_sha256"]) != approval["release_evidence_sha256"]):
+        raise ValueError("baseline approval no longer matches its signed transaction")
+    subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", host/"approval.pub",
+                    "-rawin", "-in", document, "-sigfile", signature],
+                   check=True, capture_output=True, timeout=5)
+    evidence_sha = approval["release_evidence_sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", evidence_sha):
+        raise ValueError("invalid baseline release evidence digest")
+    evidence = (host/"releases"/(evidence_sha+".json")).read_bytes()
+    if hashlib.sha256(evidence).hexdigest() != evidence_sha:
+        raise ValueError("signed baseline release evidence changed")
+    record = check(json.loads(evidence))
+    if record["manifest_sha256"] != approval["manifest_sha256"]:
+        raise ValueError("signed baseline manifest differs")
+    api = Client("http://127.0.0.1:"+str(config["port"]), (host/"service.token").read_text().strip())
+    serving = api.call("GET", "/hub")
+    if serving["draining"] or any(serving[key] != value for key,value in {
+            "hub":config["hub_id"], "release":release_id, "generation":selected["generation"],
+            "schema_version":selected["schema_version"], "dataset":selected["dataset_id"]}.items()):
+        raise ValueError("signed baseline is not the serving target")
+    artifact = expected["artifact_sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", artifact) or not os.access(host/"artifacts"/artifact, os.X_OK):
+        raise ValueError("baseline executable is unavailable")
+    with (host/"artifacts"/artifact).open("rb") as executable:
+        if hashlib.file_digest(executable, "sha256").hexdigest() != artifact:
+            raise ValueError("signed baseline executable changed")
+    coordinating = read(coordinator/"journal.json")
+    if coordinating["pending"] or not coordinating["selected"]:
+        raise TimeoutError("wait for coordinating dataset selection")
+    destination = coordinator/"datasets"/identifier(coordinating["selected"]["dataset_id"])/"artifacts"/artifact
+    install_staged_file(host/"artifacts"/artifact, destination, artifact)
+    fields = {"record":record,"provenance":{
+        "host_id":config["host_id"],"hub_id":config["hub_id"],"transaction_id":ident,
+        "generation":selected["generation"],"approval_sha256":approval_sha,
+        "release_evidence_sha256":evidence_sha,"signer_sha256":signer}}
+    kind = "signed-release-baseline"
+    core.call("PUT", "/kinds/"+kind+"/1", {"writer_role":"deployer.v1", "expected_default":None,
+        "schema":{"type":"object","properties":{"record":{"type":"object"},
+        "provenance":{"type":"object"}},"required":["record","provenance"],"additionalProperties":False}})
+    object_id = "release-base-"+hashlib.sha256(release_id.encode()).hexdigest()[:48]
+    try:
+        core.call("PUT", "/objects/"+object_id, {"kind":kind,"schema_revision":1,
+            "expected_revision":0,"fields":fields})
+    except HTTPError as error:
+        if error.code != 409:
+            raise
+        retained = core.call("GET", "/objects/"+object_id)
+        if (retained["kind"],retained["schema_revision"],retained["revision"],retained["owner"],retained["fields"]) != (
+                kind,1,1,"operator",fields):
+            raise ValueError("baseline custody conflicts with existing evidence")
+    if read(host/"journal.json") != journal or read(coordinator/"journal.json") != coordinating:
+        raise TimeoutError("baseline selection changed during reconciliation")
+    return check(core.call("GET", "/releases/"+identifier(release_id)))
+
+
 def deliver_staged_file(controller, mirror, host, folder, name, digest):
     """Deliver the stage receipt's file directly from its enrolled controller."""
     destination = host/folder/name
@@ -275,7 +412,7 @@ class DisposablePreparation:
         target = schema["schema_version"]
         if target < baseline["schema_version"]:
             raise ValueError("the reviewed build would downgrade the disposable schema")
-        release = self.clients[0].call("GET", "/releases/" + identifier(baseline["release"]))
+        release = reconcile_selected_baseline(self.clients[0], self.production, self.host, baseline)
         manifest = release["manifest"]
         if (manifest["artifact_sha256"],manifest["schema_version"],release["manifest_sha256"]) != (
                 baseline["artifact_sha256"],baseline["schema_version"],selected["manifest_sha256"]):
@@ -687,7 +824,7 @@ class NativeTargets:
                 "publication_receipt":publication_id}
         if recovery is not None:
             recovery["phase"] = "observation"
-        _, state=self.inspect(host,result)
+        control, state=self.inspect(host,result)
         if "drain_seconds" in signed:
             transaction=read(host/"journal.json")["transactions"][signed["transaction_id"]]
             if transaction["phase"]!="confirmed" or transaction["target"]["generation"]!=state["generation"]:
@@ -712,9 +849,16 @@ class NativeTargets:
                 result["migration_package"] = stage["migration_package"]
             if stage.get("fresh_target"):
                 result["fresh_target"] = stage["fresh_target"]
+                if self.disposable.pool.utility_enrollment:
+                    from utility_enrollment import DISPOSABLE_VALIDATOR, provision_disposable
+                    provision_disposable(host,control,state)
+                    trusted = control.call("GET", "/hub")
+                    if trusted["draining"] or any(trusted[key] != state[key] for key in ("hub","release","generation")):
+                        raise TimeoutError("fresh disposable selection changed during utility enrollment")
+                    result["utility_enrollment"] = {"hub":trusted["hub"], "generation":trusted["generation"],
+                        "validator":DISPOSABLE_VALIDATOR, "signer_sha256":trusted["tool_approval_sha256"]}
                 enrollment = self.disposable.installed_reads.get(installed.MANAGED_HINTS)
                 if enrollment:
-                    control, _ = self.inspect(host,result)
                     key = Path(enrollment["credential_file"]).read_text().strip()
                     control.call("PUT","/participants/managed-hints-fixture",{"role":"managed-hints-fixture.v1",
                         "receiver":"ascin.coordination","token_sha256":hashlib.sha256(key.encode()).hexdigest()})
@@ -1333,18 +1477,37 @@ def main():
         parser.error("the production batch receiver cannot sign individual disposable releases")
     os.umask(0o077)
     import fcntl
-    core=Client(args.core,os.environ["ASCIN_NATIVE_CONTROL_TOKEN"])
-    receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
     hosts = {"disposable": args.disposable.resolve(), "production": args.production.resolve()}
+    batch_policy = read(args.batch_policy) if args.batch_policy else None
+    disposable_policy = read(args.disposable_policy) if args.disposable_policy else None
+    if setup := os.environ.get("ASCIN_BATCH_REHEARSAL_PROFILE"):
+        from rehearsal_setup import Rehearsal
+        rehearsal_setup = Rehearsal(Path(setup),args.core)
+        rehearsal_setup.validate_receiver(args,hosts,batch_policy,disposable_policy)
+        paths = [rehearsal_setup.keys/args.receiver]
+        if disposable_policy:
+            paths.extend(rehearsal_setup.keys/("flow-native-"+role) for role in ("builder","tester","deployer"))
+        while not all(path.is_file() and path.stat().st_size for path in paths):
+            time.sleep(1)
+        receiver_token, *release_tokens = [path.read_text().strip() for path in paths]
+        core = rehearsal_setup.admin
+    else:
+        rehearsal_setup = None
+        core = Client(args.core,os.environ["ASCIN_NATIVE_CONTROL_TOKEN"])
+        receiver_token = os.environ["ASCIN_RECEIVER_TOKEN"]
+        release_tokens = [os.environ[name] for name in
+                          ("ASCIN_NATIVE_BUILDER_TOKEN", "ASCIN_NATIVE_TESTER_TOKEN", "ASCIN_NATIVE_DEPLOYER_TOKEN")
+                          ] if disposable_policy else []
+    receiver = Client(args.core+"/receivers/"+args.receiver,receiver_token)
     preparation = None
-    if args.disposable_policy:
-        clients = [core] + [Client(args.core, os.environ[name]) for name in
-                           ("ASCIN_NATIVE_BUILDER_TOKEN", "ASCIN_NATIVE_TESTER_TOKEN", "ASCIN_NATIVE_DEPLOYER_TOKEN")]
-        preparation = DisposablePreparation(read(args.disposable_policy), hosts["disposable"], hosts["production"], clients)
+    if disposable_policy:
+        clients = [core] + [Client(args.core, token) for token in release_tokens]
+        preparation = DisposablePreparation(disposable_policy, hosts["disposable"], hosts["production"], clients)
     targets = NativeTargets(core, hosts, args.approvals, preparation, receiver=args.receiver)
     if args.batch_side:
         from native_batch import BatchTargets
-        targets.batch = BatchTargets(targets,args.batch_side,read(args.batch_policy),args.batch_ledger.resolve())
+        targets.batch = BatchTargets(targets,args.batch_side,batch_policy,args.batch_ledger.resolve(),
+                                     rehearsal_status=bool(rehearsal_setup))
     with open(str(args.state)+".lock","a") as lock, closing(sqlite3.connect(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL)")
@@ -1354,7 +1517,14 @@ def main():
         while True:
             try:
                 if time.monotonic()>=health_at:
-                    for binding in receiver.call("GET","/connectors"):
+                    try:
+                        bindings = receiver.call("GET","/connectors")
+                    except HTTPError as error:
+                        if not rehearsal_setup or error.code not in (401,403):
+                            raise
+                        time.sleep(1)
+                        continue
+                    for binding in bindings:
                         if not binding["revoked"] and binding["spec"]["expected_site"]==args.receiver:
                             receiver.call("PUT",f"/connectors/{binding['revision']}/health",
                                           {"connected":True,"reported_site":args.receiver})

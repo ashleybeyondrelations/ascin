@@ -18,26 +18,46 @@ def reference(value):
     return value
 
 
+def fixture_issue(request):
+    """Stable case identity shared by fixture actions and scoped broker reads."""
+    return "scenario-flow-" + digest([request[key] for key in
+                                     ("batch", "issue", "target", "combined_recipe")])[:40]
+
+
 class Fixture:
     def __init__(self, policy, request):
         url = urlsplit(policy["core"])
         if url.scheme != "http" or url.hostname != "127.0.0.1" or url.username or url.path not in ("", "/"):
             raise ValueError("Flow scenario actions require the enrolled loopback hub")
-        self.owner = Client(policy["core"], Path(policy["credential_file"]).read_text().strip())
-        self.notice_readers = {
-            kind: Client(policy["core"], Path(notice.get("credential_file") or policy["observer_file"]).read_text().strip())
-            for kind, notice in policy.get("notices", {}).items()
-        }
         self.policy, self.request = policy, request
-        selected = self.owner.call("GET", "/hub")
+        notice_only = request.get("operation") == "owner-notice"
+        if notice_only:
+            kind = request["arguments"]["kind"]
+            notice = policy["notices"][kind]
+            observer = Client(policy["core"], Path(notice.get("credential_file") or policy["observer_file"]).read_text().strip())
+        else:
+            self.owner = Client(policy["core"], Path(policy["credential_file"]).read_text().strip())
+            observer = self.owner
+        selected = observer.call("GET", "/hub")
         if (selected["hub"] != request["hub"] or selected["hub"] != policy["hub"] or selected["draining"]
                 or any(selected[key] != request["target"][key] for key in ("generation", "release"))):
             raise ValueError("the enrolled disposable fixture is serving a different target")
-        self.job = reference(policy["fixture_job"])
-        self.issue = "scenario-flow-" + digest([request[key] for key in ("batch", "issue", "target", "combined_recipe")])[:40]
-        self.state = Path(policy["state"]).resolve(strict=True)
+        self.issue = fixture_issue(request)
+        if not notice_only:
+            self.job = reference(policy["fixture_job"])
+            # Reading status does not need retained start state or write access.
+            if request.get("operation") in (None, "start-flow", "batch-status"):
+                self.state = Path(policy["state"]).resolve(strict=True)
 
     def start(self):
+        if nested := self.policy.get("nested_flow"):
+            from nested_fixture import NestedFixture
+            nested = NestedFixture(nested)
+            if nested.core != self.policy["core"] or nested.profile["hub"] != self.policy["hub"]:
+                raise ValueError("nested Flow belongs to a different fixture hub")
+            ready = nested.ready()
+            if any(ready[key] != self.request["target"][key] for key in ("generation", "release")):
+                raise ValueError("nested Flow is serving a different fixture revision")
         retained = self.state/(self.issue+".json")
         brief = self.request["arguments"].get("brief", self.policy.get("brief"))
         if not isinstance(brief, str) or not brief.strip() or len(brief.encode()) > 4096:
@@ -66,6 +86,35 @@ class Fixture:
         if receipt["result"].get("id") != self.issue:
             raise ValueError("status belongs to a different fixture")
         return receipt["result"], receipt["id"]
+
+    def batch_status(self, control):
+        arguments = self.request["arguments"]
+        if arguments not in ({"as":"observer"}, {"as":"unrelated"}):
+            raise ValueError("batch status needs an observation identity and uses the current fixture's placement")
+        if control.url != self.owner.url or not (self.state/(self.issue+".json")).is_file():
+            raise ValueError("batch status requires the started fixture on this disposable hub")
+        status, observed = self.status()
+        job = (status.get("production_waiting",{}).get("placement") or {}).get("job")
+        if not job:
+            # A frozen batch can be reported after it leaves the waiting list.
+            batches = status.get("production_batches",[])
+            job = batches[-1].get("batch_job") if batches else None
+        if not job:
+            if status["state"] in ("blocked","cancelled"):
+                raise ValueError("the fixture settled before placement")
+            raise TimeoutError("waiting for the disposable fixture's batch placement")
+        job = reference(job)
+        draft = control.call("GET", "/batch-jobs/"+job)
+        if draft["job"] != job or draft["issues"] != [self.issue]:
+            raise ValueError("batch status may observe only a batch containing this fixture alone")
+        observer = arguments["as"] == "observer"
+        receipt = operation_receipt(control if observer else self.owner,reference(self.request["request_id"]),
+                                    self.job,"flow.status.v1",{"issue":job},
+                                    failure=None if observer else "issue outside caller job")
+        result = receipt["result"] if receipt["state"] == "succeeded" else {"error":receipt["detail"]}
+        if result.get("kind") == "batch" and (result.get("job") != job or result.get("members") != [self.issue]):
+            raise ValueError("observed batch status is outside the fixture's scope")
+        return {"status":result}, [observed,receipt["id"]]
 
     def stage(self):
         expected = self.request["arguments"]
@@ -112,9 +161,9 @@ class Fixture:
         kind = self.request["arguments"]["kind"]
         enrollment = self.policy["originating_thread"]
         notice = self.policy["notices"][kind]
-        reader = self.notice_readers[kind]
+        reader = Client(self.policy["core"], Path(notice.get("credential_file") or self.policy["observer_file"]).read_text().strip())
         link = reference(self.request["arguments"]["reference"])
-        query = {"sender":"participant:"+reference(notice["sender"])}
+        query = {"sender":"participant:"+reference(notice["sender"]), "issue":self.issue}
         path = "/jobs/"+reference(notice["job"])+"/messages?"
         matches = []
         for _ in range(10):

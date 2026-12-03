@@ -285,6 +285,20 @@ fn validate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     Ok(())
 }
 
+fn approval_key() -> Option<PathBuf> {
+    if let Some(key) = std::env::var_os("ASCIN_TOOL_APPROVAL_KEY") {
+        return Some(key.into());
+    }
+    let key = PathBuf::from(std::env::var_os("ASCIN_HOST_ROOT")?)
+        .join("flow/utility-enrollment/approval.pub");
+    key.is_file().then_some(key)
+}
+
+pub(crate) fn approval_fingerprint() -> Option<String> {
+    let key = fs::read(approval_key()?).ok()?;
+    Some(format!("{:x}", Sha256::digest(key)))
+}
+
 pub(crate) fn authorize(state: &Path, id: &str, approval: &Value, hex: &str) -> Result<String> {
     if hex.len() != 128 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected a detached Ed25519 signature as 128 hex characters".into());
@@ -293,8 +307,7 @@ pub(crate) fn authorize(state: &Path, id: &str, approval: &Value, hex: &str) -> 
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key = std::env::var_os("ASCIN_TOOL_APPROVAL_KEY")
-        .ok_or("tool rollout approval key is not enrolled")?;
+    let key = approval_key().ok_or("tool rollout approval key is not enrolled")?;
     let directory = state.join("tool-approvals");
     fs::create_dir_all(&directory)?;
     // Temporary verification files belong to this invocation only. Use create_new for each file.

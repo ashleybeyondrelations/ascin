@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -154,15 +155,29 @@ def install(url, keys, config, *, credential, admin, enrollment):
                                        thread.ACCEPTANCE_TOPIC, inbox.ACCEPTANCE_TOOL,
                                        inbox.ACCEPTANCE_SUBSCRIPTION, "report"),
                }}
-    write_once(folder/"fixture.json", fixture)
+    if nested := config.get("nested_flow"):
+        from nested_fixture import NestedFixture
+        nested = NestedFixture(nested)
+        if nested.core != url.rstrip("/") or nested.profile["hub"] != config["hub"]:
+            raise ValueError("nested Flow belongs to a different fixture hub")
+        nested.reconcile(admin)
+        fixture["nested_flow"] = str(Path(config["nested_flow"]).resolve(strict=True))
+    atomic_record(folder/"fixture.json", fixture)
     actions = {name: {"program":str(HERE/"scenario_flow.py"), "config":str(folder/"fixture.json"),
                       "inputs":inputs,"fields":fields,"receipt_tools":tools}
                for name,(inputs,fields,tools) in ACTIONS.items()}
     capabilities = {"hub":config["hub"], "host_hub":host_hub, "batch_scenario_actions":actions}
-    if verification := config.get("verification"):
+    # Retain an explicitly enrolled behavioral probe across release reconciliation.
+    # Its invocations include the runtime binding, never a cached generation.
+    verification = config.get("verification")
+    if verification is None and (folder/"verification.json").is_file():
+        verification = read(folder/"verification.json")
+    if verification:
         verifier = {**{key:fixture[key] for key in ("core", "fixture_job", "credential_file")},
                     "brief":verification["brief"], "expected":verification["expected"]}
-        write_once(folder/"verification.json", verifier)
+        if runtime := verification.get("runtime"):
+            verifier["runtime"] = runtime
+        atomic_record(folder/"verification.json", verifier)
         capabilities["runtime_verifier"] = {
             "verification_program":str(HERE/"runtime_probe.py"),
             "verification_config":str(folder/"verification.json"),
@@ -176,17 +191,31 @@ def install(url, keys, config, *, credential, admin, enrollment):
     other_token = credential(keys, other)
     admin.call("PUT","/participants/"+other,{"receiver":"flow","role":"monitor.v1",
                "token_sha256":hashlib.sha256(other_token.encode()).hexdigest()})
-    gate_routes = [{"name":"read-gate","method":"GET","path":"/occurrences/[A-Za-z0-9-]+"},
-                   {"name":"continue-gate","method":"PUT","path":"/occurrences/[A-Za-z0-9-]+/continue"}]
-    notice_routes = [{"name":name,"method":"GET","path":"/jobs/"+job+"/messages(?:/[A-Za-z0-9-]+)?"}
+    atomic_record(folder/"programs.json", program_policy(keys, config["hub"], folder, other))
+    return folder
+
+
+def program_policy(keys, hub, folder, other="disposable-test-other"):
+    gate_routes = [{"name":"read-gate","method":"GET","path":"/occurrences/[A-Za-z0-9-]+", "fixture_case":True},
+                   {"name":"continue-gate","method":"PUT","path":"/occurrences/[A-Za-z0-9-]+/continue", "fixture_case":True},
+                   {"name":"fixture-status-receipt", "method":"GET",
+                    "path":"/invocations/scenario-status-[a-f0-9]{40}", "fixture_case":True}]
+    notice_routes = [{"name":name,"method":"GET","fixture_case":True,"path":"/jobs/"+job+"/messages(?:/[A-Za-z0-9-]+)?"}
                      for name, job in (("scope-inbox",inbox.SCOPE_JOB),("acceptance-inbox",inbox.ACCEPTANCE_JOB))]
-    atomic_record(folder/"programs.json",{"hub":config["hub"],"restart":True,
+    notice_routes += [{"name":name+"-latest", "method":"GET", "fixture_case":True,
+                       "path":"/jobs/"+job+"/latest/"+re.escape(topic)}
+                      for name,job,topic in (("scope-inbox",inbox.SCOPE_JOB,thread.TOPIC),
+                                             ("acceptance-inbox",inbox.ACCEPTANCE_JOB,thread.ACCEPTANCE_TOPIC))]
+    return {"hub":hub,"restart":True,
         "identities":{"owner":{"credential_file":str(keys/OWNER),"routes":gate_routes},
                       "other":{"credential_file":str(keys/other),"routes":gate_routes+notice_routes},
-                      "scope":{"credential_file":str(keys/inbox.SCOPE_SENDER),"routes":notice_routes},
-                      "acceptance":{"credential_file":str(keys/inbox.ACCEPTANCE_SENDER),"routes":notice_routes}},
-        "fixture":{"configuration":str(folder/"fixture.json"),"actions":list(ACTIONS)}})
-    return folder
+                      "scope":{"credential_file":str(keys/inbox.SCOPE_SENDER),"routes":[
+                          {**route, **({"readiness":{"inbox":"scope"}} if route["name"] in ("scope-inbox","scope-inbox-latest") else {})}
+                          for route in notice_routes]},
+                      "acceptance":{"credential_file":str(keys/inbox.ACCEPTANCE_SENDER),"routes":[
+                          {**route, **({"readiness":{"inbox":"acceptance"}} if route["name"] in ("acceptance-inbox","acceptance-inbox-latest") else {})}
+                          for route in notice_routes]}},
+        "fixture":{"configuration":str(folder/"fixture.json"),"actions":list(ACTIONS)}}
 
 
 def notice(keys, sender, job, topic, tool, subscription, field):

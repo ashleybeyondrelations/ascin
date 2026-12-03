@@ -402,7 +402,8 @@ pub(crate) fn open_with_batch_source(
                       THEN coalesce(json_extract(b.proof,'$.migration-source.result.base'),json_extract(b.proof,'$.source'))
                       ELSE json_extract(b.proof,'$.source') END
                 FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=?
-                AND b.stage IN ('planning-checks','planning-migration','planning-migration-support','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-recovery','planning-disposable-repair')
+                AND (b.stage IN ('planning-checks','planning-migration','planning-migration-support','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-recovery','planning-disposable-repair')
+                    OR (b.stage='rejected' AND json_type(b.proof,'$.disposable_repair.case')='text'))
                 AND json_type(b.request,'$.batch_job')='text' AND json_type(b.proof,'$.source')='text'",
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }

@@ -138,6 +138,16 @@ Move synchronous store writes off the HTTP executor into a bounded writer queue.
 
 **Acceptance.** Overload the queue and verify that accepted work remains durable and a slow or blocked receiver leaves unrelated calls responsive. Interrupt a state-changing call and verify replay reconciles its effect before retry. Rehearse cold boot and takeover from a fenced prior host, retaining the launch, fencing and recovery evidence.
 
+### P4-09 Clean up retired Ascin lanes and restart role numbering
+
+> Add a utility to clear inactive Ascin agent lanes from the desktop sidebar and permanently delete eligible idle or archived lanes. Show the owner the exact cleanup list first. After the selected project’s retired lanes are gone and no assignment still reserves a lane, restart its role numbering at one.
+
+**Assignment.** Inventory visible and archived threads by exact provider ID, host and enrolled Ascin project. Match them to Provisioning records and classify each lane by case, writer state, reservation and retention eligibility. Preview the exact deletions, any evidence that must be retained and the lanes still held by running, paused, queued or resumable work. Apply only an owner-approved snapshot. Recheck the hold and writer state immediately before each deletion, and keep user conversations and other projects outside the inventory.
+
+**Evidence and numbering.** Preserve the required case receipts, artifacts and any retained transcripts before removing the desktop threads. Record each deletion and unknown outcome against its exact thread ID and reconcile it before retrying. Once the approved cleanup is complete, confirm that the selected numbering scope has no existing or reserved role lanes. Reset its role counters under the same reservation control used to create lanes. Preserve old lane IDs and their case history in receipts so reused display numbers remain distinguishable.
+
+**Acceptance.** Rehearse with idle sidebar lanes, archived lanes, reserved paused work and an unrelated project. Verify preview, approval, restart during a partial cleanup, safe replay and evidence recovery. With all eligible lanes removed, create a fresh lane for each test role and verify it starts at one. Run simultaneous lane claims to verify that numbering stays unique within its project and role. Reject a reset while any lane or reservation still occupies that scope.
+
 **Phase gate.** Collect passing evidence for the applicable briefs. After revocation, source replacement and restart, verify provenance reconstruction, scoped file and command denials, isolated scheduled callbacks and bounded operation under load. Record any deployment mode still awaiting its recovery rehearsal. Use the resulting contracts and evidence when starting Phase 5.
 
 ## Phase 5. Bring in specialist-led issue workflows

@@ -73,7 +73,7 @@ pub fn job_publications(
     rows.collect()
 }
 
-fn manifest(db: &Connection, id: &str) -> Result<Option<Value>> {
+fn local_publication(db: &Connection, id: &str) -> Result<Option<Value>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT result FROM calls WHERE id=? AND tool IN (?,?) AND state='succeeded'",
@@ -86,9 +86,55 @@ fn manifest(db: &Connection, id: &str) -> Result<Option<Value>> {
         .map_err(Into::into)
 }
 
+// A native receiver can take custody of a signed baseline published by another hub.
+// It attests the host signature and serving selection before writing this immutable object.
+fn selected_baseline(db: &Connection, id: &str) -> Result<Option<Value>> {
+    let key = format!("release-base-{:.48}", format!("{:x}", Sha256::digest(id.as_bytes())));
+    let fields: Option<String> = db.query_row(
+        "SELECT fields FROM instances WHERE id=?1 AND kind='signed-release-baseline'
+         AND owner='operator' AND schema_revision=1 AND revision=1",
+        [key], |row| row.get(0),
+    ).optional()?;
+    let Some(fields) = fields else { return Ok(None); };
+    let fields: Value = serde_json::from_str(&fields)?;
+    let record = &fields["record"];
+    let origin = &fields["provenance"];
+    let manifest = &record["manifest"];
+    let hash = |v: &Value| -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(v)?)))
+    };
+    let sha256 = |v: &Value| v.as_str().is_some_and(|s| s.len() == 64
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    if record["release_id"] != id || manifest["target"] != TARGET || manifest["version"] != 1
+        || !sha256(&manifest["artifact_sha256"]) || record["manifest_sha256"] != hash(manifest)?
+        || origin["release_evidence_sha256"] != hash(record)? || !sha256(&origin["approval_sha256"])
+        || !sha256(&origin["signer_sha256"]) || origin["generation"].as_u64().unwrap_or(0) == 0
+        || ["host_id", "hub_id", "transaction_id"].iter().any(|key|
+            !origin[key].as_str().is_some_and(|value| crate::validate_id(value).is_ok()))
+        || !record["validations"].as_array().is_some_and(|rows| rows.iter().any(|v| {
+            let proof = &v["evidence"];
+            v["state"] == "succeeded" && proof["release_id"] == id
+                && proof["artifact_sha256"] == manifest["artifact_sha256"]
+                && proof["manifest_sha256"] == record["manifest_sha256"]
+                && proof["smoke"]["schema_version"].as_u64().is_some_and(|schema|
+                    schema > 0 && manifest["schema_version"] == schema)
+        }))
+    {
+        return Err("signed baseline evidence differs from the confirmed release".into());
+    }
+    Ok(Some(record.clone()))
+}
+
+fn manifest(db: &Connection, id: &str) -> Result<Option<Value>> {
+    match local_publication(db, id)? {
+        Some(record) => Ok(Some(record)),
+        None => selected_baseline(db, id),
+    }
+}
+
 pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
-    let Some(mut record) = manifest(db, id)? else {
-        return Ok(None);
+    let Some(mut record) = local_publication(db, id)? else {
+        return selected_baseline(db, id);
     };
     record["validations"] = related_calls(db, id, "release.validate.v1")?;
     let checks = related_calls(db, id, "release.check-edit.v1")?;

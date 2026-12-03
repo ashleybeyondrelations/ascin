@@ -78,7 +78,7 @@ def exercise_managed_followups(admin, flow, owner, state, first_batch):
 
 def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False,
              unexpected_halt=False, archived_lane=False, headless=False, disconnect_worker=False,
-             lost_start=False):
+             lost_start=False, flow_launcher=None):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -188,7 +188,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             if automatic:
                 command.append("--automatic-disposable")
                 env["ASCIN_DISPOSABLE_APPROVER_TOKEN"] = approver.token
-            return subprocess.Popen(command,env=env)
+            return flow_launcher(command,env,root,target,admin) if flow_launcher else subprocess.Popen(command,env=env)
 
         def case_status(invocation):
             path="/invocations/"+invocation

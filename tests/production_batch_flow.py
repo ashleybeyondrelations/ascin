@@ -50,6 +50,22 @@ class IsolatedBatchCore:
 
 
 class TestBatchFlow(unittest.TestCase):
+    def test_batcher_can_place_from_saved_overflow_without_refreshing_the_choice(self):
+        from ascin_flow import compact_handoff
+        context = {"issue":"case", "stage":"Batcher", "instruction":"Place the accepted change.",
+                   "accepted_member":{"evidence":"a"*17000}, "open_batches":[{"batch":"draft", "revision":7}]}
+        overflow = compact_handoff(context, [], {}, occurrence="batcher-case")
+        self.assertNotIn("open_batches", context)
+        self.assertNotIn("accepted_member", context)
+        self.assertEqual(context["handoff_overflow"], "batcher-case")
+        flow = object.__new__(Flow)
+        flow.core = Mock()
+        assignment = {"instructions":encode(context), "handoff_overflow":overflow}
+        flow.place_member({"id":"case"}, assignment, encode({"batch":"draft", "reason":"Compatible changes"}))
+        flow.core.call.assert_called_once_with("PUT", "/batch-placements/case", {"batch":"draft", "expected_revision":7})
+        with self.assertRaisesRegex(ValueError, "outside the assignment"):
+            flow.place_member({"id":"case"}, assignment, encode({"batch":"another", "reason":"Not offered"}))
+
     def test_large_handoff_retains_complete_source_for_its_occurrence(self):
         from ascin_flow import compact_handoff
         decision = "café"*6000

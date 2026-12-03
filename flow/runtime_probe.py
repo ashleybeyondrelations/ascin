@@ -14,7 +14,7 @@ def operation(core, ident, job, tool, inputs):
     return operation_receipt(core, ident, job, tool, inputs)["result"]
 
 
-def operation_receipt(core, ident, job, tool, inputs):
+def operation_receipt(core, ident, job, tool, inputs, *, failure=None):
     path = "/invocations/"+ident
     receipt = core.call("PUT",path,{"job":job,"tool":tool,"input":inputs})
     until = time.monotonic()+4
@@ -23,15 +23,22 @@ def operation_receipt(core, ident, job, tool, inputs):
             raise TimeoutError("waiting for the installed Flow receiver")
         time.sleep(.25)
         receipt = core.call("GET",path)
-    if receipt["state"] != "succeeded":
+    if receipt["state"] != "succeeded" and not (
+            failure is not None and receipt["state"] == "failed" and receipt.get("detail") == failure):
         raise ValueError("Flow fixture operation failed: "+str(receipt.get("detail")))
     return receipt
 
 
 def probe(core, policy, binding):
     state = core.call("GET","/hub")
-    if any(state[key] != binding[key] for key in ("hub","generation")):
+    if any(state[key] != binding[key] for key in ("hub","generation") + (("release",) if "release" in binding else ())):
         raise ValueError("Flow fixture is routed to a different installed target")
+    if runtime := policy.get("runtime"):
+        from runtime_install import Installer
+        observed = Installer(runtime["root"], runtime["unit"], binding["hub"]).observe(
+            binding["component"], binding["generation"])
+        if observed is None or observed["source"] != binding["source"]:
+            raise TimeoutError("waiting for the exact effective Flow runtime")
     fixture = "flow-runtime-"+digest(binding)[:32]
     job = identifier(policy["fixture_job"])
     operation(core,fixture,job,"flow.start.v1",{"request":policy["brief"]})

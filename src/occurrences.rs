@@ -474,6 +474,13 @@ pub async fn start(
         tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id, req.issue])
             .map_err(internal)?;
         source
+    } else if let Some((source,references))=crate::production_batch::repair_case_context(&tx,&req.issue,
+        &req.handoff_overflow.as_ref().filter(|_| serde_json::from_str::<Value>(&req.instructions)
+            .ok().is_some_and(|v|v["handoff_overflow"]==id)).map(Value::to_string).unwrap_or_else(||req.instructions.clone()))? {
+        for reference in references {
+            tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)",params![id,reference]).map_err(internal)?;
+        }
+        Some(source)
     } else {
         None
     };
@@ -680,6 +687,22 @@ pub(crate) fn report_only_halt(db: &Connection, assignment: &str) -> rusqlite::R
     )
 }
 
+fn validate_report_evidence(db: &Connection, job: &str, evidence: &[String]) -> store::Result<()> {
+    for id in evidence {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM calls c WHERE c.id=? AND c.job=? AND c.state='succeeded')",
+            params![id, job],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("report evidence must be a succeeded receipt from the current job. \
+                Leave retained prior IDs out of evidence. To cite one, use an authorized \
+                receipt.inspect.v1 or artifact.read.v1 and cite its new current-job receipt. \
+                Correct evidence and retry case.report.v1; this report was not accepted.".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -706,15 +729,7 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     {
         return Err("halt disposition requires a blocked or clarification report".into());
     }
-    for id in &body.evidence {
-        if !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM calls c WHERE c.id=? AND c.job=? AND c.state='succeeded')",
-            params![id, job],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err("evidence must be a settled receipt from this job".into());
-        }
-    }
+    validate_report_evidence(&tx, &job, &body.evidence)?;
     if tx.execute(
         "UPDATE occurrences SET report=? WHERE id=? AND report IS NULL",
         params![work.id, assignment],
@@ -731,6 +746,35 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     crate::revisions::completed(&tx, &work.id, &work.input)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod report_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn prior_receipts_remain_references_and_current_inspections_can_be_exported() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY,job TEXT,state TEXT);
+            INSERT INTO calls VALUES('saved-baseline','earlier-job','succeeded');
+            INSERT INTO calls VALUES('foreign-case','other-case-job','succeeded');
+            INSERT INTO calls VALUES('current-program','tester-job','succeeded');
+            INSERT INTO calls VALUES('current-inspection','tester-job','succeeded');
+            INSERT INTO calls VALUES('unsettled','tester-job','running');
+            INSERT INTO calls VALUES('failed-read','tester-job','failed');").unwrap();
+        for id in ["saved-baseline", "foreign-case", "unknown", "unsettled", "failed-read"] {
+            let error = validate_report_evidence(&db, "tester-job", &[id.into()])
+                .unwrap_err().to_string();
+            assert!(error.contains("succeeded receipt from the current job"));
+            assert!(error.contains("receipt.inspect.v1"));
+            assert!(error.contains("retry case.report.v1"));
+            // Diagnostics neither disclose another receipt's job/state nor grant it access.
+            assert!(!error.contains("earlier-job") && !error.contains("other-case-job"));
+        }
+        validate_report_evidence(&db, "tester-job",
+            &["current-program".into(), "current-inspection".into()]).unwrap();
+        validate_report_evidence(&db, "tester-job", &[]).unwrap();
+    }
 }
 
 #[cfg(test)]

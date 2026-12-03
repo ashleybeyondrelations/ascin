@@ -253,6 +253,15 @@ fn versioned(batch: &Value) -> bool {
     matches!(batch["request"]["workflow_version"].as_u64(), Some(2 | 3 | 4))
 }
 
+fn requires_program_acceptance(batch: &Value) -> bool {
+    if batch["proof"]["verify"]["result"]["deferred_programs"].is_object() { return true; }
+    if let Some(bindings)=batch["proof"]["disposable-readiness"]["result"]["recipes"]["members"].as_object() {
+        return bindings.values().any(|binding| binding.get("program").is_some());
+    }
+    batch["members"].as_array().is_some_and(|members| members.iter().any(|member|
+        member["batch_acceptance"]["program"].is_object()))
+}
+
 fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static str)> {
     match batch["stage"].as_str()? {
         "planning-migration-support" => Some(("migration_mediation", MIGRATION_MEDIATOR,
@@ -272,7 +281,7 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
             Some(("migrator","batch-migrator.flow.v1","migration-baselines")),
         "planning-migration" => Some(("migrator","batch-migrator.flow.v1","compose")),
         "planning-disposable-repair" => Some(("test_deployer","batch-test-deployer.flow.v1","disposable_failure")),
-        "combined-accepting" if batch["proof"]["verify"]["result"]["deferred_programs"].is_object() =>
+        "combined-accepting" if requires_program_acceptance(batch) =>
             Some(("accept_combined","batch-test-acceptor.flow.v2","verify")),
         "combined-accepting" => Some(("accept_combined","batch-test-acceptor.flow.v1","verify")),
         "planning-recovery" => Some(("installer","batch-installer.flow.v1","recovery_failure")),
@@ -698,6 +707,15 @@ struct MissingUtility {
     purpose: String,
 }
 
+impl MissingUtility {
+    fn covers(&self, member: &Value) -> bool {
+        member["issue"] == self.issue && utility_name(&self.utility)
+            && !self.purpose.trim().is_empty() && self.purpose.len() <= 1024
+            && member["batch_acceptance"]["plan"]["assertions"].as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &self.assertion))
+    }
+}
+
 fn requested_utility(batch: &Value, outcome: &Value) -> Option<MissingUtility> {
     let detail: Value = serde_json::from_str(outcome["detail"].as_str()?).ok()?;
     let request = match detail.get("utility_requests") {
@@ -707,12 +725,7 @@ fn requested_utility(batch: &Value, outcome: &Value) -> Option<MissingUtility> {
         }
         None => serde_json::from_value::<MissingUtility>(detail).ok()?,
     };
-    let needs_check = batch["members"].as_array()?.iter().any(|member|
-        member["issue"] == request.issue
-            && member["batch_acceptance"]["plan"]["assertions"].as_array()
-                .is_some_and(|assertions| assertions.iter().any(|id| id == &request.assertion)));
-    if !needs_check || !utility_name(&request.utility) || request.purpose.trim().is_empty()
-        || request.purpose.len() > 1024
+    if !batch["members"].as_array()?.iter().any(|member| request.covers(member))
         || !batch["proof"]["utility_requests"][&request.utility].is_null()
     {
         return None;
@@ -740,7 +753,7 @@ fn available_utility(db: &Connection, batch: &Value, tool: &str) -> Result<Optio
     Ok(Some(approved))
 }
 
-fn request_utility(db: &Connection, batch: &mut Value, occurrence: &str, report: &str, utility: MissingUtility,
+fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>, report: &str, utility: MissingUtility,
     recipe: Option<Value>) -> Result<(), HttpError>
 {
     let prior = utility_catalog(db)?.remove(&utility.utility);
@@ -772,6 +785,42 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: &str, report:
     batch["proof"]["utility_requests"][&utility.utility] = dependency;
     batch["proof"]["awaiting_utility"] = json!(utility.utility);
     set(db, batch, "queued", &format!("Waiting for the validated disposable utility {}",utility.utility))
+}
+
+// Each frozen member carries the plan already approved at individual acceptance.
+// Consume outstanding dependencies before dispatching the first combined planner.
+fn dispatch_member_utility(db: &Connection, batch: &mut Value) -> Result<bool, HttpError> {
+    if batch["stage"] != "planning-checks" || !versioned(batch) {
+        return Ok(false);
+    }
+    let compose = batch["proof"]["compose"]["id"].as_str().ok_or_else(missing)?;
+    let planner = decision_id(batch, "plan_checks", compose);
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM occurrences WHERE id=?)", [&planner], |r| r.get(0))
+        .map_err(internal)? {
+        return Ok(false);
+    }
+    for member in batch["members"].as_array().ok_or_else(missing)? {
+        let Some(requests) = member["batch_acceptance"].get("utility_requests") else { continue };
+        let Some(requests) = requests.as_array() else {
+            set(db, batch, "rejected", "invalid utility request in a frozen acceptance plan")?;
+            return Ok(true);
+        };
+        for value in requests {
+            let request = match serde_json::from_value::<MissingUtility>(value.clone()) {
+                Ok(request) if request.covers(member) => request,
+                _ => {
+                    set(db, batch, "rejected", "utility request differs from its member or approved assertion")?;
+                    return Ok(true);
+                }
+            };
+            if batch["proof"]["utility_requests"][&request.utility].is_null() {
+                let receipt = member["disposable_acceptance"].as_str().ok_or_else(missing)?.to_owned();
+                request_utility(db, batch, None, &receipt, request, None)?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn utility_operation_id(batch: &Value, id: &str, stage: &str, suffix: &str) -> String {
@@ -954,6 +1003,76 @@ fn member_work(db: &Connection, batch: &mut Value) -> Result<(), HttpError> {
     Ok(())
 }
 
+// A failed combined source suite can open an ordinary independently reviewed
+// successor. No existing member or frozen source is replaced by this handoff.
+fn disposable_repair_case(db: &Connection, batch: &mut Value, report: &str, finding: &Value)
+    -> Result<bool,HttpError>
+{
+    let failed = &batch["proof"]["disposable_failure"];
+    let Some(suite) = finding["suite"].as_str() else { return Ok(false); };
+    let Some(members) = finding["members"].as_array() else { return Ok(false); };
+    let Some(diagnostics) = finding["diagnostics"].as_str() else { return Ok(false); };
+    if finding.as_object().map_or(0,|f|f.len()) != 6 || finding["action"] != "repair"
+        || failed["stage"] != "prepare" || finding["operation"] != failed["id"]
+        || !matches!(finding["role"].as_str(),Some("Tester"|"Coder"|"Migrator"|"Deployer"))
+        || diagnostics.trim().is_empty() || diagnostics.len()>1800 || members.is_empty() || members.len()>16
+        || members.iter().any(|issue| !issue.is_string() || !batch["members"].as_array().unwrap().iter()
+            .any(|member|member["issue"]==*issue))
+    { return Ok(false); }
+    let valid:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM calls c JOIN jobs j ON j.id=c.job
+        JOIN job_source_commits p ON p.job=j.id AND p.role='coordination-source'
+        WHERE c.id=?1 AND c.tool='coordination.check.v1' AND c.state='failed'
+          AND j.candidate=?2 AND p.commit_id=?3)",
+        params![suite,batch["proof"]["compose"]["id"].as_str(),batch["proof"]["source"].as_str()],
+        |row|row.get(0)).map_err(internal)?;
+    if !valid { return Ok(false); }
+    let parent = members[0].as_str().ok_or_else(missing)?;
+    let job:String=db.query_row("SELECT job FROM calls WHERE id=? AND tool='flow.start.v1'",[parent],|r|r.get(0)).map_err(internal)?;
+    let child=operation_id(batch["id"].as_str().ok_or_else(missing)?,"disposable-repair",report)
+        .replace("batch-op-","batch-repair-case-");
+    let mut references=vec![failed["id"].clone(),json!(suite),json!(report),batch["proof"]["compose"]["id"].clone()];
+    for member in batch["members"].as_array().ok_or_else(missing)? {
+        for field in ["issue","publication_receipt","disposable_acceptance","disposable_verification"] {
+            if member[field].is_string() && !references.contains(&member[field]) {
+                references.push(member[field].clone());
+            }
+        }
+    }
+    let compose=batch["proof"]["compose"]["id"].clone();
+    let context=json!({"batch":batch["id"],"revision":batch["request"]["revision"],"source":batch["proof"]["source"],
+        "definition":batch["request"]["definition"],"members":members,"specialist":finding["role"],
+        "failed_operation":failed["id"],"suite":suite,"report":report,"compose":compose,"references":references});
+    let brief=json!({"batch_disposable_repair":context,"request":format!(
+        "Repair the failed combined source suite. {}. Inspect the linked failure, suite and specialist report. \
+         Reproduce on the exact pinned combined source, preserve every frozen member's acceptance requirements, \
+         and use the ordinary Scoper, Tester, Coder and independent Reviewer chain. Any replacement needs \
+         fresh individual acceptance, explicit batch placement and approval of the new frozen revision. \
+         The rejected attempt remains immutable; do not publish or reuse its approval.",diagnostics)}).to_string();
+    if brief.len()>4096 { return Err(conflict("linked repair brief exceeds managed intake limit; narrow the actionable finding")); }
+    match store::admit_as(db,&Actor::Operator,&child,"flow.start.v1",Some(&job),&json!({"request":brief})).map_err(internal)? {
+        Admission::Accepted(_) => {}, Admission::Draining => return Err(crate::draining()),
+        _ => return Err(conflict("the selected member's managed repair intake is unavailable")),
+    }
+    batch["proof"]["disposable_repair"]=json!({"case":child,"context":context,"finding":finding});
+    Ok(true)
+}
+
+pub(crate) fn repair_case_context(db:&Connection, issue:&str, instructions:&str)
+    -> Result<Option<(String,Vec<String>)>,HttpError>
+{
+    if !issue.starts_with("batch-repair-case-") { return Ok(None); }
+    let context:Value=decode(instructions)?;
+    let saved:Option<String>=db.query_row("SELECT json_extract(proof,'$.disposable_repair.context')
+        FROM production_batches WHERE stage='rejected' AND json_extract(proof,'$.disposable_repair.case')=?",
+        [issue],|row|row.get(0)).optional().map_err(internal)?;
+    let saved:Value=decode(&saved.ok_or_else(forbidden)?)?;
+    if context["batch_disposable_repair"]!=saved { return Err(forbidden()); }
+    let references=saved["references"].as_array().ok_or_else(missing)?.iter()
+        .map(|v|v.as_str().map(str::to_owned).ok_or_else(missing)).collect::<Result<Vec<_>,_>>()?;
+    let compose=saved["compose"].as_str().ok_or_else(missing)?.to_owned();
+    Ok(Some((compose,references)))
+}
+
 fn member_cancelled(db: &Connection, stage: &str, args: &Value) -> Result<bool, HttpError> {
     let cancelled: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM json_each(?1) m JOIN calls c ON c.id=json_extract(m.value,'$.issue')
@@ -1020,6 +1139,16 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         if batch["proof"][key].is_object() {
             evidence[key] = batch["proof"][key].clone();
         }
+    }
+    if batch["stage"] == "planning-disposable-repair" {
+        let mut query=db.prepare("SELECT c.id,c.detail FROM calls c JOIN jobs j ON j.id=c.job
+            JOIN job_source_commits p ON p.job=j.id AND p.role='coordination-source'
+            WHERE c.tool='coordination.check.v1' AND c.state='failed' AND j.candidate=?1 AND p.commit_id=?2
+            ORDER BY c.rowid").map_err(internal)?;
+        let rows=query.query_map(params![compose["id"].as_str(),batch["proof"]["source"].as_str()],
+            |row|Ok(json!({"id":row.get::<_,String>(0)?,"detail":row.get::<_,Option<String>>(1)?})))
+            .map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+        evidence["disposable_suite_failures"]=json!(rows);
     }
     if batch["stage"] == "planning-checks" {
         if let Some(id) = batch["proof"]["program_readiness_failure"]["id"].as_str() {
@@ -1134,7 +1263,9 @@ fn has_batch_acceptance_evidence(member: &Value, check: &Value, selected: &Value
                 && assertions.len() == evidence.len()
                 && assertions.iter().zip(evidence).all(|(id, result)| {
                     result["id"] == *id && result["passed"] == true
-                        && result["receipts"].as_array().is_some_and(|items| !items.is_empty())
+                        && result["receipts"].as_array().is_some_and(|items| !items.is_empty()
+                            && items.iter().all(|item| item["id"].as_str().is_some_and(|id|
+                                validate_id(id).is_ok())))
                 }))
 }
 
@@ -1167,16 +1298,88 @@ fn requested_program(db: &Connection, batch: &Value, occurrence: &str, outcome: 
     Ok(Some((issue.to_owned(), reference.clone())))
 }
 
+// Reviewer readiness distinguishes deferred programs (including late-authored null
+// programs) from declarative scenarios. Never let a receiver shrink that frozen set.
+fn deferred_programs_match(batch: &Value, result: &Value) -> bool {
+    let Some(bindings) = batch["proof"]["disposable-readiness"]["result"]["recipes"]["members"].as_object() else {
+        // Saved older batches predate recipe readiness. Preserve declarative cases,
+        // but a frozen Tester program still requires its own deferred declaration.
+        return batch["members"].as_array().is_none_or(|members| members.iter().all(|member| {
+            let program=&member["batch_acceptance"]["program"];
+            !program.is_object() || member["issue"].as_str().is_some_and(|issue|
+                result["deferred_programs"][issue]["program"] == *program)
+        }));
+    };
+    let members = batch["members"].as_array().expect("admitted batch members");
+    if bindings.len() != members.len() || members.iter().any(|member|
+        member["issue"].as_str().is_none_or(|issue| !bindings.contains_key(issue))) {
+        return false;
+    }
+    let expected = bindings.iter().filter(|(_, binding)| binding.get("program").is_some()).collect::<Vec<_>>();
+    let deferred = &result["deferred_programs"];
+    if expected.is_empty() && deferred.is_null() { return true; }
+    deferred.as_object().is_some_and(|actual| actual.len() == expected.len()
+        && expected.iter().all(|(issue,binding)| actual.get(*issue) == Some(*binding)))
+}
+
+fn verified_member_checks(db: &Connection, batch: &Value, result: &Value) -> bool {
+    deferred_programs_match(batch,result) && checks_cover_members(batch,&result["member_results"], |_| true)
+        && batch["members"].as_array().expect("admitted batch members").iter().all(|member| {
+            let issue = member["issue"].as_str().unwrap_or_default();
+            let check = &result["member_results"][issue];
+            let readiness = &batch["proof"]["disposable-readiness"]["result"];
+            let binding = &readiness["recipes"]["members"][issue];
+            check["passed"] == true && source_regressions_match(db,member,check,&batch["proof"]["source"])
+                && if binding.get("program").is_some() {
+                    check["deferred"] == true && result["deferred_programs"][issue] == *binding
+                        && binding["batch_acceptance"] == member["batch_acceptance"]
+                } else {
+                    result["deferred_programs"][issue].is_null() && has_batch_acceptance_evidence(member,check,
+                        &batch["proof"]["prepare"]["result"]["selected"],&readiness["combined_recipe"])
+                }
+        })
+}
+
 fn program_evidence(db: &Connection, batch: &Value, occurrence: &str, outcome: &Value)
     -> Result<bool, HttpError>
 {
-    if let Some(programs) = batch["proof"]["verify"]["result"]["deferred_programs"].as_object() {
+    let verified = &batch["proof"]["verify"];
+    if !deferred_programs_match(batch,&verified["result"]) { return Ok(false); }
+    // Replayed proof must retain the receiver's original required member set.
+    let Some(id) = verified["id"].as_str() else { return Ok(false); };
+    let original: Option<String> = db.query_row(
+        "SELECT result FROM calls WHERE id=?1 AND tool=?2 AND state='succeeded' AND result IS NOT NULL",
+        params![id,VERIFY], |row|row.get(0)).optional().map_err(internal)?;
+    let Some(original) = original else { return Ok(false); };
+    let original=decode(&original)?;
+    if original["deferred_programs"] != verified["result"]["deferred_programs"]
+        || original["member_results"] != verified["result"]["member_results"] { return Ok(false); }
+    if let Some(programs) = verified["result"]["deferred_programs"].as_object() {
         for issue in programs.keys() {
             let proof = &batch["proof"]["program_results"][issue];
             let Some(id) = proof["id"].as_str() else { return Ok(false); };
             if proof["state"] != "succeeded"
                 || (!proof["verification"].is_null() && proof["verification"] != batch["proof"]["verify"]["id"])
                 || !inspected(db,occurrence,outcome,id)? {
+                return Ok(false);
+            }
+            // Older saved results omit the verification pointer. The original native
+            // invocation still identifies its member, recipe, verification and target.
+            let receipt: Option<(String, String)> = db.query_row(
+                "SELECT input,result FROM calls WHERE id=?1 AND tool=?2 AND state='succeeded' AND result IS NOT NULL",
+                params![id, TEST_PROGRAM], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional().map_err(internal)?;
+            let Some((input, result)) = receipt else { return Ok(false); };
+            let input = decode(&input)?;
+            let result = decode(&result)?;
+            let member = batch["members"].as_array().and_then(|members|
+                members.iter().find(|member| member["issue"].as_str() == Some(issue)));
+            if input["batch"] != batch["id"] || input["member"].as_str() != Some(issue)
+                || input["verification"] != batch["proof"]["verify"]["id"] || input["recipe"] != proof["recipe"]
+                || result["member"] != input["member"] || result["verification"] != input["verification"]
+                || result["passed"] != true || !member.is_some_and(|member| has_batch_acceptance_evidence(
+                    member, &result, &batch["proof"]["prepare"]["result"]["selected"], &proof["recipe"]))
+            {
                 return Ok(false);
             }
         }
@@ -1273,6 +1476,10 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             dependency["implementation"] = approved["implementation"].clone();
             let report = dependency["report"].clone();
             let occurrence = dependency["occurrence"].clone();
+            batch["proof"].as_object_mut().expect("stored batch proof").remove("awaiting_utility");
+            if occurrence.is_null() {
+                return set(db, batch, "planning-checks", "");
+            }
             let parent = if batch["proof"]["utility_acceptance_return"] == report {
                 let compose = batch["proof"]["compose"]["id"].as_str().ok_or_else(missing)?;
                 json!(decision_id(batch, "plan_checks", compose))
@@ -1282,7 +1489,6 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             batch["proof"]["check_plan_replan"] = json!({"epoch":report,"parent":parent});
             batch["proof"]["utility_replan"] = report;
             batch["proof"]["utility_parent"] = parent;
-            batch["proof"].as_object_mut().expect("stored batch proof").remove("awaiting_utility");
             return set(db, batch, "planning-checks", "");
         }
         return set(db, batch, "generation", "");
@@ -1356,7 +1562,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                         if key == "accept_combined" {
                             retain_acceptance_return(batch, &report);
                         }
-                        return request_utility(db, batch, &occurrence, &report, utility, recipe);
+                        return request_utility(db, batch, Some(&occurrence), &report, utility, recipe);
                     }
                 }
                 if passed && versioned(batch) {
@@ -1406,6 +1612,15 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     {
                         batch["proof"]["disposable_retries"][&failed_stage] = json!(report);
                         return set(db,batch,&failed_stage,"Test Deployer approved reconciliation of the same disposable plan");
+                    }
+                    if inspected(db,&occurrence,&outcome,&reference)? {
+                        if let Some(finding)=retry.as_ref() {
+                            if finding["suite"].as_str().is_some_and(|suite|
+                                inspected(db,&occurrence,&outcome,suite).unwrap_or(false))
+                                && disposable_repair_case(db,batch,&report,finding)? {
+                                return set(db,batch,"rejected","Failed combined suite routed to the linked independently reviewed repair case; a new batch approval is required");
+                            }
+                        }
                     }
                     return set(db,batch,"rejected","disposable repair requires the saved specialist finding");
                 }
@@ -1696,25 +1911,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                         result["flow_runtime"]["passed"] != true
                         || result["flow_runtime"]["component"] != publication["manifest"]["components"]["flow"]["sha256"]
                         || result["flow_runtime"]["source"] != source)
-                    || result["member_results"].as_object().is_none_or(|results| {
-                        let members=batch["members"].as_array().expect("validated members");
-                        results.len()!=members.len() || members.iter().any(|member| {
-                            member["issue"].as_str().and_then(|key|results.get(key))
-                                .is_none_or(|check|{
-                                    let readiness = &batch["proof"]["disposable-readiness"]["result"];
-                                    let issue = member["issue"].as_str().unwrap_or_default();
-                                    let binding = &readiness["recipes"]["members"][issue];
-                                    let deferred = &result["deferred_programs"][issue];
-                                    check["passed"]!=true || !source_regressions_match(db,member,check,&source) || if binding.get("program").is_some() {
-                                        check["deferred"] != true || deferred != binding
-                                            || binding["batch_acceptance"] != member["batch_acceptance"]
-                                    } else {
-                                        !deferred.is_null() || !has_batch_acceptance_evidence(member,check,
-                                            &prepared["result"]["selected"],&readiness["combined_recipe"])
-                                    }
-                                })
-                        })
-                    })
+                    || !verified_member_checks(db,batch,result)
                 {
                     return set(db,batch,"rejected","combined release and member checks must match the accepted artifact");
                 }
@@ -1821,6 +2018,9 @@ pub async fn advance(
     let mut batch = get_in(&tx, &id)?.ok_or_else(missing)?;
     progress(&tx, &hub.state, &mut batch)?;
     let mut updated = get_in(&tx, &id)?.ok_or_else(missing)?;
+    if dispatch_member_utility(&tx, &mut updated)? {
+        updated = get_in(&tx, &id)?.ok_or_else(missing)?;
+    }
     if let Some((key,_,prior))=decision_role(&updated) {
         let reference=updated["proof"][prior]["id"].as_str().ok_or_else(missing)?.to_owned();
         updated["decision"]=json!({"step":key,"prior":updated["proof"][prior],
@@ -2028,6 +2228,11 @@ pub(crate) fn decision_context(
             references.push(id.to_owned());
         }
     }
+    if let Some(suites)=evidence["disposable_suite_failures"].as_array() {
+        for suite in suites {
+            if let Some(id)=suite["id"].as_str() { references.push(id.to_owned()); }
+        }
+    }
     if let Some(repairs) = evidence["repairs"].as_array() {
         for repair in repairs {
             for field in [&repair["conflict"],&repair["artifact"]["invocation"],&repair["report"]] {
@@ -2216,6 +2421,137 @@ mod tests {
     }
 
     #[test]
+    fn batch_test_acceptor_context_hands_off_only_its_frozen_program_evidence() {
+        let mut db=Connection::open_in_memory().unwrap();
+        let repository=std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        store::initialize(&mut db,&repository).unwrap();
+        for tool in ["maintenance.observe.v1",TEST_PROGRAM] {
+            db.execute("INSERT INTO tools VALUES(?1,?2)",params![tool,
+                json!({"id":tool,"description":"isolated custody fixture","program":"fixture",
+                    "args":[],"protocol":"fixture.v1"}).to_string()]).unwrap();
+        }
+        db.execute_batch("INSERT INTO participants VALUES('scoped-batch-acceptor','scoped-reader-token','tester.v1','ascin.coordination'),
+            ('custody-flow','custody-flow-token','tester.v1','ascin.coordination');
+            INSERT INTO jobs(id,receiver,job_type,source_set) VALUES('custody-origin','ascin.coordination','ascin.case.v1','ascin.build-sources.v3');
+            INSERT INTO jobs(id,receiver,job_type,source_set,owner) VALUES('custody-worker','ascin.coordination','ascin.case.v1','ascin.build-sources.v3','scoped-batch-acceptor');
+            INSERT INTO calls(id,tool,state,job,input,result) VALUES
+                ('custody-compose','coordination.check.v1','succeeded','custody-origin','{}','{}'),
+                ('custody-verify','coordination.check.v1','succeeded','custody-origin','{}','{}'),
+                ('custody-tester-artifact','artifact.put.v1','succeeded','custody-origin','{}','{}'),
+                ('other-member-artifact','artifact.put.v1','succeeded','custody-origin','{}','{}'),
+                ('other-batch-program','coordination.check.v1','succeeded','custody-origin','{}','{}');").unwrap();
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES('custody-observe','maintenance.observe.v1','succeeded','custody-origin','{}',?1)",
+            [json!({"installed_checks":{"recipe":null}}).to_string()]).unwrap();
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES('custody-program',?1,'succeeded','custody-origin','{}','{}')",[TEST_PROGRAM]).unwrap();
+        let recipe=json!({"invocation":"custody-tester-artifact","sha256":"a".repeat(64),"size":123});
+        let batch=json!({"id":"custody-batch","request":{"workflow_version":2,"revision":8,"definition":"frozen-route"},
+            "members":[{"issue":"custody-member","disposable_verification":"custody-observe",
+                "batch_acceptance":{"plan":{"assertions":["notice-preserves-case"]},"program":recipe}}],
+            "proof":{"compose":{"id":"custody-compose"},
+                "verify":{"id":"custody-verify","result":{"deferred_programs":{"custody-member":{"program":recipe}}}},
+                "program_results":{"custody-member":{"id":"custody-program","state":"succeeded","recipe":recipe}}}});
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,stage,proof)
+            VALUES('custody-batch',?1,?2,1,1,'combined-accepting',?3)",
+            params![batch["request"].to_string(),batch["members"].to_string(),batch["proof"].to_string()]).unwrap();
+        let batch=get_in(&db,"custody-batch").unwrap().unwrap();
+        let occurrence=decision_id(&batch,"accept_combined","custody-verify");
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES(?1,'agent.provision.v1','running','custody-worker','{}','{}')",[&occurrence]).unwrap();
+        db.execute("INSERT INTO assignments(invocation,settings) VALUES(?1,'{}')",[&occurrence]).unwrap();
+        db.execute("INSERT INTO occurrences(id,issue,parent,definition,dispatcher,worker,request)
+            VALUES(?1,'custody-verify',NULL,'frozen-route','custody-flow','scoped-batch-acceptor',?2)",
+            params![occurrence,json!({"role":"batch-test-acceptor.flow.v2"}).to_string()]).unwrap();
+        for id in ["custody-verify","custody-program","custody-tester-artifact","other-member-artifact","other-batch-program"] {
+            assert!(!crate::capabilities::accessible(&db,"custody-worker",id).unwrap(),"premature access: {id}");
+        }
+        let instructions=json!({"batch":"custody-batch","revision":8,"prior":{"id":"custody-verify"},
+            "batch_evidence":batch_evidence(&db,&batch).unwrap()}).to_string();
+        assert_eq!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2",
+            "frozen-route",&instructions,None).unwrap(),Some("custody-compose".into()));
+        // occurrences::dispatch immediately adds this exact prior-receipt handoff
+        // after decision_context; this is the ordinary role custody rule, not a grant.
+        db.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?1,'custody-verify')",[&occurrence]).unwrap();
+        for id in ["custody-verify","custody-program","custody-tester-artifact"] {
+            assert!(crate::capabilities::accessible(&db,"custody-worker",id).unwrap(),"missing scoped handoff: {id}");
+        }
+        for id in ["other-member-artifact","other-batch-program"] {
+            assert!(!crate::capabilities::accessible(&db,"custody-worker",id).unwrap(),"unrelated receipt leaked: {id}");
+        }
+        let count:i64=db.query_row("SELECT count(*) FROM occurrence_handoffs WHERE assignment=?1",[&occurrence],|r|r.get(0)).unwrap();
+        decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2","frozen-route",&instructions,None).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM occurrence_handoffs WHERE assignment=?1",[&occurrence],|r|r.get::<_,i64>(0)).unwrap(),count);
+        for id in ["other-member-artifact","other-batch-program"] {
+            assert!(!crate::capabilities::accessible(&db,"custody-worker",id).unwrap());
+        }
+        // A different frozen route cannot obtain the same custody through context replay.
+        assert!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2","another-route",&instructions,None).is_err());
+    }
+
+    #[test]
+    fn failed_combined_suite_opens_one_pinned_reviewed_successor_on_replay() {
+        let mut db=Connection::open_in_memory().unwrap();
+        let repository=std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let pin=String::from_utf8(std::process::Command::new("git").args(["-C",&repository,"rev-parse","HEAD"])
+            .output().unwrap().stdout).unwrap().trim().to_owned();
+        store::initialize(&mut db,&repository).unwrap();
+        db.execute("INSERT INTO tools VALUES('flow.start.v1',?1)",
+            [json!({"id":"flow.start.v1","description":"fixture managed intake","program":"fixture",
+                "args":[],"protocol":"fixture.v1"}).to_string()]).unwrap();
+        db.execute_batch("INSERT INTO job_actions VALUES('ascin.maintenance.v1','flow.start.v1','coordination-source','read');
+            INSERT INTO jobs(id,receiver,job_type,source_set) VALUES('intake','ascin.coordination','ascin.maintenance.v1','ascin.build-sources.v3');
+            INSERT INTO calls(id,tool,state,job,input) VALUES('member','flow.start.v1','succeeded','intake','{}'),
+                ('compose','coordination.check.v1','succeeded','intake','{}'),
+                ('failed-prepare','coordination.check.v1','failed','intake','{}'),
+                ('finding','coordination.check.v1','succeeded','intake','{}');
+            INSERT INTO jobs(id,receiver,job_type,source_set,candidate) VALUES('suite-job','ascin.coordination','ascin.maintenance.v1','ascin.build-sources.v3','compose');
+            INSERT INTO job_source_commits VALUES('suite-job','coordination-source','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+            INSERT INTO calls(id,tool,state,job,input,detail) VALUES('failed-suite','coordination.check.v1','failed','suite-job','{}','independent combined release suite failed');").unwrap();
+        db.execute("UPDATE job_source_commits SET commit_id=? WHERE job='suite-job'",[&pin]).unwrap();
+        let mut batch=json!({"id":"failed-batch","request":{"revision":8,"definition":"frozen-route","batch_job":"intake"},
+            "members":[{"issue":"member"}],"proof":{"source":pin,
+            "compose":{"id":"compose"},"disposable_failure":{"id":"failed-prepare","stage":"prepare"}}});
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,proof)
+            VALUES('failed-batch',?1,?2,1,1,?3)",params![batch["request"].to_string(),batch["members"].to_string(),batch["proof"].to_string()]).unwrap();
+        let finding=json!({"action":"repair","operation":"failed-prepare","suite":"failed-suite",
+            "role":"Coder","members":["member"],"diagnostics":"Preserve both members; repair the combined regression."});
+        assert!(disposable_repair_case(&db,&mut batch,"finding",&finding).unwrap());
+        let retained=batch["proof"]["disposable_repair"].clone();
+        set(&db,&batch,"rejected","linked repair requires fresh approval").unwrap();
+        assert!(disposable_repair_case(&db,&mut batch,"finding",&finding).unwrap());
+        assert_eq!(batch["proof"]["disposable_repair"],retained);
+        let child=retained["case"].as_str().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM calls WHERE id LIKE 'batch-repair-case-%'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        let instructions=json!({"batch_disposable_repair":retained["context"]}).to_string();
+        let (source,refs)=repair_case_context(&db,child,&instructions).unwrap().unwrap();
+        assert_eq!(source,"compose");
+        assert_eq!(refs,vec!["failed-prepare","failed-suite","finding","compose","member"]);
+        assert!(repair_case_context(&db,child,"{}").is_err());
+        let crate::jobs::Opening::Open(job)=crate::jobs::open_with_batch_source(&db,"repair-worker",
+            &crate::jobs::OpenJob{receiver:"ascin.coordination".into(),job_type:"ascin.case.v1".into(),candidate:Some(source)},None,true).unwrap()
+            else {panic!("repair worker source was not admitted")};
+        assert_eq!(job.source_commits["coordination-source"],pin);
+        db.execute_batch("INSERT INTO participants VALUES('repair-coder','repair-coder-token','tester.v1','ascin.coordination'),
+            ('flow-route','repair-dispatch-token','tester.v1','ascin.coordination');
+            UPDATE jobs SET owner='repair-coder' WHERE id='repair-worker';
+            INSERT INTO calls(id,tool,state,job,input) VALUES('repair-occ','agent.provision.v1','running','repair-worker','{}');
+            INSERT INTO assignments(invocation,settings) VALUES('repair-occ','{}');").unwrap();
+        db.execute("INSERT INTO occurrences(id,issue,parent,definition,dispatcher,worker,request)
+            VALUES('repair-occ',?1,NULL,'child-route','flow-route','repair-coder','{}')",[child]).unwrap();
+        assert!(!crate::capabilities::accessible(&db,"repair-worker","failed-suite").unwrap());
+        for reference in refs {
+            db.execute("INSERT INTO occurrence_handoffs VALUES('repair-occ',?)",[reference]).unwrap();
+        }
+        for reference in ["failed-prepare","failed-suite","finding","compose","member"] {
+            assert!(crate::capabilities::accessible(&db,"repair-worker",reference).unwrap());
+        }
+        let mut wrong=finding.clone(); wrong["operation"]=json!("uncertain-write");
+        assert!(!disposable_repair_case(&db,&mut batch,"finding",&wrong).unwrap());
+        wrong=finding.clone(); wrong["members"]=json!(["unrelated-member"]);
+        assert!(!disposable_repair_case(&db,&mut batch,"finding",&wrong).unwrap());
+        wrong=finding; wrong["suite"]=json!("compose");
+        assert!(!disposable_repair_case(&db,&mut batch,"finding",&wrong).unwrap());
+    }
+
+    #[test]
     fn missing_utility_waits_without_reserving_the_batch_lane() {
         let mut db = Connection::open_in_memory().unwrap();
         store::initialize(&mut db, "/workspace").unwrap();
@@ -2362,6 +2698,193 @@ mod tests {
         let unapproved = json!({"outcome":"blocked",
             "detail":json!({"test_member":"other-case","recipe":recipe}).to_string()});
         assert!(requested_program(&db,&batch,"acceptor",&unapproved).unwrap().is_none());
+    }
+
+    #[test]
+    fn combined_acceptor_needs_an_inspected_program_receipt_for_this_member_and_build() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY, tool TEXT, state TEXT, input TEXT, result TEXT);
+            CREATE TABLE assignment_calls(assignment TEXT, invocation TEXT);
+            INSERT INTO assignment_calls VALUES('acceptor','inspection');
+            INSERT INTO calls VALUES('inspection','receipt.inspect.v1','succeeded','{\"invocation\":\"ran\"}',NULL);")
+            .unwrap();
+        let binding = json!({"plan":{"assertions":["notice"]}});
+        let recipe = json!({"invocation":"tester-program","sha256":"a".repeat(64),"size":105});
+        let selected = json!({"release":"combined","generation":3,"artifact_sha256":"b".repeat(64)});
+        let batch = json!({"id":"batch","request":{"workflow_version":2},"members":[{"issue":"member","batch_acceptance":binding}],"proof":{
+            "prepare":{"result":{"selected":selected}}, "verify":{"id":"verified","result":{
+                "deferred_programs":{"member":{"program":recipe}}}},
+            "program_results":{"member":{"id":"ran","state":"succeeded","recipe":recipe}}}});
+        db.execute("INSERT INTO calls VALUES('verified',?1,'succeeded','{}',?2)",
+            params![VERIFY,batch["proof"]["verify"]["result"].to_string()]).unwrap();
+        let original = json!({"batch":"batch","member":"member","verification":"verified","recipe":recipe});
+        let result = json!({"member":"member","verification":"verified","passed":true,"batch_acceptance":{
+            "binding":binding,"recipe":recipe,"target":selected,"steps":[{"id":"notice","passed":true,
+                "receipts":[{"id":"inbox-operation"},{"id":"utility-operation"}]}]}});
+        let report = json!({"evidence":["inspection"]});
+        let accepted = || program_evidence(&db,&batch,"acceptor",&report).unwrap();
+        assert!(!accepted());
+        let save = |input: &Value, evidence: &Value| {
+            db.execute("INSERT OR REPLACE INTO calls VALUES('ran',?,'succeeded',?,?)",
+                params![TEST_PROGRAM,input.to_string(),evidence.to_string()]).unwrap();
+        };
+        save(&original,&result);
+        assert!(accepted());
+        // A saved program result may omit its optional verification pointer, but
+        // losing/replacing the actual original native Verify receipt must hold.
+        db.execute("DELETE FROM calls WHERE id='verified'",[]).unwrap();
+        assert!(!accepted());
+        db.execute("INSERT INTO calls VALUES('verified',?1,'succeeded','{}',?2)",
+            params![VERIFY,batch["proof"]["verify"]["result"].to_string()]).unwrap();
+        for (tool,state) in [("case.check.v1","succeeded"),(VERIFY,"failed")] {
+            db.execute("UPDATE calls SET tool=?1,state=?2 WHERE id='verified'",params![tool,state]).unwrap();
+            assert!(!accepted());
+        }
+        db.execute("UPDATE calls SET tool=?1,state='succeeded' WHERE id='verified'",[VERIFY]).unwrap();
+        assert!(accepted());
+        assert!(!program_evidence(&db,&batch,"other-acceptor",&report).unwrap());
+        for (field, value) in [("batch","other-batch"),("member","other-case"),("verification","old-verify")] {
+            let mut other = original.clone();
+            other[field] = json!(value);
+            save(&other,&result);
+            assert!(!accepted());
+        }
+        let mut stale = result.clone();
+        stale["batch_acceptance"]["target"]["generation"] = json!(2);
+        save(&original,&stale);
+        assert!(!accepted());
+        let mut missing = result.clone();
+        missing["batch_acceptance"]["steps"][0]["receipts"] = json!([{}]);
+        save(&original,&missing);
+        assert!(!accepted());
+    }
+
+    #[test]
+    fn two_member_programs_require_each_frozen_recipe_and_receipt_at_verify_and_final_gate() {
+        let mut db=Connection::open_in_memory().unwrap();
+        store::initialize(&mut db,&std::env::var("CARGO_MANIFEST_DIR").unwrap()).unwrap();
+        for tool in [VERIFY,TEST_PROGRAM] {
+            db.execute("INSERT OR IGNORE INTO tools VALUES(?1,?2)",params![tool,json!({"id":tool,
+                "description":"isolated multi-member fixture","program":"fixture","args":[],"protocol":"fixture.v1"}).to_string()]).unwrap();
+        }
+        db.execute_batch("INSERT INTO jobs(id,receiver,job_type,source_set) VALUES('multi-job','ascin.coordination','ascin.case.v1','ascin.build-sources.v3');
+            INSERT INTO calls(id,tool,state,job,input,result) VALUES
+              ('multi-assignment','agent.provision.v1','succeeded','multi-job','{}','{}'),
+              ('multi-report','case.report.v1','succeeded','multi-job','{}','{}');
+            INSERT INTO assignments(invocation,settings) VALUES('multi-assignment','{}');
+            INSERT INTO participants VALUES('multi-fixture-worker','multi-worker-token','tester.v1','ascin.coordination'),('multi-fixture-flow','multi-flow-token','tester.v1','ascin.coordination');").unwrap();
+        let selected=json!({"release":"same-candidate","generation":5});
+        let mut members=Vec::new();
+        let mut bindings=Map::new(); let mut checks=Map::new(); let mut results=Map::new();
+        let mut recipes=Map::new(); let mut native=Map::new();
+        for issue in ["alpha","beta"] {
+            let recipe=json!({"invocation":format!("{issue}-tester-program"),"sha256":if issue=="alpha" {"a".repeat(64)}else{"b".repeat(64)},"size":100});
+            let obligation=json!({"program":recipe,"plan":{"assertions":["same-label"]}});
+            let binding=json!({"program":recipe,"batch_acceptance":obligation,"program_requirements":[]});
+            members.push(json!({"issue":issue,"batch_acceptance":obligation}));
+            bindings.insert(issue.into(),binding);
+            checks.insert(issue.into(),json!({"passed":true,"deferred":true}));
+            results.insert(issue.into(),json!({"id":format!("{issue}-ran"),"state":"succeeded","verification":"multi-verify","recipe":recipe}));
+            recipes.insert(issue.into(),recipe.clone());
+            native.insert(issue.into(),json!({"batch":"multi","member":issue,"verification":"multi-verify","passed":true,
+                "batch_acceptance":{"binding":obligation,"target":selected,"recipe":recipe,
+                    "steps":[{"id":"same-label","passed":true,"receipts":[{"id":format!("{issue}-scoped-observation")}]}]}}));
+            let inspect=format!("{issue}-inspection");
+            db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES(?1,'receipt.inspect.v1','succeeded','multi-job',?2,'{}')",
+                params![inspect,json!({"invocation":format!("{issue}-ran")}).to_string()]).unwrap();
+            db.execute("INSERT INTO assignment_calls(invocation,assignment) VALUES(?1,'multi-assignment')",[inspect]).unwrap();
+        }
+        let verified=json!({"member_results":checks,"deferred_programs":bindings});
+        let batch=json!({"id":"multi","request":{"workflow_version":2},"members":members,"stage":"combined-accepting",
+            "proof":{"source":"candidate","prepare":{"result":{"selected":selected}},
+                "disposable-readiness":{"result":{"recipes":{"members":bindings}}},
+                "verify":{"id":"multi-verify","result":verified},"program_results":results}});
+        assert!(verified_member_checks(&db,&batch,&verified));
+        for mode in ["missing-deferred","wrong-deferred","extra-deferred","missing-check","wrong-check"] {
+            let mut changed=verified.clone();
+            match mode {
+                "missing-deferred"=>{changed["deferred_programs"].as_object_mut().unwrap().remove("beta");},
+                "wrong-deferred"=>changed["deferred_programs"]["beta"]=bindings["alpha"].clone(),
+                "extra-deferred"=>changed["deferred_programs"]["other"]=bindings["alpha"].clone(),
+                "missing-check"=>{changed["member_results"].as_object_mut().unwrap().remove("beta");},
+                _=>changed["member_results"]["beta"]["deferred"]=json!(false),
+            }
+            assert!(!verified_member_checks(&db,&batch,&changed),"Verify accepted {mode}");
+        }
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES('multi-verify',?1,'succeeded','multi-job','{}',?2)",
+            params![VERIFY,verified.to_string()]).unwrap();
+        db.execute_batch("INSERT INTO calls(id,tool,state,job,input,result) VALUES('verify-inspection','receipt.inspect.v1','succeeded','multi-job','{\"invocation\":\"multi-verify\"}','{}');
+            INSERT INTO assignment_calls VALUES('verify-inspection','multi-assignment');").unwrap();
+        let occurrence=decision_id(&batch,"accept_combined","multi-verify");
+        // The real progress gate resolves this exact decision, with fixture-provided role completion.
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES(?1,'agent.provision.v1','succeeded','multi-job','{}','{}')",[&occurrence]).unwrap();
+        db.execute("INSERT INTO assignments(invocation,settings) VALUES(?1,'{}')",[&occurrence]).unwrap();
+        db.execute("UPDATE assignment_calls SET assignment=?1 WHERE assignment='multi-assignment'",[&occurrence]).unwrap();
+        db.execute("INSERT INTO occurrences(id,issue,parent,definition,dispatcher,worker,request,report)
+            VALUES(?1,'multi-verify',NULL,'fixture','multi-fixture-flow','multi-fixture-worker',?2,'multi-report')",
+            params![occurrence,json!({"role":"batch-test-acceptor.flow.v2"}).to_string()]).unwrap();
+        let report=json!({"outcome":"passed","detail":"Both independently scoped programs passed.",
+            "evidence":["verify-inspection","alpha-inspection","beta-inspection"]});
+        db.execute("UPDATE calls SET result=?1 WHERE id='multi-report'",[report.to_string()]).unwrap();
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,stage,proof)
+            VALUES('multi',?1,?2,1,1,'combined-accepting',?3)",
+            params![batch["request"].to_string(),batch["members"].to_string(),batch["proof"].to_string()]).unwrap();
+        for mode in ["missing-deferred","all-deferred-missing","wrong-deferred","missing-receipt","swapped-receipt","swapped-recipe","missing-native-result","wrong-native-target","changed-on-replay","missing-original-reference","wrong-original-verify-tool","failed-original-verify","complete","complete-replay"] {
+            let mut changed=batch.clone();
+            // Reset fixture-only completion notifications before restoring a terminal
+            // receipt for another independent corruption case; production never rewrites it.
+            db.execute("DELETE FROM packets WHERE job='multi-job'",[]).unwrap();
+            db.execute("UPDATE calls SET tool=?1,state='succeeded',result=?2 WHERE id='multi-verify'",
+                params![VERIFY,verified.to_string()]).unwrap();
+            for issue in ["alpha","beta"] {
+                db.execute("INSERT OR REPLACE INTO calls(id,tool,state,job,input,result) VALUES(?1,?2,'succeeded','multi-job',?3,?4)",
+                    params![format!("{issue}-ran"),TEST_PROGRAM,json!({"batch":"multi","member":issue,
+                        "verification":"multi-verify","recipe":recipes[issue]}).to_string(),native[issue].to_string()]).unwrap();
+            }
+            match mode {
+                "missing-deferred"=>{changed["proof"]["verify"]["result"]["deferred_programs"].as_object_mut().unwrap().remove("beta");},
+                "all-deferred-missing"=>{changed["proof"]["verify"]["result"].as_object_mut().unwrap().remove("deferred_programs");},
+                "wrong-deferred"=>changed["proof"]["verify"]["result"]["deferred_programs"]["beta"]=bindings["alpha"].clone(),
+                "missing-receipt"=>{changed["proof"]["program_results"].as_object_mut().unwrap().remove("beta");},
+                "swapped-receipt"=>changed["proof"]["program_results"]["beta"]["id"]=json!("alpha-ran"),
+                "swapped-recipe"=>changed["proof"]["program_results"]["beta"]["recipe"]=recipes["alpha"].clone(),
+                "missing-native-result"=>{db.execute("UPDATE calls SET result=NULL WHERE id='beta-ran'",[]).unwrap();},
+                "wrong-native-target"=>{let mut wrong=native["beta"].clone();wrong["batch_acceptance"]["target"]["generation"]=json!(4);
+                    db.execute("UPDATE calls SET result=?1 WHERE id='beta-ran'",[wrong.to_string()]).unwrap();},
+                "missing-original-reference"=>{changed["proof"]["verify"]["id"]=json!("deleted-original-receipt");},
+                "wrong-original-verify-tool"=>{db.execute("UPDATE calls SET tool='case.check.v1' WHERE id='multi-verify'",[]).unwrap();},
+                "failed-original-verify"=>{db.execute("UPDATE calls SET state='failed' WHERE id='multi-verify'",[]).unwrap();},
+                "changed-on-replay"=>{let wrong=json!({"batch":"another-batch","member":"beta","verification":"multi-verify","recipe":recipes["beta"]});
+                    db.execute("UPDATE calls SET input=?1 WHERE id='beta-ran'",[wrong.to_string()]).unwrap();},
+                _=>{},
+            }
+            set(&db,&changed,"combined-accepting","").unwrap();
+            let mut current=get_in(&db,"multi").unwrap().unwrap();
+            progress(&db,std::path::Path::new("/unused-isolated-fixture"),&mut current).unwrap();
+            let advanced=get_in(&db,"multi").unwrap().unwrap();
+            assert_eq!(advanced["stage"],if mode.starts_with("complete") {"publication-readiness"}
+                else if mode=="missing-original-reference" {"combined-accepting"}else{"rejected"},"combined gate accepted {mode}");
+        }
+    }
+
+    #[test]
+    fn deferred_coverage_preserves_declarative_late_authored_and_legacy_paths() {
+        let obligation=json!({"plan":{"assertions":["notice"]},"program":{"invocation":"optional-tester-program"}});
+        let scenario=json!({"scenario":[{"operation":"observe"}],"batch_acceptance":obligation});
+        let late=json!({"program":null,"batch_acceptance":obligation,"program_requirements":[]});
+        let mut batch=json!({"members":[{"issue":"case","batch_acceptance":obligation}],"proof":{
+            "disposable-readiness":{"result":{"recipes":{"members":{"case":scenario}}}}}});
+        assert!(deferred_programs_match(&batch,&json!({})));
+        assert!(!requires_program_acceptance(&batch));
+        batch["proof"]["disposable-readiness"]["result"]["recipes"]["members"]["case"]=late.clone();
+        assert!(deferred_programs_match(&batch,&json!({"deferred_programs":{"case":late}})));
+        assert!(!deferred_programs_match(&batch,&json!({})));
+        assert!(requires_program_acceptance(&batch));
+        let legacy_program=json!({"members":[{"issue":"case","batch_acceptance":obligation}]});
+        assert!(!deferred_programs_match(&legacy_program,&json!({})));
+        assert!(deferred_programs_match(&legacy_program,&json!({"deferred_programs":{"case":{"program":obligation["program"]}}})));
+        assert!(deferred_programs_match(&json!({"members":[]}),&json!({})));
+        assert!(!requires_program_acceptance(&json!({"members":[]})));
     }
 
     #[test]

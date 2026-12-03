@@ -1,0 +1,106 @@
+"""Verify packaged, replayable migration enrollment against an isolated Core."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from git_pin import PROJECT, HUB
+sys.path.insert(0, str(PROJECT/"flow"))
+from ascin_flow import Client
+from enroll import reconcile_profile
+from runtime_install import package, verify, Installer, atomic_record
+
+
+def exercise(root):
+    repo = root/"source"
+    repo.mkdir()
+    shutil.copytree(PROJECT/"flow", repo/"flow", ignore=shutil.ignore_patterns("__pycache__"))
+    (repo/"examples").mkdir()
+    for name in ("maintenance-profiles.json", "maintenance-role-briefs.json"):
+        shutil.copy(PROJECT/"examples"/name, repo/"examples"/name)
+    def git(*args):
+        return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+    git("init", "-qb", "main")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+    component = package(repo, git("rev-parse", "HEAD"), root/"versions")
+    runtime = root/"versions"/component["sha256"]
+    manifest = verify(runtime, component["sha256"])
+    for name in ("maintenance-profiles.json", "maintenance-role-briefs.json"):
+        assert name in manifest["files"]
+    # An installer-bearing source revision cannot silently omit its catalogs.
+    git("rm", "examples/maintenance-role-briefs.json")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "missing catalog")
+    try:
+        package(repo, git("rev-parse", "HEAD"), root/"versions")
+    except ValueError as error:
+        assert "both tracked catalogs" in str(error)
+    else:
+        raise AssertionError("installer package accepted a missing enrollment catalog")
+    # Run the packaged entry point, with no examples directory beside its runtime.
+    import os
+    import secrets
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        token = secrets.token_hex(32)
+        child = stack.enter_context(subprocess.Popen([HUB,repo,root/"state"],
+            env=dict(os.environ, ASCIN_TOKEN=token, ASCIN_PORT="0"), stdout=subprocess.PIPE, text=True))
+        stack.callback(child.terminate)
+        url = child.stdout.readline().strip()
+        admin = Client(url, token)
+        admin.call("PUT", "/connectors/fixture-native/1", {"endpoint":"https://fixture.invalid",
+                   "credential_ref":"fixture", "expected_site":"fixture-native"})
+        profile = root/"profile.json"
+        profile.write_text(json.dumps({"native_receiver":"fixture-native", "automatic_disposable":True}))
+        keys = root/"keys"
+        command = [sys.executable, runtime/"enroll.py", url, keys, "--definition",
+                   runtime/"patch-maintenance.json", "--profile", profile]
+        env = dict(os.environ, ASCIN_TOKEN=token)
+        subprocess.run(command, env=env, check=True, text=True)
+        installer_root = root/"installer"
+        installer_root.mkdir()
+        (installer_root/"versions").mkdir()
+        shutil.copytree(runtime, installer_root/"versions"/component["sha256"])
+        (installer_root/"current").symlink_to(installer_root/"versions"/component["sha256"])
+        token_file = root/"control.token"
+        token_file.write_text(token)
+        token_file.chmod(0o600)
+        atomic_record(installer_root/"enrollment.json", {"core":url,"token_file":str(token_file),
+            "credentials":str(keys),"profile":json.loads(profile.read_text()),"definition":"patch-maintenance.json"})
+        (installer_root/"enrollment.json").chmod(0o600)
+        class Service:
+            def pid(self):
+                return 123
+            def restart(self):
+                raise AssertionError("already healthy runtime should not restart")
+        atomic_record(installer_root/"health.json", {"pid":123,"component":component["sha256"],
+            "source":component["source"],"hub":"fixture-hub","generation":1})
+        installer = Installer(installer_root,"fixture.service","fixture-hub",Service())
+        first = installer.activate("fixture-activation",component["sha256"],1)
+        assert first["phase"] == "confirmed" and first["enrollment"]["native_receiver"] == "fixture-native"
+        assert installer.activate("fixture-activation",component["sha256"],1) == first
+        before = {p.name:p.read_bytes() for p in keys.iterdir()}
+        subprocess.run(command, env=env, check=True, text=True)
+        assert before == {p.name:p.read_bytes() for p in keys.iterdir()}
+        grants = {row["id"]:row for row in admin.call("GET", "/grants")}
+        for operation in ("inspect-migration", "rehearse-migration"):
+            grant = grants["flow-native-"+operation]
+            assert grant["job"] == "flow-deployment" and grant["revoked_by"] is None
+        assert "flow-migrator" in before and "flow-compile" in before
+        assert admin.call("GET", "/jobs/flow-deployment")["receiver"] == "fixture-native"
+        for invalid in ({"production_receiver":"same"}, {"native_receiver":"same", "production_receiver":"same"},
+                        {"automatic_disposable":"true"}, {"unexpected":True}):
+            try:
+                reconcile_profile(admin, keys, json.loads((runtime/"patch-maintenance.json").read_text()), invalid)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid enrollment profile accepted")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        exercise(Path(directory))
+    print("Packaged migration enrollment and replay passed on isolated Core.")

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import time
 
 from ascin_flow import Client, MIGRATION_MEDIATOR, PROGRAM_ACCEPTOR, batch_definitions, batch_route, encode
@@ -60,11 +61,11 @@ PRODUCTION_BATCH_OPERATIONS = {
 }
 
 
-def enroll_native_delivery(url, keys, receiver, production_receiver=None):
+def enroll_native_delivery(url, keys, receiver, production_receiver=None, *, admin=None):
     """Enroll disposable delivery and, when requested, a separate production batch target."""
     if production_receiver and production_receiver == receiver:
         raise ValueError("Disposable and production receivers must be separate")
-    admin = Client(url, os.environ["ASCIN_TOKEN"])
+    admin = admin or Client(url, os.environ["ASCIN_TOKEN"])
 
     def delivery_target(name, target, job, operations):
         token = credential(keys, name)
@@ -110,8 +111,8 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
     return delivery
 
 
-def enroll_disposable_approver(url, keys, receiver):
-    admin = Client(url, os.environ["ASCIN_TOKEN"])
+def enroll_disposable_approver(url, keys, receiver, *, admin=None):
+    admin = admin or Client(url, os.environ["ASCIN_TOKEN"])
     participant = "flow-disposable-approver"
     token = credential(keys, participant)
     admin.call("PUT", "/participants/" + participant, {
@@ -143,6 +144,16 @@ def credential(directory,name):
     return path.read_text().strip()
 
 
+def enroll_utility_tester(url, keys, admin, name="flow-utility-tester"):
+    token = credential(keys, name)
+    tester = Client(url, token)
+    admin.call("PUT", "/participants/"+name, {"role":"tester.v1", "receiver":RECEIVER,
+               "token_sha256":hashlib.sha256(token.encode()).hexdigest()})
+    if tester.call("GET", "/registry").get("participant") != name:
+        raise ValueError("utility validator did not authenticate as the enrolled Tester")
+    return tester
+
+
 def enroll_preflight(admin, keys):
     roles = ("flow-compile", "compile.v1"), ("flow-repair", "repair.flow.v1")
     repair = {"kind":"scoped-role", "id":"repair.flow.v1", "definition":{
@@ -167,8 +178,14 @@ def enroll_preflight(admin, keys):
     admin.call("PUT", "/dispatch-grants/flow-route/flow-repair")
 
 
-def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, disposable_callback=None):
-    admin=Client(url,os.environ["ASCIN_TOKEN"])
+def enrollment_catalog(name):
+    packaged = HERE/name
+    path = packaged if packaged.is_file() else HERE.parent/"examples"/name
+    return json.loads(path.read_text())
+
+
+def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, disposable_callback=None, admin=None):
+    admin=admin or Client(url,os.environ["ASCIN_TOKEN"])
     if disposable_callback is not None:
         from disposable_setup import host_config
         host_config(url, disposable_callback, admin)
@@ -189,7 +206,7 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
     def participant(name,role,receiver):
         secret=credential(keys,name)
         put("/participants/"+name,{"role":role,"receiver":receiver,"token_sha256":hashlib.sha256(secret.encode()).hexdigest()})
-    for profile in json.loads((HERE.parent/"examples/maintenance-profiles.json").read_text()):
+    for profile in enrollment_catalog("maintenance-profiles.json"):
         register(profile)
     put("/connectors/flow/1",{"endpoint":"https://ascin-flow.invalid","credential_ref":"flow","expected_site":"ascin-flow"})
     secret=credential(keys,"flow-receiver")
@@ -256,7 +273,7 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
         if any(v.get("role")==name.lower()+".flow.v1" for v in route["steps"].values()):
             roles[name]=ROLES[existing]
     baseline=json.loads((HERE/"maintenance.json").read_text())
-    briefs=json.loads((HERE.parent/"examples/maintenance-role-briefs.json").read_text())
+    briefs=enrollment_catalog("maintenance-role-briefs.json")
     for role,(profile,tools) in roles.items():
         ident=role.lower()+".flow.v1"
         # The shared role definition is the stable baseline. Route instructions belong to each assignment.
@@ -398,11 +415,54 @@ def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema
             {"job_type":"ascin.monitor.v1", "receiver":thread.RECEIVER})
 
 
+def reconcile_profile(admin, keys, definition, profile):
+    """Reapply reviewed enrollment after a release switch without starting services.
+
+    Bootstrap authority belongs to protected host configuration. Profiles contain
+    enrollment policy, never credentials. Replay preserves participant secrets.
+    """
+    allowed = {"native_receiver", "production_receiver", "automatic_disposable",
+               "batch_delivery", "disposable_callback", "thread_relay_digest", "provisioner_wake"}
+    if not isinstance(profile, dict) or set(profile) - allowed:
+        raise ValueError("unsupported enrollment profile fields")
+    native, production = profile.get("native_receiver"), profile.get("production_receiver")
+    for receiver in (native, production):
+        if receiver is not None and (not isinstance(receiver, str) or
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,63}", receiver)):
+            raise ValueError("invalid enrollment receiver")
+    for name in ("automatic_disposable", "batch_delivery", "provisioner_wake"):
+        if name in profile and type(profile[name]) is not bool:
+            raise ValueError("enrollment flags must be boolean")
+    if production and (not native or production == native):
+        raise ValueError("production enrollment requires a separate native receiver")
+    if profile.get("batch_delivery") and not production:
+        raise ValueError("batch enrollment requires both receivers")
+    if profile.get("automatic_disposable") and (not native or
+            definition["steps"].get("Deploy", {}).get("operation") != "maintenance.deploy.v1"):
+        raise ValueError("automatic disposable enrollment requires the native maintenance route")
+    if profile.get("disposable_callback") and profile.get("thread_relay_digest"):
+        raise ValueError("callback and external thread relay enrollment conflict")
+    if profile.get("provisioner_wake") and not profile.get("thread_relay_digest"):
+        raise ValueError("Provisioner wake requires external relay enrollment")
+    route = batch_route(definition) if profile.get("batch_delivery") else definition
+    enroll(admin.url, keys, route, admin=admin,
+           thread_relay_digest=profile.get("thread_relay_digest"),
+           provisioner_wake=profile.get("provisioner_wake", False),
+           disposable_callback=profile.get("disposable_callback"))
+    if native:
+        enroll_native_delivery(admin.url, keys, native, production, admin=admin)
+    if profile.get("automatic_disposable"):
+        enroll_disposable_approver(admin.url, keys, native, admin=admin)
+    return {"route_sha256": hashlib.sha256(encode(route).encode()).hexdigest(),
+            "native_receiver":native, "production_receiver":production}
+
+
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core")
     parser.add_argument("credentials",type=Path)
     parser.add_argument("--definition",type=Path,default=HERE/"maintenance.json")
+    parser.add_argument("--profile", type=Path, help="reviewed local activation enrollment profile")
     parser.add_argument("--native-receiver", help="enrolled receiver for the native maintenance operations")
     parser.add_argument("--production-receiver", help="separately enrolled batch production receiver")
     parser.add_argument("--thread-relay-token-sha256", help="digest of the Core receiver token held by the app relay")
@@ -414,6 +474,16 @@ if __name__=="__main__":
     parser.add_argument("--utility-tester", action="store_true",
                         help="enroll a separate participant for registered utility validation")
     args=parser.parse_args()
+    if args.profile:
+        if any((args.native_receiver, args.production_receiver, args.disposable_callback,
+                args.thread_relay_token_sha256, args.provisioner_wake, args.automatic_disposable,
+                args.batch_delivery, args.utility_tester)):
+            parser.error("--profile cannot be combined with individual enrollment options")
+        os.umask(0o077)
+        result = reconcile_profile(Client(args.core, os.environ["ASCIN_TOKEN"]), args.credentials,
+                                   json.loads(args.definition.read_text()), json.loads(args.profile.read_text()))
+        print(json.dumps(result, sort_keys=True))
+        raise SystemExit(0)
     if args.disposable_callback and args.thread_relay_token_sha256:
         parser.error("use either the disposable callback installer or an external thread relay")
     if args.provisioner_wake and not args.thread_relay_token_sha256:
@@ -437,8 +507,4 @@ if __name__=="__main__":
     if args.automatic_disposable:
         enroll_disposable_approver(args.core, args.credentials, args.native_receiver)
     if args.utility_tester:
-        name = "flow-utility-tester"
-        token = credential(args.credentials, name)
-        Client(args.core, os.environ["ASCIN_TOKEN"]).call("PUT", "/participants/"+name, {
-            "role":"tester.v1", "receiver":RECEIVER,
-            "token_sha256":hashlib.sha256(token.encode()).hexdigest()})
+        enroll_utility_tester(args.core, args.credentials, Client(args.core, os.environ["ASCIN_TOKEN"]))

@@ -19,12 +19,13 @@ class Pool:
         self.root = Path(config["root"]).resolve(strict=True)
         self.key = Path(config["approval_key"]).resolve(strict=True)
         self.ports = config["ports"]
+        self.utility_enrollment = config.get("utility_enrollment",False)
         self.template, self.repository = template, repository
         if (any(self.root == host or self.root.is_relative_to(host) or host.is_relative_to(self.root)
                 for host in (template,production))
                 or not isinstance(self.ports,list) or not 1 <= len(self.ports) <= 32
                 or any(type(port) is not int or not 1024 <= port <= 65535 for port in self.ports)
-                or len(set(self.ports)) != len(self.ports)):
+                or len(set(self.ports)) != len(self.ports) or type(self.utility_enrollment) is not bool):
             raise ValueError("fresh disposable pool needs separate storage and explicit loopback ports")
         self.public = subprocess.check_output(["openssl","pkey","-in",self.key,"-pubout"],timeout=5)
         if (production/"approval.pub").read_bytes() == self.public:

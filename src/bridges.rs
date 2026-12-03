@@ -77,6 +77,9 @@ pub async fn local(State(hub): State<Hub>) -> Result<Json<Value>, HttpError> {
         "dataset": journal["selected"]["dataset_id"],
         "draining": crate::rollout::paused(&db).map_err(internal)?,
     });
+    if let Some(fingerprint) = crate::revisions::approval_fingerprint() {
+        observation["tool_approval_sha256"] = json!(fingerprint);
+    }
     if std::env::var_os("ASCIN_RELEASE_SMOKE").is_some() {
         observation["migration_catalog"] = json!(crate::store::migration_names(0, schema as usize));
     }

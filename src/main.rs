@@ -612,6 +612,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/releases/{id}", get(get_release))
         .layer(middleware::from_fn_with_state(hub.clone(), authorize))
         .route("/grants", get(grants::list))
+        .route("/grant-managers", get(grants::managers))
         .route("/grants/{id}", put(grants::grant).delete(grants::revoke))
         .route(
             "/grant-requests/{id}",

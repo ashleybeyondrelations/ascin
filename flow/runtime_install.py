@@ -12,6 +12,9 @@ from contextlib import contextmanager
 import fcntl
 
 
+ENROLLMENT_CATALOGS = ("examples/maintenance-profiles.json","examples/maintenance-role-briefs.json")
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
@@ -56,7 +59,7 @@ def package(repository, commit, destination):
         return subprocess.check_output(["git","-C",repository,*args],env=env,timeout=20)
 
     files = {}
-    for item in git("ls-tree","-rz",commit,"--","flow/").split(b"\0"):
+    for item in git("ls-tree","-rz",commit,"--","flow/",*ENROLLMENT_CATALOGS).split(b"\0"):
         if not item:
             continue
         meta, name = item.decode().split("\t",1)
@@ -65,8 +68,13 @@ def package(repository, commit, destination):
             continue
         if kind != "blob" or mode not in ("100644","100755"):
             raise ValueError("Flow component paths must be ordinary tracked files")
-        files[name.removeprefix("flow/")] = oid
+        key = Path(name).name if name in ENROLLMENT_CATALOGS else name.removeprefix("flow/")
+        if key in files:
+            raise ValueError("Flow runtime duplicates an enrollment catalog")
+        files[key] = oid
     validate_files(files)
+    if "enroll.py" in files and any(Path(name).name not in files for name in ENROLLMENT_CATALOGS):
+        raise ValueError("Flow enrollment runtime requires both tracked catalogs")
     destination.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination) as folder:
         temp = Path(folder)
@@ -185,6 +193,41 @@ class Installer:
             time.sleep(.2)
         raise ValueError("Flow service did not confirm the requested runtime")
 
+    def reconcile_enrollment(self, sha):
+        """Run the selected package's installer using protected host-local policy.
+
+        The optional profile is owned by deployment configuration. It covers
+        externally built releases too: every activation and confirmed replay
+        reapplies enrollment before health can acknowledge the requested runtime.
+        """
+        path = self.root/"enrollment.json"
+        if not path.exists():
+            return None
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            raise ValueError("runtime enrollment configuration must be private")
+        config = read(path)
+        if set(config) != {"core", "token_file", "credentials", "profile", "definition"}:
+            raise ValueError("runtime enrollment configuration fields differ")
+        token = Path(config["token_file"]).resolve(strict=True)
+        if token.stat().st_mode & 0o077:
+            raise ValueError("runtime enrollment control credential must be private")
+        directory = self.versions/sha
+        manifest = verify(directory, sha)
+        if config["definition"] not in manifest["files"] or "enroll.py" not in manifest["files"]:
+            raise ValueError("runtime does not package the reviewed enrollment route")
+        # A separate process guarantees imports and catalogs come from this
+        # digest-addressed package, rather than the invoking installer's version.
+        env = {key:value for key,value in os.environ.items() if not key.startswith("ASCIN_")}
+        env["ASCIN_TOKEN"] = token.read_text().strip()
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            profile = Path(folder)/"profile.json"
+            profile.write_bytes(encode(config["profile"]))
+            profile.chmod(0o600)
+            result = subprocess.check_output(["/usr/bin/python3", "-B", directory/"enroll.py",
+                config["core"], config["credentials"], "--definition", directory/config["definition"],
+                "--profile", profile], env=env, timeout=180, stderr=subprocess.PIPE)
+        return json.loads(result)
+
     def activate(self, request, sha, generation):
         if not re.fullmatch(r"[A-Za-z0-9-]{1,64}",request) or not re.fullmatch(r"[a-f0-9]{64}",sha):
             raise ValueError("invalid Flow activation ID or component digest")
@@ -199,6 +242,7 @@ class Installer:
                 if attempt["phase"] == "confirmed":
                     if current != sha or self.observe(sha,generation) is None:
                         raise ValueError("the previously confirmed Flow runtime is no longer serving")
+                    self.reconcile_enrollment(sha)
                     return attempt
                 if attempt["phase"] == "rolled-back":
                     raise ValueError("Flow activation was rolled back")
@@ -207,6 +251,7 @@ class Installer:
                 atomic_record(record,attempt)
             if current not in (attempt["previous"],sha):
                 raise ValueError("Flow selection changed during activation")
+            enrollment = self.reconcile_enrollment(sha)
             try:
                 evidence = self.observe(sha,generation) if current == sha else None
                 if evidence is None:
@@ -218,6 +263,8 @@ class Installer:
                 atomic_record(record,{**attempt,"phase":"rolled-back","restored":restored})
                 raise
             confirmed = {**attempt,"phase":"confirmed","evidence":evidence}
+            if enrollment is not None:
+                confirmed["enrollment"] = enrollment
             atomic_record(record,confirmed)
             return confirmed
 

@@ -571,7 +571,13 @@ fn execute(
     let cwd = state.join("sessions").join(&a.id);
     fs::create_dir_all(&cwd)?;
     let program = if a.tool.program == "@ascin" {
-        std::env::current_exe()?
+        // An atomic upgrade can unlink the serving image. On Linux current_exe()
+        // then names a nonexistent "(deleted)" pathname; this handle retains the
+        // actual serving image for the worker instead of selecting a replacement.
+        #[cfg(target_os = "linux")]
+        { std::path::PathBuf::from("/proc/self/exe") }
+        #[cfg(not(target_os = "linux"))]
+        { std::env::current_exe()? }
     } else {
         a.tool.program.clone().into()
     };

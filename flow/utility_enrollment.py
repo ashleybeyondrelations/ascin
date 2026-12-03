@@ -1,4 +1,6 @@
 """Publish a reviewed disposable utility through Ascin's existing tool lifecycle."""
+import fcntl
+import hashlib
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,13 +12,64 @@ from ascin_flow import digest, encode
 RECEIVER = "ascin.coordination"
 REGISTER = "registry.register.v1"
 PENDING = ("queued", "running", "waiting", "handoff", "remote-queued", "remote-running")
+DISPOSABLE_VALIDATOR = "disposable-utility-validator"
+
+
+class EnrollmentUnavailable(TimeoutError):
+    """A configured service can be retried without changing the reviewed request."""
+
+
+def provision_disposable(host, admin, selected):
+    """Reconcile utility signing and independent validation on the selected disposable Core."""
+    from disposable_setup import host_config
+    from enroll import enroll_utility_tester
+
+    host_config(admin.url, {"host":host, "hub":selected["hub"]}, admin)
+    root = host/"flow"/"utility-enrollment"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if root.resolve() != root or root.stat().st_mode & 0o077:
+        raise ValueError("disposable utility credentials require private host-local storage")
+    key, public = root/"approval.pem", root/"approval.pub"
+    with (root/"provision.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not key.exists():
+            if public.exists():
+                raise ValueError("disposable utility signer is missing its original private key")
+            with tempfile.TemporaryDirectory(dir=root) as folder:
+                staged = Path(folder)/"signer"
+                subprocess.run(["openssl","genpkey","-algorithm","Ed25519","-out",staged], check=True, timeout=5)
+                staged.chmod(0o600)
+                staged.replace(key)
+        if key.is_symlink() or key.stat().st_mode & 0o077:
+            raise ValueError("disposable utility approval key must be private")
+        expected = subprocess.check_output(["openssl","pkey","-in",key,"-pubout"], timeout=5)
+        if not public.exists():
+            with tempfile.TemporaryDirectory(dir=root) as folder:
+                staged = Path(folder)/"public"
+                staged.write_bytes(expected)
+                staged.replace(public)
+        if public.is_symlink() or public.read_bytes() != expected:
+            raise ValueError("disposable utility signing trust differs from its original key")
+        observed = admin.call("GET", "/hub")
+        if observed["draining"] or any(observed[name] != selected[name] for name in ("hub", "generation", "release")):
+            raise TimeoutError("disposable selection changed during utility setup")
+        if observed.get("tool_approval_sha256") != hashlib.sha256(expected).hexdigest():
+            raise ValueError("serving disposable Core did not confirm the utility approval key")
+        tester = enroll_utility_tester(admin.url, root, admin, name=DISPOSABLE_VALIDATOR)
+    return Enrollment(admin, tester, key)
 
 
 class Enrollment:
     def __init__(self, manager, tester, key):
         self.manager = manager
         self.tester = tester
-        self.key = Path(key).resolve(strict=True)
+        configured = Path(key)
+        # The protected directory must exist, but a temporarily missing signer
+        # file must not prevent Flow from loading its durable waiting children.
+        configured.parent.resolve(strict=True)
+        self.key = configured.resolve(strict=False)
+        if self.key.exists() and not self.key.is_file():
+            raise ValueError("utility approval signer must be a file")
 
     @staticmethod
     def job(client, job, kind):
@@ -28,7 +81,7 @@ class Enrollment:
         if receipt["state"] in PENDING:
             return None
         if receipt["state"] != "succeeded":
-            raise ValueError(f"{tool} failed: {receipt.get('detail') or receipt['state']}")
+            raise ValueError(f"{tool} invocation {ident} failed: {receipt.get('detail') or receipt['state']}")
         return receipt
 
     def signature(self, approval):
@@ -40,7 +93,10 @@ class Enrollment:
                     ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.key, "-in", path],
                     timeout=5, stderr=subprocess.PIPE).hex()
         except (OSError, subprocess.SubprocessError) as error:
-            raise ValueError("The enrolled utility signer could not sign this activation.") from error
+            raise EnrollmentUnavailable(
+                "The enrolled utility signer is temporarily unavailable for activation "
+                + approval["invocation"] + ". Retrying the same reviewed revision; "
+                "restore the configured signer if this persists.") from error
 
     def advance(self, case):
         try:
