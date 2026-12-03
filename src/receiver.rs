@@ -165,6 +165,16 @@ pub async fn claim(
             .map_err(internal)?;
         payload["origin"] = json!({"caller":caller,"owner":owner});
     }
+    if receiver == "flow" && tool == "flow.status.v1" {
+        let caller: Option<String> = tx.query_row(
+            "SELECT caller FROM calls WHERE id=?",
+            [&id],
+            |r| r.get(0),
+        ).map_err(internal)?;
+        payload["batch_status"] = crate::batch_jobs::flow_status(
+            &tx, input["issue"].as_str(), caller.as_deref(),
+        )?;
+    }
     if let Some(binding) = crate::connectors::binding(&tx, &id).map_err(internal)? {
         payload["binding"] = binding;
     }

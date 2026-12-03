@@ -395,6 +395,90 @@ class Flow:
                 self.db.execute("INSERT OR IGNORE INTO originating_thread_notices VALUES(?,?,?)",
                                 (pending["issue"], body["gate"], packet))
 
+    def status_record(self, resource, key):
+        if not isinstance(key, str) or not (1 <= len(key) <= 64 and
+                key.isascii() and all(char.isalnum() or char == "-" for char in key)):
+            return None
+        try:
+            return self.core.call("GET", f"/{resource}/{key}")
+        except HTTPError as error:
+            if error.code in (401, 403, 404):
+                return None
+            raise
+
+    def batch_status(self, work):
+        job = work["input"]["issue"]
+        if "batch_status" in work:
+            # Coordination has already checked the original caller's batch access.
+            snapshot = work["batch_status"]
+        else:
+            # Receivers without a claim snapshot can only read their own job context.
+            if job != work["job"]:
+                return None
+            draft = self.status_record("batch-jobs", job)
+            if not draft:
+                return None
+            snapshot = {"draft": draft,
+                        "batch": self.status_record("production-batches", draft.get("attempt"))}
+        if not snapshot:
+            return None
+        draft = snapshot["draft"]
+        if draft["job"] != job:
+            return None
+        status = {"kind": "batch", "job": job, "revision": draft["revision"], "members": draft["issues"]}
+        if not draft["attempt"]:
+            return status
+
+        batch = snapshot["batch"]
+        if not batch or batch["id"] != draft["attempt"]:
+            return None
+        request = batch["request"]
+        if (request["batch_job"] != job or
+                request.get("revision", request.get("batch_revision")) != draft["revision"]):
+            return None
+
+        def receipt(key):
+            if "receipts" in snapshot:
+                return snapshot["receipts"].get(key)
+            return self.status_record("invocations", key)
+
+        members = batch["members"]
+        status.update(attempt=batch["id"], members=[member["issue"] for member in members],
+                      stage=batch["stage"])
+        if batch.get("detail"):
+            status["hold_reason"] = batch["detail"]
+
+        proof = batch["proof"]
+        accepted = proof.get("acceptances") or {}
+        status["acceptances"] = {}
+        status["acceptance_occurrences"] = {}
+        for member in members:
+            issue = member["issue"]
+            report = accepted.get(issue)
+            if report:
+                status["acceptances"][issue] = {
+                    "id": report["id"], "report": {"outcome": report["report"]["outcome"]},
+                    "occurrence": report.get("occurrence"),
+                }
+            occurrence = member.get("production_occurrence") or (report or {}).get("occurrence")
+            observed = receipt(occurrence)
+            if observed:
+                status["acceptance_occurrences"][issue] = {
+                    "id": observed["id"], "state": observed["state"],
+                }
+
+        production = proof.get("production") or {}
+        observation = production.get("observation")
+        if observation:
+            observed = receipt(observation) or {}
+            release = production.get("release")
+            release_id = release.get("release_id") if isinstance(release, dict) else release
+            status["serving_release"] = {
+                "id": observation, "state": observed.get("state"),
+                "result": {"release_id": release_id, "generation": production.get("generation")},
+            }
+        return status
+
     def receive(self):
         work = self.receiver.call("POST","/claim")
         if not work:
@@ -410,7 +494,9 @@ class Flow:
                     outcome = self.start_issue(work)
                 elif work["tool"] == "flow.status.v1":
                     issue = self.db.execute("SELECT * FROM issues WHERE id=? AND job=?",(work["input"]["issue"],work["job"])).fetchone()
-                    outcome = self.describe(issue) if issue else {"error":"issue outside caller job"}
+                    outcome = self.describe(issue) if issue else self.batch_status(work)
+                    if outcome is None:
+                        outcome = {"error":"issue outside caller job"}
                 elif work["tool"] == "monitor.health.v1":
                     outcome = {"site_id":"ascin-flow"}
                 else:

@@ -53,13 +53,22 @@ impl Actor {
         if matches!(self, Self::Operator) {
             return Ok(true);
         }
-        let job: Option<String> = db
-            .query_row("SELECT job FROM calls WHERE id=?", [id], |r| r.get(0))
-            .optional()?
-            .flatten();
-        if let Some(job) = job {
-            if self.job(db, &job)? {
-                return Ok(true);
+        let record: Option<(Option<String>, Option<String>)> = db.query_row(
+            "SELECT job, CASE WHEN tool='flow.status.v1' AND json_extract(result,'$.kind')='batch'
+                THEN json_extract(input,'$.issue') END FROM calls WHERE id=?",
+            [id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        if let Some((job, batch)) = record {
+            // A batch lookup may have been submitted in a different Flow job.
+            if let Some(batch) = batch {
+                if !self.job(db, &batch)? {
+                    return Ok(false);
+                }
+            }
+            if let Some(job) = job {
+                if self.job(db, &job)? {
+                    return Ok(true);
+                }
             }
         }
         if let Self::Participant(p) = self {

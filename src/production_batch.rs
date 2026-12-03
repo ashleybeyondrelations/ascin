@@ -529,6 +529,62 @@ pub async fn get(
     Ok(Json(batch))
 }
 
+pub(crate) fn flow_status(db: &Connection, draft: Value, id: &str) -> Result<Value, HttpError> {
+    let Some(mut batch) = get_in(db, id)? else { return Ok(Value::Null) };
+    if batch["request"]["batch_job"] != draft["job"] || batch["request"]["revision"] != draft["revision"] {
+        return Ok(Value::Null);
+    }
+
+    let mut receipts = Map::new();
+    if batch["stage"] == "accepting" {
+        member_work(db, &mut batch)?;
+        member_receipts(db, &mut batch)?;
+    }
+    let proof = &batch["proof"];
+    for member in batch["members"].as_array().ok_or_else(missing)? {
+        let issue = member["issue"].as_str().ok_or_else(missing)?;
+        let (key, state) = if batch["stage"] == "accepting" {
+            let key = member["production_occurrence"].as_str().ok_or_else(missing)?;
+            let state = member_acceptance(db, member, &proof["production"])?
+                .map(|(state, _, _, _)| state);
+            (key, state)
+        } else if let Some(key) = proof["acceptances"][issue]["occurrence"].as_str() {
+            // The saved report binds this occurrence to the frozen member and generation.
+            let state = db.query_row("SELECT state FROM calls WHERE id=?", [key], |r| r.get::<_, String>(0))
+                .optional().map_err(internal)?;
+            (key, state)
+        } else {
+            continue;
+        };
+        if let Some(state) = state {
+            receipts.insert(key.into(), json!({"id":key,"state":state}));
+        }
+    }
+    let members = batch["members"].as_array().ok_or_else(missing)?.iter().map(|member|
+        json!({"issue":member["issue"],"production_occurrence":member["production_occurrence"]})
+    ).collect::<Vec<_>>();
+    let mut production = proof["production"].clone();
+    if let Some(key) = production["observation"].as_str() {
+        receipts.insert(key.into(), json!({"id":key,"state":"succeeded"}));
+    } else if batch["stage"] == "observe" {
+        let key = operation_id(id, "observe", "");
+        let state: Option<String> = db.query_row(
+            "SELECT state FROM calls WHERE id=?1 AND job=?2 AND tool=?3",
+            params![key, PRODUCTION_JOB, GENERATION], |r| r.get(0),
+        ).optional().map_err(internal)?;
+        if let Some(state) = state {
+            let selected = &proof["promote"]["result"]["selected"];
+            production = json!({"observation":key,"release":selected["release"],
+                "generation":selected["generation"]});
+            receipts.insert(key.clone(), json!({"id":key,"state":state}));
+        }
+    }
+    let delivery = json!({"id":id,"request":{"batch_job":draft["job"],"revision":draft["revision"]},
+        "stage":batch["stage"],"detail":batch["detail"],"members":members,
+        "proof":{"acceptances":proof["acceptances"],"production":production}});
+    Ok(json!({"draft":draft,"batch":delivery,"receipts":receipts}))
+}
+
 pub async fn issue_batches(
     State(hub): State<Hub>,
     Extension(actor): Extension<Actor>,
@@ -728,22 +784,30 @@ fn inspected(db: &Connection, assignment: &str, report: &Value, required: &str)
         params![assignment,report.to_string(),required],|r| r.get(0)).map_err(internal)
 }
 
+type MemberAcceptance = (String, Option<String>, Option<String>, Option<String>);
+
+fn member_acceptance(
+    db: &Connection, member: &Value, production: &Value,
+) -> Result<Option<MemberAcceptance>, HttpError> {
+    db.query_row(
+        "SELECT a.state,o.report,r.result,a.detail FROM occurrences o JOIN calls a ON a.id=o.id
+         LEFT JOIN calls r ON r.id=o.report AND r.state='succeeded'
+         WHERE o.id=?1 AND o.issue=?2 AND json_extract(o.request,'$.role')='production-acceptor.flow.v1'
+           AND o.dispatcher=?3
+           AND json_extract(json_extract(o.request,'$.instructions'),'$.production')=json(?4)",
+        params![member["production_occurrence"].as_str(), member["issue"].as_str(),
+            member["dispatcher"].as_str(), production.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional().map_err(internal)
+}
+
 fn member_receipts(db: &Connection, batch: &mut Value) -> Result<bool, HttpError> {
     let mut receipts = serde_json::Map::new();
     let mut complete = true;
     for member in batch["members"].as_array().ok_or_else(missing)? {
         let issue = member["issue"].as_str().ok_or_else(missing)?;
         let key = member["production_occurrence"].as_str().ok_or_else(missing)?;
-        let result: Option<(String, Option<String>, Option<String>, Option<String>)> = db.query_row(
-            "SELECT a.state,o.report,r.result,a.detail FROM occurrences o JOIN calls a ON a.id=o.id
-             LEFT JOIN calls r ON r.id=o.report AND r.state='succeeded'
-             WHERE o.id=?1 AND o.issue=?2 AND json_extract(o.request,'$.role')='production-acceptor.flow.v1'
-               AND o.dispatcher=?3
-               AND json_extract(json_extract(o.request,'$.instructions'),'$.production')=json(?4)",
-            params![key, issue, member["dispatcher"].as_str(), batch["proof"]["production"].to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ).optional().map_err(internal)?;
-        let (id, report) = match result {
+        let (id, report) = match member_acceptance(db, member, &batch["proof"]["production"])? {
             Some((state, Some(id), Some(report), _)) if state == "succeeded" => (id, decode(&report)?),
             Some((state, _, _, detail)) if matches!(state.as_str(),
                 "failed" | "interrupted" | "cancelled" | "expired" | "succeeded") => {
@@ -1889,6 +1953,52 @@ mod tests {
         assert_eq!(accepted["request"]["expected_main"],"a".repeat(40));
         assert_eq!(admit_in(&db,&Actor::Operator,"attempt",request(&["alpha","beta"],2)).unwrap(),accepted);
         assert!(admit_in(&db,&Actor::Operator,"another",request(&["alpha","beta"],2)).is_err());
+    }
+
+    #[test]
+    fn flow_batch_status_uses_caller_access_and_frozen_membership() {
+        let db = test_db();
+        db.execute(
+            "INSERT INTO batch_drafts VALUES ('private-batch',7,'delivery'),('empty-batch',5,NULL)",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,stage,proof,detail)
+             VALUES ('delivery',?1,?2,1,2,'accepting',?3,'waiting for acceptance')",
+            params![
+                json!({"batch_job":"private-batch","revision":7}).to_string(),
+                json!([{"issue":"frozen-member","dispatcher":"flow-route"}]).to_string(),
+                json!({"production":{"observation":"serving-proof","release":"release-seven",
+                    "generation":12}}).to_string(),
+            ],
+        ).unwrap();
+        db.execute_batch(
+            "CREATE TABLE assignment_context(assignment TEXT, job TEXT);
+             ALTER TABLE calls ADD COLUMN tool TEXT;
+             ALTER TABLE calls ADD COLUMN input TEXT;
+             INSERT INTO calls(id,job,state) VALUES ('outside','unrelated-job','running');
+             INSERT INTO calls(id,job,state,tool,input,result) VALUES
+                ('batch-status','unrelated-job','succeeded','flow.status.v1',
+                 '{\"issue\":\"private-batch\"}','{\"kind\":\"batch\"}'),
+                ('case-status','unrelated-job','succeeded','flow.status.v1',
+                 '{\"issue\":\"case-one\"}','{\"id\":\"case-one\"}');",
+        ).unwrap();
+        let outside = Actor::Assignment("outside".into());
+        assert!(!outside.receipt(&db, "batch-status").unwrap());
+        assert!(outside.receipt(&db, "case-status").unwrap());
+        let lookup = |job, caller| crate::batch_jobs::flow_status(&db, Some(job), Some(caller)).unwrap();
+        assert_eq!(lookup("private-batch", "assignment:outside"), Value::Null);
+        assert_eq!(lookup("unknown-batch", "assignment:outside"), Value::Null);
+        assert_eq!(lookup("empty-batch", "operator")["draft"]["issues"], json!([]));
+
+        let before = get_in(&db, "delivery").unwrap();
+        let status = lookup("private-batch", "operator");
+        assert_eq!(status["draft"]["revision"], 7);
+        assert_eq!(status["batch"]["members"][0]["issue"], "frozen-member");
+        assert_eq!(status["batch"]["detail"], "waiting for acceptance");
+        assert_eq!(status["receipts"]["serving-proof"]["state"], "succeeded");
+        assert_eq!(status, lookup("private-batch", "operator"));
+        assert_eq!(before, get_in(&db, "delivery").unwrap());
     }
 
     #[test]

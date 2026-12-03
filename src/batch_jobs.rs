@@ -240,6 +240,38 @@ pub async fn inspect(
     ))
 }
 
+// A Flow status claim carries only the batch the original caller can already inspect.
+pub(crate) fn flow_status(
+    db: &Connection,
+    job: Option<&str>,
+    caller: Option<&str>,
+) -> Result<Value, HttpError> {
+    let Some(job) = job else { return Ok(Value::Null) };
+    let actor = match caller {
+        Some("operator") => Actor::Operator,
+        Some(caller) if caller.starts_with("participant:") =>
+            Actor::Participant(caller["participant:".len()..].to_owned()),
+        Some(caller) if caller.starts_with("assignment:") =>
+            Actor::Assignment(caller["assignment:".len()..].to_owned()),
+        _ => return Ok(Value::Null),
+    };
+    if !actor.job(db, job).map_err(internal)? {
+        return Ok(Value::Null);
+    }
+    let draft = db.query_row(
+        "SELECT revision,attempt FROM batch_drafts WHERE job=?",
+        [job],
+        |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<String>>(1)?)),
+    ).optional().map_err(internal)?;
+    let Some((revision, attempt)) = draft else { return Ok(Value::Null) };
+    let draft = json!({"job":job,"revision":revision,"attempt":attempt,
+        "issues":snapshot(db, job, revision)?});
+    match attempt {
+        Some(attempt) => crate::production_batch::flow_status(db, draft, &attempt),
+        None => Ok(json!({"draft":draft,"batch":null,"receipts":{}})),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revision {
