@@ -9,14 +9,14 @@
 
 ## Next end-to-end batch
 
-1. [P3-08.3 owner-gate callback](IMPLEMENTATION-BRIEFS.md#p3-083-route-callbacks-to-the-job-owner). Limit the first case to a scope decision delivered once to the originating thread, one authenticated continuation of the same case, and a passing Test Acceptor notice. Verify delivery and continuation on the installed disposable Flow runtime, including replay after restart.
+1. [P3-08.3 owner-gate callback](IMPLEMENTATION-BRIEFS.md#p3-083-route-callbacks-to-the-job-owner). Limit the first case to a scope decision delivered once to the originating thread, one authenticated continuation of the same case, and a passing Test Acceptor notice. Verify inbox delivery and continuation on the installed disposable Flow runtime, including replay after restart. Verify actual desktop display separately.
 2. [P3-07A.3e batch status](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3e-report-the-batch-and-member-lifecycle). From the existing owner interface, look up a batch by job number and show its revision, members, current stage, reason for a hold and the receipts for acceptance and the serving release. Use the live run to compare the reported state with Coordination's receipts.
 
-Enroll the originating-thread relay and reusable behavior verifier on disposable before the installed checks. Submit the two English briefs sequentially and let each reach Test Acceptor before Batcher groups them. Run combined acceptance and rehearse interruption and recovery on isolated targets. Confirm a production verification path for both members before the owner approves the batch by job number. Follow publication, signed install, Production Acceptance and cleanup, recording any manual steps for follow-up.
+Provision the durable callback inbox and behavior verifier on disposable with the Flow enrollment installer before the installed checks. Submit the two English briefs sequentially and let each reach Test Acceptor before Batcher groups them. Run combined acceptance and rehearse interruption and recovery on isolated targets. Confirm a production verification path for both members before the owner approves the batch by job number. Follow publication, signed install, Production Acceptance and cleanup, recording any manual steps for follow-up.
 
 The first callback case `p3-08-3-owner-gate-callback` reached Tester. Its source regression reproduced the missing Test Acceptor follow-up. Tester and Mediator found that disposable had no enrolled check that could observe callback delivery, authenticated continuation and the acceptance follow-up. Mediator permitted source work, but Flow returned the case to Tester, which required an installed recipe before it could pass. The owner closed the case at gate `occ-21c1a34beb78c72471b5e27e1a7612435e7c` before Coder. Keep the regression and require installed evidence for a fresh case after rollout.
 
-The maintenance route carries a Mediator-approved requirement through source review and individual acceptance to Batch Test Acceptor. The batch runner executes reviewed scenarios with enrolled disposable actions. The callback scenario still needs a scoped disposable fixture and installed evidence.
+The maintenance route carries a Mediator-approved requirement through source review and individual acceptance to Batch Test Acceptor. The batch runner executes reviewed scenarios with enrolled disposable actions. The callback scenario uses the scoped disposable inbox. The fresh case still needs installed evidence.
 
 ## Revision 6 rehearsal
 

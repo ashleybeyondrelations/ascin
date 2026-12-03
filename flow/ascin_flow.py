@@ -151,8 +151,9 @@ def mediation_route(spec, history, result):
 
 class Flow:
     def __init__(self, db, core, receiver, definition, delivery, compiler=None, *,
-                 thread_delivery=None, thread_public_key=None):
+                 thread_delivery=None, thread_public_key=None, thread_job=thread.JOB):
         self.thread_delivery = thread_delivery
+        self.thread_job = thread_job
         self.thread_public_key = thread_public_key
         self.delivery = delivery
         self.compiler = compiler
@@ -297,7 +298,7 @@ class Flow:
         notice = {**scope, "issue":issue, "gate":gate, "notice":packet,
                   "enrollment":json.loads(enrollment["enrollment"])}
         try:
-            self.thread_delivery.call("PUT", f"/jobs/{thread.JOB}/messages/{packet}",
+            self.thread_delivery.call("PUT", f"/jobs/{self.thread_job}/messages/{packet}",
                                       {"topic":thread.TOPIC, "body":notice})
         except (URLError, TimeoutError, ConnectionError) as error:
             print(f"Owner scope notice {packet} could not be queued: {error}", file=sys.stderr, flush=True)
@@ -393,8 +394,13 @@ class Flow:
                             " Add a scenarios object to the combined recipe keyed by issue ID for the required "
                             "batch_acceptance plans. For each, supply ordered steps with id (exact assertion ID), "
                             "action (an enrolled alias from the composition receipt's scenario_actions), arguments "
-                            "object, field and equals. Arguments can be scalars or {\"from\":\"earlier-assertion-id\"}. "
-                            "Keep the ordinary combined interaction steps and report any missing action.")
+                            "object, field and equals. Arguments can be scalars or a reference to an enrolled earlier output "
+                            'like {"from":"scope-gate","field":"gate"}. '
+                            "Keep the ordinary combined interaction steps and report any missing action. "
+                            "For a callback plan, start the fixture once, wait for the required gate using flow-stage, "
+                            "check owner-notice with kind scope and the gate output, call continue-owner with that same "
+                            "gate, then wait for the passing Acceptor report and check owner-notice with kind acceptance "
+                            "and that report if the plan requires the final notice.")
                     elif decision["step"] == "review":
                         context["instruction"] += " Check the deferred plans and enrolled scenario actions against the exact combined recipe."
                     elif decision["step"] == "accept_combined":
@@ -901,7 +907,11 @@ class Flow:
                 " report mediate before review with the criterion, proposed check, missing capability and requested proof."
                 " Export the regression and failing baseline with that report if they are available."
                 " Keep the recipe within 8192 UTF-8 bytes. When replacing a recipe, retain the original regression and baseline"
-                " and export only the replacement recipe.")
+                " and export only the replacement recipe."
+                " For an originating-thread callback, assert delivery to the enrolled inbox, an authenticated answer"
+                " that resumes the same case, and any Test Acceptor notice required by the brief. If live evidence belongs"
+                " at Batch Test Acceptor, export the failing source regression and send Mediator the proposed assertions"
+                " in order. Use the reusable fixture actions. Keep credentials and destination IDs out of the recipe.")
         original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
         if original and (stage == mediator or stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor")):
             context["installed_baseline"] = original
@@ -1179,9 +1189,19 @@ def main():
     thread_token = os.environ.get("ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
     if args.thread_public_key and not thread_token:
         parser.error("--thread-public-key requires ASCIN_FLOW_THREAD_DELIVERY_TOKEN")
-    thread_delivery = Client(args.core, thread_token) if args.thread_public_key else None
     os.umask(0o077)
     core=Client(args.core,os.environ["ASCIN_FLOW_TOKEN"])
+    thread_public_key = args.thread_public_key
+    thread_job = thread.JOB
+    fixture = args.state.parent/thread.DISPOSABLE_SETUP/"flow.json"
+    if not thread_public_key and fixture.is_file():
+        enrollment = json.loads(fixture.read_text())
+        if enrollment["core"] != args.core.rstrip("/") or enrollment["hub"] != core.call("GET","/hub")["hub"]:
+            parser.error("disposable callback enrollment belongs to another hub")
+        thread_public_key = Path(enrollment["public_key"])
+        thread_job = enrollment["scope_job"]
+        thread_token = Path(enrollment["credential_file"]).read_text().strip()
+    thread_delivery = Client(args.core, thread_token) if thread_public_key else None
     receiver=Client(args.core+"/receivers/"+args.receiver,os.environ["ASCIN_RECEIVER_TOKEN"])
     definition=json.loads(args.definition.read_text())
     if args.batch_delivery:
@@ -1202,7 +1222,7 @@ def main():
         compiler = Client(args.core, compiler_token) if compiler_token else None
         delivery = Client(args.core, os.environ.get("ASCIN_FLOW_DELIVERY_TOKEN",os.environ["ASCIN_FLOW_TOKEN"]))
         flow = Flow(db, core, receiver, definition, delivery, compiler,
-                    thread_delivery=thread_delivery, thread_public_key=args.thread_public_key)
+                    thread_delivery=thread_delivery, thread_public_key=thread_public_key, thread_job=thread_job)
         if approver_token:
             flow.disposable_approver = Client(args.core, approver_token)
         runtime_status = os.environ.get("ASCIN_FLOW_RUNTIME_STATUS")

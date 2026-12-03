@@ -24,7 +24,10 @@ class Fixture:
         if url.scheme != "http" or url.hostname != "127.0.0.1" or url.username or url.path not in ("", "/"):
             raise ValueError("Flow scenario actions require the enrolled loopback hub")
         self.owner = Client(policy["core"], Path(policy["credential_file"]).read_text().strip())
-        self.reader = Client(policy["core"], Path(policy["observer_file"]).read_text().strip())
+        self.notice_readers = {
+            kind: Client(policy["core"], Path(notice.get("credential_file") or policy["observer_file"]).read_text().strip())
+            for kind, notice in policy.get("notices", {}).items()
+        }
         self.policy, self.request = policy, request
         selected = self.owner.call("GET", "/hub")
         if (selected["hub"] != request["hub"] or selected["hub"] != policy["hub"] or selected["draining"]
@@ -109,12 +112,13 @@ class Fixture:
         kind = self.request["arguments"]["kind"]
         enrollment = self.policy["originating_thread"]
         notice = self.policy["notices"][kind]
+        reader = self.notice_readers[kind]
         link = reference(self.request["arguments"]["reference"])
         query = {"sender":"participant:"+reference(notice["sender"])}
         path = "/jobs/"+reference(notice["job"])+"/messages?"
         matches = []
         for _ in range(10):
-            packets = self.reader.call("GET", path+urlencode(query))
+            packets = reader.call("GET", path+urlencode(query))
             matches.extend(packet for packet in packets if packet["topic"] == notice["topic"]
                            and packet["body"].get("issue") == self.issue
                            and packet["body"].get(notice["reference_field"]) == link)
@@ -128,20 +132,25 @@ class Fixture:
         if not matches:
             raise TimeoutError("waiting for the fixture's owner notice")
         message = matches[0]
-        call = "cb-"+digest([notice["subscription"], message["position"]])
+        # Core caps the callback invocation ID at 59 characters in events::tick.
+        call = "cb-"+digest([notice["subscription"], message["position"]])[:56]
         try:
-            delivery = self.reader.call("GET", "/invocations/"+call)
+            delivery = reader.call("GET", "/invocations/"+call)
         except HTTPError as error:
-            if error.code == 404:
-                raise TimeoutError("waiting for the owner's desktop delivery receipt") from error
+            if error.code in (403, 404):
+                raise TimeoutError("waiting for the owner's delivery receipt") from error
             raise
         if delivery["state"] in ("queued","running","remote-queued","remote-running"):
-            raise TimeoutError("waiting for the owner's desktop delivery receipt")
+            raise TimeoutError("waiting for the owner's delivery receipt")
         result = delivery.get("result") or {}
+        if notice.get("transport") == "inbox":
+            confirmed = result == {"stored":True, "notice":message["id"], "issue":self.issue,
+                                   "reference":link, "destination":enrollment["thread"]}
+        else:
+            confirmed = result.get("thread") == enrollment["thread"] and bool(result.get("follow_up"))
         if (delivery["state"] != "succeeded" or delivery["job"]["id"] != notice["job"]
-                or delivery["tool"] != notice["tool"] or result.get("notice") != message["id"]
-                or result.get("thread") != enrollment["thread"] or not result.get("follow_up")):
-            raise ValueError("the desktop delivery does not confirm the intended thread and notice")
+                or delivery["tool"] != notice["tool"] or result.get("notice") != message["id"] or not confirmed):
+            raise ValueError("the delivery receipt does not confirm the intended destination and notice")
         return {"delivered":True, "notice":message["id"]}, [call]
 
 

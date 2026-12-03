@@ -11,9 +11,12 @@ import tempfile
 RECEIVER = "flow-thread-relay"
 SITE = "ascin-thread-relay"
 DELIVERY = "flow-thread-delivery"
+DISPOSABLE_SETUP = "disposable-callback"
 JOB = "flow-originating-thread"
 TOPIC = "flow.owner-scope-gate"
 TOOL = "flow.owner-scope-notice.v1"
+ACCEPTANCE_TOPIC = "flow.owner-test-acceptance"
+ACCEPTANCE_FIELDS = ("issue", "notice", "report", "outcome", "target", "artifact", "next_action")
 BINDING_FIELDS = ("app_user", "host", "issue", "job", "owner", "thread")
 ENROLLMENT_FIELDS = tuple(sorted((*BINDING_FIELDS, "signature")))
 
@@ -67,3 +70,7 @@ def packet_id(issue, gate):
     key = json.dumps([issue, gate], separators=(",", ":")).encode()
     return "scope-gate-" + hashlib.sha256(key).hexdigest()[:40]
 
+
+def acceptance_packet_id(issue, report):
+    key = json.dumps([issue, report], separators=(",", ":")).encode()
+    return "test-acceptance-" + hashlib.sha256(key).hexdigest()[:40]

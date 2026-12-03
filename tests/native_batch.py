@@ -372,20 +372,25 @@ class BatchNative(unittest.TestCase):
                 "from pathlib import Path\n"
                 "r=json.load(sys.stdin)\n"
                 "with Path(sys.argv[1]).open('a') as log: log.write(r['step']+'\\n')\n"
-                "observed = 'gate-one' if r['step']=='notice' else r['arguments']['gate']=='gate-one'\n"
-                "print(json.dumps({'request_id': r['request_id'], 'fields': {'value': observed}, "
+                "fields = {'value': True, 'gate': 'dynamic-gate'} if r['step']=='notice' "
+                "else {'value': r['arguments']['gate']=='dynamic-gate'}\n"
+                "print(json.dumps({'request_id': r['request_id'], 'fields': fields, "
                 "'receipts': ['cb-'+64*'a']}))\n")
             runner.chmod(0o700)
             count = target/"count"
             count.touch()
             policy = {"observe":{"program":str(runner),"config":str(count),"inputs":["gate"],
-                                 "fields":["value"],"receipt_tools":["flow.notice.v1"]}}
+                                 "fields":["value","gate"],"receipt_tools":["flow.notice.v1"]}}
             # The config digest is frozen at readiness. Use a separate effect log from the config.
             log = target/"log"
             count.write_text(str(log))
             runner.write_text(runner.read_text().replace("Path(sys.argv[1]).open", "Path(Path(sys.argv[1]).read_text()).open"))
-            steps = [{"id":"notice","action":"observe","arguments":{},"field":"value","equals":"gate-one"},
-                     {"id":"resume","action":"observe","arguments":{"gate":{"from":"notice"}},"field":"value","equals":True}]
+            steps = [{"id":"notice","action":"observe","arguments":{},"field":"value","equals":True},
+                     {"id":"resume","action":"observe","arguments":{"gate":{"from":"notice","field":"gate"}},
+                      "field":"value","equals":True}]
+            with self.assertRaisesRegex(ValueError, "earlier enrolled field"):
+                batch_scenario.prepare([steps[0], {**steps[1], "arguments":{"gate":{"from":"notice","field":"secret"}}}],
+                                       ["notice", "resume"], policy)
             plan = {"plan":{"assertions":["notice","resume"]}}
             artifact, source, member_source = "a"*64, "b"*40, "c"*40
             selection = {"release":"batch-release","commit":source,"artifact_sha256":artifact,"generation":2}
@@ -445,16 +450,47 @@ class BatchNative(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"policy changed after Reviewer"):
                 runtime.verify("verify", inputs, batch)
 
-    def test_flow_scenario_binds_continuation_and_desktop_receipt_to_the_fixture(self):
+    def test_disposable_inbox_replays_a_committed_notice_and_rejects_changes(self):
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import patch
+
+        from callback_inbox import Inbox, SCOPE_JOB, SCOPE_TOOL
+        from originating_thread import packet_id
+
+        binding = {"host":"disposable", "app_user":"fixture-owner", "owner":"fixture-owner",
+                   "thread":"fixture-inbox"}
+        signed = {**binding, "job":"fixture-job", "issue":"test-issue"}
+        policy = {"binding":binding, "fixture_job":"fixture-job", "public_key":"fixture.pub"}
+        notice = {"issue":"test-issue", "gate":"scope-gate", "question":"Continue?",
+                  "notice":packet_id("test-issue","scope-gate"), "enrollment":{"signature":"mocked"}}
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "callback_inbox.thread.verify_enrollment", return_value=signed):
+            path = Path(directory)/"inbox.sqlite"
+            with closing(sqlite3.connect(path)) as db:
+                first = Inbox(db, policy).store(SCOPE_JOB, SCOPE_TOOL, notice)
+            with closing(sqlite3.connect(path)) as db:
+                reopened = Inbox(db, policy)
+                self.assertEqual(reopened.store(SCOPE_JOB, SCOPE_TOOL, notice), first)
+                for change in ({"issue":"neighbor"}, {"question":"Changed question"}):
+                    with self.assertRaises(ValueError):
+                        reopened.store(SCOPE_JOB, SCOPE_TOOL, {**notice, **change})
+                self.assertEqual(db.execute("SELECT count(*) FROM notices").fetchone(), (1,))
+            self.assertEqual(first, {"stored":True, "notice":notice["notice"], "destination":"fixture-inbox",
+                                     "issue":"test-issue", "reference":"scope-gate"})
+
+    def test_flow_scenario_binds_continuation_and_inbox_receipt_to_the_fixture(self):
         from ascin_flow import digest
         from scenario_flow import Fixture
 
         fixture = object.__new__(Fixture)
         fixture.issue, fixture.job = "test-issue", "test-job"
-        fixture.owner, fixture.reader = Mock(), Mock()
+        fixture.owner = Mock()
+        reader = Mock()
+        fixture.notice_readers = {"scope":reader}
         fixture.policy = {"answer":"Continue on disposable.",
             "originating_thread":{"thread":"test-thread"},
-            "notices":{"scope":{"job":"relay","topic":"owner-scope","sender":"relay-sender",
+            "notices":{"scope":{"transport":"inbox","job":"relay","topic":"owner-scope","sender":"relay-sender",
                 "reference_field":"gate","subscription":"owner-scope","tool":"scope-notice.v1"}}}
         fixture.request = {"arguments":{"gate":"gate-one"}}
         gate = {"issue":fixture.issue,"origin_job":fixture.job,"report_id":"gate-report",
@@ -474,12 +510,13 @@ class BatchNative(unittest.TestCase):
         packet = {"topic":"owner-scope","body":{"issue":fixture.issue,"gate":"gate-one"},
                   "id":"notice-one","position":4}
         delivery = {"state":"succeeded","job":{"id":"relay"},"tool":"scope-notice.v1",
-                    "result":{"notice":"notice-one","thread":"test-thread","follow_up":"visible-item"}}
-        fixture.reader.call.side_effect = [[packet], delivery]
+                    "result":{"notice":"notice-one","destination":"test-thread","stored":True,
+                              "issue":"test-issue","reference":"gate-one"}}
+        reader.call.side_effect = [[packet], delivery]
         self.assertEqual(fixture.notice(), ({"delivered":True,"notice":"notice-one"},
-                                            ["cb-"+digest(["owner-scope",4])]))
-        fixture.reader.call.side_effect = [[packet], {**delivery,"result":{**delivery["result"],"thread":"neighbor"}}]
-        with self.assertRaisesRegex(ValueError,"intended thread"):
+                                            ["cb-"+digest(["owner-scope",4])[:56]]))
+        reader.call.side_effect = [[packet], {**delivery,"result":{**delivery["result"],"destination":"neighbor"}}]
+        with self.assertRaisesRegex(ValueError,"intended destination"):
             fixture.notice()
 
     def test_one_build_and_both_installed_acceptance_checks(self):

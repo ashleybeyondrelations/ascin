@@ -9,6 +9,7 @@ import time
 from urllib.error import HTTPError
 
 import installed_checks as installed
+import originating_thread as thread
 import runtime_install as runtime
 import batch_scenario
 from ascin_flow import Client, digest, encode
@@ -131,6 +132,16 @@ class BatchTargets:
         signer = subprocess.check_output(["openssl","pkey","-in",self.key,"-pubout"],timeout=5)
         if signer != (self.host/"approval.pub").read_bytes() or signer == (other/"approval.pub").read_bytes():
             raise ValueError("batch target requires its own enrolled approval key")
+        installed_policy = self.host/"flow"/thread.DISPOSABLE_SETUP/"capabilities.json"
+        if side == "disposable" and installed_policy.is_file():
+            enrollment = read(installed_policy)
+            if (enrollment["host_hub"] != self.config["hub_id"]
+                    or ("flow_runtime" in policy and enrollment["hub"] != self.runtime_policy()["hub"])):
+                raise ValueError("disposable callback capabilities belong to a different hub")
+            actions = enrollment["batch_scenario_actions"]
+            self.policy = {**policy, "batch_scenario_actions":{**actions, **policy.get("batch_scenario_actions", {})}}
+            if "runtime_verifier" in enrollment and "flow_runtime" in policy:
+                self.policy["flow_runtime"] = {**enrollment["runtime_verifier"], **policy["flow_runtime"]}
 
     def run(self, work):
         operation = work["tool"].removeprefix("maintenance.").removesuffix(".v1").removesuffix(".v2")

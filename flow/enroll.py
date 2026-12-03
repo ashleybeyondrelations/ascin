@@ -161,8 +161,11 @@ def enroll_preflight(admin, keys):
     admin.call("PUT", "/dispatch-grants/flow-route/flow-repair")
 
 
-def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False):
+def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, disposable_callback=None):
     admin=Client(url,os.environ["ASCIN_TOKEN"])
+    if disposable_callback is not None:
+        from disposable_setup import host_config
+        host_config(url, disposable_callback, admin)
     keys.mkdir(mode=0o700,parents=True,exist_ok=True)
     def put(path,body=None):
         return admin.call("PUT",path,body)
@@ -258,10 +261,56 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False):
     for name,tool,role in (("flow-start","flow.start.v1","monitor.v1"),("flow-status","flow.status.v1","monitor.v1")):
         put("/grant-managers/"+name,{"participant":"flow-security-admin","role":role,"receiver":"flow","tool":tool})
 
+    if disposable_callback is not None:
+        from disposable_setup import install
+        def inbox_enrollment(token_digest):
+            enroll_callback_inbox(url, keys, put, register, participant, enrollment_schema, token_digest)
+        install(url, keys, disposable_callback, credential=credential, admin=admin, enrollment=inbox_enrollment)
+
 
 def object_schema(properties, required=None):
     return {"type":"object", "properties":properties,
             "required":list(properties) if required is None else required, "additionalProperties":False}
+
+
+def scope_notice_schema(enrollment_schema):
+    properties = {key:{"type":"string"} for key in ("issue", "gate", "notice", "question", "role")}
+    properties["enrollment"] = enrollment_schema
+    properties["decisions"] = {"type":"array", "items":object_schema({
+        "type":{"type":"string"}, "non_blank":{"type":"boolean"}, "max_bytes":{"type":"integer"}})}
+    return object_schema(properties)
+
+
+def enroll_callback_inbox(url, keys, put, register, participant, enrollment_schema, token_digest):
+    import callback_inbox as inbox
+    put(f"/connectors/{inbox.RECEIVER}/1", {
+        "endpoint":"https://ascin-disposable-inbox.invalid", "credential_ref":"callback_inbox",
+        "expected_site":inbox.SITE})
+    put(f"/receivers/{inbox.RECEIVER}/credential", {"token_sha256":token_digest})
+    output = object_schema({**{field:{"type":"string"} for field in ("notice", "destination", "issue", "reference")},
+                            "stored":{"type":"boolean"}})
+    routes = (
+        (inbox.SCOPE_TOOL, inbox.SCOPE_SENDER, inbox.SCOPE_JOB, inbox.SCOPE_SUBSCRIPTION,
+         thread.TOPIC, scope_notice_schema(enrollment_schema)),
+        (inbox.ACCEPTANCE_TOOL, inbox.ACCEPTANCE_SENDER, inbox.ACCEPTANCE_JOB, inbox.ACCEPTANCE_SUBSCRIPTION,
+         thread.ACCEPTANCE_TOPIC, object_schema({**{field:{"type":"string"} for field in thread.ACCEPTANCE_FIELDS},
+                                                  "enrollment":enrollment_schema})),
+    )
+    for tool, sender, job, subscription, topic, schema in routes:
+        put(f"/connectors/{inbox.RECEIVER}/operations/{tool}", {
+            "description":"Store an opted-in disposable callback and return its receipt",
+            "input_schema":schema, "output_schema":output})
+        role = sender+".v1"
+        register({"kind":"scoped-role", "id":role, "definition":{
+            "name":"Disposable callback delivery", "purpose":"Deliver the enrolled notice to the disposable inbox.",
+            "handoff":"Return the stored notice reference.",
+            "receiver":inbox.RECEIVER, "job_type":"ascin.monitor.v1", "source_set":"ascin.no-sources.v1",
+            "profile":"sol-6.1-medium.v1", "completion":tool, "actions":[tool]}})
+        participant(sender, role, inbox.RECEIVER)
+        client = Client(url, credential(keys, sender))
+        client.call("PUT", f"/jobs/{job}", {"job_type":"ascin.monitor.v1", "receiver":inbox.RECEIVER})
+        client.call("PUT", f"/jobs/{job}/subscriptions/{subscription}", {
+            "topic":topic, "sender":"participant:"+sender, "tool":tool, "template":{"$packet":"/body"}})
 
 
 def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema, token_digest,
@@ -270,13 +319,9 @@ def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema
         "endpoint":"https://ascin-thread-relay.invalid", "credential_ref":"thread_relay",
         "expected_site":thread.SITE})
     put(f"/receivers/{thread.RECEIVER}/credential", {"token_sha256":token_digest})
-    properties = {key:{"type":"string"} for key in ("issue", "gate", "notice", "question", "role")}
-    properties["enrollment"] = enrollment_schema
-    properties["decisions"] = {"type":"array", "items":object_schema({
-        "type":{"type":"string"}, "non_blank":{"type":"boolean"}, "max_bytes":{"type":"integer"}})}
     put(f"/connectors/{thread.RECEIVER}/operations/{thread.TOOL}", {
         "description":"Post the opted-in owner scope question in the originating app thread",
-        "input_schema":object_schema(properties),
+        "input_schema":scope_notice_schema(enrollment_schema),
         "output_schema":object_schema({key:{"type":"string"} for key in ("thread", "notice", "follow_up")})})
     role = "thread-delivery.v1"
     register({"kind":"scoped-role", "id":role, "definition":{
@@ -318,10 +363,14 @@ if __name__=="__main__":
     parser.add_argument("--native-receiver", help="enrolled receiver for the native maintenance operations")
     parser.add_argument("--production-receiver", help="separately enrolled batch production receiver")
     parser.add_argument("--thread-relay-token-sha256", help="digest of the Core receiver token held by the app relay")
+    parser.add_argument("--disposable-callback", type=Path,
+                        help="install the durable callback inbox and fixture on the named disposable hub")
     parser.add_argument("--provisioner-wake", action="store_true")
     parser.add_argument("--automatic-disposable", action="store_true")
     parser.add_argument("--batch-delivery", action="store_true")
     args=parser.parse_args()
+    if args.disposable_callback and args.thread_relay_token_sha256:
+        parser.error("use either the disposable callback installer or an external thread relay")
     if args.provisioner_wake and not args.thread_relay_token_sha256:
         parser.error("--provisioner-wake requires --thread-relay-token-sha256")
     if args.production_receiver and not args.native_receiver:
@@ -336,7 +385,8 @@ if __name__=="__main__":
         parser.error("--automatic-disposable requires a native maintenance route and --native-receiver")
     os.umask(0o077)
     enroll(args.core, args.credentials, definition,
-           thread_relay_digest=args.thread_relay_token_sha256, provisioner_wake=args.provisioner_wake)
+           thread_relay_digest=args.thread_relay_token_sha256, provisioner_wake=args.provisioner_wake,
+           disposable_callback=json.loads(args.disposable_callback.read_text()) if args.disposable_callback else None)
     if args.native_receiver:
         enroll_native_delivery(args.core,args.credentials,args.native_receiver,args.production_receiver)
     if args.automatic_disposable:

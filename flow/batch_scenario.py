@@ -39,7 +39,7 @@ def checked_action(actions, name):
 def prepare(spec, assertions, actions):
     if not isinstance(spec, list) or len(spec) != len(assertions) or not 1 <= len(spec) <= 8:
         raise ValueError("a scenario needs one step for every required batch assertion")
-    seen, bound = set(), {}
+    seen, bound = {}, {}
     for ident, step in zip(assertions, spec):
         if (not isinstance(step, dict) or set(step) != {"id", "action", "arguments", "field", "equals"}
                 or step["id"] != ident or not isinstance(step["action"], str)
@@ -50,24 +50,36 @@ def prepare(spec, assertions, actions):
         if step["field"] not in action["fields"] or not set(step["arguments"]).issubset(action["inputs"]):
             raise ValueError(f"step {ident} uses arguments or a field outside the action policy")
         for value in step["arguments"].values():
-            if not scalar(value) and not (isinstance(value, dict) and set(value) == {"from"}
-                                          and isinstance(value["from"], str) and value["from"] in seen):
-                raise ValueError(f"step {ident} needs a scalar argument or an earlier step reference")
-        seen.add(ident)
+            if scalar(value):
+                continue
+            if not (isinstance(value, dict) and set(value) in ({"from"}, {"from", "field"})
+                    and isinstance(value["from"], str) and value["from"] in seen
+                    and ("field" not in value or value["field"] in seen[value["from"]])):
+                raise ValueError(f"step {ident} needs a scalar argument or an earlier enrolled field")
+        seen[ident] = action["fields"]
         bound[step["action"]] = action
     return {"steps":spec, "actions":bound}
 
 
 def run(api, prepared, identity, ledger, *, read, retain):
     observations = []
-    values = {}
+    values, fields = {}, {}
     for step in prepared["steps"]:
         ident = step["id"]
         action = prepared["actions"][step["action"]]
+        arguments = {}
+        for key, value in step["arguments"].items():
+            if isinstance(value, dict):
+                previous = value["from"]
+                if "field" in value:
+                    if value["field"] not in fields[previous]:
+                        raise ValueError(f"batch scenario assertion {ident} lacks an earlier output")
+                    value = fields[previous][value["field"]]
+                else:
+                    value = values[previous]
+            arguments[key] = value
         request = {**identity, "operation":step["action"], "step":ident,
-                   "request_id":"scenario-"+digest([identity, ident])[:48],
-                   "arguments":{key:values[value["from"]] if isinstance(value, dict) else value
-                                for key,value in step["arguments"].items()}}
+                   "request_id":"scenario-"+digest([identity, ident])[:48], "arguments":arguments}
         path = ledger/(request["request_id"]+".json")
         if path.exists():
             saved = read(path)
@@ -111,4 +123,5 @@ def run(api, prepared, identity, ledger, *, read, retain):
         observations.append({"id":ident, "action":step["action"], "field":step["field"],
                              "observed":actual, "passed":True, "receipts":receipts})
         values[ident] = actual
+        fields[ident] = result["fields"]
     return observations
