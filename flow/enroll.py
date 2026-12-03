@@ -8,7 +8,7 @@ from pathlib import Path
 import secrets
 import time
 
-from ascin_flow import Client, PROGRAM_ACCEPTOR, batch_definitions, batch_route, encode
+from ascin_flow import Client, MIGRATION_MEDIATOR, PROGRAM_ACCEPTOR, batch_definitions, batch_route, encode
 import originating_thread as thread
 import provisioner_wake as provisioner
 
@@ -30,6 +30,8 @@ NATIVE_OPERATIONS = {
     "deploy": {"publication": "object", "publication_receipt": "string"},
     "observe": {"deployment_receipt": "string"},
     "release-disposable": {"deployment":"string", "acceptance":"string"},
+    "inspect-migration": {"publication_receipt":"string"},
+    "rehearse-migration": {"publication_receipt":"string","inspection":"string","migrator_report":"string"},
 }
 RUNTIME_OPERATION = {"batch":"string","side":"string","selection":"object","component":"object"}
 DISPOSABLE_BATCH_OPERATIONS = {
@@ -94,6 +96,9 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None):
         "recipient": "flow-native-delivery", "job": "flow-deployment", "tool": "maintenance.observe.v1"})
     admin.call("PUT", "/grants/flow-native-release-disposable", {
         "recipient":"flow-native-delivery","job":"flow-deployment","tool":"maintenance.release-disposable.v1"})
+    for operation in ("inspect-migration", "rehearse-migration"):
+        admin.call("PUT", "/grants/flow-native-" + operation, {
+            "recipient":"flow-native-delivery","job":"flow-deployment","tool":"maintenance."+operation+".v1"})
     # Individual disposable deploy still needs a single-use exact grant.
     if production_receiver:
         delivery_target("flow-native-production", production_receiver, "flow-production-batch-deployment",
@@ -229,6 +234,15 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
                 participant(node["worker"], role, RECEIVER)
                 put("/dispatch-grants/flow-route/" + node["worker"])
                 enrolled.add(role)
+        node = MIGRATION_MEDIATOR
+        register({"kind":"scoped-role","id":node["role"],"definition":{
+            "name":"Mediator","purpose":node["instruction"],
+            "handoff":"Record the migration disposition with exact receipts.",
+            "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
+            "profile":node["profile"],"completion":"case.report.v1",
+            "actions":["source.read.v1","receipt.inspect.v1","artifact.read.v1","case.report.v1"]}})
+        participant(node["worker"],node["role"],RECEIVER)
+        put("/dispatch-grants/flow-route/"+node["worker"])
         node = PROGRAM_ACCEPTOR
         register({"kind":"scoped-role","id":node["role"],"definition":{
             "name":"Batch Test Acceptor","purpose":node["instruction"],"handoff":"Return verified program receipts.",
@@ -263,6 +277,17 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
         name="flow-"+role.lower()
         participant(name,ident,RECEIVER)
         put("/dispatch-grants/flow-route/"+name)
+    if route.get("migration_packages"):
+        node = route["steps"]["Migrator"]
+        register({"kind":"scoped-role", "id":node["role"], "definition":{
+            "name":"Migrator", "purpose":node["instruction"],
+            "handoff":"Return a plan or the needed correction, with exact case receipt IDs.",
+            "job_type":"ascin.case.v1", "source_set":"ascin.build-sources.v3", "receiver":RECEIVER,
+            "profile":"sol-6.2-high.v1", "completion":"case.report.v1",
+            "actions":["source.read.v1","artifact.read.v1","artifact.put.v1","case.check.v1",
+                       "receipt.inspect.v1","case.report.v1"]}})
+        participant(node["worker"],node["role"],RECEIVER)
+        put("/dispatch-grants/flow-route/"+node["worker"])
     if any(node.get("compile") for node in route["steps"].values()):
         enroll_preflight(admin, keys)
     # Fallback security administration remains separate from both routing and signing.

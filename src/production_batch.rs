@@ -30,6 +30,7 @@ const TEST_PROGRAM: &str = "maintenance.batch-test-program.v1";
 const PUBLISH: &str = "maintenance.batch-publish.v1";
 const PROMOTE: &str = "maintenance.batch-promote.v1";
 const CLEAN: &str = "maintenance.batch-clean.v1";
+pub(crate) const MIGRATION_MEDIATOR: &str = "batch-migration-mediator.flow.v1";
 const RECOVER: &str = "maintenance.batch-recover.v1";
 
 const TERMINAL: &str = "'accepted','recovered','rejected'";
@@ -254,8 +255,13 @@ fn versioned(batch: &Value) -> bool {
 
 fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static str)> {
     match batch["stage"].as_str()? {
+        "planning-migration-support" => Some(("migration_mediation", MIGRATION_MEDIATOR,
+            if batch["proof"]["migration_hold"]["step"] == "repair" { "repair_conflict" } else { "migration-baselines" })),
         "planning-source" if versioned(batch) =>
             Some(("implementer","batch-implementer.flow.v2","generation")),
+        "planning-repair" if batch["request"]["workflow_version"] == 4
+            && batch["proof"]["repair_conflict"]["result"]["migration_collision"].is_object() =>
+            Some(("repair","batch-migrator.flow.v2","repair_conflict")),
         "planning-repair" => Some(("repair","batch-implementer.flow.v2","repair_conflict")),
         "planning-checks" => Some(("plan_checks","batch-implementer.flow.v2","compose")),
         "planning-review" => Some(("review","batch-reviewer.flow.v1","disposable-readiness")),
@@ -275,7 +281,7 @@ fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static st
 }
 
 pub(crate) fn is_batch_role(role: &str) -> bool {
-    matches!(role,"batch-implementer.flow.v1"|"batch-implementer.flow.v2"|"batch-reviewer.flow.v1"|"batch-migrator.flow.v1"|"batch-migrator.flow.v2"|
+    matches!(role,MIGRATION_MEDIATOR|"batch-implementer.flow.v1"|"batch-implementer.flow.v2"|"batch-reviewer.flow.v1"|"batch-migrator.flow.v1"|"batch-migrator.flow.v2"|
         "batch-test-acceptor.flow.v1"|"batch-test-acceptor.flow.v2"|"batch-test-deployer.flow.v1"|"batch-installer.flow.v1")
 }
 
@@ -648,6 +654,11 @@ fn decision_id(batch: &Value, step: &str, prior: &str) -> String {
             return operation_id(id, step, &format!("{prior}:{report}"));
         }
     }
+    if matches!(step,"migrator"|"repair") {
+        if let Some(report) = batch["proof"]["migration_mediation"]["report"].as_str() {
+            return operation_id(id, step, &format!("{prior}:{report}"));
+        }
+    }
     if step == "accept_combined" {
         if let Some(report) = batch["proof"]["program_request"]["report"].as_str() {
             return operation_id(id, step, &format!("{prior}:{report}"));
@@ -733,8 +744,11 @@ fn call(
         batch["proof"]["recovery_request"].as_str().unwrap_or("")
     } else if stage == "compose" && batch["proof"]["repairs"].is_array() {
         batch["proof"]["repair_conflict"]["id"].as_str().unwrap_or("")
+    } else if matches!(stage,"migration-baselines"|"migration-source"|"disposable-readiness") {
+        batch["proof"]["migration_mediation"]["report"].as_str().unwrap_or("")
     } else if matches!(stage,"prepare"|"verify") {
-        batch["proof"]["disposable_retries"][stage].as_str().unwrap_or("")
+        batch["proof"]["disposable_retries"][stage].as_str().or_else(||
+            batch["proof"]["migration_mediation"]["report"].as_str()).unwrap_or("")
     } else if stage=="cleanup" {
         batch["proof"]["cleanup_request"].as_str().unwrap_or("")
     } else if stage == "acceptance-testing" {
@@ -924,11 +938,22 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         members.push(evidence);
     }
     let compose = &batch["proof"]["compose"];
-    let source = if batch["stage"] == "planning-repair" { Value::Null } else { compose["id"].clone() };
+    let source = if batch["stage"] == "planning-repair"
+        || (batch["stage"] == "planning-migration-support" && batch["proof"]["migration_hold"]["step"] == "repair")
+    {
+        Value::Null
+    } else {
+        compose["id"].clone()
+    };
     let mut evidence = json!({"members":members,"compose":source,
         "repairs":batch["proof"]["repairs"],"recipe":batch["proof"]["plan_checks"]["recipe"],
         "migration":batch["proof"]["migrator"]["report"],"migration_source":batch["proof"]["migration-source"]["id"],
         "migration_artifact":batch["proof"]["migrator"]["artifact"]});
+    for key in ["migration_hold", "migration_mediation"] {
+        if batch["proof"][key].is_object() {
+            evidence[key] = batch["proof"][key].clone();
+        }
+    }
     if batch["stage"] == "planning-checks" {
         if let Some(requests) = batch["proof"]["utility_requests"].as_object() {
             evidence["utility_requests"] = json!(requests.iter().map(|(tool, request)| (
@@ -957,6 +982,7 @@ fn required_inspections(batch: &Value, step: &str) -> Vec<String> {
                 required.extend([&member["publication_receipt"], &member["disposable_acceptance"]]);
             }
         }
+        "migration_mediation" => required.push(&batch["proof"]["migration_hold"]["report"]),
         "migrator" => required.push(&batch["proof"]["compose"]["id"]),
         "review" => required.extend([&batch["proof"]["compose"]["id"], &batch["proof"]["migrator"]["report"],
                                       &batch["proof"]["migration-source"]["id"]]),
@@ -1062,7 +1088,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         }
         return set(db, batch, "generation", "");
     }
-    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "migration-source" | "disposable-readiness" | "planning-review" | "prepare" | "disposable-runtime" | "verify" | "planning-disposable-repair" | "combined-accepting" | "acceptance-testing" | "publication-readiness" | "publish" | "promote")
+    if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "planning-migration-support" | "migration-source" | "disposable-readiness" | "planning-review" | "prepare" | "disposable-runtime" | "verify" | "planning-disposable-repair" | "combined-accepting" | "acceptance-testing" | "publication-readiness" | "publish" | "promote")
         && member_cancelled(db, &stage, batch)?
     {
         return set(db, batch, "rejected", "selected issue cancelled before production dispatch");
@@ -1081,6 +1107,36 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         match checked {
             Some((state,Some(report),Some(raw))) if state=="succeeded" => {
                 let outcome=decode(&raw)?;
+                if key == "migration_mediation" {
+                    let owner_decision: Option<String> = db.query_row(
+                        "SELECT answer FROM continuations WHERE parent=?", [&occurrence], |row| row.get(0)
+                    ).optional().map_err(internal)?;
+                    if outcome["outcome"] != "passed" && owner_decision.is_none() {
+                        if matches!(outcome["outcome"].as_str(), Some("clarification"|"blocked")) {
+                            return set(db,batch,"planning-migration-support","Migration requires an owner decision");
+                        }
+                        return set(db,batch,"rejected","migration could not be reconciled within the approved batch");
+                    }
+                    for id in std::iter::once(reference.clone()).chain(required_inspections(batch,key)) {
+                        if !inspected(db,&occurrence,&outcome,&id)? {
+                            return set(db,batch,"rejected","migration mediation did not inspect the retained evidence");
+                        }
+                    }
+                    batch["proof"]["migration_mediation"] = json!({
+                        "occurrence":occurrence,"report":report,"owner_decision":owner_decision
+                    });
+                    let next = if batch["proof"]["migration_hold"]["step"] == "repair" { "planning-repair" }
+                        else if batch["proof"]["migration_hold"]["readiness"].is_object() { "migration-baselines" }
+                        else { "planning-migration" };
+                    return set(db,batch,next,"Mediator recorded the migration correction");
+                }
+                if role == "batch-migrator.flow.v2" && matches!(outcome["outcome"].as_str(),Some("mediate"|"blocked"))
+                    && batch["proof"]["migration_hold"].is_null()
+                    && (key == "repair" || batch["proof"]["migration-baselines"]["result"]["migration_review"].is_object())
+                {
+                    batch["proof"]["migration_hold"] = json!({"occurrence":occurrence,"report":report,"step":key,"prior":reference});
+                    return set(db,batch,"planning-migration-support","Migrator requires a decision about the retained path");
+                }
                 let mut passed=outcome["outcome"]=="passed" && inspected(db,&occurrence,&outcome,&reference)?;
                 if key == "accept_combined" && role == "batch-test-acceptor.flow.v2" {
                     if outcome["outcome"] == "blocked" && inspected(db,&occurrence,&outcome,&reference)? {
@@ -1371,7 +1427,12 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         }
         "compose" => set(db,batch,"rejected","combined source needs Implementer reconciliation"),
         "prepare" if success && result["commit"] == source && result["membership_sha256"] == manifest
-            && hex(&result["artifact_sha256"], &[64]) => {
+            && hex(&result["artifact_sha256"], &[64])
+            && (!batch["proof"]["disposable-readiness"]["result"]["migration_package"].is_object()
+                || (result["migration"]["package"] == batch["proof"]["disposable-readiness"]["result"]["migration_package"]
+                    && result["migration"]["rehearsals"]["disposable"].is_string()
+                    && result["migration"]["rehearsals"]["production"].is_string())) =>
+        {
             let next = if result["component"].is_object() && batch["request"]["workflow_version"] == 4 {
                 "disposable-runtime"
             } else { "verify" };
@@ -1396,7 +1457,8 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         "verify" if success && result["commit"] == source && result["verified"] == true
             && result["membership_sha256"] == manifest
             && result["artifact_sha256"] == prepared["result"]["artifact_sha256"]
-            && result["deployment"] == prepared["id"] =>
+            && result["deployment"] == prepared["id"]
+            && result["install_proof"]["migration"] == prepared["result"]["migration"] =>
         {
             if tracked {
                 let release=&result["release"];
@@ -1438,6 +1500,17 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             } else {
                 set(db, batch, "promote", "")
             }
+        }
+        "disposable-readiness" | "prepare" if batch["proof"]["migration_hold"].is_null()
+            && batch["proof"]["migration-baselines"]["result"]["migration_review"].is_object()
+            && receipt["detail"].as_str().is_some_and(|detail| detail.starts_with("Migration planning: ")) =>
+        {
+            let baseline = &batch["proof"]["migration-baselines"]["id"];
+            let migration = decision_id(batch,"migrator",baseline.as_str().ok_or_else(missing)?);
+            let report = batch["proof"]["migrator"]["report"].clone();
+            batch["proof"]["migration_hold"] = json!({"occurrence":migration,"report":report,
+                "step":"migrator","readiness":receipt});
+            set(db,batch,"planning-migration-support","Reconcile the migration paths before disposable preparation")
         }
         "prepare" | "verify" if matches!(batch["request"]["workflow_version"].as_u64(),Some(3 | 4)) => {
             let detail = receipt["detail"].as_str().unwrap_or("disposable operation did not match the reviewed batch");
@@ -1530,6 +1603,16 @@ pub async fn advance(
         let reference=updated["proof"][prior]["id"].as_str().ok_or_else(missing)?.to_owned();
         updated["decision"]=json!({"step":key,"prior":updated["proof"][prior],
             "occurrence":decision_id(&updated,key,&reference)});
+        if key == "migration_mediation" {
+            updated["decision"]["parent"] = updated["proof"]["migration_hold"]["occurrence"].clone();
+        }
+        if matches!(key,"migrator"|"repair") && updated["proof"]["migration_mediation"].is_object()
+            && updated["proof"]["migration_hold"]["readiness"].is_null()
+            && updated["proof"]["migration_hold"]["step"] == key
+            && updated["proof"]["migration_hold"]["prior"] == reference
+        {
+            updated["decision"]["parent"] = updated["proof"]["migration_mediation"]["occurrence"].clone();
+        }
         if key == "plan_checks" && updated["proof"]["utility_parent"].is_string() {
             updated["decision"]["parent"] = updated["proof"]["utility_parent"].clone();
         }
@@ -1707,7 +1790,9 @@ pub(crate) fn decision_context(
         }
     }
     for reference in [&evidence["compose"], &evidence["recipe"]["invocation"], &evidence["migration"],
-        &evidence["migration_source"], &evidence["migration_artifact"]["invocation"]] {
+        &evidence["migration_source"], &evidence["migration_artifact"]["invocation"],
+        &evidence["migration_hold"]["readiness"]["id"],
+        &evidence["migration_hold"]["report"], &evidence["migration_mediation"]["report"]] {
         if let Some(id) = reference.as_str() {
             references.push(id.to_owned());
         }
@@ -1739,7 +1824,7 @@ pub(crate) fn decision_context(
         db.execute("INSERT OR IGNORE INTO occurrence_handoffs SELECT ?2,id FROM calls WHERE id=?1 AND state IN ('succeeded','failed')",
             params![id,occurrence]).map_err(internal)?;
     }
-    let source = if key == "repair" { Some(issue) } else { evidence["compose"].as_str() };
+    let source = if prior == "repair_conflict" { Some(issue) } else { evidence["compose"].as_str() };
     Ok(source.map(str::to_owned))
 }
 
@@ -1790,6 +1875,21 @@ pub(crate) fn acceptance_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_collision_uses_migrator_and_a_distinct_mediated_retry() {
+        let mut batch = json!({"id":"batch","stage":"planning-repair","request":{"workflow_version":4},
+            "proof":{"repair_conflict":{"id":"conflict","result":{"migration_collision":{"collisions":{}}}}}});
+        assert_eq!(decision_role(&batch), Some(("repair","batch-migrator.flow.v2","repair_conflict")));
+        let initial = decision_id(&batch,"repair","conflict");
+        batch["stage"] = json!("planning-migration-support");
+        batch["proof"]["migration_hold"] = json!({"step":"repair","report":"halt"});
+        assert_eq!(decision_role(&batch), Some(("migration_mediation",MIGRATION_MEDIATOR,"repair_conflict")));
+        batch["stage"] = json!("planning-repair");
+        batch["proof"]["migration_mediation"] = json!({"report":"decision"});
+        assert_ne!(decision_id(&batch,"repair","conflict"),initial);
+        assert_eq!(decision_role(&batch), Some(("repair","batch-migrator.flow.v2","repair_conflict")));
+    }
 
     fn test_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();

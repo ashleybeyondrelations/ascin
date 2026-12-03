@@ -3,6 +3,7 @@
   "repeat_blockers": true,
   "mediate_halts": true,
   "installed_checks": true,
+  "migration_packages": true,
   "batch_acceptance_plans": true,
   "steps": {
     "Scoper": {
@@ -59,6 +60,41 @@
       "requires": ["artifact.put.v1", "case.check.v1"],
       "passed": "Reviewer",
       "failed": "Coder"
+    },
+    "InspectMigration": {
+      "instruction": "Observe the exact reviewed schema, scripts and disposable starting release.",
+      "operation": "maintenance.inspect-migration.v1",
+      "job": "flow-deployment",
+      "input": {"publication_receipt": {"step": "Compile", "field": "id"}},
+      "match": {"build": {"step": "Compile", "field": "id"}},
+      "passed": "Migrator",
+      "same_schema": "Deploy",
+      "failed": "Mediator"
+    },
+    "Migrator": {
+      "role": "migrator.flow.v1",
+      "worker": "flow-migrator",
+      "instruction": "Inspect the disposable_migration inspection with receipt.inspect.v1 and include the inspection in your report. Compare the exact reviewed build, starting release, Git script digests and ordered forward path. Check preservation against Scoper's criteria and Tester's independent regression. Report passed with JSON containing schema_version, paths keyed by starting release with ordered migration IDs, and intent describing the data to preserve and expected behavior. If SQL or its tests need changes, describe the specific correction and preserve the diagnostics and authored artifacts in the case. Report failed for Coder to integrate a source correction, or mediate for a fixture correction, ambiguous mapping or authorization decision. Flow runs the isolated rehearsal. Do not install or change targets.",
+      "requires": ["receipt.inspect.v1"],
+      "passed": "RehearseMigration",
+      "failed": "Coder"
+    },
+    "RehearseMigration": {
+      "instruction": "Rehearse the exact reviewed migration package against a copy of the starting disposable dataset.",
+      "operation": "maintenance.rehearse-migration.v1",
+      "job": "flow-deployment",
+      "input": {
+        "publication_receipt": {"step": "Compile", "field": "id"},
+        "inspection": {"step": "InspectMigration", "field": "id"},
+        "migrator_report": {"step": "Migrator", "field": "report_id"}
+      },
+      "match": {
+        "build": {"step": "Compile", "field": "id"},
+        "inspection": {"step": "InspectMigration", "field": "id"},
+        "migrator_report": {"step": "Migrator", "field": "report_id"}
+      },
+      "passed": "Deploy",
+      "failed": "Migrator"
     },
     "Deploy": {
       "instruction": "Install the retained reviewed build on disposable and return its serving identity.",
@@ -180,7 +216,10 @@
     "Reviewer": {"Tester": ["Reviewer"], "Coder": []},
     "Coder": {"Tester": []},
     "Tester": {"Tester": []},
-    "Deployer": {"Tester": [], "Coder": []},
+    "Deployer": {"Tester": [], "Coder": [], "Migrator": []},
+    "Migrator": {"Tester": [], "Coder": []},
+    "InspectMigration": {"Deployer": [], "Coder": []},
+    "RehearseMigration": {"Migrator": [], "Coder": []},
     "Acceptor": {"Tester": [], "Coder": []}
   },
   "mediate_blocked": true

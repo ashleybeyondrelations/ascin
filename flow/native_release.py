@@ -41,22 +41,30 @@ def reviewed_candidate(operator, publication, *, allow_preflight):
                     "check":check, "build":publication, "artifact_sha256":receipt["artifact_sha256"]}
 
 
-def snapshot_input(coordinator, target, snapshot_id):
+def snapshot_input(coordinator, target, snapshot_id, *, expected=None):
+    def selection(host):
+        journal = json.loads((host/"journal.json").read_text())
+        if journal["pending"]:
+            raise TimeoutError("wait for confirmed datasets before taking a rehearsal snapshot")
+        return journal["selected"]
+    selected = selection(target)
+    if expected and any(selected[key] != expected["release" if key == "release_id" else key]
+                        for key in ("release_id","schema_version","generation","dataset_id","artifact_sha256")):
+        raise ValueError("target changed before copying the reviewed migration baseline")
     if coordinator == target:
         return None
-    control=json.loads((coordinator/"journal.json").read_text())
-    selected=json.loads((target/"journal.json").read_text())
-    if control["pending"] or selected["pending"]:
-        raise TimeoutError("wait for confirmed datasets before taking a rehearsal snapshot")
-    incoming=coordinator/"datasets"/control["selected"]["dataset_id"]/"rehearsal-inputs"
+    control = selection(coordinator)
+    incoming=coordinator/"datasets"/control["dataset_id"]/"rehearsal-inputs"
     incoming.mkdir(exist_ok=True)
     output=incoming/(snapshot_id+".sqlite")
-    source=target/"datasets"/selected["selected"]["dataset_id"]/"coordination.sqlite"
+    source=target/"datasets"/selected["dataset_id"]/"coordination.sqlite"
     if not output.exists():
         with tempfile.TemporaryDirectory(dir=incoming) as directory:
             copy=Path(directory)/"snapshot.sqlite"
             with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True)) as original, closing(sqlite3.connect(copy)) as staged:
                 original.backup(staged)
+            if selection(target) != selected or selection(coordinator) != control:
+                raise ValueError("serving selection changed while copying the migration baseline")
             try:
                 os.link(copy,output)
             except FileExistsError:

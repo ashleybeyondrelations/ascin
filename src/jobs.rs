@@ -327,15 +327,21 @@ pub(crate) fn open_with_batch_source(
         if found.is_none() && (authorized_batch_source || (owner.is_none() && matches!(request.job_type.as_str(),
             "ascin.build-release.v1" | crate::batch_jobs::JOB_TYPE)))
         {
-            found=tx.query_row("SELECT 'ascin.coordination',w.path,json_extract(b.proof,'$.source')
-                FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=? AND b.stage IN ('planning-checks','planning-migration','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-recovery','planning-disposable-repair')
+            found=tx.query_row("SELECT 'ascin.coordination',w.path,
+                    CASE WHEN b.stage='planning-migration-support' AND json_type(b.proof,'$.migration_hold.readiness')='object'
+                      THEN coalesce(json_extract(b.proof,'$.migration-source.result.base'),json_extract(b.proof,'$.source'))
+                      ELSE json_extract(b.proof,'$.source') END
+                FROM production_batches b CROSS JOIN workspace w WHERE json_extract(b.proof,'$.compose.id')=?
+                AND b.stage IN ('planning-checks','planning-migration','planning-migration-support','disposable-readiness','planning-review','prepare','verify','combined-accepting','planning-recovery','planning-disposable-repair')
                 AND json_type(b.request,'$.batch_job')='text' AND json_type(b.proof,'$.source')='text'",
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }
         if found.is_none() && authorized_batch_source {
             found = tx.query_row("SELECT 'ascin.coordination',w.path,json_extract(b.proof,'$.repair_conflict.result.checkpoint')
                 FROM production_batches b CROSS JOIN workspace w
-                WHERE b.stage='planning-repair' AND json_extract(b.proof,'$.repair_conflict.id')=?",
+                WHERE (b.stage='planning-repair' OR (b.stage='planning-migration-support'
+                    AND json_extract(b.proof,'$.migration_hold.step')='repair'))
+                  AND json_extract(b.proof,'$.repair_conflict.id')=?",
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }
         let Some((receiver, path, oid)) = found else {

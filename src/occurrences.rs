@@ -442,7 +442,9 @@ pub async fn start(
         {
             return Err(conflict("issue owner continuation required"));
         }
-        if parent["awaiting_mediator"] == true && req.role != MEDIATOR_ROLE {
+        if parent["awaiting_mediator"] == true && req.role != MEDIATOR_ROLE
+            && req.role != crate::production_batch::MIGRATION_MEDIATOR
+        {
             return Err(conflict("blocked occurrence requires mediation"));
         }
     }
@@ -596,7 +598,7 @@ pub async fn start(
                 |r| r.get(0),
             )
             .map_err(internal)?;
-        if !eligible {
+        if !eligible && !individual_migration_receipt(&tx, reference, &req.issue, &req.role)? {
             return Err(forbidden());
         }
         tx.execute(
@@ -650,6 +652,23 @@ pub async fn start(
     let _ = h.provision_wake.try_send(());
     Ok(Json(response))
 }
+fn individual_migration_receipt(db: &Connection, id: &str, issue: &str, role: &str) -> Result<bool, HttpError> {
+    if !matches!(role, "migrator.flow.v1" | "deployer.flow.v1" | "mediator.flow.v1") {
+        return Ok(false);
+    }
+    let build: Option<String> = db.query_row(
+        "SELECT json_extract(input,'$.publication_receipt') FROM calls WHERE id=?1
+         AND job='flow-deployment' AND caller='participant:flow-native-delivery'
+         AND state IN ('succeeded','failed')
+         AND tool IN ('maintenance.inspect-migration.v1','maintenance.rehearse-migration.v1')
+         AND json_type(input,'$.publication_receipt')='text'",
+        [id], |row| row.get(0),
+    ).optional().map_err(internal)?;
+    let Some(build) = build else { return Ok(false); };
+    Ok(crate::case_check::disposable_build(db, &build).map_err(internal)?
+       .is_some_and(|(owner, _)| owner == issue))
+}
+
 pub(crate) fn report_only_halt(db: &Connection, assignment: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM occurrences WHERE id=? AND json_type(request,'$.halted_occurrence')='text')",

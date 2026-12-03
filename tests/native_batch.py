@@ -1,6 +1,7 @@
 """Guarded publication and native batch handoff checks using an isolated Git remote."""
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -275,6 +276,93 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             self.assertEqual(append(args).stdout,authored.stdout)
             self.assertNotEqual(append({**args,"from_schema":2}).returncode,0)
             self.assertEqual(git(repo,"status","--porcelain"),"")
+
+    def test_colliding_schema_42_members_rehearse_from_41_and_an_applied_42(self):
+        import migration_package as migrations
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git(repo,"init","-qb","main")
+            git(repo,"config","user.name","Fixture")
+            git(repo,"config","user.email","fixture@example.invalid")
+            src = repo/"src"
+            src.mkdir()
+            (src/"baseline.sql").write_text("CREATE TABLE jobs(id INTEGER PRIMARY KEY, title TEXT);")
+            catalog = ("const MIGRATIONS: [(&str, &str); 41] = [\n" +
+                       "".join(f'    ("baseline.v{version}", include_str!("baseline.sql")),\n'
+                               for version in range(1,42)) + "];\n")
+            (src/"store.rs").write_text(catalog)
+            git(repo,"add",".")
+            git(repo,"commit","-qm","schema 41")
+            base = git(repo,"rev-parse","HEAD")
+            git(repo,"update-ref","refs/ascin/pins/"+base,base)
+            def append(commit, schema, name, sql):
+                completed = subprocess.run([HUB,"append-batch-migration",repo,repo/".git"/"migration.index"],
+                    input=json.dumps({"base":commit,"from_schema":schema,"id":name,"sql":sql}),
+                    text=True,capture_output=True,check=True)
+                return json.loads(completed.stdout)["commit"]
+            left_sql = "ALTER TABLE jobs ADD COLUMN hint TEXT; UPDATE jobs SET hint=title;"
+            right_sql = "CREATE TABLE receipts(job INTEGER PRIMARY KEY, title TEXT); INSERT INTO receipts SELECT id,title FROM jobs;"
+            left = append(base,41,"job-hint",left_sql)
+            right = append(base,41,"receipt-copy",right_sql)
+            members = [{"issue":issue,"publication":{"base":base,"commit":commit}}
+                       for issue,commit in (("hint",left),("receipt",right))]
+            review = migrations.collision_evidence(repo,members)
+            self.assertEqual(set(review["collisions"]), {"42"})
+            def compose(repairs):
+                result = subprocess.run([HUB,"compose-batch-source",repo,repo/".git"/"batch.index"],
+                    input=json.dumps({"head":left,"serving":left,"members":[[base,left],[base,right]],"repairs":repairs}),
+                    capture_output=True,text=True,check=True)
+                return json.loads(result.stdout)
+            conflict = compose([])
+            self.assertEqual(conflict["paths"], ["src/store.rs"])
+            fixed = compose([{"checkpoint":conflict["checkpoint"],
+                              "files":{"src/store.rs":git(repo,"show",left+":src/store.rs")+"\n"}}])
+            reconciled = append(fixed["commit"],42,"receipt-copy",right_sql)
+            starts = [{"release":"old","schema_version":41,"commit":base},
+                      {"release":"already-hints","schema_version":42,"commit":left}]
+            receiver = object.__new__(BatchTargets)
+            receiver.host = repo/"disposable"
+            receiver.coordinator = repo/"controller"
+            receiver.ledger = repo/"ledger"
+            (receiver.coordinator/"artifacts").mkdir(parents=True)
+            (receiver.coordinator/"artifacts"/"fixture").symlink_to(HUB)
+            (receiver.coordinator/"journal.json").write_text(
+                json.dumps({"pending":None,"selected":{"artifact_sha256":"fixture"}}))
+            receiver.git = Mock(repository=repo)
+            receiver.git.head.return_value = left
+            receiver.current = Mock(return_value=(None,starts[0]))
+            receiver.policy = {"allow_reviewed_migrations":True}
+            detected = receiver.compose("composition", {"main":left,"previous":starts[1],"members":members,
+                "repairs":[],"membership_sha256":"sealed"}, {"id":"batch","request":{"workflow_version":4},"proof":{}})
+            collision = detected["migration_collision"]
+            self.assertEqual(collision["starts"], tuple(starts))
+            self.assertEqual(collision["starting_catalogs"]["already-hints"][-1]["id"],"job-hint.v42")
+            self.assertEqual(collision["collisions"],review["collisions"])
+            package = migrations.candidate_package(repo,reconciled,43,starts)
+            paths = {"old":["job-hint.v42","receipt-copy.v43"],"already-hints":["receipt-copy.v43"]}
+            migrations.verify_plan(package, {"schema_version":43,"paths":paths,"intent":"Preserve titles and hints."})
+            migrations.verify_member_intents(package,review["members"],{
+                "hint":{"preserve":"Keep existing hints.","scripts":["job-hint.v42"]},
+                "receipt":{"preserve":"Copy existing titles.","scripts":["receipt-copy.v43"]}})
+            with self.assertRaisesRegex(ValueError,"installed migration history"):
+                migrations.candidate_package(repo,reconciled,43,
+                    [{"release":"other-schema-42","schema_version":42,"commit":right}])
+            for start in package["starts"]:
+                db = sqlite3.connect(repo/(start["release"]+".sqlite"))
+                db.executescript("CREATE TABLE jobs(id INTEGER PRIMARY KEY,title TEXT);"
+                                 "INSERT INTO jobs VALUES (1,'keep me'); PRAGMA user_version=41;")
+                if start["schema_version"] == 42:
+                    db.executescript(left_sql+" PRAGMA user_version=42; UPDATE jobs SET hint='already kept';")
+                db.close()
+                for _ in range(2):
+                    with sqlite3.connect(repo/(start["release"]+".sqlite")) as db:
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+                        for script in start["scripts"][version-start["schema_version"]:]:
+                            db.executescript(migrations.git_file(repo,reconciled,script["path"]).decode())
+                        self.assertEqual(db.execute("PRAGMA user_version").fetchone(),(43,))
+                        wanted = "already kept" if start["schema_version"] == 42 else "keep me"
+                        self.assertEqual(db.execute("SELECT title,hint FROM jobs").fetchall(),[("keep me",wanted)])
+                        self.assertEqual(db.execute("SELECT * FROM receipts").fetchall(),[(1,"keep me")])
 
     def test_isolated_disposable_reservations_survive_replay_and_keep_other_targets(self):
         import socket

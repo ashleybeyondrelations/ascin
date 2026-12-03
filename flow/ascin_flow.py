@@ -17,10 +17,20 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import handoff_rehearsal as rehearsal
 import installed_checks as installed
+import migration_package as migrations
 import originating_thread as thread
 
 
 SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
+MIGRATION_MEDIATOR = {
+    "role":"batch-migration-mediator.flow.v1", "worker":"flow-batch-migration-mediator",
+    "profile":"astra-6.2-medium.v1",
+    "instruction":"Inspect the exact prior receipt and saved Migrator report in batch_evidence.migration_hold. "
+                  "Inspect any failed readiness receipt. Decide the ordering, data mapping, or missing evidence "
+                  "within the already approved members and targets. Report passed with the precise correction "
+                  "for Migrator, or clarification with the owner's specific decision and the evidence. "
+                  "Include your receipt inspections. Preserve both member intents and all acceptance gates.",
+}
 PROGRAM_ACCEPTOR = {
     "role":"batch-test-acceptor.flow.v2", "worker":"flow-batch-test-acceptor-v2",
     "profile":"terra-6.1-high.v1",
@@ -568,7 +578,7 @@ class Flow:
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
-        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","acceptance-testing","planning-disposable-repair"))
+        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","migration-source","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","acceptance-testing","planning-disposable-repair"))
         if not batch:
             return
         if decision:=batch.get("decision"):
@@ -577,7 +587,19 @@ class Flow:
             route = next((item for item in (active, *batch_definitions()) if item and digest(item) == pinned), None)
             if route is None:
                 raise ValueError("the admitted batch requires its pinned delivery definition")
-            node = PROGRAM_ACCEPTOR if decision.get("programs") else route[decision["step"]]
+            if decision["step"] == "migration_mediation":
+                node = MIGRATION_MEDIATOR
+            else:
+                node = PROGRAM_ACCEPTOR if decision.get("programs") else route[decision["step"]]
+            migration_conflict = (decision["step"] == "repair" and batch["request"].get("workflow_version") == 4
+                                  and decision["prior"]["result"].get("migration_collision"))
+            if migration_conflict:
+                node = {**route["migrator"], "instruction":route["repair"]["instruction"] + (
+                    " Repair the colliding migration catalog or SQL only. The conflict receipt names each"
+                    " member's original migration and SHA-256, and the observed starting catalogs. Preserve"
+                    " any already applied slot and SQL bytes. Renumber only unapplied steps. Preserve both members' data"
+                    " intent and require independent review plus separate rehearsals from the observed starts."
+                    " If the data mapping is ambiguous, report blocked with the decision needed.")}
             members=[{"issue":m["issue"],"publication":m["publication_receipt"],
                       "disposable_acceptance":m["disposable_acceptance"]} for m in batch["members"]]
             context={"batch":batch["id"],"stage":decision["step"],"evidence":[],
@@ -622,6 +644,16 @@ class Flow:
                         " Use the prior receipt for both starting releases. Inspect the composed source receipt too."
                         " Use the exact migration IDs in the candidate and name the paths from both starting releases."
                     )
+                    if decision["prior"]["result"].get("migration_review"):
+                        context["instruction"] += (
+                            " If migration_review lists a collision, include member_intents mapping every"
+                            ' migration-changing issue to {"scripts":["retained-or-reconciled.vN"],'
+                            '"preserve":"expected preserved data and behavior"}. Inspect both starting catalogs.'
+                            " To append several new versions, migration_package may instead contain from_schema"
+                            " and ids (an ordered list of lowercase migration names with no version suffix)."
+                            ' Export one JSON array artifact with matching {"id":"name","sql":"SQL body;"} entries.'
+                            " Flow appends the scripts and runs independent review and both rehearsals."
+                        )
                 if decision["step"] == "test_deployer":
                     context["instruction"] += " A mechanical retry uses the booked disposable target and retained plan."
                 if decision["step"] == "installer":
@@ -636,6 +668,9 @@ class Flow:
                 context["prior"] = decision["prior"]
             body = {"issue":decision["prior"]["id"],"definition":digest(route),"parent":decision.get("parent"),
                     "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]}
+            if migration_conflict or (decision["step"] == "migrator"
+                    and decision["prior"]["result"].get("migration_review")):
+                body["mediate_blocked"] = True
             if len(body["instructions"].encode()) > 16000 and "batch_evidence" in context:
                 body["handoff_overflow"] = context.copy()
                 context.pop("batch_evidence")
@@ -706,8 +741,8 @@ class Flow:
     def disposable_owner(self):
         row=self.db.execute("""SELECT i.id FROM issues i
             WHERE i.state IN ('running','waiting')
-              AND i.stage IN ('Deploy','Verify','Acceptor','Deployer','Mediator')
-              AND EXISTS(SELECT 1 FROM steps d WHERE d.issue=i.id AND d.stage='Deploy'
+              AND i.stage IN ('InspectMigration','Migrator','RehearseMigration','Deploy','Verify','Acceptor','Deployer','Mediator')
+              AND EXISTS(SELECT 1 FROM steps d WHERE d.issue=i.id AND d.stage IN ('InspectMigration','Deploy')
                 AND d.position>coalesce((SELECT max(a.position) FROM steps a WHERE a.issue=i.id
                     AND a.stage='Acceptor' AND json_extract(a.result,'$.report.outcome') IN ('passed','failed')), -1))
             ORDER BY i.rowid LIMIT 1""").fetchone()
@@ -736,7 +771,7 @@ class Flow:
             return
         with self.db:
             self.db.execute("UPDATE issues SET touched=(SELECT max(touched)+1 FROM issues) WHERE id=?",(issue["id"],))
-        if issue["stage"] == "Deploy" and self.definition.get("batch_placement"):
+        if issue["stage"] in ("InspectMigration", "RehearseMigration", "Deploy") and self.definition.get("batch_placement"):
             if self.batch_uses_disposable or (owns_disposable and owns_disposable != issue["id"]):
                 return
         try:
@@ -799,6 +834,7 @@ class Flow:
         stage=issue["stage"]
         node=spec["steps"][stage]
         checks_enabled = spec.get("installed_checks") is True
+        managed_migration = checks_enabled and spec.get("migration_packages") and not spec.get("rehearsal_case")
         scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE and not checks_enabled
         mediator = spec.get("mediate")
         mediate_blocked = spec.get("mediate_blocked") and mediator and stage != mediator
@@ -922,6 +958,22 @@ class Flow:
                 context["instruction"] += " Correct the routing request or ask the owner for the specific decision."
             if checks_enabled:
                 self.installed_context(stage, history, latest, context, evidence)
+                if managed_migration and stage == "Reviewer":
+                    context["managed_migration_contract"] = migrations.VERSION
+                if managed_migration and stage in ("Migrator", "Deployer", mediator):
+                    inspection = latest.get("InspectMigration")
+                    if inspection and inspection["report"]["outcome"] == "passed":
+                        context["disposable_migration"] = {
+                            "inspection":inspection["id"],"baseline":inspection["observed"]["baseline"],
+                            "candidate":inspection["observed"]["candidate"]["commit"],
+                            "paths":migrations.paths(inspection["observed"]["package"]) if
+                            inspection["observed"]["changes_schema"] else {},
+                        }
+                        evidence[inspection["id"]] = {"id":inspection["id"], "tool":"maintenance.inspect-migration.v1"}
+                    for migration_stage, tool in (("InspectMigration", "inspect"), ("RehearseMigration", "rehearse")):
+                        failed = latest.get(migration_stage)
+                        if failed and failed["report"]["outcome"] == "failed":
+                            evidence[failed["id"]] = {"id":failed["id"],"tool":f"maintenance.{tool}-migration.v1"}
                 if (stage == mediator and spec.get("batch_acceptance_plans") and spec.get("batch_placement")
                         and history and history[-1]["stage"] == "Tester"
                         and any(entry.get("installed_baseline") for entry in history)):
@@ -1003,6 +1055,12 @@ class Flow:
                     prepared = latest["Compile"]["observed"]["preparation"]
                     inputs = {"publication_receipt": prepared["candidate"]["build"],
                               "publication": {**prepared["candidate"], "installed_checks": prepared["checks"]}}
+                    if managed_migration:
+                        inspection = latest["InspectMigration"]
+                        migration = {"inspection":inspection["id"]}
+                        if inspection["observed"]["changes_schema"]:
+                            migration["rehearsal"] = latest["RehearseMigration"]["id"]
+                        inputs["publication"]["migration"] = migration
                     if stage == "RehearsalTamper":
                         inputs["publication"]["rehearsal_tamper"] = True
                 else:
@@ -1048,11 +1106,19 @@ class Flow:
                     passed = (observed.get("installed_checks") == checks and observed.get("target_hub")
                               and type(observed.get("generation")) is int and observed.get("release")
                               and observed.get("publication_receipt") == checks["build"])
+                    if managed_migration:
+                        binding = body["input"]["publication"]["migration"]
+                        passed = passed and observed.get("migration_binding") == binding
+                        if "rehearsal" in binding:
+                            proof = latest["RehearseMigration"]["observed"]
+                            passed = passed and observed.get("migration_package") == {
+                                key:proof[key] for key in ("package","intent","rehearsal")}
                 else:
                     deployed = next(r["observed"] for r in reversed(history) if r["stage"] == "Deploy")
                     passed = (installed.operation_match(observed, deployed, checks) and observed["passed"]
                               and all(observed.get(key) == deployed.get(key)
-                                      for key in ("suite","schema_observation","schema_version","launcher","fresh_target")))
+                                      for key in ("suite","schema_observation","schema_version","launcher",
+                                                  "fresh_target","migration_binding","migration_package")))
                     if passed and spec.get("rehearsal_case"):
                         witness = observed.get("rehearsal") or {}
                         challenge = next(r for r in reversed(history) if r["stage"] == "RehearsalTamper")
@@ -1119,6 +1185,21 @@ class Flow:
                 if mediator and handoff_role == "Tester" and installed.unavailable_capability(reason):
                     result["mediation_resume"] = handoff_role
                     handoff_role = mediator
+        if managed_migration and stage == "InspectMigration" and outcome == "passed":
+            if observed["issue"] != issue["id"] or observed["definition"] != issue["digest"]:
+                raise ValueError("migration inspection returned a different case")
+            if not observed["changes_schema"]:
+                handoff_role = node["same_schema"]
+        if managed_migration and stage == "RehearseMigration" and outcome == "failed":
+            if any(prior["stage"] == stage and prior["report"]["outcome"] == "failed"
+                   and prior.get("observed") == result["observed"]
+                   and (json.loads(prior["report"]["detail"]).get("detail") == reason)
+                   for prior in history):
+                handoff_role = mediator
+        if managed_migration and stage == "Deploy" and outcome == "failed" and reason and reason.startswith(
+                "Migrator must resolve installed checks."):
+            # Refresh the starting release before planning a corrected migration.
+            handoff_role = "InspectMigration"
         tester_mediates = stage == "Tester" and (
             outcome == "mediate" or (outcome == "blocked" and mediate_blocked))
         if checks_enabled and (tester_mediates or (
@@ -1359,6 +1440,11 @@ class Flow:
             if observed.get("schema_observation"):
                 context["installed_schema"] = {"observed":observed["schema_observation"],
                     "serving":observed["schema_version"],"launcher":observed.get("launcher")}
+            if proof := observed.get("migration_package"):
+                context["disposable_migration_rehearsal"] = {
+                    "receipt":proof["rehearsal"],"schema_version":proof["package"]["schema_version"],
+                    "commit":proof["package"]["commit"],"intent":proof["intent"],
+                }
             if observed.get("suite"):
                 context["reviewed_release_suite"] = observed["suite"]
                 context["instruction"] += (
@@ -1522,8 +1608,11 @@ class Flow:
         with self.db:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
                             (encode(evidence), issue["id"], issue["position"]))
+            successor = node[outcome]
+            if passed and reviewed and spec.get("migration_packages") and not spec.get("rehearsal_case"):
+                successor = "InspectMigration"
             self.db.execute("UPDATE issues SET stage=?,position=position+1,state='running',detail=? WHERE id=? AND position=?",
-                            (node[outcome], detail, issue["id"], issue["position"]))
+                            (successor, detail, issue["id"], issue["position"]))
 
     def block(self,issue,reason):
         with self.db:

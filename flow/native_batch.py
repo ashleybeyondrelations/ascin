@@ -9,6 +9,7 @@ import time
 from urllib.error import HTTPError
 
 import installed_checks as installed
+import migration_package as migrations
 import originating_thread as thread
 import runtime_install as runtime
 import batch_scenario
@@ -294,6 +295,15 @@ class BatchTargets:
             raise ValueError(result.stderr.strip()[-512:])
         composition = json.loads(result.stdout) if managed else {"commit":result.stdout.strip()}
         oid(composition.get("commit", composition.get("checkpoint")))
+        if managed and self.policy.get("allow_reviewed_migrations") is True:
+            deltas = migrations.collision_evidence(self.git.repository, input["members"])
+            if composition.get("checkpoint") and deltas["collisions"]:
+                paths = {step["path"] for steps in deltas["members"].values() for step in steps}
+                if set(composition["paths"]) <= paths | {migrations.CATALOG}:
+                    _, disposable = self.current(self.host, ident)
+                    starts = (disposable,input["previous"])
+                    composition["migration_collision"] = {
+                        **deltas, "starts":starts, "starting_catalogs":self.starting_migration_catalogs(starts)}
         if any(member.get("batch_acceptance") for member in input["members"]):
             actions = self.policy.get("batch_scenario_actions", {})
             catalog = {}
@@ -324,29 +334,50 @@ class BatchTargets:
         plan = json.loads(batch["proof"]["migrator"]["outcome"]["detail"])
         package = plan["migration_package"]
         reference = batch["proof"]["migrator"]["artifact"]
-        if (not isinstance(package,dict) or set(package) != {"id","from_schema"}
-                or not isinstance(package["id"],str) or type(package["from_schema"]) is not int
-                or plan["schema_version"] != package["from_schema"]+1):
-            raise ValueError("the authored package must append one catalog version")
-        expected = package["id"] + ".v" + str(plan["schema_version"])
-        if any(not path or path[-1] != expected for path in plan["paths"].values()):
-            raise ValueError("authored migration must be the last step in every declared path")
+        if not isinstance(package,dict) or type(package.get("from_schema")) is not int:
+            raise ValueError("the authored package must name the composed starting catalog")
         job = "batch-migration-" + digest(batch["id"])[:23]
         self.open(job,"ascin.case.v1")
-        sql = self.native.read_probe_artifact(job,reference,"authored-sql","Migrator").decode()
-        # Run the installed implementation with a private alternate index. The SQL is retained, not executed here.
+        content = self.native.read_probe_artifact(job,reference,"authored-sql","Migrator").decode()
+        if set(package) == {"id","from_schema"}:
+            scripts = [{"id":package["id"],"sql":content}]
+        elif set(package) == {"ids","from_schema"} and self.policy.get("allow_reviewed_migrations") is True:
+            scripts = json.loads(content)
+            if (not isinstance(scripts,list) or not 1 <= len(scripts) <= 8
+                    or any(not isinstance(step,dict) or set(step) != {"id","sql"} for step in scripts)
+                    or [step["id"] for step in scripts] != package["ids"]):
+                raise ValueError("authored migration artifact differs from the declared ordered steps")
+        else:
+            raise ValueError("migration package must name its bounded SQL artifact and ordered catalog steps")
+        start = package["from_schema"]
+        if (any(not isinstance(step["id"],str) or not isinstance(step["sql"],str) for step in scripts)
+                or plan["schema_version"] != start+len(scripts)):
+            raise ValueError("the authored package does not match the target schema")
+        expected = [step["id"] + ".v" + str(start+i) for i,step in enumerate(scripts,1)]
+        if (not isinstance(plan.get("paths"),dict) or not plan["paths"]
+                or any(not isinstance(path,list) or path[-len(expected):] != expected
+                       for path in plan["paths"].values())):
+            raise ValueError("authored migrations must be the final ordered steps for every declared start")
+        # Stage only Git objects in a private index. The SQL runs later on copies.
         journal = read(self.coordinator/"journal.json")
         binary = self.coordinator/"artifacts"/journal["selected"]["artifact_sha256"]
         self.ledger.mkdir(parents=True,exist_ok=True)
+        source = input["source"]
+        appended = []
         with tempfile.TemporaryDirectory(dir=self.ledger,prefix="migration-source-") as directory:
-            completed = subprocess.run([binary,"append-batch-migration",self.git.repository,Path(directory)/"index"],
-                input=encode({"base":input["source"],**package,"sql":sql}),text=True,capture_output=True,timeout=60)
-        if completed.returncode:
-            raise ValueError(completed.stderr.strip()[-512:])
-        result = json.loads(completed.stdout)
-        if result["migration"] != expected or result["base"] != input["source"]:
-            raise ValueError("appended migration differs from the reported package")
-        return {**result,"artifact":reference}
+            for offset, script in enumerate(scripts):
+                completed = subprocess.run([binary,"append-batch-migration",self.git.repository,Path(directory)/"index"],
+                    input=encode({"base":source,"from_schema":start+offset,**script}),
+                    text=True,capture_output=True,timeout=60)
+                if completed.returncode:
+                    raise ValueError(completed.stderr.strip()[-512:])
+                result = json.loads(completed.stdout)
+                if result["migration"] != expected[offset] or result["base"] != source:
+                    raise ValueError("appended migration differs from the reported package")
+                appended.append({"id":result["migration"],"path":result["path"],"commit":result["commit"]})
+                source = result["commit"]
+        return {**result,"base":input["source"],"artifact":reference,
+                **({"migrations":appended} if "ids" in package else {})}
 
     def plan_path(self, batch):
         return self.ledger/identifier(batch["id"])/"plan.json"
@@ -394,15 +425,28 @@ class BatchTargets:
         except (FileNotFoundError, KeyError, TypeError, ValueError) as error:
             raise ValueError(f"confirm a launcher supporting schemas {previous_schema} and {target_schema}: {error}") from error
 
+    def starting_migration_catalogs(self, starts):
+        return {baseline["release"]:migrations.catalog(self.git.repository,baseline["commit"],baseline["schema_version"])
+                for baseline in starts}
+
     def baselines(self, ident, input, batch):
         _, disposable = self.current(self.host, ident)
-        return {"commit":input["source"], "disposable":disposable, "production":batch["proof"]["previous"]}
+        production = batch["proof"]["previous"]
+        result = {"commit":input["source"], "disposable":disposable, "production":production}
+        if self.policy.get("allow_reviewed_migrations") is True:
+            repository = self.git.repository
+            result["migration_review"] = {
+                **migrations.collision_evidence(repository,batch["members"]),
+                "target_catalog":migrations.catalog(repository,input["source"]),
+                "starting_catalogs":self.starting_migration_catalogs((disposable,production)),
+            }
+        return result
 
     def target_inputs(self, ident, batch):
         _, disposable = self.current(self.host,ident)
         production = batch["proof"]["previous"]
         migration = json.loads(batch["proof"]["migrator"]["outcome"]["detail"])
-        if (not isinstance(migration,dict) or not {"schema_version","paths","intent"} <= set(migration) <= {"schema_version","paths","intent","migration_package"}
+        if (not isinstance(migration,dict) or not {"schema_version","paths","intent"} <= set(migration) <= {"schema_version","paths","intent","migration_package","member_intents"}
                 or not isinstance(migration["intent"],str) or not migration["intent"].strip()
                 or type(migration["schema_version"]) is not int or not isinstance(migration["paths"],dict)):
             raise ValueError("Migrator must report the target schema, paths and data intent")
@@ -419,7 +463,12 @@ class BatchTargets:
             if allowed is not None and not isinstance(allowed,list):
                 raise ValueError("allowed_migrations must contain exact migration IDs")
             allowed = [*(allowed or []),authored]
-        if allowed is not None:
+        if managed and self.policy.get("allow_reviewed_migrations") is True:
+            review = batch["proof"]["migration-baselines"]["result"].get("migration_review")
+            if review is None:
+                raise ValueError("reviewed migration mode requires the exact observed catalog receipts")
+            schema, paths = migration["schema_version"], migration["paths"]
+        elif allowed is not None:
             if not isinstance(allowed, list) or any(not isinstance(item, str) for item in allowed):
                 raise ValueError("allowed_migrations must contain exact migration IDs")
             schema, paths = migration["schema_version"], migration["paths"]
@@ -555,7 +604,23 @@ class BatchTargets:
         return evidence
 
     def readiness(self, ident, input, batch):
-        disposable, schema, paths = self.target_inputs(ident, batch)
+        migration_package = None
+        review = batch["proof"].get("migration-baselines", {}).get("result", {}).get("migration_review")
+        try:
+            disposable, schema, paths = self.target_inputs(ident, batch)
+            if self.policy.get("allow_reviewed_migrations") is True and review is not None:
+                package = migrations.candidate_package(self.git.repository,input["source"],schema,
+                                                       [disposable,batch["proof"]["previous"]])
+                plan = json.loads(batch["proof"]["migrator"]["outcome"]["detail"])
+                migrations.verify_plan(package,plan)
+                intents = plan.get("member_intents", {})
+                if review["collisions"]:
+                    migrations.verify_member_intents(package, review["members"], intents)
+                migration_package = {**package,"intent":plan["intent"],"member_intents":intents}
+        except ValueError as error:
+            if review is not None:
+                raise ValueError("Migration planning: " + str(error)) from error
+            raise
         combined = batch["proof"]["plan_checks"]["recipe"]
         if self.native.disposable is None:
             raise ValueError("batch recipes require the enrolled disposable acceptance runner")
@@ -632,6 +697,7 @@ class BatchTargets:
                 "flow_runtime":component,
                 "combined_recipe":combined,"recipes":recipes,"disposable":disposable,
                 "schema_version":schema,"migration_paths":paths,"runner_policy_sha256":digest(reads),
+                **({"migration_package":migration_package} if migration_package else {}),
                 **({"program_policy_sha256":digest(self.program_policy())} if programs else {})}
 
     def prepare(self, ident, input, batch):
@@ -655,7 +721,9 @@ class BatchTargets:
                 recipes = {}
                 component = None
             production = proof["previous"]
-            prefix = "batch-"+digest(batch["id"])[:23]
+            migration_retry = proof.get("migration_mediation", {}).get("report")
+            preparation = [batch["id"],migration_retry] if migration_retry else batch["id"]
+            prefix = "batch-"+digest(preparation)[:23]
             build_job, test_job, stage_job = (prefix+"-"+name for name in ("build","check","stage"))
             for job in (build_job,test_job):
                 opened=self.open(job,"ascin_maintenance_batch",batch["proof"]["compose"]["id"])
@@ -687,16 +755,30 @@ class BatchTargets:
                      "compatible_from_schemas":[schema] if schema==current else [],"migrations":migrations})
                 self.reusable(release+"-validate",test_job,"release.validate.v1",{"release_id":release})
                 inputs={"release_id":release}
-                snapshot=self.snapshot(release,host)
-                if snapshot:
-                    inputs["snapshot"]=snapshot
-                rehearsal=self.reusable(release+"-rehearse",test_job,"migration.rehearse.v1",inputs)
+                reviewed_migration = batch.get("request",{}).get("workflow_version") in (2,3,4) and approved.get("migration_package")
+                try:
+                    if reviewed_migration:
+                        snapshot=snapshot_input(self.coordinator,host,release,expected=baseline)
+                    else:
+                        snapshot=self.snapshot(release,host)
+                    if snapshot:
+                        inputs["snapshot"]=snapshot
+                    rehearsal=self.reusable(release+"-rehearse",test_job,"migration.rehearse.v1",inputs)
+                except ValueError as error:
+                    if reviewed_migration:
+                        raise ValueError("Migration planning: " + str(error)) from error
+                    raise
                 stage=self.reusable(release+"-stage",stage_job,"release.stage.v1",{"publication":release})["result"]
                 if not stage["artifact_sha256"]==built["artifact_sha256"]==rehearsal["result"]["artifact_sha256"]:
                     raise ValueError("staged targets did not retain the one checked executable")
                 expected={"from_schema":current,"to_schema":schema,"applied_migrations":migrations}
                 if rehearsal["result"]["migration"]!=expected:
                     raise ValueError("observed migration steps differ from the approved release path")
+                if (batch.get("request",{}).get("workflow_version") in (2,3,4)
+                        and approved.get("migration_package") and schema != current
+                        and (rehearsal["result"]["previous_release"] != baseline["release"]
+                             or rehearsal["result"]["recovery"]["strategy"] != approved["migration_package"]["recovery"])):
+                    raise ValueError("migration rehearsal differs from the reviewed starting release or recovery")
                 stages[side] = {"stage":{**stage,"schema_version":schema},
                                 "baseline":baseline,"rehearsal":rehearsal["id"]}
             build_dataset=read(self.coordinator/"journal.json")["selected"]["dataset_id"]
@@ -707,6 +789,8 @@ class BatchTargets:
             if component:
                 plan["flow_runtime"] = component
             if recipes:
+                if approved.get("migration_package"):
+                    plan["migration_package"] = approved["migration_package"]
                 plan["recipes"]=recipes
                 plan["launchers"]=approved["launchers"]
                 plan["runner_policy_sha256"]=approved["runner_policy_sha256"]
@@ -728,6 +812,9 @@ class BatchTargets:
         selected=self.install(plan.get("activation",ident),target["stage"],target["baseline"])
         result = {"commit":plan["source"],"artifact_sha256":plan["artifact_sha256"],
                   "membership_sha256":plan["membership_sha256"],"selected":selected}
+        if package := plan.get("migration_package"):
+            result["migration"] = {"package":package, "rehearsals":{
+                side:target["rehearsal"] for side,target in plan["targets"].items()}}
         if "flow_runtime" in plan:
             result["component"] = plan["flow_runtime"]
         return result
@@ -862,6 +949,9 @@ class BatchTargets:
         release={"release_id":stage["publication"],"manifest_sha256":stage["manifest_sha256"]}
         install_proof={**selected,"combined_observations":combined,
                        "rehearsal":plan["targets"]["disposable"]["rehearsal"]}
+        if package := plan.get("migration_package"):
+            install_proof["migration"] = {"package":package, "rehearsals":{
+                side:target["rehearsal"] for side,target in plan["targets"].items()}}
         verified={"commit":input["source"],"artifact_sha256":plan["artifact_sha256"],
                   "membership_sha256":input["membership_sha256"],"verified":True,"deployment":input["deployment"],
                   "release":release,"install_proof":install_proof,"member_results":results}

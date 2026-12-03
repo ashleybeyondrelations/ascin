@@ -270,6 +270,94 @@ class TestBatchFlow(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_individual_schema_change_requires_a_managed_migration_receipt(self):
+        route = json.loads((PROJECT / "flow/patch-maintenance.json").read_text())
+        commit = "a"*40
+        artifact = "b"*64
+        definition = digest(route)
+        candidate = {"commit":commit,"check":"review","build":"build","artifact_sha256":artifact}
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as root:
+                db = open_store(Path(root)/"flow.sqlite")
+                self.addCleanup(db.close)
+                inspection = {"issue":"case","definition":definition,"build":"build",
+                              "baseline":{"release":"schema-41","schema_version":41},
+                              "candidate":{"commit":commit},"changes_schema":changed}
+                if changed:
+                    inspection["package"] = {"schema_version":42,
+                        "starts":[{"release":"schema-41","scripts":[{"id":"custody.v42"}]}]}
+                checks = {"issue":"case","build":"build","definition":definition}
+                compile_step = {"stage":"Compile","id":"build","exports":[],
+                    "observed":{"preparation":{"candidate":candidate,"checks":checks},"artifact_sha256":artifact},
+                    "report":{"outcome":"passed","detail":"Reviewed build."}}
+                with db:
+                    db.execute("""INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail)
+                        VALUES('case','job','Update the data model.',?,?,'InspectMigration',1,'running','')""",
+                        (encode(route),definition))
+                    db.execute("INSERT INTO steps VALUES ('case',0,'Compile','{}',?)",(encode(compile_step),))
+                recorded = {}
+                def call(method,path,body=None):
+                    ident = path.rsplit("/",1)[1]
+                    if path.startswith("/occurrences/"):
+                        if method == "GET":
+                            return {"awaiting_owner":False,"continuation":None}
+                        recorded["migrator"] = body
+                        return {"id":ident,"state":"succeeded","report_id":"migrator-report",
+                                "report":{"outcome":"passed","detail":"{}"},
+                                "exports":[{"id":"inspection-read","tool":"receipt.inspect.v1"}]}
+                    tool = body["tool"]
+                    recorded[tool] = (ident,body)
+                    if tool == "maintenance.inspect-migration.v1":
+                        return {"state":"succeeded","result":inspection}
+                    if tool == "maintenance.rehearse-migration.v1":
+                        return {"state":"succeeded","result":{"build":"build","migrator_report":"migrator-report",
+                                            "inspection":recorded["maintenance.inspect-migration.v1"][0]}}
+                    if tool == "maintenance.deploy.v1":
+                        return {"state":"remote-queued"}
+                    raise AssertionError(tool)
+                core = Mock()
+                core.call.side_effect = call
+                flow = Flow(db,core,None,route,core)
+                def current():
+                    return db.execute("SELECT * FROM issues WHERE id='case'").fetchone()
+                flow.advance(current())
+                inspected = recorded["maintenance.inspect-migration.v1"][0]
+                if changed:
+                    self.assertEqual(current()["stage"],"Migrator")
+                    flow.advance(current())
+                    self.assertEqual(recorded["migrator"]["evidence"], [inspected])
+                    self.assertEqual(current()["stage"],"RehearseMigration")
+                    flow.advance(current())
+                    rehearse, request = recorded["maintenance.rehearse-migration.v1"]
+                    self.assertEqual(request["input"], {"publication_receipt":"build","inspection":inspected,
+                                                       "migrator_report":"migrator-report"})
+                else:
+                    self.assertNotIn("migrator", recorded)
+                self.assertEqual(current()["stage"],"Deploy")
+                flow.advance(current())
+                deploy = core.call.call_args.args[2]["input"]["publication"]
+                self.assertEqual(deploy["migration"], {"inspection":inspected,
+                    **({"rehearsal":rehearse} if changed else {})})
+
+    def test_rehearsal_cannot_be_reused_for_a_different_disposable_start(self):
+        native = object.__new__(NativeTargets)
+        native.disposable = Mock()
+        candidate = {"commit":"a"*40}
+        inspected = {"build":"build","changes_schema":True,"baseline":{"release":"before","generation":5},
+                     "package":{"commit":candidate["commit"],"starts":[{"release":"before"}]}}
+        rehearsal = {"inspection":"inspect","build":"build","package":inspected["package"],
+                     "rehearsal":"copied-migration"}
+        native.disposable.migration_inspection.return_value = inspected
+        native.receipt = Mock(side_effect=lambda ident, _: {"inspect":inspected,"rehearsed":rehearsal}[ident])
+        binding = {"inspection":"inspect","rehearsal":"rehearsed"}
+        self.assertEqual(native.deployment_migration(binding,True,{},candidate,"build"),rehearsal)
+        native.disposable.migration_inspection.return_value = {
+            **inspected,"baseline":{**inspected["baseline"],"generation":6}}
+        with self.assertRaisesRegex(ValueError,"baseline changed"):
+            native.deployment_migration(binding,True,{},candidate,"build")
+        with self.assertRaisesRegex(ValueError,"package is missing"):
+            native.deployment_migration(None,True,{},candidate,"build")
+
     def test_coder_without_a_failure_route_sends_fixture_evidence_to_mediator(self):
         route = json.loads((PROJECT / "flow/patch-maintenance.json").read_text())
         del route["installed_checks"]

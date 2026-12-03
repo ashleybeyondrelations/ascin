@@ -324,6 +324,7 @@ fn compose_with_installed(
         let mut repairs = managed_repairs.unwrap_or_default().iter();
         check_pin(repo, selected)?;
         checked(context().args(["read-tree", selected]).output()?)?;
+        let serving = installed.map(|(_, commit)| commit).unwrap_or(selected);
         let installed=installed.map(|(base,commit)| (base,commit,true));
         let deltas=installed.into_iter().chain(members.iter().map(|(base,commit)| (base.as_str(),commit.as_str(),false)));
         for (base, commit, production_only) in deltas {
@@ -331,6 +332,13 @@ fn compose_with_installed(
             check_pin(repo, commit)?;
             if !production_only && run(repo, &["rev-parse", &format!("{commit}^")])? != base {
                 return Err("reviewed commit does not have its recorded base as parent".into());
+            }
+            // A reviewed member already in the selected history has no delta left to publish.
+            // Keep it in the acceptance set, including when its migration is already applied.
+            if managed_repairs.is_some() && !production_only
+                && (covers(repo, selected, commit)? || covers(repo, serving, commit)?)
+            {
+                continue;
             }
             let patch = command(repo)
                 .args(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base, commit, "--"])

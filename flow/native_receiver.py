@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from fresh_disposable import Pool
 import handoff_rehearsal as rehearsal
 import installed_checks as installed
+import migration_package as migrations
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
 from native_release import invoke, prepare, reviewed_candidate, reviewed_schema, snapshot_input
 
@@ -260,7 +261,71 @@ class DisposablePreparation:
                                       ("releases",evidence+".json",evidence)):
             deliver_staged_file(self.production, self.staging, host, folder, name, checksum)
 
-    def package(self, directory, publication, receipt, issue, *, attempt=None, checks=None, raw_recipe=None):
+    def migration_inspection(self, publication, candidate, case):
+        journal = read(self.host/"journal.json")
+        selected = journal["selected"]
+        if journal["pending"] or not selected:
+            raise TimeoutError("waiting for a confirmed disposable migration baseline")
+        if (selected["host_id"], journal["hub_id"]) != (self.policy["host_id"], self.policy["hub_id"]):
+            raise ValueError("migration baseline differs from the enrolled disposable")
+        baseline = {key:selected[key] for key in ("schema_version","generation","artifact_sha256","dataset_id")}
+        baseline["release"] = selected["release_id"]
+        baseline["commit"] = selected.get("commit")
+        schema = reviewed_schema(self.clients[0], publication, candidate)
+        target = schema["schema_version"]
+        if target < baseline["schema_version"]:
+            raise ValueError("the reviewed build would downgrade the disposable schema")
+        release = self.clients[0].call("GET", "/releases/" + identifier(baseline["release"]))
+        manifest = release["manifest"]
+        if (manifest["artifact_sha256"],manifest["schema_version"],release["manifest_sha256"]) != (
+                baseline["artifact_sha256"],baseline["schema_version"],selected["manifest_sha256"]):
+            raise ValueError("confirmed disposable selection differs from its published release")
+        baseline["commit"] = manifest["source"]["commit"]
+        repository = read(self.host/"host.json")["repository"]
+        package = migrations.candidate_package(repository, candidate["commit"], target, [baseline])
+        start, = package["starts"]
+        expected = [step["id"] for step in start["scripts"]]
+        if schema["migration_catalog"] != [*start["applied"], *expected]:
+            raise ValueError("Git migration scripts differ from the reviewed executable catalog")
+        if expected and self.policy.get("allow_reviewed_migrations") is not True and not set(expected) <= set(
+                self.policy.get("allowed_migrations", [])):
+            raise ValueError("the disposable receiver has not enrolled the reviewed migration operations")
+        return {"issue":case["issue"], "definition":case["definition"], "build":publication,
+                "candidate":schema, "baseline":baseline, "changes_schema":bool(expected),
+                **({"package":package} if expected else {})}
+
+    def rehearse_migration(self, publication, inspection, plan, attempt):
+        package = inspection["package"]
+        migrations.verify_plan(package, plan)
+        baseline = inspection["baseline"]
+        snapshot = snapshot_input(self.production,self.host,
+            "individual-"+digest([publication,baseline["release"],baseline["generation"],attempt])[:28],
+            expected=baseline)
+        path = migrations.paths(package)[baseline["release"]]
+        try:
+            stage = prepare(*self.clients,publication,package["schema_version"],baseline,
+                            attempt=attempt,migrations=path,snapshot=snapshot)
+        except RuntimeError as error:
+            raise installed.HandoffError("Migrator", str(error)) from error
+        release = self.clients[0].call("GET", "/releases/" + identifier(stage["publication"]))
+        manifest = release["manifest"]
+        expected = {"from_schema":baseline["schema_version"],"to_schema":package["schema_version"],
+                    "applied_migrations":path}
+        evidence = next((item for item in reversed(release["rehearsals"])
+            if item["state"] == "succeeded"
+            and item["evidence"]["manifest_sha256"] == release["manifest_sha256"]
+            and item["evidence"]["artifact_sha256"] == inspection["candidate"]["artifact_sha256"]
+            and item["evidence"]["previous_release"] == baseline["release"]
+            and item["evidence"]["migration"] == expected
+            and (not snapshot or item["evidence"]["snapshot"] == snapshot+".sqlite")
+            and item["evidence"]["recovery"]["strategy"] == package["recovery"]), None)
+        if (not evidence or manifest["source"]["commit"] != package["commit"]
+                or stage["commit"] != package["commit"] or stage["artifact_sha256"] != manifest["artifact_sha256"]):
+            raise ValueError("the migration did not retain a rehearsal bound to this build and starting dataset")
+        return {"package":package, "intent":plan["intent"], "rehearsal":evidence["invocation"], "stage":stage}
+
+    def package(self, directory, publication, receipt, issue, *, attempt=None, checks=None, raw_recipe=None,
+                migration=None, migration_link=None):
         config = self.policy
         journal = read(self.host/"journal.json")
         previous = journal["selected"]
@@ -279,7 +344,7 @@ class DisposablePreparation:
             migrations = requests = None
             if not fresh and schema < previous["schema_version"]:
                 raise installed.HandoffError("Deployer", "The reviewed build would downgrade the disposable schema.")
-            if not fresh and schema != previous["schema_version"]:
+            if not fresh and schema != previous["schema_version"] and migration is None:
                 paths = config.get("migration_paths", {})
                 migrations = paths.get(previous["release_id"])
                 if migrations is None:
@@ -311,13 +376,15 @@ class DisposablePreparation:
         if not receipt.get("build") or not re.fullmatch(r"[0-9a-f]{64}", artifact):
             raise ValueError("expected the retained preflight artifact digest")
         snapshot=None
-        if changes_schema:
+        if changes_schema and migration is None:
             snapshot=snapshot_input(self.production,self.host,
                                     "individual-"+digest([publication,previous["release_id"],previous["generation"]])[:28])
         host, database_sha = self.host,None
         try:
             if fresh:
                 stage,database_sha,host = self.fresh_package(issue,publication,receipt,schema,previous)
+            elif migration:
+                stage = migration["stage"].copy()
             else:
                 options = {"attempt":attempt} if attempt else {}
                 if migrations:
@@ -336,9 +403,12 @@ class DisposablePreparation:
                 stage["launcher"] = prepare_disposable_launcher(self.clients[0], self.host, self.staging,
                     self.key, publication, receipt["commit"], previous["schema_version"], schema,
                     controller=self.production)
+        if migration:
+            stage["migration_package"] = {key:migration[key] for key in ("package","intent","rehearsal")}
         self.transfer_staged(stage,host)
+        transaction = [publication,migration_link] if migration_link else publication
         signed = {
-            "version": 1, "action": "activate", "transaction_id": "test-" + digest(publication)[:40],
+            "version": 1, "action": "activate", "transaction_id": "test-" + digest(transaction)[:40],
             "host_id": config["host_id"], "hub_id": config["hub_id"],
             "expected_generation": previous["generation"], "release_id": stage["publication"],
             "manifest_sha256": stage["manifest_sha256"], "release_evidence_sha256": stage["release_evidence_sha256"],
@@ -459,6 +529,60 @@ class NativeTargets:
         if recovery is not None and recovery.get("host") != host:
             recovery.update(host=host, before=self.deployment_snapshot(host))
 
+    def migration_case(self, work):
+        if self.disposable is None or work["job"] != "flow-deployment":
+            raise ValueError("migration preparation requires the enrolled disposable delivery job")
+        publication = identifier(work["input"]["publication_receipt"])
+        record, candidate = reviewed_candidate(self.core, publication, allow_preflight=True)
+        case = self.occurrence(record)
+        if (case.get("role") != "reviewer.flow.v1" or case["state"] != "succeeded"
+                or case["report"]["outcome"] != "passed"):
+            raise ValueError("migration preparation requires this case's independent reviewed build")
+        return publication, candidate, case
+
+    def prepare_migration(self, work):
+        publication, candidate, case = self.migration_case(work)
+        observed = self.disposable.migration_inspection(publication,candidate,case)
+        if work["tool"] == "maintenance.inspect-migration.v1":
+            return observed
+        inputs = work["input"]
+        inspection = self.receipt(inputs["inspection"], "maintenance.inspect-migration.v1")
+        if not observed["changes_schema"] or observed != inspection:
+            raise ValueError("disposable starting release or reviewed candidate changed after migration inspection")
+        report = self.record(inputs["migrator_report"], "case.report.v1")
+        occurrence = self.occurrence(report)
+        instructions = json.loads(self.core.call("GET", "/assignments/" + identifier(occurrence["id"]))["instructions"])
+        if (occurrence["role"] != "migrator.flow.v1" or occurrence["issue"] != case["issue"]
+                or occurrence["definition"] != case["definition"] or occurrence["state"] != "succeeded"
+                or occurrence["report_id"] != report["id"] or report["result"]["outcome"] != "passed"
+                or instructions["disposable_migration"]["inspection"] != inputs["inspection"]):
+            raise ValueError("expected this case's settled migration plan for the inspected candidate")
+        for export in occurrence["exports"]:
+            if export["tool"] == "receipt.inspect.v1" and export["result"]["id"] == inputs["inspection"]:
+                plan = json.loads(report["result"]["detail"])
+                return {"inspection":inputs["inspection"], "migrator_report":report["id"], "build":publication,
+                        **self.disposable.rehearse_migration(publication,inspection,plan,work["id"])}
+        raise ValueError("Migrator did not inspect the exact migration receipt")
+
+    def deployment_migration(self, supplied, required, origin, candidate, publication):
+        if supplied is None and not required:
+            return None
+        if not isinstance(supplied, dict) or not {"inspection"} <= supplied.keys() <= {"inspection","rehearsal"}:
+            raise installed.HandoffError("Migrator", "The inspected disposable migration package is missing.")
+        inspection = self.receipt(supplied["inspection"], "maintenance.inspect-migration.v1")
+        current = self.disposable.migration_inspection(publication, candidate, origin)
+        if current != inspection:
+            raise installed.HandoffError("Migrator", "The disposable baseline changed after migration planning.")
+        if not current["changes_schema"]:
+            if "rehearsal" in supplied:
+                raise ValueError("same-schema delivery must use its inspected build without a migration")
+            return None
+        rehearsal = self.receipt(supplied.get("rehearsal"), "maintenance.rehearse-migration.v1")
+        if (rehearsal["inspection"] != supplied["inspection"] or rehearsal["build"] != publication
+                or rehearsal["package"] != current["package"]):
+            raise installed.HandoffError("Migrator", "Rehearsal differs from the reviewed build or starting release.")
+        return rehearsal
+
     def deploy(self, work, target, host, recovery=None):
         inputs=work["input"]
         publication_id=identifier(inputs["publication_receipt"])
@@ -466,13 +590,14 @@ class NativeTargets:
         supplied = inputs["publication"]
         checks = supplied.get("installed_checks")
         tamper = supplied.get("rehearsal_tamper", False)
+        migration_link = supplied.get("migration")
         if publication != {key: value for key, value in supplied.items()
-                           if key not in ("installed_checks", "rehearsal_tamper")}:
+                           if key not in ("installed_checks", "rehearsal_tamper", "migration")}:
             raise ValueError("publication differs from the reviewed case receipt")
-        directory = self.approvals / publication_id
+        directory = self.deployment_directory(publication_id, migration_link)
         if target == "disposable":
             origin = self.occurrence(publication_record)
-            self.approved_checks(work, host, origin, publication, checks)
+            migration_required = self.approved_checks(work, host, origin, publication, checks)
             if tamper is not False:
                 if tamper is not True or not checks or checks.get("batch_acceptance") or self.rehearsal is None:
                     raise installed.HandoffError("Deployer", "Tamper challenge requires the enrolled disposable rehearsal.")
@@ -485,11 +610,14 @@ class NativeTargets:
                     read_job = self.probe_job(work)
                     raw = self.read_probe_artifact(read_job, checks["recipe"], "recipe", "Reviewer")
                     installed.decode_recipe(raw, checks["recipe"], self.disposable.installed_reads)
+                migration = self.deployment_migration(migration_link, migration_required,
+                                                      origin, publication, publication_id)
                 self.disposable.package(directory, publication_id, publication, origin["issue"], attempt=work["id"],
-                                        checks=checks, raw_recipe=raw)
+                                        checks=checks, raw_recipe=raw, migration=migration,
+                                        migration_link=migration_link)
             if checks:
                 self.packaged_checks(directory, checks)
-        elif checks is not None or tamper is not False:
+        elif checks is not None or tamper is not False or migration_link is not None:
             raise ValueError("case recipes are limited to disposable delivery")
         stage=read(directory/"stage.json")
         if stage.get("fresh_target"):
@@ -578,6 +706,10 @@ class NativeTargets:
                 if stage.get("launcher"):
                     result["launcher"] = stage["launcher"]
                 result["schema_version"] = state["schema_version"]
+            if migration_link:
+                result["migration_binding"] = migration_link
+            if stage.get("migration_package"):
+                result["migration_package"] = stage["migration_package"]
             if stage.get("fresh_target"):
                 result["fresh_target"] = stage["fresh_target"]
                 enrollment = self.disposable.installed_reads.get(installed.MANAGED_HINTS)
@@ -772,6 +904,8 @@ class NativeTargets:
                 raise installed.HandoffError("Reviewer", "Review assignment has malformed installed-check instructions.") from error
             if not isinstance(instructions, dict):
                 raise installed.HandoffError("Reviewer", "Review assignment is missing a pinned case context.")
+            if "managed_migration_contract" in instructions and instructions["managed_migration_contract"] != migrations.VERSION:
+                raise installed.HandoffError("Reviewer", "Review names an unsupported migration contract.")
             requires_recipe = "installed_check_contract" in instructions
             if requires_recipe and instructions["installed_check_contract"] != installed.SCHEMA:
                 raise installed.HandoffError("Reviewer", "Review assignment names an unsupported installed-check contract.")
@@ -825,6 +959,7 @@ class NativeTargets:
         if (binding != expected or reviewed["check"] != publication["check"]
                 or any(publication[key] != value for key, value in candidate.items())):
             raise installed.HandoffError("Reviewer", "Binding differs from the approved recipe, exact check, build or disposable target.")
+        return instructions.get("managed_migration_contract") == migrations.VERSION
 
     def packaged_checks(self, directory, checks):
         try:
@@ -1008,10 +1143,14 @@ class NativeTargets:
             result["probe_result"] = stored["result"]
         return result
 
+    def deployment_directory(self, publication, binding):
+        publication = identifier(publication)
+        return self.approvals / (publication if binding is None else "migration-" + digest([publication,binding])[:48])
+
     def observe(self, work, target, host, recovery=None):
         tool="maintenance.promote.v1" if target=="production" else "maintenance.deploy.v1"
         deployed=self.receipt(work["input"]["deployment_receipt"],tool)
-        directory = self.approvals / identifier(deployed["publication_receipt"])
+        directory = self.deployment_directory(deployed["publication_receipt"], deployed.get("migration_binding"))
         case = candidate = None
         if target == "disposable":
             record, candidate = reviewed_candidate(self.core, deployed["publication_receipt"], allow_preflight=True)
@@ -1120,6 +1259,8 @@ class NativeTargets:
         return {"issue":checks["issue"],"slot":deployment["fresh_target"],"released":True}
 
     def run(self, work, recovery=None):
+        if work["tool"] in ("maintenance.inspect-migration.v1", "maintenance.rehearse-migration.v1"):
+            return self.prepare_migration(work)
         if work["tool"] == "maintenance.release-disposable.v1":
             return self.release_fresh(work)
         if work["tool"].startswith("maintenance.batch-"):
