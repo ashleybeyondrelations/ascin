@@ -65,7 +65,13 @@ def perform(context):
         assert decisions[0]=="The expected count is two."
         artifacts=[r["result"] for r in evidence if r["tool"]=="artifact.put.v1"]
         checked=yield task("case.check.v1",{"regression":artifacts[0],"patch":artifacts[-1]})
-        yield report("passed" if checked["result"]["passed"] else "failed","Independent regression checked.",[checked])
+        if checked["result"]["passed"]:
+            yield report("passed","Independent regression checked.",[checked])
+        else:
+            finding = "The reviewed count still differs." if "Reviewer" in context["history"] else "Incorrect count."
+            detail = {"blocker":{"operation":"case.check.v1","prerequisite":"expected-count",
+                                 "recovery":"correct-count"},"finding":finding}
+            yield report("failed",json.dumps(detail),[checked])
     elif stage=="Repair":
         assert "E0308" in context["compile_diagnostic"], context
         regression=next(r["result"] for r in evidence if r["tool"]=="artifact.put.v1")

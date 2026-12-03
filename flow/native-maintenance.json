@@ -1,5 +1,6 @@
 {
   "first": "Scoper",
+  "repeat_blockers": true,
   "steps": {
     "Scoper": {
       "role": "scoper.flow.v1",

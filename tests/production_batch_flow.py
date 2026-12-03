@@ -62,6 +62,29 @@ class TestBatchFlow(unittest.TestCase):
         self.assertEqual(context["handoff_overflow"],"occ-acceptance")
         self.assertLessEqual(len(encode(context).encode()),16000)
 
+    def test_reexported_supplemental_regression_stays_source_evidence(self):
+        from installed_checks import HandoffError
+
+        original = {"invocation":"original","sha256":"a"*64,"size":12}
+        supplemental = {"invocation":"supplement","sha256":"b"*64,"size":12}
+        previous = {"id":"tester-one","installed_baseline":{"regression":original},
+                    "exports":[{"id":"check","tool":"case.check.v1","result":{"regression":supplemental}}]}
+        plan = {"mediator":{"report":"mediator-report"},"plan":{"assertions":["installed-behavior"]}}
+        history = [previous, {"batch_acceptance":plan}]
+        copy = {**supplemental,"invocation":"supplement-copy"}
+        program = {"invocation":"installed-program","sha256":"c"*64,"size":12}
+        result = {"exports":[{"id":ref["invocation"],"tool":"artifact.put.v1","result":ref}
+                             for ref in (copy, program)],
+                  "report":{"outcome":"passed","detail":"The existing regression is ready."}}
+        Flow.settle_installed_stage("Tester", history, result)
+        self.assertNotIn("program", result["installed_tester"]["batch_acceptance"])
+        result["report"]["detail"] = json.dumps({"program":copy["invocation"]})
+        with self.assertRaisesRegex(HandoffError,"separately from source regressions"):
+            Flow.settle_installed_stage("Tester", history, result)
+        result["report"]["detail"] = json.dumps({"program":program["invocation"]})
+        Flow.settle_installed_stage("Tester", history, result)
+        self.assertEqual(result["installed_tester"]["batch_acceptance"]["program"],program)
+
     def test_handoff_compacts_with_full_report_references_and_preserves_owner_decision(self):
         from ascin_flow import compact_handoff, encode
         earlier = {"stage":"Reviewer","report_id":"review-report"}

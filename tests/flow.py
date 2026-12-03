@@ -301,8 +301,15 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             failures=[r for r in history if r["report"]["outcome"]=="failed"]
             if len(failures)==2 and status=="waiting" and stage=="Coder":
                 path="/occurrences/"+failures[-1]["id"]+"/continue"
+                gate = admin.call("GET","/occurrences/"+failures[-1]["id"])
+                assert gate["repeated_blocker"]["previous_report"] == failures[0]["report_id"]
+                assert gate["repeated_blocker"]["report"] == failures[-1]["report_id"]
+                assert failures[0]["report"]["detail"] != failures[-1]["report"]["detail"]
                 reject(403,lambda:flow_client.call("PUT",path,"Continue after two failed reviews."))
                 owner.call("PUT",path,"Continue after two failed reviews.")
+                owner.call("PUT",path,"Continue after two failed reviews.")
+                decided = admin.call("GET","/occurrences/"+failures[-1]["id"])
+                assert not decided["awaiting_owner"] and decided["repeated_blocker"] == gate["repeated_blocker"]
             if stage=="Reviewer" and not stopped:
                 if patch_only:
                     (repo/"integration-only.txt").write_text("Independent work on main.\n")

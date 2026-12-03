@@ -5,6 +5,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -129,6 +130,23 @@ def mediator_addenda(definition, history):
         for entry in history
         if entry["stage"] == mediator and entry["report"]["outcome"] == "passed"
     ]
+
+
+def recovery_for(history, mediator):
+    """Select the settled failure a corrective assignment was dispatched to address."""
+    entry = next((item for item in reversed(history) if item["stage"] != mediator), None)
+    if not entry or entry["report"]["outcome"] not in ("failed", "blocked") or not entry.get("report_id"):
+        return None
+    try:
+        detail = json.loads(entry["report"]["detail"])
+    except (TypeError, ValueError):
+        return None
+    key = detail.get("blocker") if isinstance(detail, dict) else None
+    if (isinstance(key, dict) and set(key) == {"operation", "prerequisite", "recovery"}
+            and all(isinstance(value, str) and re.fullmatch(r"[a-z0-9._:/-]{1,128}", value)
+                    for value in key.values())):
+        return {"report":entry["report_id"], **key}
+    return None
 
 
 def mediation_route(spec, history, result):
@@ -336,6 +354,8 @@ class Flow:
                            (issue, gate)).fetchone():
             return
         evidence = {entry["id"]:entry["tool"] for entry in predecessor.get("exports", [])}
+        if repeat := predecessor.get("repeated_blocker"):
+            evidence.update({repeat["previous_report"]:"case.report.v1",repeat["report"]:"case.report.v1"})
         fields = {**scope, "gate":gate,
                   "evidence":[{"id":ref, "tool":evidence[ref]} for ref in sorted(evidence)]}
         self.enqueue_owner_notice(issue, self.thread_job, thread.TOPIC, thread.packet_id(issue, gate), fields)
@@ -819,6 +839,21 @@ class Flow:
                      "history":{key:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"],
                                      **({"receipt":r["report_id"]} if r.get("report_id") else {})}
                                 for key,r in latest.items()}}
+            recovery = None
+            if spec.get("repeat_blockers") and "operation" not in node:
+                context["instruction"] += (
+                    " For a known unresolved failure, include a blocker object in the report's JSON detail "
+                    'with operation, prerequisite, and recovery. Use stable lowercase identifiers, such as '
+                    '{"blocker":{"operation":"case.check.v1","prerequisite":"expected-count",'
+                    '"recovery":"correct-count"},"finding":"plain diagnostic"}. '
+                    "Use the same identifiers for the same facts after a correction, and a new identifier "
+                    "when the failing prerequisite or attempted action changes. Include a schema, release or "
+                    "source pin in the prerequisite when the failure depends on that identity. Keep receipt IDs "
+                    "in the evidence array. Use mediate for an unresolved interpretation."
+                )
+                if stage != mediator and (recovery := recovery_for(history, mediator)):
+                    context["recovery"] = recovery
+                    context["instruction"] += " Attempt the correction identified in recovery and retain the result."
             deployment_failure = None
             if stage == "Deployer":
                 attempt = next((entry for entry in reversed(history)
@@ -943,6 +978,10 @@ class Flow:
                 body={"issue":issue["id"],"definition":issue["digest"],"parent":issue["parent"],
                       "role":node["role"],"worker":node["worker"],"instructions":encode(context),
                       "evidence":list(evidence),"required_grants":grants}
+                if spec.get("repeat_blockers"):
+                    body["repeat_blockers"] = True
+                    if recovery:
+                        body["recovery_of"] = recovery["report"]
                 if deployment_failure:
                     body["deployment_failure"] = deployment_failure
                 if overflow:
@@ -1077,6 +1116,9 @@ class Flow:
                     "tool":"maintenance.release-disposable.v1",
                     "input":{"deployment":deployed["id"],"acceptance":result["report_id"]}})
         successor = handoff_role or (stage if outcome in ("clarification","blocked") else node.get(outcome))
+        if spec.get("repeat_blockers") and mediator and successor is None and outcome == "failed" and stage != mediator:
+            result["mediation_resume"] = stage
+            successor = mediator
         if stage == "Acceptor" and outcome == "passed" and spec.get("managed_followup"):
             successor = "$production-eligible"
         if stage == "Batcher" and outcome == "passed":
@@ -1165,7 +1207,9 @@ class Flow:
                 'and name its artifact receipt in report detail as JSON with a "program" key. '
                 "The program reads one JSON binding line on stdin, "
                 "can send JSON-line requests to the disposable broker and must emit the assertion result list. "
-                "Read flow/acceptance_program.py for the protocol. "
+                "Read flow/acceptance_program.py for the protocol. When exporting a separate installed program, "
+                'name its artifact ID in JSON report detail as {"program":"artifact invocation ID"}. '
+                "Retain saved source regression references after mediation without exporting copies. "
                 "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
                 "finish any deferred test steps when the combined candidate is running.")
         elif stage == "Tester":

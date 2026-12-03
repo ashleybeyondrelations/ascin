@@ -94,6 +94,9 @@ struct Start {
     required_grants: Vec<RequiredGrant>,
     #[serde(default)]
     mediate_blocked: bool,
+    #[serde(default)]
+    repeat_blockers: bool,
+    recovery_of: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,8 +106,66 @@ struct RequiredGrant {
 }
 const MEDIATOR_ROLE: &str = "mediator.flow.v1";
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Blocker {
+    operation: String,
+    prerequisite: String,
+    recovery: String,
+}
+
+fn blocker(report: &Value) -> Option<Blocker> {
+    if !matches!(report["outcome"].as_str(), Some("failed" | "blocked")) {
+        return None;
+    }
+    let detail: Value = serde_json::from_str(report["detail"].as_str()?).ok()?;
+    let blocker: Blocker = serde_json::from_value(detail.get("blocker")?.clone()).ok()?;
+    for key in [&blocker.operation, &blocker.prerequisite, &blocker.recovery] {
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|b|
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_:/".contains(&b)) {
+            return None;
+        }
+    }
+    Some(blocker)
+}
+
+fn repeated_blocker(db: &Connection, id: &str, current: &Value) -> rusqlite::Result<Option<Value>> {
+    let Some(key) = blocker(&current["report"]) else { return Ok(None) };
+    let previous: Option<(String, String, bool)> = db.query_row(
+        "WITH current AS (SELECT * FROM (SELECT rowid AS position,* FROM occurrences) WHERE id=?1),
+         previous AS (
+           SELECT o.rowid AS position,o.report,r.result,c.position AS current_position,c.issue,c.definition,c.dispatcher
+           FROM current c JOIN occurrences o ON o.issue=c.issue AND o.dispatcher=c.dispatcher
+           JOIN calls r ON r.id=o.report AND r.state='succeeded'
+           JOIN calls a ON a.id=o.id AND a.state='succeeded'
+           WHERE o.rowid<c.position AND o.definition=c.definition
+             AND json_extract(o.request,'$.role')=json_extract(c.request,'$.role')
+             AND o.report<>c.report
+             AND o.rowid>coalesce((
+               SELECT max(done.rowid) FROM occurrences done JOIN continuations n ON n.parent=done.id
+               WHERE done.issue=c.issue AND done.dispatcher=c.dispatcher AND done.rowid<c.position),0)
+           ORDER BY o.rowid DESC LIMIT 1)
+         SELECT p.report,p.result,EXISTS(
+           SELECT 1 FROM occurrences work JOIN calls a ON a.id=work.id AND a.state='succeeded'
+           JOIN calls r ON r.id=work.report AND r.state='succeeded'
+           WHERE work.issue=p.issue AND work.definition=p.definition AND work.dispatcher=p.dispatcher
+             AND work.rowid>p.position AND work.rowid<p.current_position
+             AND json_extract(work.request,'$.recovery_of')=p.report
+             AND json_extract(r.result,'$.outcome')='passed')
+         FROM previous p",
+        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    if let Some((first, raw, true)) = previous {
+        if blocker(&serde_json::from_str(&raw).unwrap_or(Value::Null)).as_ref() == Some(&key) {
+            return Ok(Some(json!({"previous_report":first,"report":current["report_id"],
+                "operation":key.operation,"prerequisite":key.prerequisite,"recovery":key.recovery})));
+        }
+    }
+    Ok(None)
+}
+
 fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    let row:Option<(String, bool)>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
+    let row:Option<(String, bool, bool)>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
         'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
         'role',json_extract(o.request,'$.role'),'brief_revision',coalesce(json_extract(o.request,'$.brief_revision'),json_extract(o.request,'$.role')),
         'origin_job',(SELECT job FROM calls WHERE id=o.issue),'continuation',(SELECT answer FROM continuations WHERE parent=o.id),
@@ -112,15 +173,19 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         JOIN json_each(r.result,'$.evidence') ref ON e.id=ref.value WHERE c.state='succeeded')),
         'report',CASE WHEN c.state='succeeded' THEN json(r.result) END)
         ,coalesce(json_extract(o.request,'$.mediate_blocked')=1
-            AND json_extract(o.request,'$.role')<>?2,0)
+            AND json_extract(o.request,'$.role')<>?2,0),
+        coalesce(json_extract(o.request,'$.repeat_blockers')=1,0)
         FROM occurrences o JOIN calls c ON c.id=o.id LEFT JOIN calls r ON r.id=o.report WHERE o.id=?1",
-        params![id,MEDIATOR_ROLE],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let Some((row, mediate_blocked)) = row else {
+        params![id,MEDIATOR_ROLE],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let Some((row, mediate_blocked, use_repetition)) = row else {
         return Ok(None);
     };
     let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
     let outcome = value["report"]["outcome"].as_str();
-    let (failures, compile_failed): (i64, bool) = db.query_row(
+    let (failures, compile_failed): (i64, bool) = if use_repetition {
+        (0, false)
+    } else {
+        db.query_row(
         "WITH rework AS (
             SELECT o.id,o.rowid,json_extract(r.result,'$.outcome')='failed' AS report_failed,
                 EXISTS(SELECT 1 FROM json_each(r.result,'$.evidence') e
@@ -134,12 +199,27 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
                 SELECT max(p.rowid) FROM continuations a JOIN rework p ON p.id=a.parent),0)),
             coalesce((SELECT compile_failed FROM rework WHERE id=?2),0)",
         params![value["issue"].as_str(), id], |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let awaiting_mediator = mediate_blocked && outcome == Some("blocked");
+        )?
+    };
+    let repeat = if use_repetition {
+        repeated_blocker(db, id, &value)?
+    } else {
+        None
+    };
+    let awaiting_mediator = mediate_blocked && outcome == Some("blocked") && repeat.is_none();
     let awaiting_owner = value["continuation"].is_null()
-        && ((matches!(outcome, Some("clarification" | "blocked")) && !awaiting_mediator)
+        && (repeat.is_some() || (matches!(outcome, Some("clarification" | "blocked")) && !awaiting_mediator)
             || ((outcome == Some("failed") || compile_failed) && failures >= 2));
-    if awaiting_owner && outcome == Some("clarification") {
+    if let Some(repeat) = repeat {
+        let question = format!(
+            "The same blocker returned. Operation: {}. Prerequisite: {}. Correction already attempted: {}. Decide whether to continue and what should change.",
+            repeat["operation"].as_str().unwrap_or_default(),
+            repeat["prerequisite"].as_str().unwrap_or_default(),
+            repeat["recovery"].as_str().unwrap_or_default());
+        value["scope_gate"] = json!({"question":question,"role":value["role"],
+            "decisions":[{"type":"string","non_blank":true,"max_bytes":OWNER_ANSWER_MAX_BYTES}]});
+        value["repeated_blocker"] = repeat;
+    } else if awaiting_owner && outcome == Some("clarification") {
         let question = value["report"]["detail"].clone();
         let role = value["role"].clone();
         value["scope_gate"] = json!({
@@ -339,6 +419,18 @@ pub async fn start(
         }
         if parent["awaiting_mediator"] == true && req.role != MEDIATOR_ROLE {
             return Err(conflict("blocked occurrence requires mediation"));
+        }
+    }
+    if let Some(report) = &req.recovery_of {
+        let previous: Option<String> = tx.query_row(
+            "SELECT r.result FROM occurrences o JOIN calls r ON r.id=o.report
+             JOIN calls a ON a.id=o.id WHERE o.issue=?1 AND o.dispatcher=?2 AND o.definition=?3
+               AND r.id=?4 AND r.state='succeeded' AND a.state='succeeded'",
+            params![req.issue, dispatcher, req.definition, report], |row| row.get(0),
+        ).optional().map_err(internal)?;
+        let report = previous.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        if !req.repeat_blockers || report.as_ref().and_then(blocker).is_none() {
+            return Err(conflict("recovery must name a settled blocker in this case"));
         }
     }
     if let Some(attempt) = &req.deployment_failure {
@@ -576,4 +668,66 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     crate::revisions::completed(&tx, &work.id, &work.input)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod repeated_blocker_tests {
+    use super::*;
+
+    fn settled(db: &Connection, case: &str, id: &str, role: &str, result: Value, recovery: Option<&str>) {
+        let report = format!("{id}-report");
+        db.execute("INSERT INTO calls(id,job,state) VALUES(?1,'work','succeeded')", [id]).unwrap();
+        db.execute("INSERT INTO calls(id,job,state,result) VALUES(?1,'work','succeeded',?2)",
+                   params![report, result.to_string()]).unwrap();
+        db.execute("INSERT INTO occurrences(id,issue,dispatcher,worker,definition,report,request)
+               VALUES(?1,?2,'flow','agent','definition',?3,?4)",
+            params![id, case, report, json!({"role":role,"repeat_blockers":true,"recovery_of":recovery}).to_string()]).unwrap();
+    }
+
+    fn failure(prerequisite: &str, correction: &str, finding: &str) -> Value {
+        json!({"outcome":"failed","evidence":[],"detail":json!({
+            "blocker":{"operation":"case.check.v1","prerequisite":prerequisite,"recovery":correction},
+            "finding":finding
+        }).to_string()})
+    }
+
+    #[test]
+    fn gate_requires_same_blocker_after_settled_correction() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE calls(id TEXT PRIMARY KEY,job TEXT,state TEXT,detail TEXT,result TEXT,tool TEXT);
+             CREATE TABLE occurrences(id TEXT PRIMARY KEY,issue TEXT,dispatcher TEXT,worker TEXT,
+                definition TEXT,report TEXT,request TEXT,parent TEXT);
+             CREATE TABLE continuations(parent TEXT,answer TEXT);",
+        ).unwrap();
+        for (case, prerequisite, correction, repair, gate) in [
+            ("repeat", "stale-base", "refresh-pin", Some("passed"), true),
+            ("different-prerequisite", "wrong-schema", "refresh-pin", Some("passed"), false),
+            ("different-correction", "stale-base", "refresh-target", Some("passed"), false),
+            ("no-repair", "stale-base", "refresh-pin", None, false),
+            ("failed-repair", "stale-base", "refresh-pin", Some("failed"), false),
+        ] {
+            let first = format!("{case}-first");
+            let second = format!("{case}-second");
+            let earlier = format!("{first}-report");
+            settled(&db,case,&first,"reviewer",failure("stale-base","refresh-pin","The base is stale."),None);
+            assert_eq!(status(&db,&first).unwrap().unwrap()["awaiting_owner"],false);
+            if let Some(result) = repair {
+                settled(&db,case,&format!("{case}-repair"),"coder",
+                        json!({"outcome":result,"detail":"Attempted the correction.","evidence":[]}),Some(&earlier));
+            }
+            settled(&db,case,&second,"reviewer",failure(prerequisite,correction,"The prerequisite still differs."),None);
+            let recorded = status(&db,&second).unwrap().unwrap();
+            assert_eq!(recorded["awaiting_owner"],gate);
+            assert_eq!(status(&db,&second).unwrap().unwrap(),recorded);
+            if gate {
+                assert_eq!(recorded["repeated_blocker"]["previous_report"],earlier);
+                assert!(recorded["scope_gate"].is_object());
+                db.execute("INSERT INTO continuations VALUES(?1,'Try a different correction')",[&second]).unwrap();
+                let continued = status(&db,&second).unwrap().unwrap();
+                assert_eq!(continued["awaiting_owner"],false);
+                assert_eq!(continued["repeated_blocker"],recorded["repeated_blocker"]);
+            }
+        }
+    }
 }

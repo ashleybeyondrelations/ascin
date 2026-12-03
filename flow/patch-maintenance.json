@@ -1,5 +1,6 @@
 {
   "first": "Scoper",
+  "repeat_blockers": true,
   "installed_checks": true,
   "batch_acceptance_plans": true,
   "steps": {
@@ -176,6 +177,7 @@
   "mediator_addenda": true,
   "mediation_routes": {
     "Reviewer": {"Tester": ["Reviewer"], "Coder": []},
+    "Coder": {"Tester": []},
     "Tester": {"Tester": []},
     "Deployer": {"Tester": [], "Coder": []},
     "Acceptor": {"Tester": [], "Coder": []}
