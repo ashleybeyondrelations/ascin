@@ -23,6 +23,12 @@ _CATEGORIES = (
     ("dispatch_origins", "SELECT * FROM dispatch_origins ORDER BY dispatcher,receiver,tool", ("dispatcher","receiver","tool"), 29),
     ("dispatch_grants", "SELECT * FROM dispatch_grants ORDER BY dispatcher,worker", ("dispatcher","worker"), 29),
     ("occurrences", "SELECT * FROM occurrences ORDER BY id", ("id",), 29),
+    (
+        "occurrence_handoffs",
+        "SELECT * FROM occurrence_handoffs ORDER BY assignment,invocation",
+        ("assignment", "invocation"),
+        42,
+    ),
     ("continuations", "SELECT * FROM continuations ORDER BY parent", ("parent",), 29),
     ("job_scratch", "SELECT * FROM job_scratch ORDER BY source_set,name", ("source_set","name"), 28),
     ("scoped_roles", "SELECT * FROM scoped_roles ORDER BY role", ("role",), 27),
