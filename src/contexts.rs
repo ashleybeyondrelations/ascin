@@ -105,9 +105,9 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         let mut receipt = json!(store::receipt(&tx, id)?.ok_or("receipt unavailable")?);
         if assignment == Some(id) {
             let job = jobs::lookup(&tx, &origin)?.ok_or("assignment job unavailable")?;
-            let readback = serde_json::to_value(jobs::readback(&tx, &actor, job)?)?;
-            if let Some(hints) = readback.get("start_here") {
-                receipt["start_here"] = hints.clone();
+            let hints = jobs::authorized_start_here(&tx, &actor, &job)?;
+            if !hints.is_empty() {
+                receipt["start_here"] = serde_json::to_value(hints)?;
             }
             let overflow: Option<(String, Option<String>)> = tx.query_row(
                 "SELECT json_extract(o.request,'$.handoff_overflow'),s.source_set

@@ -259,11 +259,17 @@ pub(crate) fn inherit_case_hints(
     Ok(())
 }
 
-// The complete authorized list stays on job readback. Keep provider context small.
-pub(crate) fn read_first_note(db: &Connection, actor: &Actor, job: Job) -> rusqlite::Result<String> {
-    let hints = readback(db, actor, job)?.start_here;
-    if hints.is_empty() { return Ok(String::new()); }
-    let mut note = String::from("\nRead first (ordered pinned references; advisory):");
+// The complete authorized list stays on job readback. Inline hints use only
+// the remaining assignment budget. Preserve the pointer when the list won't fit.
+pub(crate) fn read_first_note(db: &Connection, actor: &Actor, job: &Job, available: usize) -> rusqlite::Result<String> {
+    let hints = authorized_start_here(db, actor, job)?;
+    const POINTER: &str = "\nUse receipt.inspect.v1 on this assignment for the complete authorized start_here list and case handoff overflow before deciding.";
+    if hints.is_empty() || available < POINTER.len() {
+        return Ok(String::new());
+    }
+    const HEADING: &str = "\nRead first (ordered pinned references, advisory)";
+    let capacity = available.min(3000).saturating_sub(POINTER.len());
+    let mut inline = String::new();
     for hint in hints.iter().take(5) {
         // JSON escaping keeps reasons and paths from changing the list structure.
         let mut item = json!({"source_set":hint.source_set,"role":hint.role,"commit":hint.commit,
@@ -272,20 +278,27 @@ pub(crate) fn read_first_note(db: &Connection, actor: &Actor, job: Job) -> rusql
             item["reason"] = json!(reason.chars().take(120).collect::<String>());
         }
         let line = format!("\n- {}", item);
-        if note.len() + line.len() > 3000 { break; }
-        note.push_str(&line);
+        if HEADING.len() + inline.len() + line.len() > capacity { break; }
+        inline.push_str(&line);
     }
-    note.push_str("\nUse receipt.inspect.v1 on this assignment for the complete authorized start_here list and case handoff overflow before deciding. Expand reads with the existing source tools when needed.");
-    Ok(note)
+    if inline.is_empty() {
+        return Ok(POINTER.to_owned());
+    }
+    Ok(format!("{HEADING}{inline}{POINTER}"))
+}
+
+pub(crate) fn authorized_start_here(db: &Connection, actor: &Actor, job: &Job) -> rusqlite::Result<Vec<StartingHint>> {
+    let mut hints = Vec::new();
+    for hint in stored_hints(db, &job.id)? {
+        if readable_pin(db, actor, job, &hint)?.is_some_and(|(_, pin)| pin == hint.commit) {
+            hints.push(hint);
+        }
+    }
+    Ok(hints)
 }
 
 pub fn readback(db: &Connection, actor: &Actor, job: Job) -> rusqlite::Result<JobReadback> {
-    let mut start_here = Vec::new();
-    for hint in stored_hints(db, &job.id)? {
-        if readable_pin(db, actor, &job, &hint)?.is_some_and(|(_, pin)| pin == hint.commit) {
-            start_here.push(hint);
-        }
-    }
+    let start_here = authorized_start_here(db, actor, &job)?;
     let release_publications = release::job_publications(db, &job.id)?;
     Ok(JobReadback {
         job,
@@ -621,5 +634,12 @@ mod handoff_tests {
         inherit_case_hints(&db,"case","definition","route",&Actor::Operator,&job).unwrap();
         assert_eq!(serde_json::to_value(stored_hints(&db,"recipient").unwrap()).unwrap(),
             json!([hint(2,&pin),hint(1,&pin)]));
+        let pointer = read_first_note(&db, &Actor::Operator, &job, 180).unwrap();
+        assert!(pointer.contains("receipt.inspect.v1") && pointer.len() <= 180);
+        assert!(!pointer.contains("Cargo.toml"));
+        let with_lines = read_first_note(&db, &Actor::Operator, &job, 3000).unwrap();
+        assert!(with_lines.contains("Cargo.toml") && with_lines.len() <= 3000);
+        assert!(read_first_note(&db, &Actor::Operator, &job, 10).unwrap().is_empty());
+
     }
 }

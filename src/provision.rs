@@ -406,7 +406,8 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
         let instructions = if occurrence {
             let bound = crate::jobs::lookup(&tx, &job)?.ok_or("missing occurrence job")?;
             format!("{}{}", instructions, crate::jobs::read_first_note(
-                &tx, &crate::participants::Actor::Assignment(id.clone()), bound)?)
+                &tx, &crate::participants::Actor::Assignment(id.clone()), &bound,
+                16000usize.saturating_sub(instructions.len()))?)
         } else { instructions };
         tx.commit()?;
         return Ok(Some(Assignment {
