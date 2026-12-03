@@ -266,6 +266,78 @@ class BatchNative(unittest.TestCase):
         self.assertEqual(result["pass"]["observations"][0]["observed"],2)
         self.assertFalse(result["blocked"]["passed"])
 
+    def test_batch_updates_an_installed_flow_runtime_after_main_already_changed(self):
+        import runtime_install as runtime
+        from ascin_flow import digest
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, remote = root/"source", root/"remote"
+            repo.mkdir()
+            remote.mkdir()
+            git(repo, "init", "-qb", "main")
+            git(repo, "config", "user.name", "Fixture")
+            git(repo, "config", "user.email", "fixture@example.invalid")
+            git(remote, "init", "--bare", "-q")
+            (repo/"flow").mkdir()
+            entry = repo/"flow"/"ascin_flow.py"
+            entry.write_text("before")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "previous Flow")
+            previous = git(repo, "rev-parse", "HEAD")
+            entry.write_text("after")
+            git(repo, "commit", "-qam", "updated Flow")
+            candidate = git(repo, "rev-parse", "HEAD")
+            git(repo, "push", str(remote), "main")
+            canonical = CanonicalGit(repo, str(remote))
+            self.assertEqual(canonical.head(), candidate)
+            self.assertEqual(canonical.git("diff", "--name-only", canonical.head(), candidate), "")
+            production, disposable = {"commit":candidate,"generation":2}, {"commit":candidate,"generation":4}
+
+            def receiver(side, selected, installed):
+                target = object.__new__(BatchTargets)
+                target.side, target.host, target.git, target.ledger = side, root/side, canonical, root/"ledger"
+                target.host.mkdir()
+                policy = {"root":str(target.host),"unit":side+".service","hub":side,"verification_program":"/probe"}
+                target.policy = {"flow_runtime":policy}
+                target.current = Mock(return_value=(None, selected))
+                package = runtime.package(repo, installed, target.host/"versions")
+                (target.host/"current").symlink_to(target.host/"versions"/package["sha256"])
+                runtime.atomic_record(target.host/"health.json", {"pid":123,"source":installed,"component":package["sha256"],
+                    "hub":side,"generation":selected["generation"]})
+                return target
+
+            prod, test = receiver("production", production, previous), receiver("disposable", disposable, candidate)
+            request = {"workflow_version":4,"expected_main":candidate}
+            batch = {"request":request,"proof":{"previous":production}}
+            from unittest.mock import patch
+            with patch.object(runtime.Service, "pid", return_value=123):
+                generation = prod.generation("generation",{"phase":"generation","expected_main":candidate},batch)
+                batch["proof"]["generation"] = {"result":generation}
+                component, baselines = test.runtime_readiness(candidate, disposable, batch)
+                self.assertEqual(component["source"], candidate)
+                self.assertEqual(baselines["production"]["source"], previous)
+                self.assertEqual(baselines["disposable"]["files_sha256"], digest({"ascin_flow.py":runtime.digest(b"after")}))
+                plan = {"runtime_baselines":baselines}
+                prod.require_runtime_baseline(plan, production)
+                test.require_runtime_baseline(plan, disposable)
+                old_health = runtime.read(prod.host/"health.json")
+                (prod.host/"current").unlink()
+                (prod.host/"current").symlink_to(
+                    prod.host/"versions"/runtime.package(repo,candidate,prod.host/"versions")["sha256"])
+                runtime.atomic_record(prod.host/"health.json", {**old_health,"source":candidate,"component":component["sha256"]})
+                with self.assertRaisesRegex(ValueError, "production Flow runtime changed"):
+                    prod.require_runtime_baseline(plan, production)
+                batch["proof"]["generation"]["result"] = prod.generation(
+                    "generation",{"phase":"generation","expected_main":candidate},batch)
+                self.assertIsNone(test.runtime_readiness(candidate,disposable,batch)[0])
+
+                # A Core-only commit changes the source pin but leaves the running Flow files equal.
+                (repo/"core").write_text("Core-only change")
+                git(repo,"add","core")
+                git(repo,"commit","-qm","Core-only change")
+                self.assertIsNone(test.runtime_readiness(git(repo,"rev-parse","HEAD"),disposable,batch)[0])
+
     def test_migrator_supplies_paths_for_frozen_starts_under_receiver_policy(self):
         runtime = object.__new__(BatchTargets)
         runtime.host = Path("/disposable")

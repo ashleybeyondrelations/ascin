@@ -20,6 +20,7 @@ OPERATIONS = {
     "production": {"batch-generation", "batch-runtime", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
 }
 MAIN = "refs/heads/main"
+FLOW_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json")
 
 
 class ProbeMismatch(ValueError):
@@ -205,8 +206,13 @@ class BatchTargets:
                 raise ValueError("retained production release differs from disposable verification")
             if self.launcher_for(self.host, previous["schema_version"], target["schema_version"]) != plan["launchers"]["production"]:
                 raise ValueError("production launcher changed after disposable review")
-            runtime = self.git.git("diff", "--name-only", input["expected_main"], plan["source"], "--", ":(glob)flow/*.py", ":(glob)flow/*.json")
-            if runtime:
+            if batch["request"].get("workflow_version") == 4:
+                self.require_runtime_baseline(plan, selected)
+                requires_runtime = bool(plan.get("flow_runtime"))
+            else:
+                requires_runtime = bool(self.git.git(
+                    "diff", "--name-only", input["expected_main"], plan["source"], "--", *FLOW_PATHS))
+            if requires_runtime:
                 proof = verified["result"].get("flow_runtime",{})
                 if not plan.get("flow_runtime") or proof.get("component") != plan["flow_runtime"]["sha256"] or proof.get("passed") is not True:
                     raise ValueError("production publication requires installed disposable proof for the changed Flow runtime")
@@ -232,7 +238,10 @@ class BatchTargets:
         if main == input["expected_main"]:
             self.git.retain(main)
         _, selected = self.current(self.host,ident)
-        return {"selected":selected,"main":main}
+        result = {"selected":selected,"main":main}
+        if batch["request"].get("workflow_version") == 4:
+            result["runtime_baseline"] = self.runtime_baseline(selected)
+        return result
 
     @staticmethod
     def transaction(ident):
@@ -411,6 +420,46 @@ class BatchTargets:
             raise ValueError("changed Flow runtime requires an enrolled component installer")
         return config
 
+    def runtime_baseline(self, selected):
+        if "flow_runtime" not in self.policy:
+            return None
+        policy = self.runtime_policy()
+        installer = runtime.Installer(policy["root"], policy["unit"], policy["hub"])
+        sha = installer.selected()
+        observed = installer.observe(sha, selected["generation"])
+        if observed is None:
+            raise TimeoutError("waiting for the running Flow runtime on the confirmed Core generation")
+        manifest = runtime.verify(installer.versions/sha, sha)
+        return {"source":observed["source"], "sha256":sha, "files_sha256":digest(manifest["files"])}
+
+    def runtime_readiness(self, source, disposable, batch):
+        generation = batch["proof"]["generation"]["result"]
+        production = batch["proof"]["previous"]
+        if generation["selected"] != production or "runtime_baseline" not in generation:
+            raise ValueError("observe production Flow before reviewing the batch")
+        baselines = {"disposable":self.runtime_baseline(disposable),
+                     "production":generation["runtime_baseline"]}
+        package = runtime.package(self.git.repository, source, self.ledger/"runtime")
+        sha = package["sha256"]
+        candidate = digest(runtime.verify(self.ledger/"runtime"/sha, sha)["files"])
+        for side, core in (("disposable", disposable), ("production", production)):
+            if baselines[side] is None and self.git.git(
+                    "diff", "--name-only", core["commit"], source, "--", *FLOW_PATHS):
+                raise ValueError(f"enroll the {side} Flow installer before changing its runtime")
+        update = any(baseline is not None and baseline["files_sha256"] != candidate
+                     for baseline in baselines.values())
+        if update:
+            if any(baseline is None for baseline in baselines.values()):
+                raise ValueError("a Flow runtime update requires both target installers")
+            if not self.runtime_policy().get("verification_program"):
+                raise ValueError("Flow changes require an enrolled disposable behavior verifier")
+        return (package if update else None), baselines
+
+    def require_runtime_baseline(self, plan, selected):
+        baselines = plan.get("runtime_baselines", {})
+        if self.side not in baselines or self.runtime_baseline(selected) != baselines[self.side]:
+            raise ValueError(f"{self.side} Flow runtime changed or was not observed before review")
+
     def activate_runtime(self, request, input, batch):
         if input["side"] != self.side:
             raise ValueError("Flow installer operation was assigned to a different target")
@@ -507,14 +556,11 @@ class BatchTargets:
             recipes["members"][issue] = recipe(checks["recipe"], "m-"+digest(issue)[:20])
         launchers = {side:self.launcher_for(self.native.hosts[side], baseline["schema_version"], schema)
                      for side, baseline in (("disposable",disposable),("production",batch["proof"]["previous"]))}
-        component = None
-        if batch["request"].get("workflow_version") == 4 and self.git.git("diff","--name-only",batch["request"]["expected_main"],input["source"],
-                        "--",":(glob)flow/*.py",":(glob)flow/*.json"):
-            policy = self.runtime_policy()
-            if not policy.get("verification_program"):
-                raise ValueError("Flow changes require an enrolled disposable behavior verifier")
-            component = runtime.package(self.git.repository,input["source"],self.ledger/"runtime")
+        component, runtime_baselines = None, {}
+        if batch["request"].get("workflow_version") == 4:
+            component, runtime_baselines = self.runtime_readiness(input["source"], disposable, batch)
         return {"commit":input["source"],"membership_sha256":input["membership_sha256"],"launchers":launchers,
+                **({"runtime_baselines":runtime_baselines} if runtime_baselines else {}),
                 "flow_runtime":component,
                 "combined_recipe":combined,"recipes":recipes,"disposable":disposable,
                 "schema_version":schema,"migration_paths":paths,"runner_policy_sha256":digest(reads)}
@@ -595,6 +641,8 @@ class BatchTargets:
                 plan["recipes"]=recipes
                 plan["launchers"]=approved["launchers"]
                 plan["runner_policy_sha256"]=approved["runner_policy_sha256"]
+                if "runtime_baselines" in approved:
+                    plan["runtime_baselines"] = approved["runtime_baselines"]
             write_once(folder,plan)
         if any(plan[k]!=input[k] for k in ("source","membership_sha256")):
             raise ValueError("batch plan differs from the frozen request")
@@ -602,6 +650,10 @@ class BatchTargets:
         if "launchers" in plan and self.launcher_for(self.host, target["baseline"]["schema_version"],
                                                      target["stage"]["schema_version"]) != plan["launchers"]["disposable"]:
             raise ValueError("disposable launcher changed after Reviewer approval")
+        transaction = self.transaction(plan.get("activation", ident))
+        if (batch.get("request", {}).get("workflow_version") == 4
+                and transaction not in read(self.host/"journal.json")["transactions"]):
+            self.require_runtime_baseline(plan, target["baseline"])
         selected=self.install(plan.get("activation",ident),target["stage"],target["baseline"])
         result = {"commit":plan["source"],"artifact_sha256":plan["artifact_sha256"],
                   "membership_sha256":plan["membership_sha256"],"selected":selected}
@@ -759,6 +811,8 @@ class BatchTargets:
         if not existing:
             if self.git.head()!=input["source"]:
                 raise ValueError("canonical main moved before production installation")
+            if batch.get("request", {}).get("workflow_version") == 4:
+                self.require_runtime_baseline(plan, target["baseline"])
             if "launchers" in plan and self.launcher_for(self.host, target["baseline"]["schema_version"],
                                                          stage["schema_version"]) != plan["launchers"]["production"]:
                 raise ValueError("production launcher changed after publication")
