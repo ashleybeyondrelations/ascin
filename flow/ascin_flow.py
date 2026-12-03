@@ -621,7 +621,8 @@ class Flow:
                             "composition receipt, with arguments, field and equals. Arguments may refer "
                             'to an earlier enrolled output using {"from":"earlier-step","field":"value"}. '
                             "List any enrolled observation actions and utilities needed by programs in "
-                            "program_actions and program_utilities, respectively. "
+                            "program_actions and program_utilities, respectively. Declare per-member program_requirements "
+                            "in the combined recipe for late-authored or legacy programs. Preserve Tester declarations exactly. "
                             "Keep the deterministic combined steps. For a one-member batch these can "
                             "bind the serving release with hub.field.v1; the member's behavior still "
                             "needs its installed acceptance receipts. "
@@ -1360,7 +1361,10 @@ class Flow:
                 'and name its artifact receipt in report detail as JSON with a "program" key. '
                 "The program reads one JSON binding line on stdin, "
                 "can send JSON-line requests to the disposable broker and must emit the assertion result list. "
-                "Read flow/acceptance_program.py for the protocol. When exporting a separate installed program, "
+                "Read flow/acceptance_program.py for the protocol. Declare program_requirements in the same JSON "
+                "report detail: a bounded list of request (identity, method, exact path), action/fixture (action), "
+                "utility (tool), or restart operations. Declarations require no future live evidence. "
+                "When exporting a separate installed program, "
                 'name its artifact ID in JSON report detail as {"program":"artifact invocation ID"}. '
                 "Retain saved source regression references after mediation without exporting copies. "
                 "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
@@ -1417,6 +1421,8 @@ class Flow:
             if context["installed_tester"].get("batch_acceptance"):
                 if context["installed_tester"]["batch_acceptance"].get("program"):
                     context["instruction"] += " Independently read the Tester program and include program_sha256 in your approval."
+                if context["installed_tester"]["batch_acceptance"].get("program_requirements") is not None:
+                    context["instruction"] += " Review the declared operations and include program_requirements_sha256, the canonical JSON SHA256 of program_requirements, in approval."
                 context["instruction"] += (
                     " Review the saved batch acceptance plan and the exact patch with the original regression. "
                     "On pass, report JSON with batch_plan (the Mediator report ID), patch (the full artifact reference), "
@@ -1486,6 +1492,10 @@ class Flow:
                     program = installed.program_reference(result, regressions, saved)
                     if program:
                         batch = {**batch, "program":program}
+                    requirements = installed.tester_program_requirements(result,
+                        prior_batch.get("program_requirements") if prior_batch.get("mediator") == batch["mediator"] else None)
+                    if requirements is not None:
+                        batch = {**batch, "program_requirements":requirements}
                 result["installed_tester"] = {
                     "original": original,
                     "recipe": None if batch else installed.recipe_reference(result, original, saved=previous.get("recipe")),

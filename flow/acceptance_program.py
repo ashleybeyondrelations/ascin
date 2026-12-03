@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 
 from ascin_flow import Client, digest, encode
 from batch_scenario import observe, run_utility
-from installed_checks import scalar
+from installed_checks import scalar, program_requirements
 
 
 MAX_MESSAGE = 32768
@@ -24,14 +24,44 @@ class RetryableRead(ValueError):
     """A scoped read failed without changing the disposable target."""
 
 
+def validate_requirements(requirements, policy, actions, utilities):
+    requirements = program_requirements(requirements)
+    for item in requirements:
+        operation = item["operation"]
+        allowed = False
+        if operation == "request":
+            scope = policy.get("identities", {}).get(item["identity"], {})
+            allowed = any(item["method"] == route["method"] and re.fullmatch(route["path"], item["path"])
+                          for route in scope.get("routes", []))
+        elif operation == "restart":
+            allowed = bool(policy.get("restart"))
+        elif operation == "fixture":
+            allowed = item["action"] in policy.get("fixture", {}).get("actions", [])
+        elif operation == "action":
+            allowed = item["action"] in actions
+        elif operation == "utility":
+            allowed = item["tool"] in utilities
+        if not allowed:
+            raise ValueError("Program readiness: requirement is outside enrolled disposable capabilities: " + json.dumps(item))
+    return requirements
+
+
+def require_operation(requirements, request):
+    if requirements is not None and not any(
+            all(request.get(key) == value for key, value in requirement.items()) for requirement in requirements):
+        raise ValueError("test operation is outside the declared program requirements")
+
+
 class FixtureBroker:
-    def __init__(self, api, policy, binding, directory, retain, *, restart_unit=None, actions=None):
+    def __init__(self, api, policy, binding, directory, retain, *, restart_unit=None, actions=None, requirements=None):
         self.api, self.policy, self.directory = api, policy, directory
         self.binding = binding
         self.retain, self.restart_unit = retain, restart_unit
         self.actions = actions or {}
+        self.requirements = requirements
 
     def execute(self, ident, request):
+        require_operation(self.requirements, request)
         operation = request.get("operation")
         if operation == "request":
             return self.request(request)

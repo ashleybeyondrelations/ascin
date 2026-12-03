@@ -316,6 +316,9 @@ class BatchTargets:
                 catalog[name] = {key:action[key] for key in ("inputs", "fields")}
             catalog.update(self.scenario_utilities())
             composition["scenario_actions"] = catalog
+            composition["program_requirements"] = {
+                member["issue"]:member["batch_acceptance"].get("program_requirements")
+                for member in input["members"] if member.get("batch_acceptance")}
             if program_policy := self.program_policy():
                 composition["program_capabilities"] = {
                     "identities":{name:scope["routes"] for name,scope in program_policy["identities"].items()},
@@ -685,6 +688,17 @@ class BatchTargets:
                 binding = {"batch_acceptance":obligation}
                 if issue in programs:
                     binding["program"] = obligation.get("program")
+                    declared = decoded.get("program_requirements", {}).get(issue)
+                    original = obligation.get("program_requirements")
+                    if original is not None and declared is not None and original != declared:
+                        raise ValueError("combined recipe changed Tester program requirements for " + issue)
+                    requirements = original if original is not None else declared
+                    if requirements is None:
+                        # Saved programs may acquire declarations during combined review.
+                        raise ValueError("Program readiness: declare program_requirements in the combined recipe for " + issue)
+                    binding["program_requirements"] = acceptance_program.validate_requirements(
+                        requirements, self.program_policy(), recipes.get("program_actions", {}),
+                        recipes.get("program_utilities", {}))
                 else:
                     binding["scenario"] = batch_scenario.prepare(scenarios[issue], obligation["plan"]["assertions"],
                                                               self.policy.get("batch_scenario_actions", {}), utilities)
@@ -996,15 +1010,20 @@ class BatchTargets:
         source = self.native.read_probe_artifact(job,ref,"recipe","Batch Test Acceptor").decode()
         member = next(member for member in batch["members"] if member["issue"] == issue)
         binding = {"issue":issue,"batch":batch["id"],"hub":observed["hub"],"target":selection,"recipe":ref}
+        requirements = plan["recipes"].get("members", {}).get(issue, {}).get("program_requirements")
+        if requirements is not None:
+            acceptance_program.validate_requirements(requirements, policy,
+                plan["recipes"].get("program_actions", {}), plan["recipes"].get("program_utilities", {}))
         original = batch["proof"].get("program_retries", {}).get(issue)
         ledger_id = identifier(original["id"]) if original and (
             original["verification"] == verified["id"] and original["recipe"] == ref) else ident
         ledger = self.plan_path(batch).parent/"programs"/ledger_id
         broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
                                       restart_unit=self.runtime_policy()["unit"] if policy.get("restart") else None,
-                                      actions=plan["recipes"].get("program_actions"))
+                                      actions=plan["recipes"].get("program_actions"), requirements=requirements)
         utilities = plan["recipes"].get("program_utilities", {})
         def utility(ident, request, completed):
+            acceptance_program.require_operation(requirements, request)
             return acceptance_program.use_utility(self.core, utilities, binding, ident, request, completed)
         steps = acceptance_program.run(source,binding,member["batch_acceptance"]["plan"]["assertions"],
                                        execute=broker.execute,retain=write_once,directory=ledger,

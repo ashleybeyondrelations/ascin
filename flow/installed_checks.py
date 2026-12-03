@@ -129,6 +129,42 @@ def program_reference(tester, regressions, saved):
     return programs[0]["result"]
 
 
+def program_requirements(value):
+    """Bounded operation declarations, independent of future execution evidence."""
+    if not isinstance(value, list) or len(value) > 96:
+        raise HandoffError("Tester", "Declare a bounded list of program_requirements.")
+    seen = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise HandoffError("Tester", "Each program requirement must name an operation.")
+        operation = item.get("operation")
+        fields = ({"operation", "identity", "method", "path"} if operation == "request" else
+                  {"operation"} if operation == "restart" else
+                  {"operation", "tool"} if operation == "utility" else {"operation", "action"})
+        if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture"):
+            raise HandoffError("Tester", "Invalid program operation declaration.")
+        if any(not isinstance(v, str) or not v or len(v) > 256 for v in item.values()):
+            raise HandoffError("Tester", "Program declarations need bounded string values.")
+        if operation == "request" and (item["method"] not in ("GET", "PUT") or
+                not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", item["path"])):
+            raise HandoffError("Tester", "Declare an exact disposable API method and path.")
+        key = json.dumps(item, sort_keys=True)
+        if key in seen:
+            raise HandoffError("Tester", "Program requirements must be distinct.")
+        seen.add(key)
+    return value
+
+
+def tester_program_requirements(tester, saved=None):
+    try:
+        detail = json.loads(tester["report"]["detail"])
+    except (TypeError, ValueError):
+        return saved
+    if isinstance(detail, dict) and "program_requirements" in detail:
+        return program_requirements(detail["program_requirements"])
+    return saved
+
+
 def reviewed(reviewer, original, tester, recipe, patch, batch=None):
     try:
         approval = json.loads(reviewer["report"]["detail"])
@@ -136,13 +172,19 @@ def reviewed(reviewer, original, tester, recipe, patch, batch=None):
         approval = None
     field, required = ("batch_plan", batch["mediator"]["report"]) if batch else ("recipe_sha256", recipe["sha256"])
     program = batch.get("program") if batch else None
+    requirements = batch.get("program_requirements") if batch else None
+    requirements_digest = (hashlib.sha256(json.dumps(requirements, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest() if requirements is not None else None)
     expected_fields = {field, "patch", "check", "reason"}
+    if requirements is not None:
+        expected_fields.add("program_requirements_sha256")
     if program:
         expected_fields.add("program_sha256")
     if not isinstance(approval, dict) or set(approval) != expected_fields:
         raise HandoffError("Reviewer", "Record the approved test reference, exact patch, passing check and scope reason.")
     if (approval[field] != required or approval["patch"] != patch
             or (program and approval["program_sha256"] != program["sha256"])
+            or (requirements is not None and approval["program_requirements_sha256"] != requirements_digest)
             or not isinstance(approval["reason"], str) or not approval["reason"].strip()):
         raise HandoffError("Reviewer", "Approval must name Tester's recipe digest and the exact candidate patch.")
     checks = exported(reviewer, "case.check.v1", lambda e: e["id"] == approval["check"])
@@ -206,7 +248,7 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
         recipe = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     except (ValueError, RecursionError) as error:
         raise HandoffError("Tester", "Recipe must contain valid UTF-8 JSON with unique fields.") from error
-    optional = {"scenarios", "programs", "program_utilities", "program_actions"} if combined else set()
+    optional = {"scenarios", "programs", "program_utilities", "program_actions", "program_requirements"} if combined else set()
     if (not isinstance(recipe, dict) or not {"schema", "steps"} <= set(recipe)
             or set(recipe)-{"schema", "steps"}-optional or recipe["schema"] != SCHEMA
             or ("scenarios" in recipe and not isinstance(recipe["scenarios"], dict))
@@ -223,6 +265,12 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
                 or not all(isinstance(name, str) and len(name) <= 80 and re.fullmatch(pattern, name)
                            for name in names) or len(set(names)) != len(names)):
             raise HandoffError("Tester", f"{field} must list distinct reviewed program capabilities.")
+    if "program_requirements" in recipe:
+        requirements = recipe["program_requirements"]
+        if not isinstance(requirements, dict) or not set(requirements) <= set(recipe.get("programs", [])):
+            raise HandoffError("Tester", "Program requirements must name selected program members.")
+        for value in requirements.values():
+            program_requirements(value)
     ids, fixtures = set(), 0
     for step in recipe["steps"]:
         if (not isinstance(step, dict) or set(step) != {"id", "operation", "field", "equals"}

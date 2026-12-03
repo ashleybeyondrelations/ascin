@@ -20,6 +20,35 @@ def git(repo, *args):
 
 
 class BatchNative(unittest.TestCase):
+    def test_program_requirements_check_enrollment_and_broker_scope(self):
+        from acceptance_program import FixtureBroker, validate_requirements
+        from installed_checks import HandoffError, program_requirements
+        declaration = {"operation":"request", "identity":"reader", "method":"GET", "path":"/hub"}
+        policy = {"identities":{"reader":{"routes":[{"method":"GET", "path":"/hub"}]}}}
+        self.assertEqual(validate_requirements([declaration], policy, {}, {}), [declaration])
+        for change in ({"path":"/missing"}, {"identity":"admin"}, {"method":"PUT"}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Program readiness:"):
+                validate_requirements([{**declaration, **change}], policy, {}, {})
+        for declaration in ({"operation":"restart"}, {"operation":"fixture","action":"start-flow"},
+                            {"operation":"action","action":"observe"}, {"operation":"utility","tool":"utility.compare"}):
+            with self.assertRaisesRegex(ValueError, "Program readiness:"):
+                validate_requirements([declaration], policy, {}, {})
+        with self.assertRaises(HandoffError):
+            program_requirements([{"operation":"request", "identity":"reader", "method":"GET", "path":"/.*"}])
+        broker = FixtureBroker(None, policy, {}, Path("/unused"), None, requirements=[])
+        with self.assertRaisesRegex(ValueError, "declared program requirements"):
+            broker.execute("test", {"id":"read", "operation":"request", "identity":"reader", "method":"GET", "path":"/hub"})
+
+    def test_tester_requirements_survive_saved_program_reuse(self):
+        from installed_checks import tester_program_requirements, HandoffError
+        saved = [{"operation":"restart"}]
+        self.assertEqual(tester_program_requirements({"report":{"detail":"passed"}}, saved), saved)
+        self.assertEqual(tester_program_requirements({"report":{"detail":json.dumps({
+            "program_requirements":[{"operation":"action","action":"observe"}]})}}),
+            [{"operation":"action","action":"observe"}])
+        with self.assertRaises(HandoffError):
+            tester_program_requirements({"report":{"detail":json.dumps({"program_requirements":"all"})}})
+
     def test_one_program_runner_uses_different_recipes_and_reconciles_replay(self):
         from acceptance_program import run
 
@@ -688,14 +717,26 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
                        "implementation":{"tool":tool, "revision":"checked", "commit":"b"*40}}
             runtime.policy["test_programs"] = {"hub":"scratch", "identities":{}}
             combined_artifact({**combined, "programs":["member"], "program_actions":["observe"],
-                               "program_utilities":[tool]})
+                               "program_utilities":[tool], "program_requirements":{"member":[]}})
             with self.assertRaisesRegex(ValueError, "register the selected"):
                 runtime.readiness("ready", inputs, batch)
             runtime.scenario_utilities = Mock(return_value={tool:utility})
             deferred = runtime.readiness("ready", inputs, batch)
-            self.assertEqual(deferred["recipes"]["members"]["member"], {"batch_acceptance":plan,"program":None})
+            self.assertEqual(deferred["recipes"]["members"]["member"], {"batch_acceptance":plan,"program":None,"program_requirements":[]})
             self.assertEqual(deferred["recipes"]["program_utilities"], {tool:utility})
             self.assertEqual(deferred["recipes"]["program_actions"]["observe"]["receipt_tools"], ["flow.notice.v1"])
+            combined_artifact({**combined, "programs":["member"]})
+            with self.assertRaisesRegex(ValueError, "Program readiness:"):
+                runtime.readiness("ready", inputs, batch)
+            request = {"operation":"request", "identity":"reader", "method":"GET", "path":"/absent"}
+            combined_artifact({**combined, "programs":["member"],
+                               "program_requirements":{"member":[request]}})
+            with self.assertRaisesRegex(ValueError, "Program readiness:"):
+                runtime.readiness("ready", inputs, batch)
+            runtime.policy["test_programs"]["identities"] = {
+                "reader":{"routes":[{"method":"GET", "path":"/absent"}]}}
+            ready = runtime.readiness("ready", inputs, batch)
+            self.assertEqual(ready["recipes"]["members"]["member"]["program_requirements"], [request])
             combined_artifact({**combined, "scenarios":{"member":steps}})
             with self.assertRaisesRegex(ValueError,"outside the action policy"):
                 batch_scenario.prepare([{**steps[0],"arguments":{"url":"https://invalid"}}, steps[1]],
