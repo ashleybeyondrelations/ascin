@@ -138,7 +138,7 @@ def program_requirements(value):
         if not isinstance(item, dict):
             raise HandoffError("Tester", "Each program requirement must name an operation.")
         operation = item.get("operation")
-        fields = ({"operation", "identity", "method", "path"} if operation == "request" else
+        fields = ({"operation", "identity", "method", "route" if "route" in item else "path"} if operation == "request" else
                   {"operation"} if operation == "restart" else
                   {"operation", "tool"} if operation == "utility" else {"operation", "action"})
         if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture"):
@@ -146,8 +146,8 @@ def program_requirements(value):
         if any(not isinstance(v, str) or not v or len(v) > 256 for v in item.values()):
             raise HandoffError("Tester", "Program declarations need bounded string values.")
         if operation == "request" and (item["method"] not in ("GET", "PUT") or
-                not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", item["path"])):
-            raise HandoffError("Tester", "Declare an exact disposable API method and path.")
+                ("path" in item and not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", item["path"]))):
+            raise HandoffError("Tester", "Declare a disposable API method and an exact path or enrolled route.")
         key = json.dumps(item, sort_keys=True)
         if key in seen:
             raise HandoffError("Tester", "Program requirements must be distinct.")

@@ -24,15 +24,21 @@ class RetryableRead(ValueError):
     """A scoped read failed without changing the disposable target."""
 
 
+def enrolled_routes(policy, item):
+    scope = policy.get("identities", {}).get(item["identity"], {})
+    return (route for route in scope.get("routes", [])
+            if route["method"] == item["method"] and
+            ("route" not in item or route.get("name", route["path"]) == item["route"]))
+
+
 def validate_requirements(requirements, policy, actions, utilities):
     requirements = program_requirements(requirements)
     for item in requirements:
         operation = item["operation"]
         allowed = False
         if operation == "request":
-            scope = policy.get("identities", {}).get(item["identity"], {})
-            allowed = any(item["method"] == route["method"] and re.fullmatch(route["path"], item["path"])
-                          for route in scope.get("routes", []))
+            allowed = any("route" in item or re.fullmatch(route["path"], item["path"])
+                          for route in enrolled_routes(policy, item))
         elif operation == "restart":
             allowed = bool(policy.get("restart"))
         elif operation == "fixture":
@@ -46,10 +52,20 @@ def validate_requirements(requirements, policy, actions, utilities):
     return requirements
 
 
-def require_operation(requirements, request):
-    if requirements is not None and not any(
-            all(request.get(key) == value for key, value in requirement.items()) for requirement in requirements):
-        raise ValueError("test operation is outside the declared program requirements")
+def require_operation(requirements, request, policy=None):
+    if requirements is None:
+        return
+    for requirement in requirements:
+        if not all(request.get(key) == value for key, value in requirement.items() if key != "route"):
+            continue
+        if "route" not in requirement:
+            return
+        # A dynamic path can match only an independently enrolled route.
+        path = request.get("path")
+        if policy and isinstance(path, str) and HTTP_PATH.fullmatch(path) and any(
+                re.fullmatch(route["path"], path) for route in enrolled_routes(policy, requirement)):
+            return
+    raise ValueError("test operation is outside the declared program requirements")
 
 
 class FixtureBroker:
@@ -61,7 +77,7 @@ class FixtureBroker:
         self.requirements = requirements
 
     def execute(self, ident, request):
-        require_operation(self.requirements, request)
+        require_operation(self.requirements, request, self.policy)
         operation = request.get("operation")
         if operation == "request":
             return self.request(request)

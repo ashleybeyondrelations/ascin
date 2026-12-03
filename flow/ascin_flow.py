@@ -1381,7 +1381,7 @@ class Flow:
                 "The program reads one JSON binding line on stdin, "
                 "can send JSON-line requests to the disposable broker and must emit the assertion result list. "
                 "Read flow/acceptance_program.py for the protocol. Declare program_requirements in the same JSON "
-                "report detail: a bounded list of request (identity, method, exact path), action/fixture (action), "
+                "report detail: a bounded list of request (identity, method, exact path or enrolled route), action/fixture (action), "
                 "utility (tool), or restart operations. Declarations require no future live evidence. "
                 "When exporting a separate installed program, "
                 'name its artifact ID in JSON report detail as {"program":"artifact invocation ID"}. '

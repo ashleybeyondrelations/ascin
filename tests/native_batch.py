@@ -76,6 +76,22 @@ class BatchNative(unittest.TestCase):
                     self.assertEqual(len(results[0]["receipts"]),len(operations))
                 self.assertEqual(len(recorded),len(operations))
 
+    def test_program_declares_an_enrolled_route_for_runtime_fixture_ids(self):
+        from acceptance_program import require_operation, validate_requirements
+
+        policy = {"identities":{"other":{"routes":[
+            {"name":"read-gate","method":"GET","path":"/occurrences/[A-Za-z0-9-]+"},
+            {"name":"read-job","method":"GET","path":"/jobs/[A-Za-z0-9-]+"},
+        ]}}}
+        declaration = {"operation":"request","identity":"other","method":"GET","route":"read-gate"}
+        requirements = validate_requirements([declaration],policy,{}, {})
+        matching = {"operation":"request","identity":"other","method":"GET","path":"/occurrences/generated-id"}
+        require_operation(requirements,matching,policy)
+        with self.assertRaisesRegex(ValueError, "outside the declared"):
+            require_operation(requirements,{**matching,"path":"/jobs/unrelated"},policy)
+        with self.assertRaisesRegex(ValueError, "outside enrolled"):
+            validate_requirements([{**declaration,"route":"arbitrary-pattern"}],policy,{}, {})
+
     def test_program_reuses_completed_writes_and_holds_unknown_write_outcomes(self):
         from acceptance_program import run
 

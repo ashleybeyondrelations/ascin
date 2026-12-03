@@ -176,10 +176,10 @@ def install(url, keys, config, *, credential, admin, enrollment):
     other_token = credential(keys, other)
     admin.call("PUT","/participants/"+other,{"receiver":"flow","role":"monitor.v1",
                "token_sha256":hashlib.sha256(other_token.encode()).hexdigest()})
-    gate_routes = [{"method":"GET","path":"/occurrences/[A-Za-z0-9-]+"},
-                   {"method":"PUT","path":"/occurrences/[A-Za-z0-9-]+/continue"}]
-    notice_routes = [{"method":"GET","path":"/jobs/"+job+"/messages(?:/[A-Za-z0-9-]+)?"}
-                     for job in (inbox.SCOPE_JOB,inbox.ACCEPTANCE_JOB)]
+    gate_routes = [{"name":"read-gate","method":"GET","path":"/occurrences/[A-Za-z0-9-]+"},
+                   {"name":"continue-gate","method":"PUT","path":"/occurrences/[A-Za-z0-9-]+/continue"}]
+    notice_routes = [{"name":name,"method":"GET","path":"/jobs/"+job+"/messages(?:/[A-Za-z0-9-]+)?"}
+                     for name, job in (("scope-inbox",inbox.SCOPE_JOB),("acceptance-inbox",inbox.ACCEPTANCE_JOB))]
     atomic_record(folder/"programs.json",{"hub":config["hub"],"restart":True,
         "identities":{"owner":{"credential_file":str(keys/OWNER),"routes":gate_routes},
                       "other":{"credential_file":str(keys/other),"routes":gate_routes+notice_routes},
