@@ -45,7 +45,7 @@ pub struct Receipt {
     pub deployment_failure: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 41] = [
+const MIGRATIONS: [(&str, &str); 42] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -108,6 +108,7 @@ const MIGRATIONS: [(&str, &str); 41] = [
     ("reviewed-release-schema.v39", include_str!("smoke_reviewed_schema.sql")),
     ("managed-release-components.v40", include_str!("release_components.sql")),
     ("owner-callback-notices.v41", include_str!("owner_callback_notices.sql")),
+    ("occurrence-handoffs.v42", include_str!("occurrence_handoffs.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {

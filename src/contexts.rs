@@ -82,14 +82,18 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
         let id = work.input["invocation"]
             .as_str()
             .ok_or("expected invocation")?;
-        let shared = if let (Some(_), Some(p)) = (assignment, &owner) {
+        let shared = if let (Some(a), Some(p)) = (assignment, &owner) {
             tx.query_row(
-                "SELECT 1 FROM handoffs WHERE invocation=? AND recipient=?",
-                params![id, p],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some()
+                "SELECT EXISTS (
+                     SELECT 1 FROM occurrence_handoffs h JOIN calls a ON a.id=h.assignment
+                     WHERE h.assignment=?1 AND h.invocation=?2 AND a.job=?4
+                     UNION ALL
+                     SELECT 1 FROM handoffs WHERE invocation=?2 AND recipient=?3
+                       AND NOT EXISTS (SELECT 1 FROM occurrences WHERE id=?1)
+                 )",
+                params![a, id, p, origin],
+                |row| row.get::<_, bool>(0),
+            )?
         } else {
             false
         };

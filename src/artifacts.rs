@@ -89,21 +89,27 @@ pub fn put(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
 
 // Authorize receiver proof via the Acceptor occurrence's own settled Verify receipt.
 fn installed_probe_readable(db: &Connection, job: &str, reference: &Reference) -> Result<bool> {
-    let assignment: Option<(String, String, String)> = db
+    let assignment: Option<(String, String, String, String, Option<String>)> = db
         .query_row(
-            "SELECT o.issue,o.definition,json_extract(a.input,'$.instructions')
+            "SELECT o.issue,o.definition,o.id,json_extract(a.input,'$.instructions'),
+                    json_extract(o.request,'$.handoff_overflow')
              FROM occurrences o JOIN calls a ON a.id=o.id
              WHERE a.job=?1 AND json_extract(o.request,'$.role')='acceptor.flow.v1'",
             [job],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    let Some((issue, definition, instructions)) = assignment else {
+    let Some((issue, definition, id, instructions, overflow)) = assignment else {
         return Ok(false);
     };
-    let Ok(context) = serde_json::from_str::<Value>(&instructions) else {
+    let Ok(instructions) = serde_json::from_str::<Value>(&instructions) else {
         return Ok(false);
     };
+    let overflow = overflow.as_deref()
+        .filter(|_| instructions["handoff_overflow"].as_str() == Some(id.as_str()))
+        .map(serde_json::from_str::<Value>)
+        .transpose()?;
+    let context = overflow.as_ref().unwrap_or(&instructions);
     let verification = &context["installed_verification"];
     let (Some(observation), Some(deployment)) = (
         verification["verification"].as_str(),

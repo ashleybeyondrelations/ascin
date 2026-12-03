@@ -350,15 +350,18 @@ pub async fn start(
     }
     let batch_source = if crate::production_batch::is_batch_role(&req.role) {
         let source = crate::production_batch::decision_context(
-            &tx,&id,&req.issue,&req.role,&req.definition,&req.instructions,&req.worker,req.handoff_overflow.as_ref())?;
-        tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![req.issue, req.worker])
+            &tx,&id,&req.issue,&req.role,&req.definition,&req.instructions,req.handoff_overflow.as_ref())?;
+        tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id, req.issue])
             .map_err(internal)?;
         source
     } else {
         None
     };
     if req.role == "acceptor.flow.v1" {
-        let context: Value = serde_json::from_str(&req.instructions).unwrap_or(Value::Null);
+        let instructions: Value = serde_json::from_str(&req.instructions).unwrap_or(Value::Null);
+        let context = req.handoff_overflow.as_ref()
+            .filter(|_| instructions["handoff_overflow"].as_str() == Some(id.as_str()))
+            .unwrap_or(&instructions);
         if let Some(build) = context["reviewed_build_receipt"].as_str() {
             let bindings = &context["installed_verification"]["result"]["installed_checks"];
             let prepared = crate::case_check::disposable_build(&tx, build).map_err(internal)?;
@@ -368,12 +371,19 @@ pub async fn start(
                 || bindings["artifact_sha256"] != candidate["artifact_sha256"] {
                 return Err(forbidden());
             }
-            tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![build,req.worker])
+            tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id, build])
                 .map_err(internal)?;
         }
-    }
-    if req.role == "acceptor.flow.v1" {
-        let context: Value = serde_json::from_str(&req.instructions).unwrap_or(Value::Null);
+        if let Some(verification) = context["scratch_verification"].as_str() {
+            tx.execute(
+                "INSERT OR IGNORE INTO occurrence_handoffs
+                 SELECT ?1,e.invocation FROM scratch_acceptance_evidence e
+                 JOIN handoffs h ON h.invocation=e.invocation AND h.recipient=?2
+                 WHERE e.issue=?3 AND e.verification=?4",
+                params![id, req.worker, req.issue, verification],
+            )
+            .map_err(internal)?;
+        }
         let verification = &context["installed_verification"];
         if let Some(check) = context["reviewed_release_suite"]["check"].as_str() {
             let suite = &context["reviewed_release_suite"];
@@ -403,7 +413,7 @@ pub async fn start(
             if !allowed {
                 return Err(forbidden());
             }
-            tx.execute("INSERT OR IGNORE INTO handoffs VALUES(?,?)", params![check,req.worker])
+            tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id, check])
                 .map_err(internal)?;
         }
     }
@@ -417,8 +427,8 @@ pub async fn start(
             &req.instructions,
         )?;
         tx.execute(
-            "INSERT OR IGNORE INTO handoffs VALUES(?,?)",
-            params![observation, req.worker],
+            "INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)",
+            params![id, observation],
         )
         .map_err(internal)?;
     }
@@ -470,8 +480,8 @@ pub async fn start(
             return Err(forbidden());
         }
         tx.execute(
-            "INSERT OR IGNORE INTO handoffs VALUES(?,?)",
-            params![reference, req.worker],
+            "INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)",
+            params![id, reference],
         )
         .map_err(internal)?;
     }

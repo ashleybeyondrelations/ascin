@@ -92,14 +92,41 @@ def baseline(tester, *, required=True):
     return None
 
 
-def recipe_reference(tester, original):
-    # The regression and recipe have separate immutable artifact references.
+def regression_digests(original, history):
+    digests = {original["regression"]["sha256"]}
+    for step in history:
+        for check in exported(step, "case.check.v1", lambda e: e.get("result")):
+            regression = check["result"].get("regression")
+            if reference(regression):
+                digests.add(regression["sha256"])
+    return digests
+
+
+def recipe_reference(tester, original, *, saved=None):
+    regressions = regression_digests(original, [tester])
     recipes = exported(tester, "artifact.put.v1", lambda e:
-        e["result"] != original["regression"] and reference(e["result"], MAX_BYTES)
+        reference(e["result"], MAX_BYTES) and e["result"]["sha256"] not in regressions
         and e["id"] == e["result"]["invocation"])
+    if not recipes and saved:
+        return saved
     if len(recipes) != 1:
         raise HandoffError("Tester", f"Export exactly one recipe artifact within {MAX_BYTES} bytes beside the regression.")
     return recipes[0]["result"]
+
+
+def program_reference(tester, regressions, saved):
+    try:
+        detail = json.loads(tester["report"]["detail"])
+    except (TypeError, ValueError):
+        detail = None
+    if not isinstance(detail, dict) or "program" not in detail:
+        return saved
+    programs = exported(tester, "artifact.put.v1", lambda e:
+        e["id"] == detail["program"] and reference(e["result"], 64 * 1024)
+        and e["id"] == e["result"]["invocation"] and e["result"]["sha256"] not in regressions)
+    if len(programs) != 1:
+        raise HandoffError("Tester", "Name the exported installed program receipt separately from source regressions.")
+    return programs[0]["result"]
 
 
 def reviewed(reviewer, original, tester, recipe, patch, batch=None):

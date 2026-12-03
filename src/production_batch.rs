@@ -1672,7 +1672,6 @@ pub(crate) fn decision_context(
     role: &str,
     definition:&str,
     instructions: &str,
-    worker: &str,
     overflow: Option<&Value>,
 ) -> Result<Option<String>,HttpError> {
     let context: Value=decode(instructions)?;
@@ -1737,8 +1736,8 @@ pub(crate) fn decision_context(
         }
     }
     for id in references {
-        db.execute("INSERT OR IGNORE INTO handoffs SELECT id,?2 FROM calls WHERE id=?1 AND state IN ('succeeded','failed')",
-            params![id,worker]).map_err(internal)?;
+        db.execute("INSERT OR IGNORE INTO occurrence_handoffs SELECT ?2,id FROM calls WHERE id=?1 AND state IN ('succeeded','failed')",
+            params![id,occurrence]).map_err(internal)?;
     }
     let source = if key == "repair" { Some(issue) } else { evidence["compose"].as_str() };
     Ok(source.map(str::to_owned))

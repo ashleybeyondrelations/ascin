@@ -147,11 +147,30 @@ pub fn validate_input(tool: &Tool, input: &Value) -> Result<()> {
     schema.validate(input)
 }
 
-// A reference is usable in the originating job, by its owner, or after an explicit handoff.
-// Operator-created jobs retain bootstrap access on their enrolled repository.
+// Flow grants belong to the occurrence's original job. Other job types keep their
+// participant handoffs and operator-created jobs keep bootstrap access.
 pub fn accessible(db: &Connection, job: &str, reference: &str) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM jobs j JOIN calls c ON c.id=?2 JOIN jobs origin ON origin.id=c.job
-         WHERE j.id=?1 AND (j.owner IS NULL OR origin.owner=j.owner OR EXISTS(SELECT 1 FROM handoffs h WHERE h.invocation=c.id AND h.recipient=j.owner)))",params![job,reference],|r|r.get(0))
+    db.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM jobs j JOIN calls c ON c.id=?2 JOIN jobs origin ON origin.id=c.job
+             WHERE j.id=?1 AND (
+                 j.owner IS NULL OR c.job=j.id OR EXISTS (
+                     SELECT 1 FROM calls a JOIN occurrence_handoffs h ON h.assignment=a.id
+                     WHERE a.job=j.id AND h.invocation=c.id
+                 ) OR (
+                     NOT EXISTS (SELECT 1 FROM calls a JOIN occurrences o ON o.id=a.id WHERE a.job=j.id)
+                     AND (
+                         EXISTS (SELECT 1 FROM handoffs h WHERE h.invocation=c.id AND h.recipient=j.owner)
+                         OR (origin.owner=j.owner AND NOT EXISTS (
+                             SELECT 1 FROM calls a JOIN occurrences o ON o.id=a.id WHERE a.job=origin.id
+                         ))
+                     )
+                 )
+             )
+         )",
+        params![job, reference],
+        |r| r.get(0),
+    )
 }
 
 pub fn check(db: &Mutex<Connection>, state: &FsPath, work: &Work) -> Result<()> {

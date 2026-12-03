@@ -807,11 +807,18 @@ class Flow:
             latest = {r["stage"]: r for r in history}
             latest = {r["stage"]: r for r in history if latest[r["stage"]] is r}
             evidence={e["id"]:e for r in latest.values() for e in r.get("exports",[])}
+            for entry in history:
+                for export in entry.get("exports", []):
+                    if export["tool"] == "case.check.v1" or (
+                            entry["stage"] == "Tester" and export["tool"] == "artifact.put.v1"):
+                        evidence.setdefault(export["id"], export)
+            for entry in latest.values():
+                if report := entry.get("report_id"):
+                    evidence[report] = {"id":report,"tool":"case.report.v1"}
             context={"issue":issue["id"],"request":issue["request"],"stage":stage,"instruction":node["instruction"],
                      "history":{key:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"],
                                      **({"receipt":r["report_id"]} if r.get("report_id") else {})}
-                                for key,r in latest.items()},
-                     "evidence":[e.copy() for e in evidence.values()]}
+                                for key,r in latest.items()}}
             deployment_failure = None
             if stage == "Deployer":
                 attempt = next((entry for entry in reversed(history)
@@ -838,15 +845,13 @@ class Flow:
             if routing and routing["next_stage"] == stage:
                 context["mediation_route"] = routing
                 for reference in routing["evidence"]:
-                    if reference["id"] not in evidence:
-                        context["evidence"].append(reference.copy())
-                        evidence[reference["id"]] = reference
+                    evidence.setdefault(reference["id"], reference)
                 context["instruction"] += " Complete the work in mediation_route and keep the agreed acceptance criteria."
             if history and history[-1].get("mediation_route_error") and stage == mediator:
                 context["mediation_route_error"] = history[-1]["mediation_route_error"]
                 context["instruction"] += " Correct the routing request or ask the owner for the specific decision."
             if checks_enabled:
-                self.installed_context(stage, history, latest, context, evidence, mediator)
+                self.installed_context(stage, history, latest, context, evidence)
                 if (stage == mediator and spec.get("batch_acceptance_plans") and spec.get("batch_placement")
                         and history and history[-1]["stage"] == "Tester"
                         and any(entry.get("installed_baseline") for entry in history)):
@@ -882,6 +887,9 @@ class Flow:
             addenda = mediator_addenda(spec, history)
             if addenda:
                 context["case_addenda"] = addenda
+                for entry in addenda:
+                    report = entry["receipt"]
+                    evidence[report] = {"id":report,"tool":"case.report.v1"}
                 mediation = context["history"][spec["mediate"]]
                 if mediation["outcome"] == "passed":
                     mediation["detail"] = "See the recorded case addenda."
@@ -912,8 +920,11 @@ class Flow:
             if decisions:
                 context["case_owner_decisions"]=decisions
             if "operation" not in node:
+                context["evidence"] = [item.copy() for item in evidence.values()]
                 for item in context["evidence"]:
-                    if item["tool"] in ("source.read.v1","artifact.read.v1") or len(encode(item.get("result")))>1200:
+                    if item["tool"] == "case.check.v1" and isinstance(item.get("result"), dict):
+                        item["result"] = {key:value for key,value in item["result"].items() if key != "output"}
+                    elif item["tool"] in ("source.read.v1","artifact.read.v1") or len(encode(item.get("result")))>1200:
                         item.pop("result",None)
                 overflow = compact_handoff(context, history, evidence, occurrence=ident)
             if "operation" in node:
@@ -1052,8 +1063,9 @@ class Flow:
             required = set(node.get("requires", []))
             if checks_enabled and stage == "Tester":
                 required.discard("case.check.v1")  # The original failure may be from an earlier Tester occurrence.
-                if result.get("installed_tester", {}).get("batch_acceptance"):
-                    required.discard("artifact.put.v1")  # The saved regression and accepted plan are sufficient here.
+                tester = result.get("installed_tester") or {}
+                if tester.get("batch_acceptance") or tester.get("recipe"):
+                    required.discard("artifact.put.v1")  # A saved regression and recipe or plan can be reused.
             if not required.issubset(present):
                 self.block(issue,"required evidence missing from "+stage)
                 return
@@ -1140,21 +1152,26 @@ class Flow:
                 self.queue_acceptance_notice(issue["id"], result, history, next_action)
 
     @staticmethod
-    def installed_context(stage, history, latest, context, evidence, mediator):
+    def installed_context(stage, history, latest, context, evidence):
         batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
-        if stage == "Tester" and batch:
+        if batch:
             context["batch_acceptance"] = batch
+            report = batch["mediator"]["report"]
+            evidence[report] = {"id":report,"tool":"case.report.v1"}
+        if stage == "Tester" and batch:
             context["instruction"] += (
                 " The authorized installed check is required at Batch Test Acceptor on disposable. "
-                "Use the saved failing regression. Export one additional artifact containing the Python "
-                "test program when you can author it now. The program reads one JSON binding line on stdin, "
+                "Use the saved failing regression. If you author the installed Python program here, export it "
+                'and name its artifact receipt in report detail as JSON with a "program" key. '
+                "The program reads one JSON binding line on stdin, "
                 "can send JSON-line requests to the disposable broker and must emit the assertion result list. "
                 "Read flow/acceptance_program.py for the protocol. "
                 "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
                 "finish any deferred test steps when the combined candidate is running.")
         elif stage == "Tester":
             context["instruction"] += (
-                " When reporting passed, export exactly one additional artifact with the case's installed check recipe."
+                " When the installed check recipe is needed, export it as one additional artifact."
+                " Reuse a saved recipe if it still meets the acceptance criteria."
                 ' The recipe has keys schema and steps. Use schema "ascin.installed-check-recipe.v1".'
                 " Include one to seven steps, each with id, operation, field and equals."
                 " Use a lowercase step ID with letters, digits or hyphens."
@@ -1175,23 +1192,33 @@ class Flow:
                 " at Batch Test Acceptor, export the failing source regression and send Mediator the proposed assertions"
                 " in order. Use the reusable fixture actions. Keep credentials and destination IDs out of the recipe.")
         original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
-        if original and (stage == mediator or stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor")):
+        if original:
             context["installed_baseline"] = original
-            baseline_tester = next(r for r in history if r["id"] == original["tester"]["occurrence"])
-            for entry in baseline_tester["exports"]:
-                if entry["id"] in (original["baseline"], original["regression"]["invocation"]) and entry["id"] not in evidence:
-                    evidence[entry["id"]] = entry
-                    context["evidence"].append(entry.copy())
+            report = original["tester"]["report"]
+            evidence[report] = {"id":report,"tool":"case.report.v1"}
+        routing = context.get("mediation_route", {})
+        correction = stage == "Tester" and routing.get("return_stage") == "Reviewer"
+        if stage == "Reviewer" or correction:
+            author = next(r for r in reversed(history) if r.get("installed_patch"))
+            patch = author["installed_patch"]
+            context["candidate_patch"] = patch
+            evidence[patch["invocation"]] = next(e for e in author["exports"] if e["id"] == patch["invocation"])
+        if correction:
+            context["instruction"] += (
+                " If this correction adds a supplemental regression, export it and its settled check on candidate_patch. "
+                "The same Reviewer will rerun that regression on this patch.")
         if stage == "Reviewer":
             context["installed_check_contract"] = installed.SCHEMA
-            context["installed_tester"] = latest["Tester"]["installed_tester"]
-            context["candidate_patch"] = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
+            tester = next(r for r in reversed(history) if r.get("installed_tester"))
+            context["installed_tester"] = tester["installed_tester"]
+            if len(history) >= 2 and history[-1]["stage"] == "Tester":
+                route = history[-2].get("mediation_route", {})
+                if route.get("next_stage") == "Tester" and route.get("return_stage") == stage:
+                    context["instruction"] += (
+                        " If Tester supplied a supplemental regression for this correction, rerun it against candidate_patch "
+                        "and export its check alongside the required original regression check.")
             if context["installed_tester"].get("batch_acceptance"):
-                program = context["installed_tester"]["batch_acceptance"].get("program")
-                if program:
-                    entry = next(e for e in latest["Tester"]["exports"] if e["id"] == program["invocation"])
-                    evidence[entry["id"]] = entry
-                    context["evidence"].append(entry.copy())
+                if context["installed_tester"]["batch_acceptance"].get("program"):
                     context["instruction"] += " Independently read the Tester program and include program_sha256 in your approval."
                 context["instruction"] += (
                     " Review the saved batch acceptance plan and the exact patch with the original regression. "
@@ -1248,17 +1275,18 @@ class Flow:
                 if original is not None:
                     result["installed_baseline"] = original
             if passed:
+                previous = next((r["installed_tester"] for r in reversed(history) if r.get("installed_tester")), {})
                 batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
                 if batch:
-                    programs = installed.exported(result, "artifact.put.v1", lambda entry:
-                        installed.reference(entry["result"],64*1024)
-                        and entry["result"] != original["regression"])
-                    if len(programs) > 1:
-                        raise installed.HandoffError("Tester", "Export only one installed test program.")
-                    if programs:
-                        batch = {**batch, "program":programs[0]["result"]}
+                    regressions = installed.regression_digests(original, [*history, result])
+                    prior_batch = previous.get("batch_acceptance") or {}
+                    saved = prior_batch.get("program") if prior_batch.get("mediator") == batch["mediator"] else None
+                    program = installed.program_reference(result, regressions, saved)
+                    if program:
+                        batch = {**batch, "program":program}
                 result["installed_tester"] = {
-                    "original": original, "recipe": None if batch else installed.recipe_reference(result, original),
+                    "original": original,
+                    "recipe": None if batch else installed.recipe_reference(result, original, saved=previous.get("recipe")),
                     **({"batch_acceptance":batch} if batch else {}),
                 }
         if stage in ("Coder", "Repair"):
@@ -1275,9 +1303,13 @@ class Flow:
         if stage == "Reviewer":
             tester = next(r for r in reversed(history) if r.get("installed_tester"))
             spec = tester["installed_tester"]
+            recipe = spec["recipe"]
+            if recipe:
+                tester = next(r for r in reversed(history) if any(
+                    e["tool"] == "artifact.put.v1" and e.get("result") == recipe for e in r.get("exports", [])))
             patch = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
             checks, candidate = installed.reviewed(
-                result, spec["original"], tester, spec["recipe"], patch, spec.get("batch_acceptance"))
+                result, spec["original"], tester, recipe, patch, spec.get("batch_acceptance"))
             result["installed_review"] = {"checks": checks, "candidate": candidate}
         if stage == "Acceptor":
             verify = next(r for r in reversed(history) if r["stage"] == "Verify")
@@ -1390,7 +1422,7 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
     def fits():
         return len(encode(context).encode("utf-8")) <= 16000
 
-    if fits():
+    if fits() and (not occurrence or len(evidence) <= 64):
         return
     overflow = json.loads(encode(context)) if occurrence else None
     context["instruction"] += (
