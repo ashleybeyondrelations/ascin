@@ -168,7 +168,9 @@ class BatchTargets:
         try:
             result = action(work["id"], input, batch)
         except acceptance_program.RetryableRead as error:
-            return {"batch":batch["id"], "error":str(error), "retry":"disposable-read"}
+            return {"batch":batch["id"], "error":str(error), "program_failure":"disposable-read"}
+        except acceptance_program.UncertainWrite as error:
+            return {"batch":batch["id"], "error":str(error), "program_failure":"uncertain-write"}
         return {"batch":batch["id"], **result}
 
     def current(self, host, deployment):
@@ -772,10 +774,15 @@ class BatchTargets:
                     if not isinstance(ledger, list) or not ledger:
                         raise ValueError("missing reviewed source regressions for " + issue)
                     reruns = []
+                    current_checks = {digest(regression):check}
                     for position, approved in enumerate(ledger):
                         regression = approved["regression"]
-                        rerun = self.reusable(prefix+"-r-"+digest([issue,position,approved])[:20],
-                                              test_job,"case.check.v1",{"regression":regression})
+                        key = digest(regression)
+                        rerun = current_checks.get(key)
+                        if rerun is None:
+                            rerun = self.reusable(prefix+"-r-"+digest([issue,position,approved])[:20],
+                                                  test_job,"case.check.v1",{"regression":regression})
+                            current_checks[key] = rerun
                         result = rerun["result"]
                         if (result.get("passed") is not True or result.get("base") != input["source"]
                                 or result.get("regression") != regression):

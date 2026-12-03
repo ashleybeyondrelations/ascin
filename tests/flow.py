@@ -723,6 +723,12 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                                       "candidate":composition_receipt,"receiver":"ascin.coordination"})
                         assert pin["source_commits"]["coordination-source"]==candidate
                         check=invoke(admin,"combined-check",job,"coordination.check.v1")
+                        approved = args["members"][0].get("source_regressions")
+                        reruns = None if approved is None else [
+                            {**item, "rerun":invoke(admin, "combined-regression-"+str(number),
+                                job,"case.check.v1",{"regression":item["regression"]})["id"]}
+                            for number,item in enumerate(approved)
+                        ]
                         build=invoke(admin,"combined-build",job,"coordination.build.v1")
                         digest_value=build["artifact_sha256"]
                         release_inputs={"check":check["id"],"build":build["id"],"target":"linux-x86_64","schema_version":35}
@@ -758,7 +764,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                             "membership_sha256":args["membership_sha256"],"verified":True,"deployment":args["deployment"],
                             "release":{k:release_record[k] for k in ("release_id","manifest_sha256")},
                             "install_proof":{"artifact_sha256":digest_value},
-                            "member_results":{"feature-one":{"passed":True,"regression":"combined-check"}},
+                            "member_results":{"feature-one":{"passed":True,"regression":"combined-check",
+                                **({"source_regressions":reruns} if reruns is not None else {})}},
                             **({} if legacy_batch else {"flow_runtime":{"component":component["sha256"],
                                 "source":candidate,"passed":True}})})
                     else:

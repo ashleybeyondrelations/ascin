@@ -24,6 +24,10 @@ class RetryableRead(ValueError):
     """A scoped read failed without changing the disposable target."""
 
 
+class UncertainWrite(ValueError):
+    """A disposable write has no settled outcome to reconcile automatically."""
+
+
 def enrolled_routes(policy, item):
     scope = policy.get("identities", {}).get(item["identity"], {})
     return (route for route in scope.get("routes", [])
@@ -295,14 +299,20 @@ def exchange(process, binding, assertions, execute, retain, directory, utility=N
                     raise ValueError("this disposable program has no reviewed utilities")
                 result = utility(invocation, request, completed)
             else:
-                if request.get("operation") == "request" and request.get("method") == "PUT":
+                raw_write = request.get("operation") == "request" and request.get("method") == "PUT"
+                if raw_write:
                     # Raw writes have no general reconciliation contract. If we lose
                     # the reply after sending one, retain the intent and hold.
                     intent = path.with_suffix(".pending.json")
                     if intent.exists():
-                        raise ValueError(f"Disposable write {step} needs reconciliation before retry.")
+                        raise UncertainWrite(f"Disposable write {step} needs reconciliation before retry.")
                     retain(intent, {"request":request})
-                result = execute(invocation,request)
+                try:
+                    result = execute(invocation,request)
+                except (URLError, ConnectionError, TimeoutError) as error:
+                    if raw_write:
+                        raise UncertainWrite(f"Disposable write {step} needs reconciliation before retry.") from error
+                    raise
             retain(path,{"request":request, "result":result})
         completed[step] = {"id":invocation,"tool":"disposable.test-operation","request":request,"result":result}
         reply(result)

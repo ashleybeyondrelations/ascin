@@ -131,7 +131,9 @@ def perform(context):
             elif stage=="review":
                 inspect.extend((batch["compose"],batch["migration"]))
             elif stage=="accept_combined":
-                inspect.extend(member["regression"] for member in reference["result"]["result"]["member_results"].values())
+                for member in reference["result"]["result"]["member_results"].values():
+                    inspect.append(member["regression"])
+                    inspect.extend(entry["rerun"] for entry in member.get("source_regressions", []))
             for invocation in inspect:
                 inspected=yield task("receipt.inspect.v1",{"invocation":invocation})
                 assert inspected["result"]["id"]==invocation

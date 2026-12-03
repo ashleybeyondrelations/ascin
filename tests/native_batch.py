@@ -93,7 +93,7 @@ class BatchNative(unittest.TestCase):
             validate_requirements([{**declaration,"route":"arbitrary-pattern"}],policy,{}, {})
 
     def test_program_reuses_completed_writes_and_holds_unknown_write_outcomes(self):
-        from acceptance_program import run
+        from acceptance_program import run, UncertainWrite
 
         source = """import json, sys
 json.loads(sys.stdin.readline())
@@ -114,9 +114,9 @@ print(json.dumps({"assertions":[{"id":"created","passed":True,"evidence":["make-
                     return run(source, {"target":{"generation":1}}, ["created"],
                                execute=execute, retain=write_once, directory=directory)
                 if lost_reply:
-                    with self.assertRaises(TimeoutError):
+                    with self.assertRaisesRegex(UncertainWrite, "needs reconciliation"):
                         rehearse()
-                    with self.assertRaisesRegex(ValueError, "needs reconciliation"):
+                    with self.assertRaisesRegex(UncertainWrite, "needs reconciliation"):
                         rehearse()
                 else:
                     self.assertEqual(rehearse(), rehearse())
