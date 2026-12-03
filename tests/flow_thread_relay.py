@@ -186,6 +186,24 @@ def exercise(temp):
         assert handoff["issue"] == waiting["id"] and handoff["definition"] == waiting["digest"]
         assert flow.case_decisions("opted-in") == [{"parent":gate["id"], "decision":"Include it."}]
 
+        gate_free = new_enrollment("gate-free")
+        assert start("gate-free", gate_free)["issue"] == "gate-free"
+        assert flow.case_decisions("gate-free") == []
+        history = [{"stage":"Deploy", "report":{"outcome":"passed"},
+                    "observed":{"artifact_sha256":"a"*64, "target_hub":"disposable-hub"}}]
+        next_action = "Review disposable acceptance."
+        for issue, report in (("legacy", "legacy-pass"), ("gate-free", "acceptance-pass"),
+                              ("gate-free", "acceptance-replay")):
+            with db:
+                flow.queue_acceptance_notice(issue, {"report_id":report}, history, next_action)
+            flow.publish_owner_notice()
+        [acceptance] = [packet["body"] for packet in core.packets.values()
+                        if packet["topic"] == thread.ACCEPTANCE_TOPIC]
+        assert acceptance == {"issue":"gate-free", "enrollment":gate_free,
+                              "notice":thread.acceptance_packet_id("gate-free", "acceptance-pass"),
+                              "report":"acceptance-pass", "outcome":"passed", "target":"disposable-hub",
+                              "artifact":"a"*64, "next_action":next_action}
+
 
 def check_upgrade():
     legacy = {"type":"object", "properties":{"request":{"type":"string"}},

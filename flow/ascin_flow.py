@@ -378,9 +378,6 @@ class Flow:
         if self.acceptance_delivery is None or not self.db.execute(
             "SELECT 1 FROM originating_threads WHERE issue=?", (issue,)).fetchone():
             return
-        decisions = {entry["parent"] for entry in self.case_decisions(issue)}
-        if not any(entry.get("scope_gate") and entry["id"] in decisions for entry in history):
-            return
         if self.db.execute("SELECT 1 FROM originating_thread_outbox WHERE issue=? AND topic=?",
                            (issue, thread.ACCEPTANCE_TOPIC)).fetchone():
             return

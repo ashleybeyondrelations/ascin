@@ -152,7 +152,7 @@ fn repeated_blocker(db: &Connection, id: &str, current: &Value) -> rusqlite::Res
            WHERE work.issue=p.issue AND work.definition=p.definition AND work.dispatcher=p.dispatcher
              AND work.rowid>p.position AND work.rowid<p.current_position
              AND json_extract(work.request,'$.recovery_of')=p.report
-             AND json_extract(r.result,'$.outcome')='passed')
+             AND json_extract(r.result,'$.outcome') IN ('passed','failed'))
          FROM previous p",
         [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
@@ -769,7 +769,7 @@ mod repeated_blocker_tests {
             ("different-prerequisite", "wrong-schema", "refresh-pin", Some("passed"), false),
             ("different-correction", "stale-base", "refresh-target", Some("passed"), false),
             ("no-repair", "stale-base", "refresh-pin", None, false),
-            ("failed-repair", "stale-base", "refresh-pin", Some("failed"), false),
+            ("failed-repair", "stale-base", "refresh-pin", Some("failed"), true),
         ] {
             let first = format!("{case}-first");
             let second = format!("{case}-second");

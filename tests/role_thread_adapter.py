@@ -34,7 +34,11 @@ class RoleThreadAdapter(TestCase):
                         "turn":{"status":"completed","id":"turn"}}}, {"id":7,"result":{}}])
         provider = SimpleNamespace(stdin=StringIO(), stdout=StringIO("\n".join(map(json.dumps, events))),
                                    poll=lambda:None)
-        with (patch.object(codex_adapter, "exchange", return_value={}) as exchange,
+
+        def provision(method, **fields):
+            return {"ok": True} if method == "turn_starting" else {}
+
+        with (patch.object(codex_adapter, "exchange", side_effect=provision) as exchange,
               patch.object(codex_adapter, "open_project_thread") as desktop):
             codex_adapter.run(provider, {"settings":settings,"instructions":"Second case",
                 "role_thread_number":1,"limits":{"assignment_tokens":17}})
