@@ -232,16 +232,30 @@ class CodexQueue(CodexApp):
 
 def follow_up_text(notice, core_url):
     gate_path = f"/occurrences/{notice['gate']}/continue"
+    evidence = notice.get("evidence", [])
     return (
         "Ascin owner scope decision\n"
         f"Case: {notice['issue']}\n"
         f"Gate: {notice['gate']}\n"
         f"Role: {notice['role']}\n"
         f"Available decision: {encode(notice['decisions'])}\n"
-        f"Owner continuation: PUT {core_url.rstrip('/')}{gate_path}\n\n"
+        + (f"Saved evidence: {encode(evidence)}\n" if evidence else "")
+        + f"Owner continuation: PUT {core_url.rstrip('/')}{gate_path}\n\n"
         "The owner submits the answer as a JSON string using their authenticated Core connection. "
         "Acknowledge this notice without repeating the question or using tools.\n\n"
         f"{notice['question']}"
+    )
+
+
+def acceptance_text(notice):
+    return (
+        "Ascin disposable Test Acceptance passed\n"
+        f"Case: {notice['issue']}\n"
+        f"Acceptance receipt: {notice['report']}\n"
+        f"Target: {notice['target']}\n"
+        f"Retained artifact: {notice['artifact']}\n"
+        f"Next action: {notice['next_action']}\n\n"
+        "Acknowledge this notice without using tools."
     )
 
 
@@ -276,12 +290,24 @@ class ThreadRelay:
         binding = thread.verify_enrollment(notice["enrollment"], self.public_key)
         destination = binding["host"], binding["app_user"], binding["owner"], binding["thread"]
         if (destination != (self.site, self.app.account, self.owner, self.app.thread_id)
-                or binding["issue"] != notice["issue"]
-                or not thread.core_reference(notice["gate"])
-                or notice["notice"] != thread.packet_id(notice["issue"], notice["gate"])):
+                or binding["issue"] != notice["issue"]):
             raise ValueError("notice does not match its originating-thread enrollment")
         notice_id = notice["notice"]
-        message = follow_up_text(notice, self.core_url)
+        fields = notice.keys() - {"enrollment"}
+        if "report" in fields:
+            report = notice["report"]
+            if (fields != set(thread.ACCEPTANCE_FIELDS) or notice["outcome"] != "passed"
+                    or not thread.core_reference(report)
+                    or notice_id != thread.acceptance_packet_id(binding["issue"], report)):
+                raise ValueError("invalid passing acceptance notice")
+            message = acceptance_text(notice)
+        else:
+            gate = notice.get("gate")
+            if (fields - {"evidence"} != {"issue", "notice", "gate", "role", "question", "decisions"}
+                    or not thread.core_reference(gate)
+                    or notice_id != thread.packet_id(binding["issue"], gate)):
+                raise ValueError("invalid owner scope notice")
+            message = follow_up_text(notice, self.core_url)
         item = self.post_once(notice_id, encode([binding, message]), lambda: self.app.post(message))
         return {"notice": notice_id, "thread": binding["thread"], "follow_up": item}
 
