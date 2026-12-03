@@ -1149,15 +1149,19 @@ class Flow:
                         (receipt["detail"] + "; continue assignment " + ident, issue["id"]))
                 return
             if receipt["state"] in ("queued","running"):
-                if issue["state"]=="waiting":
+                recovery_detail = receipt.get("detail") if receipt["state"] == "queued" else None
+                if recovery_detail or issue["state"]=="waiting":
                     with self.db:
-                        self.db.execute("UPDATE issues SET state='running', detail='' WHERE id=?", (issue["id"],))
+                        self.db.execute("UPDATE issues SET state=?, detail=? WHERE id=?",
+                            ("waiting" if recovery_detail else "running", recovery_detail or "", issue["id"]))
                 return
             if not receipt["report"]:
                 reason = receipt.get("detail") or receipt["state"]
                 if spec.get("mediate_halts") and receipt.get("halt") and mediator:
+                    worker_outcome = (receipt.get("worker_session") or {}).get("outcome") or {}
                     result = {"id":ident, "stage":stage, "exports":receipt["halt"]["evidence"],
-                              "halt":{"kind":"provider","stage":stage,"receipt":ident,"reason":reason},
+                              "halt":{"kind":"provider","stage":stage,"receipt":ident,"reason":reason,
+                                      "classification":worker_outcome.get("kind")},
                               "report":{"outcome":"failed","detail":reason}}
                     with self.db:
                         self.settle_step(issue, result, mediator if stage != mediator else None,

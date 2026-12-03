@@ -1,3 +1,4 @@
+use crate::provision_recovery::{self as recovery, Stop};
 use crate::store::{self, Admission, Result, Tool};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -79,7 +80,8 @@ pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT json_object('id',c.id,'job',c.job,'state',c.state,
-        'instructions',json_extract(c.input,'$.instructions'),'settings',json(a.settings),
+        'instructions',json_extract(c.input,'$.instructions'),'settings',json(json_remove(a.settings,'$.worker')),
+        'worker_session',json(json_extract(a.settings,'$.worker')),
         'session',a.session,'reported_model',a.reported_model,'reported_effort',a.reported_effort,
         'result',json(c.result),'detail',c.detail,'calls',json((SELECT json_group_array(invocation)
         FROM (SELECT invocation FROM assignment_calls WHERE assignment=c.id ORDER BY rowid))))
@@ -109,6 +111,7 @@ pub fn adapter() -> Result<()> {
 
 struct Assignment {
     id: String,
+    attempt: u64,
     job: String,
     settings: Value,
     instructions: String,
@@ -141,7 +144,7 @@ fn role_thread_scope(
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut role = settings.clone();
     role.as_object_mut().ok_or("invalid role settings")?
-        .retain(|key, _| !key.starts_with("role_thread_"));
+        .retain(|key, _| key != "worker" && !key.starts_with("role_thread_"));
     let scope = json!({"dispatcher":dispatcher,"worker":worker,"owner":owner,
         "receiver":job.receiver,"job_type":job.job_type,"source_set":job.source_set,
         "source_commits":job.source_commits,"shared_sources":job.shared_source_sets,
@@ -188,6 +191,9 @@ fn reuse_role_thread(
            AND json_type(a.settings,'$.role_thread_number')='integer'
            AND json_extract(a.settings,'$.role_thread_naming')='underscore'
            AND a.invocation<>?1
+           AND coalesce(json_extract(a.settings,'$.worker.outcome.kind'),'') NOT IN ('policy','unknown')
+           AND coalesce(c.detail,'') NOT LIKE '%flagged for possible cybersecurity risk%'
+           AND NOT EXISTS(SELECT 1 FROM assignments retired WHERE json_extract(retired.settings,'$.worker.retired_session')=a.session)
            AND ((o.issue=current.issue AND c.state IN ('succeeded','failed'))
                 OR (accepted.issue IS NOT NULL AND c.state='succeeded' AND report.state='succeeded'
                  AND json_extract(report.result,'$.outcome')='passed')
@@ -303,7 +309,8 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
         let row = tx
         .query_row(
             "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition,a.completion_tool,
-                    coalesce(reset.state IN ('remote-queued','remote-running'),0)
+                    coalesce(reset.state IN ('remote-queued','remote-running'),0),a.session,
+                    EXISTS(SELECT 1 FROM occurrences WHERE id=c.id)
         FROM calls c JOIN assignments a ON c.id=a.invocation JOIN tools t ON t.id=c.tool
         LEFT JOIN calls reset ON reset.id=json_extract(a.settings,'$.role_thread_initial_reset')
         WHERE c.state='queued' AND coalesce(json_extract(a.settings,'$.role_thread_retry_at'),0)<=unixepoch()
@@ -318,11 +325,14 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
                     r.get::<_, String>(4)?,
                     r.get(5)?,
                     r.get::<_, bool>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, bool>(8)?,
                 ))
             },
         )
         .optional()?;
-        let Some((id, job, settings, instructions, definition, completion_tool, reset_pending)) =
+        let Some((id, job, settings, instructions, definition, completion_tool, reset_pending,
+                  session, occurrence)) =
             row
         else {
             tx.commit()?;
@@ -335,8 +345,23 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
         let project = std::env::var("ASCIN_CODEX_PROJECT_ID").unwrap_or_default();
         let project = project.trim();
         let mut settings: Value = serde_json::from_str(&settings)?;
+        // Only new Flow occurrences can enter the pilot. Previously pinned session modes survive rollout.
+        if settings["worker"]["mode"].is_null() {
+            let headless = occurrence && session.is_none() && settings["role_thread_number"].is_null()
+                && std::env::var("ASCIN_CODEX_HEADLESS_WORKERS").as_deref() == Ok("1");
+            settings["worker"]["mode"] = json!(if headless { "headless" } else { "desktop" });
+        }
+        let headless = settings["worker"]["mode"] == "headless";
+        if headless && session.is_none() && settings["worker"]["replaced"] != true
+            && settings["worker"]["reuse"].is_null() && settings["worker"]["reconcile"] != true
+        {
+            if let Some(scope) = role_thread_scope(&tx,&id,&settings,None)? {
+                settings["worker"]["reuse"] = json!(recovery::headless_session(&tx,&id,&scope)?);
+                settings["worker"]["scope"] = json!(scope);
+            }
+        }
         // Persist the selection before launching the provider. A retry keeps the same reservation.
-        if settings.get("role_thread_number").is_none() {
+        if !headless && settings.get("role_thread_number").is_none() {
             let root = std::env::var("ASCIN_CODEX_PROJECT_ROOT")
                 .ok()
                 .filter(|p| !project.is_empty() && !p.is_empty());
@@ -368,9 +393,12 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
                     [&id],
                     |r| r.get(0),
                 )?;
+                let worker = settings["worker"].clone();
                 settings = serde_json::from_str(&saved)?;
+                settings["worker"] = worker;
             }
         }
+        let attempt = recovery::begin(&tx, &id, &mut settings)?;
         tx.execute(
             "UPDATE calls SET state='running',detail=NULL WHERE id=?",
             [&id],
@@ -378,6 +406,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
         tx.commit()?;
         return Ok(Some(Assignment {
             id,
+            attempt,
             job,
             settings,
             instructions,
@@ -409,60 +438,87 @@ fn invoke(
     {
         let mut connection = db.lock().expect("database lock");
         let tx = connection.transaction()?;
+        if !recovery::active(&tx, &a.id, a.attempt)? {
+            return Err("the worker no longer owns this assignment".into());
+        }
         if !matches!(tool, "receipt.inspect.v1" | "artifact.read.v1" | "case.report.v1")
             && crate::occurrences::report_only_halt(&tx, &a.id)?
         {
             return Err("tool outside report-only halt disposition".into());
         }
-        id = tx.query_row("SELECT 'agent-' || lower(hex(randomblob(16)))", [], |r| {
-            r.get(0)
-        })?;
-        let target = tx
-            .query_row(
-                "SELECT job FROM assignment_context WHERE assignment=?",
-                [&a.id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| a.job.clone());
-        match store::admit_as(
-            &tx,
-            &crate::participants::Actor::Assignment(a.id.clone()),
-            &id,
-            tool,
-            Some(&target),
-            input,
-        )? {
-            Admission::Accepted(_) => (),
-            _ => return Err("coordination declined this tool invocation".into()),
-        }
-        tx.execute(
-            "INSERT INTO assignment_calls(invocation,assignment) VALUES (?,?)",
-            params![id, a.id],
-        )?;
-        let configured:Option<(String,String)>=tx.query_row("SELECT o.spec,c.caller FROM assignment_wait_options o JOIN calls c ON c.id=o.assignment WHERE o.assignment=?1 AND json_extract(o.spec,'$.tool')=?2",params![a.id,tool],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((raw, principal)) = configured {
-            let config: crate::waits::ChildWait = serde_json::from_str(&raw)?;
-            let owner = crate::events::saved_actor(&principal)?;
-            crate::waits::attach(&tx, &owner, &target, &id, &id, &config.policy)
-                .map_err(|e| e.1)?;
-            if config.restore_session {
-                let call_id = call_id
-                    .filter(|s| !s.is_empty() && s.len() <= 256)
-                    .ok_or("missing provider call ID")?;
-                tx.execute(
-                    "INSERT INTO provider_waits VALUES(?,?,?)",
-                    params![id, a.id, call_id],
-                )?;
+        use sha2::{Digest, Sha256};
+        id = if let Some(call) = call_id.filter(|call| !call.is_empty() && call.len() <= 256) {
+            let pin = if tool == "artifact.put.v1" {
+                json!([a.id,tool,input])
+            } else {
+                json!([a.id,a.attempt,call])
+            };
+            let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&pin)?));
+            format!("agent-{}", &hash[..40])
+        } else {
+            tx.query_row("SELECT 'agent-' || lower(hex(randomblob(16)))", [], |r| r.get(0))?
+        };
+        if let Some((owner,saved_tool,saved_input)) = tx.query_row(
+            "SELECT a.assignment,c.tool,c.input FROM calls c JOIN assignment_calls a ON a.invocation=c.id WHERE c.id=?",
+            [&id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?)),
+        ).optional()? {
+            let saved_input = saved_input.map(|raw| serde_json::from_str::<Value>(&raw)).transpose()?;
+            if owner != a.id || saved_tool != tool || saved_input.unwrap_or(Value::Null) != *input {
+                return Err("provider tool call identity changed".into());
             }
-            if config.yield_slot {
-                crate::waits::advance(&tx, &owner, &target, &id, "yield", None).map_err(|e| e.1)?;
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM invocation_waits WHERE id=?)",
+                            [&id], |row| row.get::<_,bool>(0))? {
+                return Ok(json!({"waiting":id,"poll_ms":100}));
             }
-            waiting = Some(
-                json!({"waiting":id,"yielded":config.yield_slot,"poll_ms":(config.policy.lease_ms/4).clamp(20,200)}),
-            );
+            tx.commit()?;
+        } else {
+            let target = tx
+                .query_row(
+                    "SELECT job FROM assignment_context WHERE assignment=?",
+                    [&a.id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| a.job.clone());
+            match store::admit_as(
+                &tx,
+                &crate::participants::Actor::Assignment(a.id.clone()),
+                &id,
+                tool,
+                Some(&target),
+                input,
+            )? {
+                Admission::Accepted(_) => (),
+                _ => return Err("coordination declined this tool invocation".into()),
+            }
+            tx.execute(
+                "INSERT INTO assignment_calls(invocation,assignment) VALUES (?,?)",
+                params![id, a.id],
+            )?;
+            let configured:Option<(String,String)>=tx.query_row("SELECT o.spec,c.caller FROM assignment_wait_options o JOIN calls c ON c.id=o.assignment WHERE o.assignment=?1 AND json_extract(o.spec,'$.tool')=?2",params![a.id,tool],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((raw, principal)) = configured {
+                let config: crate::waits::ChildWait = serde_json::from_str(&raw)?;
+                let owner = crate::events::saved_actor(&principal)?;
+                crate::waits::attach(&tx, &owner, &target, &id, &id, &config.policy)
+                    .map_err(|e| e.1)?;
+                if config.restore_session {
+                    let call_id = call_id
+                        .filter(|s| !s.is_empty() && s.len() <= 256)
+                        .ok_or("missing provider call ID")?;
+                    tx.execute(
+                        "INSERT INTO provider_waits VALUES(?,?,?)",
+                        params![id, a.id, call_id],
+                    )?;
+                }
+                if config.yield_slot {
+                    crate::waits::advance(&tx, &owner, &target, &id, "yield", None).map_err(|e| e.1)?;
+                }
+                waiting = Some(
+                    json!({"waiting":id,"yielded":config.yield_slot,"poll_ms":(config.policy.lease_ms/4).clamp(20,200)}),
+                );
+            }
+                tx.commit()?;
         }
-        tx.commit()?;
     }
     let _ = wake.try_send(());
     let _ = revision_wake.try_send(());
@@ -533,9 +589,12 @@ fn execute(
             [&a.id],
             |r| r.get(0),
         )?;
+        let worker = &a.settings["worker"];
+        let headless = worker["mode"] == "headless";
+        let reconciling = worker["reconcile"] == true;
         let continuation = previous
             .as_ref()
-            .filter(|_| recovery.is_none())
+            .filter(|_| recovery.is_none() && !reconciling)
             .filter(|_| {
                 db.lock()
                     .unwrap()
@@ -546,12 +605,12 @@ fn execute(
                     )
                     .unwrap_or(false)
             });
-        if previous.is_some() && recovery.is_none() && continuation.is_none() {
+        if previous.is_some() && recovery.is_none() && continuation.is_none() && !reconciling {
             return Err("provider recovery lease ended".into());
         }
         let number = a.settings["role_thread_number"].as_i64();
         // Keep the original numbering protocol when resuming a pre-upgrade chat.
-        let role_thread_number = if previous.is_some() && number.is_none() {
+        let role_thread_number = if !headless && previous.is_some() && number.is_none() {
             db.lock().unwrap().query_row(
                 "SELECT (SELECT count(*) FROM occurrences prior JOIN assignments a ON a.invocation=prior.id
                          WHERE prior.rowid<=current.rowid AND json_extract(a.settings,'$.name')=?2)
@@ -562,33 +621,93 @@ fn execute(
         } else {
             number
         };
+        let checkpoint = if worker["replaced"] == true {
+            let conn = db.lock().unwrap();
+            crate::provision_recovery::checkpoint(&conn,&a.id)?
+        } else { Value::Null };
+        let reconcile = reconciling.then(|| json!({"session":previous,"turn":worker["turn"]}));
+        let expected = previous.as_deref().or(worker["reuse"].as_str()).or(a.settings["role_thread_reuse"].as_str());
         send(
             &mut output,
-            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,"continuation":continuation,"limits":limits,"role_thread_number":role_thread_number}),
+            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,
+                "continuation":continuation,"limits":limits,"role_thread_number":role_thread_number,
+                "checkpoint":checkpoint,"reconcile":reconcile}),
         )?;
+        let mut current_session = previous.as_deref().map(str::to_owned);
+        let mut turn = None;
         let mut started = false;
         let mut completed = None;
         for line in reader.lines() {
             let event: Value = serde_json::from_str(&line?)?;
-            match event["event"].as_str() {
+            let name = event["event"].as_str();
+            // Mutations and terminal events are scoped to the current claim. The tool broker
+            // checks again in the same transaction that admits a child invocation.
+            if !crate::provision_recovery::active(&db.lock().unwrap(),&a.id,a.attempt)? {
+                return Err("the worker no longer owns this assignment".into());
+            }
+            match name {
                 Some("session") if !started => {
                     let session = event["session"]
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .ok_or("missing session")?;
-                    let expected = previous.as_deref().or(a.settings["role_thread_reuse"].as_str());
                     if expected.is_some_and(|id| id != session) {
                         return Err("session differs from stored assignment".into());
                     }
-                    db.lock().expect("database lock").execute("UPDATE assignments SET session=?,reported_model=?,reported_effort=? WHERE invocation=?",
-                        params![session,event["model"].as_str(),event["effort"].as_str(),a.id])?;
-                    if event["model"] != a.settings["model"]
-                        || event["effort"] != a.settings["effort"]
-                    {
+                    if event["model"] != a.settings["model"] || event["effort"] != a.settings["effort"] {
                         return Err("provider session differs from registered profile".into());
                     }
+                    db.lock().expect("database lock").execute("UPDATE assignments SET session=?,reported_model=?,reported_effort=? WHERE invocation=?",
+                        params![session,event["model"].as_str(),event["effort"].as_str(),a.id])?;
+                    current_session = Some(session.to_owned());
                     started = true;
                     send(&mut output, &json!({"ok":true}))?;
+                }
+                Some("turn_starting") if started && !reconciling
+                    && current_session.as_deref() == event["session"].as_str() =>
+                {
+                    let conn = db.lock().unwrap();
+                    // A held-wait reconnect has its own receipt and may establish another turn.
+                    if turn.is_some() && !conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM provider_waits WHERE assignment=?)",
+                        [&a.id], |row| row.get::<_,bool>(0),
+                    )? {
+                        return Err("a previous turn is still associated with this worker".into());
+                    }
+                    crate::provision_recovery::change(&conn,&a.id,json!({"phase":"starting","turn":null}))?;
+                    turn = None;
+                    send(&mut output,&json!({"ok":true}))?;
+                }
+                Some("turn_started") if started && turn.is_none()
+                    && current_session.as_deref() == event["session"].as_str() =>
+                {
+                    let id = event["turn"].as_str().filter(|id| !id.is_empty() && id.len() <= 256)
+                        .ok_or("invalid provider turn ID")?;
+                    crate::provision_recovery::change(&db.lock().unwrap(),&a.id,
+                        json!({"phase":"active","turn":id,"retry_deadline":null,"outcome":null}))?;
+                    turn = Some(id.to_owned());
+                    send(&mut output,&json!({"ok":true}))?;
+                }
+                Some("turn_settled") if started && turn.is_some() && turn.as_deref() == event["turn"].as_str() => {
+                    let status = event["status"].as_str().ok_or("missing terminal turn status")?;
+                    if !matches!(status,"completed"|"interrupted"|"failed") {
+                        return Err("invalid terminal turn status".into());
+                    }
+                    let outcome = if let Some(kind) = event.get("kind") {
+                        let _: Stop = serde_json::from_value(kind.clone())?;
+                        json!({"kind":kind,"detail":diagnostic(&event)})
+                    } else { Value::Null };
+                    crate::provision_recovery::change(&db.lock().unwrap(),&a.id,
+                        json!({"phase":"settled","turn_status":status,"outcome":outcome}))?;
+                    send(&mut output,&json!({"ok":true}))?;
+                }
+                Some("reconciled") if reconciling && !started => {
+                    let status = event["status"].as_str().ok_or("missing reconciliation status")?;
+                    if !matches!(status,"active"|"completed"|"interrupted") {
+                        return Err("invalid provider reconciliation result".into());
+                    }
+                    send(&mut output,&json!({"ok":true}))?;
+                    return Ok(json!({"reconciled":status}));
                 }
                 Some("desktop_opened")
                     if started
@@ -621,6 +740,9 @@ fn execute(
                                 .unwrap_or_else(|| json!({"waiting":id}))),
                         )
                     } else {
+                        if turn.is_none() || turn.as_deref() != event["turn"].as_str() {
+                            return Err("tool request does not match the admitted provider turn".into());
+                        }
                         let tool = event["tool"].as_str().ok_or("missing tool")?;
                         (
                             tool.to_owned(),
@@ -661,6 +783,13 @@ fn execute(
                     let mut conn = db.lock().unwrap();
                     let tx = conn.transaction()?;
                     crate::allowances::account(&tx, &a.id, Some(tokens), 0)?;
+                    if let Some(turn) = event["turn"].as_str().filter(|id| !id.is_empty() && id.len() <= 256) {
+                        let breakdown = event["breakdown"].as_object().filter(|v| v.len() <= 4
+                            && v.values().all(|count| count.as_u64().is_some()));
+                        if let Some(breakdown) = breakdown.filter(|v| !v.is_empty()) {
+                            crate::provision_recovery::change(&tx,&a.id,json!({"usage":{(turn):breakdown}}))?;
+                        }
+                    }
                     let left = crate::allowances::limits(&tx, &a.id)?;
                     tx.commit()?;
                     let pause = if left["office_tokens_left"] == 0 {
@@ -688,18 +817,12 @@ fn execute(
                     })
                 }
                 Some("writer_busy") if !started => {
-                    let expected = previous
-                        .as_deref()
-                        .or(a.settings["role_thread_reuse"].as_str());
                     if expected.is_some() && event["session"].as_str() == expected {
                         return Ok(json!({"writer_busy":event["session"]}));
                     }
                     return Err("writer conflict did not name the reserved lane".into());
                 }
                 Some("archived_lane") if !started && recovery.is_none() => {
-                    let expected = continuation
-                        .map(String::as_str)
-                        .or(a.settings["role_thread_reuse"].as_str());
                     let detail = event["detail"].as_str().ok_or("missing archive diagnostic")?;
                     if let Some(session) = expected.filter(|id| event["session"].as_str() == Some(*id)) {
                         if detail.starts_with(&format!("thread/resume: session {session} is archived.")) {
@@ -708,26 +831,152 @@ fn execute(
                     }
                     return Err("archive failure did not match the reserved lane".into());
                 }
-                Some("error") => {
-                    return Err(event["detail"]
-                        .as_str()
-                        .unwrap_or("provider failed")
-                        .to_owned()
-                        .into())
+                Some("provider_policy") => {
+                    recovery::change(&db.lock().unwrap(), &a.id,
+                        json!({"outcome":{"kind":Stop::Policy,"detail":diagnostic(&event)}}))?;
+                    send(&mut output, &json!({"ok":true}))?;
                 }
+                Some("provider_stop") => {
+                    let kind: Stop = serde_json::from_value(event["kind"].clone())?;
+                    let detail = diagnostic(&event);
+                    // Save the policy signal before waiting for the child process to exit.
+                    if kind == Stop::Policy {
+                        recovery::change(&db.lock().unwrap(), &a.id,
+                            json!({"outcome":{"kind":kind,"detail":detail}}))?;
+                    }
+                    return Ok(json!({"stop":{"kind":kind,"detail":detail}}));
+                }
+                Some("error") => return Err(diagnostic(&event).into()),
                 _ => return Err("invalid provisioning event".into()),
             }
         }
-        Err("adapter disconnected before completion".into())
+        Err("adapter disconnected before confirming its outcome".into())
     })();
     if outcome.is_err() {
         let _ = child.kill();
     }
+    // Once a terminal/reconciliation event has been read, drop the writer to let
+    // the adapter finish instead of waiting on its input indefinitely.
     let status = child.wait()?;
     if outcome.is_ok() && !status.success() {
         return Err("adapter exited unsuccessfully".into());
     }
     outcome
+}
+
+fn diagnostic(event: &Value) -> String {
+    event["detail"].as_str().unwrap_or("The provider did not return a diagnostic.")
+        .chars().take(2048).collect()
+}
+
+fn settle_attempt(db: &Connection, a: &Assignment, result: Result<Value>, elapsed: i64) -> Result<()> {
+    if !recovery::active(db,&a.id,a.attempt)? {
+        // A superseded worker cannot update the newer attempt. A cancelled
+        // assignment may still have a call in running state until we settle it.
+        let changed = db.execute(
+            "UPDATE calls SET state='cancelled',detail='Assignment cancelled during execution'
+             WHERE state='running' AND id=?1 AND EXISTS(SELECT 1 FROM assignments
+               WHERE invocation=?1 AND json_extract(settings,'$.worker.attempt')=?2)",
+            params![a.id,a.attempt],
+        )?;
+        if changed == 1 {
+            crate::provision_wake::assignment_settled(db,&a.id);
+        }
+        return Ok(());
+    }
+    crate::allowances::account(db,&a.id,None,elapsed)?;
+    let saved: String = db.query_row("SELECT settings FROM assignments WHERE invocation=?", [&a.id], |row| row.get(0))?;
+    let saved: Value = serde_json::from_str(&saved)?;
+    let worker = &saved["worker"];
+    let reply = match result {
+        Ok(result) => result,
+        Err(error) => json!({"stop":{"kind":"unknown","detail":error.to_string()}}),
+    };
+    let (status,data,detail) = if worker["outcome"]["kind"] == "policy" {
+        ("failed",None,Some(diagnostic(&worker["outcome"])))
+    } else if let Some(session) = reply["writer_busy"].as_str() {
+        let detail = "The reserved provider thread still has an active writer.";
+        if recovery::bounded_retry(db,&a.id,detail)? {
+            if worker["mode"] != "headless" {
+                if worker["phase"] == "settled" && recovery::safe_checkpoint(db,&a.id)? {
+                    crate::provision_wake::recover_writer(db,&a.id,session);
+                } else if worker["phase"].is_null() {
+                    // A fresh reservation can select another compatible legacy lane.
+                    writer_busy(db,&a.id,session)?;
+                }
+            }
+            return Ok(());
+        }
+        recovery::change(db,&a.id,json!({"outcome":{"kind":Stop::WriterBusy,"detail":detail}}))?;
+        ("failed",None,Some(detail.to_owned()))
+    } else if let Some(detail) = reply["archived_lane"].as_str() {
+        recovery::change(db,&a.id,json!({"outcome":{"kind":Stop::Archived,"detail":detail}}))?;
+        if (worker["mode"] != "headless" && retry_archived_lane(db,&a.id,detail)?)
+            || recovery::replace(db,&a.id,Stop::Archived)?
+        {
+            return Ok(());
+        }
+        ("failed",None,Some(detail.to_owned()))
+    } else if let Some(state) = reply["reconciled"].as_str() {
+        match state {
+            "active" => {
+                if recovery::bounded_retry(db,&a.id,"Waiting to reconcile the original provider turn.")? {
+                    return Ok(());
+                }
+                let detail = "The original provider turn remains active or unavailable.";
+                recovery::change(db,&a.id,json!({"outcome":{"kind":Stop::Unknown,"detail":detail}}))?;
+                ("failed",None,Some(detail.into()))
+            }
+            "completed" => match recovery::completion(db,&a.id,&a.completion_tool)? {
+                Some(completion) => {
+                    recovery::change(db,&a.id,json!({"phase":"settled","reconcile":null,"outcome":null}))?;
+                    ("succeeded",Some(completion.to_string()),None)
+                }
+                None => ("failed",None,Some("The original turn completed without a reconciled report.".into())),
+            },
+            "interrupted" => {
+                recovery::change(db,&a.id,json!({"phase":"settled","reconcile":null,"turn_status":"interrupted"}))?;
+                if recovery::replace(db,&a.id,Stop::Disconnected)? {
+                    return Ok(());
+                }
+                ("failed",None,Some("The interrupted turn requires reconciliation of its saved work.".into()))
+            }
+            _ => return Err("invalid reconciliation status".into()),
+        }
+    } else if let Some(reason) = reply["allowance_paused"].as_str() {
+        if worker["reconcile"] == true {
+            // No turn was submitted during reconciliation. Keep the reconciliation
+            // flag so an allowance extension cannot replay the original turn.
+            recovery::change(db,&a.id,json!({"outcome":null}))?;
+        }
+        ("allowance-paused",None,Some(reason.to_owned()))
+    } else if reply["stop"].is_object() {
+        let kind: Stop = serde_json::from_value(reply["stop"]["kind"].clone())?;
+        let (kind, detail) = if kind == Stop::Disconnected && worker["phase"] == "starting" {
+            (Stop::Unknown, "The previous turn start was not acknowledged.".to_owned())
+        } else {
+            (kind, diagnostic(&reply["stop"]))
+        };
+        recovery::change(db,&a.id,json!({"outcome":{"kind":kind,"detail":detail}}))?;
+        if kind == Stop::Disconnected && worker["mode"] == "headless"
+            && worker["phase"] == "active" && recovery::bounded_retry(db,&a.id,&detail)?
+        {
+            recovery::change(db,&a.id,json!({"reconcile":true}))?;
+            return Ok(());
+        }
+        if (kind == Stop::Missing || (kind == Stop::Disconnected && worker["phase"] == "settled"))
+            && recovery::replace(db,&a.id,kind)?
+        {
+            return Ok(());
+        }
+        ("failed",None,Some(detail))
+    } else {
+        ("succeeded",Some(reply.to_string()),None)
+    };
+    db.execute("UPDATE calls SET state=?2,result=?3,detail=?4 WHERE id=?1",
+               params![a.id,status,data,detail])?;
+    crate::provision_wake::assignment_settled(db,&a.id);
+    Ok(())
 }
 
 pub fn run(
@@ -742,48 +991,11 @@ pub fn run(
         if let Some(a) = next {
             let started = std::time::Instant::now();
             let result = execute(&db, &wake, &revision_wake, &a, &state);
-            if let Ok(ref value) = result {
-                if let Some(session) = value["writer_busy"].as_str() {
-                    let mut conn = db.lock().unwrap();
-                    let tx = conn.transaction()?;
-                    writer_busy(&tx, &a.id, session)?;
-                    tx.commit()?;
-                    continue;
-                }
-            }
-            if let Ok(ref value) = result {
-                if let Some(detail) = value["archived_lane"].as_str() {
-                    let mut conn = db.lock().unwrap();
-                    let tx = conn.transaction()?;
-                    let retry_armed = retry_archived_lane(&tx, &a.id, detail)?;
-                    crate::allowances::account(&tx, &a.id, None, started.elapsed().as_secs() as i64)?;
-                    if !retry_armed {
-                        tx.execute("UPDATE calls SET state='failed',detail=?2 WHERE id=?1",
-                                   params![a.id, detail])?;
-                        crate::provision_wake::assignment_settled(&tx, &a.id);
-                    }
-                    tx.commit()?;
-                    continue;
-                }
-            }
-            let (status, reply, detail) = match result {
-                Ok(v) if v["allowance_paused"].is_string() => (
-                    "allowance-paused",
-                    None,
-                    v["allowance_paused"].as_str().map(str::to_owned),
-                ),
-                Ok(v) => ("succeeded", Some(v.to_string()), None),
-                Err(e) => ("failed", None, Some(e.to_string())),
-            };
             let mut conn = db.lock().unwrap();
             let tx = conn.transaction()?;
-            crate::allowances::account(&tx, &a.id, None, started.elapsed().as_secs() as i64)?;
-            tx.execute(
-                "UPDATE calls SET state=?,result=?,detail=? WHERE id=?",
-                params![status, reply, detail, a.id],
-            )?;
-            crate::provision_wake::assignment_settled(&tx, &a.id);
+            settle_attempt(&tx,&a,result,started.elapsed().as_secs() as i64)?;
             tx.commit()?;
+            let _ = wake.try_send(());
         } else {
             let waiting: bool = db.lock().unwrap().query_row(
                 "SELECT EXISTS(SELECT 1 FROM assignments a JOIN calls c ON c.id=a.invocation

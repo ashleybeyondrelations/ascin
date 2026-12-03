@@ -76,7 +76,9 @@ def exercise_managed_followups(admin, flow, owner, state, first_batch):
     print("Verified managed split and deferral dispatch with independently accepted child receipts.")
 
 
-def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False, unexpected_halt=False, archived_lane=False):
+def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False,
+             unexpected_halt=False, archived_lane=False, headless=False, disconnect_worker=False,
+             lost_start=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -97,8 +99,13 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
     git("-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","--allow-empty","-qm","same tree")
     assert git("rev-parse","HEAD")!=base and git("rev-parse","HEAD^{tree}")==git("rev-parse",base+"^{tree}")
     token=secrets.token_hex(32)
-    core=subprocess.Popen([HUB,repo,root/"core"],stdout=subprocess.PIPE,text=True,env={**os.environ,"ASCIN_PORT":"0",
-        "ASCIN_TOKEN":token,"ASCIN_SERVING_SOURCE":base,"ASCIN_SERVING_REPOSITORY":str(repo),"ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py")})
+    def launch_core(port="0"):
+        return subprocess.Popen([HUB,repo,root/"core"],stdout=subprocess.PIPE,text=True,env={**os.environ,
+            "ASCIN_PORT":port,"ASCIN_TOKEN":token,"ASCIN_SERVING_SOURCE":base,"ASCIN_SERVING_REPOSITORY":str(repo),
+            "ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py"),
+            "ASCIN_CODEX_HEADLESS_WORKERS":"1" if headless else "0",
+            "ASCIN_SCRIPTED_DISCONNECT":"1" if disconnect_worker else "0"})
+    core=launch_core()
     flow=None
     relay=None
     try:
@@ -193,10 +200,12 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 response=owner.call("GET",path)
             raise AssertionError(response)
         flow=launch()
-        if unexpected_halt:
+        if lost_start:
+            start["input"]["request"] = "Exercise a lost turn-start reply."
+        elif unexpected_halt:
             start["input"]["request"] = "Exercise a provider halt after saving evidence."
         owner.call("PUT","/invocations/feature-one",start)
-        if unexpected_halt:
+        if unexpected_halt or lost_start:
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 state = case_status("halt-check-" + secrets.token_hex(4))
@@ -209,8 +218,15 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             assert [step["stage"] for step in state["steps"]] == ["Scoper", "Tester", "Mediator"], state
             stopped, reviewed = [step["receipt"] for step in state["steps"][1:]]
             assert stopped.get("report_id") is None and reviewed["report_only_halt"] == stopped["id"]
+            assert stopped["halt"]["classification"] == ("unknown" if lost_start else "policy"), stopped
+            stopped_assignment = admin.call("GET","/assignments/"+stopped["id"])
+            assert stopped_assignment["worker_session"]["attempt"] == 1
+            if lost_start:
+                assert stopped_assignment["worker_session"]["phase"] == "starting"
+                assert stopped_assignment["calls"] == []
+            reject(409,lambda:owner.call("PUT",f"/assignments/{stopped['id']}/continue/policy-extension"))
             assert reviewed["scope_gate"]["question"] == "Record a disposition pending provider review.", reviewed
-            assert len(reviewed["exports"]) == 2, reviewed
+            assert len(reviewed["exports"]) == (1 if lost_start else 2), reviewed
             flow.terminate()
             flow.wait(10)
             flow = launch()
@@ -231,7 +247,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 "issue":"feature-one", "definition":reviewed["definition"], "parent":reviewed["id"],
                 "worker":"flow-tester", "role":"tester.flow.v1", "instructions":"Resume the stopped work."
             }))
-            print("Verified scoped halt evidence, one Mediator assignment across restart, and a disposition without retry.")
+            label = "lost turn-start reply" if lost_start else "provider policy stop"
+            print(f"Verified {label}, one Mediator assignment across restart and a disposition without retry.")
             return
         stopped=False
         outstanding=False
@@ -327,6 +344,15 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 before=admin.call("GET","/assignments/"+assignment)
                 assert before["state"]=="allowance-paused" and len(before["calls"])==1,before
                 path=f"/assignments/{assignment}/continue/test-extension"
+                if headless:
+                    flow.terminate()
+                    flow.wait(10)
+                    core.terminate()
+                    core.wait(10)
+                    core=launch_core(url.rsplit(":",1)[-1])
+                    assert core.stdout.readline().strip() == url
+                    flow=launch()
+                    assert admin.call("GET","/assignments/"+assignment)["session"] == before["session"]
                 if archived_lane:
                     archived = root/"core"/"sessions"/"archived-threads"/("fixture-"+assignment)
                     archived.parent.mkdir(exist_ok=True)
@@ -354,6 +380,28 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 blocked = history[-1]
                 assert blocked["awaiting_owner"] and not blocked["awaiting_mediator"], blocked
                 owner.call("PUT", "/occurrences/"+blocked["id"]+"/continue", "Use the settled verification receipt.")
+            if headless and stage == "Coder":
+                [tester] = [r for r in history if r["stage"] == "Tester"]
+                completed = admin.call("GET","/assignments/"+tester["id"])
+                worker = completed["worker_session"]
+                assert completed["state"] == "succeeded" and worker["mode"] == "headless", completed
+                assert worker["phase"] == "settled" and worker["attempt"] >= 2, worker
+                sessions = root/"core"/"sessions"
+                assert len(completed["calls"]) == 3 and not (sessions/"role-thread-numbers.json").exists()
+                assert (sessions/"released-threads"/completed["session"]).exists()
+                if disconnect_worker:
+                    assert worker["replaced"] and worker["retired_session"] != completed["session"], completed
+                else:
+                    assert completed["session"] == before["session"] and not worker.get("replaced"), completed
+                    assert completed["allowance"]["assignment_tokens"] == 8_000_000
+                    assert worker["usage"]["turn"]["cachedInputTokens"] == 100000
+                scoper_sessions = [admin.call("GET","/assignments/"+record["id"])["session"]
+                                   for record in history if record["stage"] == "Scoper"]
+                assert len(scoper_sessions) >= 2 and len(set(scoper_sessions)) == 1, scoper_sessions
+                assert completed["session"] not in scoper_sessions
+                owner.call("PUT","/jobs/feature/cancel")
+                print("Verified headless checkpoint continuation, one retained artifact write and case closure.")
+                return
             if archived_lane and stage == "Coder":
                 [tester] = [r for r in history if r["stage"] == "Tester"]
                 assert tester["id"] == assignment and tester["state"] == "succeeded", tester
@@ -361,7 +409,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 assert recovered["settings"]["role_thread_archive_failure"] == (
                     f"thread/resume: session fixture-{assignment} is archived. Run thread/unarchive first."
                 ), recovered
-                assert len(recovered["calls"]) == 4, recovered
+                assert len(recovered["calls"]) == 3, recovered
                 assert len([r for r in history if r["stage"]=="Mediator"]) == 1, history
                 print("Verified the restored desktop lane resumed the same assignment once after a restart.")
                 return
@@ -781,4 +829,6 @@ if __name__=="__main__":
         patch_only = batching or "--patch-only" in sys.argv
         exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv,
                  patch_only=patch_only,batching=batching,legacy_batch=legacy_batch,
-                 unexpected_halt="--unexpected-halt" in sys.argv, archived_lane="--archived-lane" in sys.argv)
+                 unexpected_halt="--unexpected-halt" in sys.argv, archived_lane="--archived-lane" in sys.argv,
+                 headless="--headless" in sys.argv, disconnect_worker="--headless-disconnect" in sys.argv,
+                 lost_start="--lost-turn-start" in sys.argv)

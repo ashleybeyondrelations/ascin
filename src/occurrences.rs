@@ -170,6 +170,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
         'role',json_extract(o.request,'$.role'),'brief_revision',coalesce(json_extract(o.request,'$.brief_revision'),json_extract(o.request,'$.role')),
         'report_only_halt',json_extract(o.request,'$.halted_occurrence'),
+        'worker_session',json((SELECT json_extract(a.settings,'$.worker') FROM assignments a WHERE a.invocation=o.id)),
         'origin_job',(SELECT job FROM calls WHERE id=o.issue),'continuation',(SELECT answer FROM continuations WHERE parent=o.id),
         'exports',json((SELECT json_group_array(json_object('id',e.id,'tool',e.tool,'result',json(e.result))) FROM calls e
         JOIN json_each(r.result,'$.evidence') ref ON e.id=ref.value WHERE c.state='succeeded')),
@@ -757,7 +758,8 @@ mod repeated_blocker_tests {
             "CREATE TABLE calls(id TEXT PRIMARY KEY,job TEXT,state TEXT,detail TEXT,result TEXT,tool TEXT);
              CREATE TABLE occurrences(id TEXT PRIMARY KEY,issue TEXT,dispatcher TEXT,worker TEXT,
                 definition TEXT,report TEXT,request TEXT,parent TEXT);
-             CREATE TABLE continuations(parent TEXT,answer TEXT);",
+             CREATE TABLE continuations(parent TEXT,answer TEXT);
+             CREATE TABLE assignments(invocation TEXT PRIMARY KEY,settings TEXT);",
         ).unwrap();
         for (case, prerequisite, correction, repair, gate) in [
             ("repeat", "stale-base", "refresh-pin", Some("passed"), true),

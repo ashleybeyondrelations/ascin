@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import json
 import os
+import secrets
 import sys
 
 
@@ -30,7 +31,8 @@ def perform(context):
     evidence=context.get("evidence",[])
     def report(outcome,detail,receipts=()):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})
-    if context.get("request") == "Exercise a provider halt after saving evidence.":
+    lost_start = context.get("request") == "Exercise a lost turn-start reply."
+    if lost_start or context.get("request") == "Exercise a provider halt after saving evidence.":
         if stage == "Scoper":
             yield report("passed", "Check the disposable counter.")
         elif stage == "Tester":
@@ -43,12 +45,15 @@ def perform(context):
             assert halt["kind"] == "provider" and halt["stage"] == "Tester", halt
             failed = yield task("receipt.inspect.v1", {"invocation":halt["receipt"]})
             assert failed["result"]["state"] == "failed", failed
-            baseline = next(ref for ref in evidence if ref["tool"] == "case.check.v1")
-            inspected = yield task("receipt.inspect.v1", {"invocation":baseline["id"]})
-            assert inspected["result"]["result"]["passed"] is False, inspected
+            inspected = []
+            if not lost_start:
+                baseline = next(ref for ref in evidence if ref["tool"] == "case.check.v1")
+                check = yield task("receipt.inspect.v1", {"invocation":baseline["id"]})
+                assert check["result"]["result"]["passed"] is False, check
+                inspected.append(check)
             denied = yield task("source.read.v1", {"path":"counter.py"})
             assert denied["state"] == "failed" and "report-only halt" in denied["detail"], denied
-            yield report("blocked", "Record a disposition pending provider review.", [failed, inspected])
+            yield report("blocked", "Record a disposition pending provider review.", [failed, *inspected])
         else:
             raise AssertionError("a report-only halt dispatched work")
         return
@@ -186,6 +191,10 @@ def emit(**v):
 
 
 configured_project = os.environ.get("ASCIN_CODEX_PROJECT_ID", "").strip()
+headless = os.environ.get("ASCIN_CODEX_HEADLESS_WORKERS") == "1"
+disconnect_worker = os.environ.get("ASCIN_SCRIPTED_DISCONNECT") == "1"
+rollouts = Path("../fake-provider-turns")
+rollouts.mkdir(exist_ok=True)
 for line in sys.stdin:
     msg=json.loads(line)
     method=msg.get("method")
@@ -202,8 +211,13 @@ for line in sys.stdin:
         creating=method=="thread/start"
         released=Path("../released-threads")
         if creating:
-            assert p["projectId"]==(configured_project or "ascin-flow-fixture") and not p["ephemeral"]
-            thread_id="fixture-"+Path.cwd().name
+            assert not p["ephemeral"]
+            if headless:
+                assert "projectId" not in p
+                thread_id="fixture-"+secrets.token_hex(12)
+            else:
+                assert p["projectId"]==(configured_project or "ascin-flow-fixture")
+                thread_id="fixture-"+Path.cwd().name
         else:
             thread_id=p["threadId"]
             assert thread_id.startswith("fixture-") and "projectId" not in p
@@ -214,7 +228,15 @@ for line in sys.stdin:
                 continue
         emit(id=msg["id"],result={"thread":{"id":thread_id,"projectId":configured_project or "ascin-flow-fixture"},
                                 "model":p["model"],"reasoningEffort":p["config"]["model_reasoning_effort"]})
+    elif method=="thread/read":
+        assert headless
+        emit(id=msg["id"],result={"thread":{"id":msg["params"]["threadId"],"status":{"type":"idle"}}})
+    elif method=="thread/turns/list":
+        assert headless
+        file = rollouts/msg["params"]["threadId"]
+        emit(id=msg["id"],result={"data":[json.loads(file.read_text())] if file.exists() else []})
     elif method=="thread/name/set":
+        assert not headless
         assert creating and msg["params"]["threadId"]==thread_id
         retry=title_attempted
         title_attempted=True
@@ -243,17 +265,22 @@ for line in sys.stdin:
         emit(id=msg["id"],result={})
         emit(method="turn/completed",params={"threadId":thread_id,"turn":{"id":"turn","status":"interrupted"}})
     elif method=="turn/start":
+        text=msg["params"]["input"][0]["text"]
+        resumed=text.startswith("Continue the interrupted assignment") or (
+            "Continue the same assignment from these settled case receipts" in text)
+        context,_=json.JSONDecoder().raw_decode(text[text.index("{"):])
+        if context.get("request") == "Exercise a lost turn-start reply." and context["stage"] == "Tester":
+            # A turn can exist at the provider even though the reply never arrived.
+            (rollouts/thread_id).write_text(json.dumps({"id":"turn","status":"inProgress"}))
+            sys.exit(0)
         emit(id=msg["id"],result={"turn":{"id":"turn"}})
-        context=msg["params"]["input"][0]["text"]
-        resumed=context.startswith("Continue the interrupted assignment")
-        context=json.loads(context if creating else context.split("\n",1)[-1])
         assert title is None
         program=perform(context)
         pause_after_artifact=(not resumed and context["stage"]=="Tester"
                               and context.get("request") != "Exercise a provider halt after saving evidence.")
         step=next(program)
         count=100
-        if creating:
+        if creating and not headless:
             continue
     elif "result" in msg and msg.get("id",0)>=100:
         receipt=json.loads(msg["result"]["contentItems"][0]["text"])
@@ -262,14 +289,27 @@ for line in sys.stdin:
                 or (context.get("unexpected_halt", {}).get("kind") == "provider"
                     and receipt["state"] == "failed")), receipt
         if pause_after_artifact and count==100:
+            if disconnect_worker:
+                failure = {"id":"turn","status":"failed","error":{"message":"Synthetic response disconnect.",
+                           "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":None}}}}
+                (rollouts/thread_id).write_text(json.dumps(failure))
+                released.mkdir(exist_ok=True)
+                (released/thread_id).touch()
+                sys.exit(0)
+            usage = {"totalTokens":8000000,"inputTokens":7900000,"cachedInputTokens":100000,"outputTokens":100000}
             for _ in range(2):
-                emit(method="thread/tokenUsage/updated",params={"threadId":thread_id,"turnId":"turn","tokenUsage":{"total":{"totalTokens":8000000},"last":{"totalTokens":8000000}}})
+                emit(method="thread/tokenUsage/updated",params={"threadId":thread_id,"turnId":"turn",
+                     "tokenUsage":{"total":usage,"last":usage}})
             continue
         try:
             step=program.send(receipt)
             count+=1
         except StopIteration:
-            emit(method="turn/completed",params={"threadId":thread_id,"turn":{"id":"turn","status":"completed"}})
+            finished = {"id":"turn","status":"completed"}
+            if context.get("request") == "Exercise a provider halt after saving evidence." and context["stage"] == "Tester":
+                finished.update(status="failed",error={"message":"Synthetic provider policy stop.",
+                                                        "codexErrorInfo":"cyberPolicy"})
+            emit(method="turn/completed",params={"threadId":thread_id,"turn":finished})
             continue
     else:
         continue

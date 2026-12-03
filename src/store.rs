@@ -175,6 +175,7 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
         }
     }
     if recover {
+        crate::provision_recovery::recover_after_restart(&tx)?;
         tx.execute("UPDATE calls SET state='queued' WHERE state='running' AND id IN(SELECT assignment FROM recoverable_sessions)",[])?;
         tx.execute("UPDATE calls SET state='interrupted', detail='Coordinator exited before recording the outcome' WHERE state='running'", [])?;
         crate::tool_sets::recover_waiting(&tx)?;

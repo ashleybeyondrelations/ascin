@@ -51,6 +51,36 @@ class ArchivedLane(Exception):
         self.session, self.detail = session, detail
 
 
+class ProviderFailure(RuntimeError):
+    def __init__(self, kind, detail):
+        super().__init__(detail)
+        self.kind = kind
+
+
+class ProviderRpcError(ProviderFailure):
+    def __init__(self, method, error):
+        super().__init__(provider_stop(error.get("data"), error["message"]), method + ": " + error["message"])
+
+
+def provider_stop(info, message):
+    if isinstance(info, dict) and "codexErrorInfo" in info:
+        info = info["codexErrorInfo"]
+    if info in ("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "inferenceHookDenied",
+                "policyCapacityUnavailable", "tooManyDenials") or (
+            "flagged for possible cybersecurity risk" in message.casefold()):
+        return "policy"
+    if isinstance(info, dict) and set(info) & {"httpConnectionFailed","responseStreamConnectionFailed",
+                                               "responseStreamDisconnected","responseTooManyFailedAttempts"}:
+        return "disconnected"
+    return "unknown"
+
+
+def failure_from_turn(turn):
+    error = turn.get("error") or {}
+    detail = error.get("message") or "The provider ended the turn without completion."
+    return ProviderFailure(provider_stop(error.get("codexErrorInfo"), detail), detail)
+
+
 class Reconnect(Exception):
     def __init__(self, session, call_id, wait, receipt):
         self.session, self.call_id, self.wait, self.receipt = session, call_id, wait, receipt
@@ -69,8 +99,10 @@ def run(provider, request, recovery=None):
 
     threading.Thread(target=receive, daemon=True).start()
     settings = request["settings"]
-    reused = settings.get("role_thread_reuse")
-    project_root = settings.get("role_thread_root")
+    worker = settings.get("worker", {})
+    headless = worker.get("mode") == "headless"
+    reused = worker.get("reuse") if headless else settings.get("role_thread_reuse")
+    project_root = None if headless else settings.get("role_thread_root")
     usage_base = None
     prior_usage = request.get("limits", {}).get("assignment_tokens", 0)
     pending_usage = []
@@ -85,11 +117,15 @@ def run(provider, request, recovery=None):
         nonlocal usage_base
         usage = fields["tokenUsage"]
         total = usage["total"]["totalTokens"]
-        if reused:
+        if reused or request.get("continuation") or worker.get("replaced"):
             if usage_base is None:
                 usage_base = total - usage["last"]["totalTokens"]
             total = prior_usage + max(0, total - usage_base)
-        return exchange("usage", tokens=total)
+        measured = {}
+        for name in ("inputTokens","cachedInputTokens","outputTokens","reasoningOutputTokens"):
+            if type(usage["last"].get(name)) is int and usage["last"][name] >= 0:
+                measured[name] = usage["last"][name]
+        return exchange("usage", tokens=total, turn=fields.get("turnId"), breakdown=measured)
 
     def next_message():
         remaining = deadline - time.monotonic()
@@ -100,7 +136,7 @@ def run(provider, request, recovery=None):
         except queue.Empty:
             raise AllowancePause("provider time allowance exhausted") from None
         if msg is None:
-            raise RuntimeError("provider disconnected")
+            raise ProviderFailure("disconnected", "The provider connection closed.")
         return msg
 
     def rpc(number, method, **params):
@@ -109,7 +145,7 @@ def run(provider, request, recovery=None):
             msg = next_message()
             if msg.get("id") == number and "method" not in msg:
                 if "error" in msg:
-                    raise RuntimeError(method + ": " + msg["error"]["message"])
+                    raise ProviderRpcError(method, msg["error"])
                 return msg["result"]
             handle(msg)
 
@@ -117,6 +153,12 @@ def run(provider, request, recovery=None):
         nonlocal deadline
         method = msg.get("method")
         fields = msg.get("params", {})
+        if method == "error" and session is not None and fields.get("threadId") == session:
+            error = fields.get("error") or {}
+            if provider_stop(error.get("codexErrorInfo"), error.get("message", "")) == "policy":
+                failure = failure_from_turn({"error": error})
+                exchange("provider_policy", detail=str(failure))
+                raise failure
         if method == "thread/tokenUsage/updated" and session is not None and fields.get("threadId") == session:
             if reused and turn is None:
                 pending_usage.append(msg)
@@ -139,11 +181,14 @@ def run(provider, request, recovery=None):
             if restored_receipt is None:
                 raise RuntimeError("provider replayed a tool before resumption completed")
             result = restored_receipt
+        elif turn is None or fields.get("turnId") != turn:
+            result = {"state": "failed", "detail": "tool request does not match the admitted provider turn"}
         elif tool is None:
             result = {"state": "failed", "detail": "unregistered action"}
         else:
-            started=time.monotonic()
-            result = exchange("call", tool=tool["id"], call_id=fields.get("callId"), input=fields["arguments"] if tool.get("protocol") else None)
+            started = time.monotonic()
+            result = exchange("call", tool=tool["id"], call_id=fields.get("callId"),
+                              input=fields["arguments"] if tool.get("protocol") else None, turn=turn)
             if result.get("yielded"):
                 raise Yielded()
             interval = result.get("poll_ms", 100) / 1000
@@ -168,6 +213,30 @@ def run(provider, request, recovery=None):
     rpc(1, "initialize", clientInfo={"name": "ascin", "version": "1"},
         capabilities={"experimentalApi": True})
     write(provider.stdin, {"method": "initialized"})
+    if record := request.get("reconcile"):
+        if not record.get("session") or not record.get("turn"):
+            raise ProviderFailure("unknown", "The previous turn start was not acknowledged.")
+        thread_id = record["session"]
+        inspected = rpc(9, "thread/read", threadId=thread_id, includeTurns=False)["thread"]
+        if inspected["id"] != thread_id:
+            raise ProviderFailure("unknown", "Provider returned a different thread during reconciliation.")
+        if inspected.get("status", {}).get("type") == "active":
+            exchange("reconciled", status="active")
+            return True
+        turns = rpc(10, "thread/turns/list", threadId=thread_id, limit=20, itemsView="summary")["data"]
+        previous = next((t for t in turns if t["id"] == record["turn"]), None)
+        if previous is None:
+            raise ProviderFailure("unknown", "The provider did not confirm the saved turn.")
+        status = previous["status"]
+        if status == "failed" or previous.get("error"):
+            failure = failure_from_turn(previous)
+            if failure.kind != "disconnected" or status not in ("failed", "interrupted"):
+                raise failure
+            status = "interrupted"
+        if status not in ("completed", "interrupted", "inProgress"):
+            raise ProviderFailure("unknown", "The provider did not confirm the previous turn outcome.")
+        exchange("reconciled", status="active" if status == "inProgress" else status)
+        return True
     if project_root and (not os.path.isabs(project_root) or not os.path.isdir(project_root)):
         raise RuntimeError("configured Codex project root must be an existing absolute directory")
     options = dict(cwd=project_root or os.getcwd(), sandbox="read-only", approvalPolicy="never",
@@ -178,13 +247,18 @@ def run(provider, request, recovery=None):
     def resume(thread_id):
         try:
             return rpc(2, "thread/resume", threadId=thread_id, **options)
-        except RuntimeError as error:
+        except ProviderRpcError as error:
             detail = str(error)
+            if error.kind == "policy":
+                raise
             if detail == f"thread/resume: thread {thread_id} already has an active writer":
                 raise WriterBusy(thread_id) from None
             if (recovery is None and
                     detail.startswith(f"thread/resume: session {thread_id} is archived.")):
                 raise ArchivedLane(thread_id, detail) from None
+            if recovery is None and detail in (f"thread/resume: thread {thread_id} not found",
+                                 f"thread/resume: no rollout found for thread id {thread_id}"):
+                raise ProviderFailure("missing", detail) from None
             raise
 
     instructions = request["instructions"]
@@ -199,12 +273,12 @@ def run(provider, request, recovery=None):
     elif recovery is None and reused:
         thread = resume(reused)
         identity = thread["thread"]
-        if (identity["id"] != reused or identity.get("projectId") != settings["role_thread_project"]
-                or identity.get("parentThreadId")):
+        if (identity["id"] != reused or identity.get("parentThreadId")
+                or (not headless and identity.get("projectId") != settings["role_thread_project"])):
             raise RuntimeError("reused thread differs from the reserved project thread")
         session = reused
         exchange("session", session=session, model=thread["model"], effort=thread.get("reasoningEffort"))
-        if settings.get("role_thread_same_case"):
+        if headless or settings.get("role_thread_same_case"):
             instructions = "New assignment on the same Ascin case. Follow the current handoff.\n\n" + instructions
         else:
             instructions = "New Ascin case. Use the brief, source and tools for this assignment.\n\n" + instructions
@@ -246,8 +320,18 @@ def run(provider, request, recovery=None):
             raise RuntimeError("held call could not be recovered")
         instructions = ("Continue from this completed tool call. Its receipt follows. " +
                         json.dumps(restored_receipt))
-    turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"], environments=[],
-               input=[{"type": "text", "text": instructions}])["turn"]["id"]
+    if worker.get("replaced") and not request.get("continuation"):
+        instructions += ("\n\nContinue the same assignment from these settled case receipts. Inspect and reuse "
+                         "their saved outputs and reconcile prior effects before requesting new work.\n"
+                         + json.dumps(request.get("checkpoint", [])))
+    if not exchange("turn_starting", session=session).get("ok"):
+        raise ProviderFailure("unknown", "Provisioning did not admit a new provider turn.")
+    try:
+        turn = rpc(3, "turn/start", threadId=session, model=settings["model"], effort=settings["effort"],
+                   environments=[], input=[{"type": "text", "text": instructions}])["turn"]["id"]
+    except AllowancePause:
+        raise ProviderFailure("unknown", "The previous turn start was not acknowledged.") from None
+    exchange("turn_started", session=session, turn=turn)
     try:
         for message in pending_usage:
             handle(message)
@@ -258,15 +342,21 @@ def run(provider, request, recovery=None):
                 if project_root:
                     open_project_thread(session)
             except RuntimeError as error:
+                if isinstance(error, ProviderFailure) and error.kind == "policy":
+                    raise
                 # The first message may not yet have flushed to the thread store.
                 print(str(error), file=sys.stderr, flush=True)
         while True:
             msg = next_message()
             fields = msg.get("params", {})
             if msg.get("method") == "turn/completed" and fields.get("threadId") == session and fields["turn"]["id"] == turn:
-                if fields["turn"]["status"] != "completed":
-                    error = fields["turn"].get("error") or {}
-                    raise RuntimeError(error.get("message") or "inference turn did not complete")
+                finished = fields["turn"]
+                if finished["status"] != "completed" or finished.get("error"):
+                    failure = failure_from_turn(finished)
+                    exchange("turn_settled", turn=turn, status=finished["status"],
+                             kind=failure.kind, detail=str(failure))
+                    raise failure
+                exchange("turn_settled", turn=turn, status="completed")
                 return
             handle(msg)
 
@@ -283,12 +373,21 @@ def run(provider, request, recovery=None):
                 if msg.get("method") == "thread/tokenUsage/updated" and (not reused or fields.get("turnId") == turn):
                     account_usage(fields)
                 elif msg.get("method") == "turn/completed" and fields["turn"]["id"] == turn:
+                    finished = fields["turn"]
+                    if finished["status"] not in ("completed", "interrupted") or finished.get("error"):
+                        failure = failure_from_turn(finished)
+                        exchange("turn_settled", turn=turn, status=finished["status"],
+                                 kind=failure.kind, detail=str(failure))
+                        raise failure
+                    exchange("turn_settled", turn=turn, status=finished["status"])
                     break
-        except (AllowancePause, RuntimeError, BrokenPipeError):
-            pass
+                elif msg.get("method") == "error":
+                    handle(msg)
+        except (AllowancePause, BrokenPipeError):
+            raise ProviderFailure("disconnected", "The provider did not confirm interruption.") from None
         raise
     finally:
-        if request.get("role_thread_number") is not None and provider.poll() is None:
+        if (request.get("role_thread_number") is not None or headless) and provider.poll() is None:
             if title:
                 deadline = time.monotonic() + 2
                 try:
@@ -300,6 +399,9 @@ def run(provider, request, recovery=None):
             deadline = time.monotonic() + 2
             try:
                 rpc(7, "thread/unsubscribe", threadId=session)
+            except ProviderFailure as error:
+                if error.kind == "policy":
+                    raise
             except (AllowancePause, RuntimeError, BrokenPipeError):
                 pass
 
@@ -316,7 +418,8 @@ def main():
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True, encoding="utf-8") as provider:
             try:
-                run(provider, request, recovery)
+                if run(provider, request, recovery):
+                    return
             except Reconnect as dropped:
                 recovery = dropped
                 continue
@@ -349,6 +452,8 @@ if __name__ == "__main__":
     except ArchivedLane as archived:
         write(sys.stdout, {"event": "archived_lane", "session":archived.session,
                            "detail":archived.detail})
+    except ProviderFailure as error:
+        write(sys.stdout, {"event": "provider_stop", "kind":error.kind, "detail":str(error)})
     except Exception as error:
         write(sys.stdout, {"event": "error", "detail": str(error)})
         sys.exit(1)
