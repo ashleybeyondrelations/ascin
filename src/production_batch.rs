@@ -756,7 +756,18 @@ fn call(
     } else {
         ""
     };
-    let invocation = operation_id(id, stage, suffix);
+    let retrying_program = stage == "acceptance-testing"
+        && batch["proof"]["program_request"]["member"].as_str().is_some_and(|issue| {
+            let retry = &batch["proof"]["program_retries"][issue];
+            retry["recipe"].is_object()
+                && retry["recipe"] == batch["proof"]["program_request"]["recipe"]
+                && retry["verification"] == batch["proof"]["verify"]["id"]
+        });
+    let invocation = if retrying_program {
+        operation_id(id, stage, &format!("{suffix}:read-retry"))
+    } else {
+        operation_id(id, stage, suffix)
+    };
     if let Some(receipt) = store::receipt(db, &invocation).map_err(internal)? {
         return match receipt.state.as_str() {
             "remote-queued" | "remote-running" => Ok(None),
@@ -1066,6 +1077,21 @@ fn program_evidence(db: &Connection, batch: &Value, occurrence: &str, outcome: &
         }
     }
     Ok(true)
+}
+
+fn retryable_program_read(db: &Connection, batch: &Value, receipt: &Value)
+    -> Result<bool, HttpError>
+{
+    if receipt["state"] != "failed" {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM receiver_attempts
+         WHERE invocation=?1 AND json_extract(outcome,'$.batch')=?2
+           AND json_extract(outcome,'$.retry')='disposable-read')",
+        params![receipt["id"].as_str(), batch["id"].as_str()],
+        |row| row.get(0),
+    ).map_err(internal)
 }
 
 fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Result<(), HttpError> {
@@ -1450,6 +1476,14 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             let valid = success && result["member"] == member && result["verification"] == verified["id"]
                 && result["passed"] == true && has_batch_acceptance_evidence(binding,result,
                     &prepared["result"]["selected"],&request["recipe"]);
+            if !valid && batch["proof"]["program_retries"][member].is_null()
+                && retryable_program_read(db, batch, &receipt)?
+            {
+                batch["proof"]["program_retries"][member] = json!({
+                    "id":receipt["id"],"recipe":request["recipe"],"verification":verified["id"]
+                });
+                return set(db,batch,"acceptance-testing","Retrying the same disposable program after a temporary read failure");
+            }
             batch["proof"]["program_results"][member] = json!({
                 "id":receipt["id"],"recipe":request["recipe"],"state":if valid {"succeeded"} else {"failed"}});
             set(db,batch,"combined-accepting",if valid {""} else {"Disposable program did not pass; inspect its receipt"})
@@ -1815,8 +1849,10 @@ pub(crate) fn decision_context(
     }
     if let Some(programs) = evidence["program_results"].as_object() {
         for program in programs.values() {
-            if let Some(id) = program["id"].as_str() {
-                references.push(id.to_owned());
+            for reference in [&program["id"], &program["recipe"]["invocation"]] {
+                if let Some(id) = reference.as_str() {
+                    references.push(id.to_owned());
+                }
             }
         }
     }
@@ -2022,6 +2058,20 @@ mod tests {
         check["batch_acceptance"]["target"] = target.clone();
         check["batch_acceptance"]["steps"][1]["receipts"] = json!([]);
         assert!(!has_batch_acceptance_evidence(&member,&check,&target,&recipe));
+    }
+
+    #[test]
+    fn same_program_retry_requires_a_failed_receiver_classification_for_this_batch() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"CREATE TABLE receiver_attempts(invocation TEXT PRIMARY KEY,outcome TEXT);
+            INSERT INTO receiver_attempts VALUES('program', '{"batch":"fixture","retry":"disposable-read"}');"#
+        ).unwrap();
+        let batch = json!({"id":"fixture"});
+        let receipt = json!({"id":"program","state":"failed"});
+        assert!(retryable_program_read(&db,&batch,&receipt).unwrap());
+        assert!(!retryable_program_read(&db,&json!({"id":"other"}),&receipt).unwrap());
+        assert!(!retryable_program_read(&db,&batch,&json!({"id":"program","state":"succeeded"})).unwrap());
+        assert!(!retryable_program_read(&db,&batch,&json!({"id":"other","state":"failed"})).unwrap());
     }
 
     #[test]

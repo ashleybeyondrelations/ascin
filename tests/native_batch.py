@@ -47,6 +47,57 @@ class BatchNative(unittest.TestCase):
                     self.assertEqual(len(results[0]["receipts"]),len(operations))
                 self.assertEqual(len(recorded),len(operations))
 
+    def test_program_reuses_completed_writes_and_holds_unknown_write_outcomes(self):
+        from acceptance_program import run
+
+        source = """import json, sys
+json.loads(sys.stdin.readline())
+print(json.dumps({"id":"make-fixture","operation":"request","identity":"tester","method":"PUT","path":"/fixtures/new"}))
+assert json.loads(sys.stdin.readline())["status"] == 200
+print(json.dumps({"assertions":[{"id":"created","passed":True,"evidence":["make-fixture"]}]}))
+"""
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply), tempfile.TemporaryDirectory() as folder:
+                directory = Path(folder)
+                calls = []
+                def execute(ident, request):
+                    calls.append((ident, request))
+                    if lost_reply:
+                        raise TimeoutError("lost write reply")
+                    return {"status":200}
+                def rehearse():
+                    return run(source, {"target":{"generation":1}}, ["created"],
+                               execute=execute, retain=write_once, directory=directory)
+                if lost_reply:
+                    with self.assertRaises(TimeoutError):
+                        rehearse()
+                    with self.assertRaisesRegex(ValueError, "needs reconciliation"):
+                        rehearse()
+                else:
+                    self.assertEqual(rehearse(), rehearse())
+                self.assertEqual(len(calls), 1)
+
+    def test_program_only_classifies_a_temporary_read_as_replayable(self):
+        from acceptance_program import FixtureBroker, RetryableRead
+        from urllib.error import HTTPError
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            credential = directory / "test-key"
+            credential.write_text("test-only")
+            policy = {"identities":{"tester":{"credential_file":str(credential),"routes":[
+                {"method":"GET","path":"/fixture"}, {"method":"PUT","path":"/fixture"},
+            ]}}}
+            broker = FixtureBroker(Mock(), policy, {}, directory, write_once)
+            failure = HTTPError("/fixture", 503, "Unavailable", {}, None)
+            with patch("acceptance_program.Client") as client:
+                client.return_value.call.side_effect = failure
+                request = {"operation":"request","identity":"tester","method":"GET","path":"/fixture"}
+                with self.assertRaises(RetryableRead):
+                    broker.execute("read", request)
+                with self.assertRaises(TimeoutError):
+                    broker.execute("write", {**request,"method":"PUT"})
+
     def test_deferred_program_uses_reviewed_utility_and_carries_both_observations(self):
         from acceptance_program import FixtureBroker, run, use_utility
         from batch_scenario import checked_action

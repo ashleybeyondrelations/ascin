@@ -165,7 +165,11 @@ class BatchTargets:
             "batch-verify": self.verify, "batch-publish": self.publish,
             "batch-promote": self.promote, "batch-recover": self.recover, "batch-clean": self.clean,
         }[operation]
-        return {"batch":batch["id"], **action(work["id"], input, batch)}
+        try:
+            result = action(work["id"], input, batch)
+        except acceptance_program.RetryableRead as error:
+            return {"batch":batch["id"], "error":str(error), "retry":"disposable-read"}
+        return {"batch":batch["id"], **result}
 
     def current(self, host, deployment):
         journal = read(host/"journal.json")
@@ -992,7 +996,10 @@ class BatchTargets:
         source = self.native.read_probe_artifact(job,ref,"recipe","Batch Test Acceptor").decode()
         member = next(member for member in batch["members"] if member["issue"] == issue)
         binding = {"issue":issue,"batch":batch["id"],"hub":observed["hub"],"target":selection,"recipe":ref}
-        ledger = self.plan_path(batch).parent/"programs"/ident
+        original = batch["proof"].get("program_retries", {}).get(issue)
+        ledger_id = identifier(original["id"]) if original and (
+            original["verification"] == verified["id"] and original["recipe"] == ref) else ident
+        ledger = self.plan_path(batch).parent/"programs"/ledger_id
         broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
                                       restart_unit=self.runtime_policy()["unit"] if policy.get("restart") else None,
                                       actions=plan["recipes"].get("program_actions"))

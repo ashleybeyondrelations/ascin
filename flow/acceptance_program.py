@@ -8,7 +8,7 @@ import select
 import subprocess
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from ascin_flow import Client, digest, encode
 from batch_scenario import observe, run_utility
@@ -18,6 +18,10 @@ from installed_checks import scalar
 MAX_MESSAGE = 32768
 MAX_OPERATIONS = 96
 HTTP_PATH = re.compile(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
+
+
+class RetryableRead(ValueError):
+    """A scoped read failed without changing the disposable target."""
 
 
 class FixtureBroker:
@@ -63,8 +67,14 @@ class FixtureBroker:
             return {"status":200,"body":actor.call(method,path,request.get("body"))}
         except HTTPError as error:
             if error.code == 503:
+                if method == "GET":
+                    raise RetryableRead("The disposable read was temporarily unavailable.") from error
                 raise TimeoutError("disposable API is temporarily unavailable") from error
             return {"status":error.code,"body":error.read(4096).decode(errors="replace")}
+        except (URLError, ConnectionError, TimeoutError) as error:
+            if method == "GET":
+                raise RetryableRead("The disposable read did not receive a reply.") from error
+            raise
 
     def restart(self, ident):
         def instance():
@@ -239,6 +249,13 @@ def exchange(process, binding, assertions, execute, retain, directory, utility=N
                     raise ValueError("this disposable program has no reviewed utilities")
                 result = utility(invocation, request, completed)
             else:
+                if request.get("operation") == "request" and request.get("method") == "PUT":
+                    # Raw writes have no general reconciliation contract. If we lose
+                    # the reply after sending one, retain the intent and hold.
+                    intent = path.with_suffix(".pending.json")
+                    if intent.exists():
+                        raise ValueError(f"Disposable write {step} needs reconciliation before retry.")
+                    retain(intent, {"request":request})
                 result = execute(invocation,request)
             retain(path,{"request":request, "result":result})
         completed[step] = {"id":invocation,"tool":"disposable.test-operation","request":request,"result":result}
