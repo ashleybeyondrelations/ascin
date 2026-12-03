@@ -195,7 +195,7 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
         return admin.call("PUT",path,body)
     registration_job = "flow-registration"
     put("/jobs/"+registration_job,{"job_type":"ascin.development.v1","receiver":RECEIVER})
-    def register(item):
+    def register(item, *, alternate_purpose=None):
         ident="enroll-"+hashlib.sha256(encode(item).encode()).hexdigest()[:32]
         path="/invocations/"+ident
         request = {"job":registration_job,"tool":"registry.register.v1","input":item}
@@ -213,6 +213,10 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
         while receipt["state"] in ("queued","running") and time.monotonic()<until:
             time.sleep(.05)
             receipt=admin.call("GET",path)
+        if receipt["state"] == "failed" and receipt["detail"] == "role revision already registered" and alternate_purpose:
+            # Both historical spellings use the same role and authority.
+            register({**item,"definition":{**item["definition"],"purpose":alternate_purpose}})
+            return
         if receipt["state"]!="succeeded":
             raise ValueError("registration failed for " + item["id"] + ": " + str(receipt["detail"]))
     def participant(name,role,receiver):
@@ -296,6 +300,7 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
     briefs=enrollment_catalog("maintenance-role-briefs.json")
     for role,(profile,tools) in roles.items():
         ident=role.lower()+".flow.v1"
+        alternate_purpose = None
         # The shared role definition is the stable baseline. Route instructions belong to each assignment.
         node=next((v for v in baseline["steps"].values() if v.get("role")==ident),{})
         if role not in ROLES:
@@ -303,6 +308,7 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
             if role == "Batcher":
                 node = batch_definitions()[1]["batcher"]
             elif role == "Production-Acceptor":
+                alternate_purpose = node["instruction"]
                 node = {"instruction": (
                     "Check the public API of the production Ascin instance after takeover. Require evidence from a "
                     "fresh job on the installed revision. Finish by calling case.report.v1. Set outcome to exactly "
@@ -312,7 +318,7 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
             "handoff":"Record a case.report with your outcome and settled evidence receipt IDs.",
             "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
             "profile":profile,"completion":"case.report.v1","actions":list(dict.fromkeys([*tools,"receipt.inspect.v1","case.report.v1"]))}
-        register({"kind":"scoped-role","id":ident,"definition":definition})
+        register({"kind":"scoped-role","id":ident,"definition":definition}, alternate_purpose=alternate_purpose)
         for brief in briefs:
             if brief["role"] == ident:
                 revised = {**definition, "handoff": definition["handoff"] + " " + brief["append_handoff"]}

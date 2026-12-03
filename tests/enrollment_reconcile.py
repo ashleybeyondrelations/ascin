@@ -10,7 +10,7 @@ import tempfile
 from git_pin import PROJECT, HUB
 sys.path.insert(0, str(PROJECT/"flow"))
 from ascin_flow import Client, encode
-from enroll import reconcile_profile
+from enroll import reconcile_profile, ROLES
 from native_release import invoke
 from runtime_install import package, verify, Installer, atomic_record
 
@@ -54,10 +54,21 @@ def exercise(root):
         admin = Client(url, token)
         admin.call("PUT", "/connectors/fixture-native/1", {"endpoint":"https://fixture.invalid",
                    "credential_ref":"fixture", "expected_site":"fixture-native"})
-        item = json.loads((runtime/"maintenance-profiles.json").read_text())[0]
-        legacy = "enroll-"+hashlib.sha256(encode(item).encode()).hexdigest()[:32]
+        profiles = json.loads((runtime/"maintenance-profiles.json").read_text())
         admin.call("PUT","/jobs/operator-enrollment",{"receiver":"ascin.coordination","job_type":"ascin.development.v1"})
-        invoke(admin,legacy,"operator-enrollment","registry.register.v1",item)
+        for item in profiles:
+            legacy = "enroll-"+hashlib.sha256(encode(item).encode()).hexdigest()[:32]
+            invoke(admin,legacy,"operator-enrollment","registry.register.v1",item)
+        route = json.loads((runtime/"patch-maintenance.json").read_text())
+        acceptor = next(node for node in route["steps"].values() if node.get("role") == "production-acceptor.flow.v1")
+        profile_id, actions = ROLES["Acceptor"]
+        prior_role = {"kind":"scoped-role","id":acceptor["role"],"definition":{
+            "name":"Production-Acceptor","purpose":acceptor["instruction"],
+            "handoff":"Record a case.report with your outcome and settled evidence receipt IDs.",
+            "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":"ascin.coordination",
+            "profile":profile_id,"completion":"case.report.v1",
+            "actions":list(dict.fromkeys([*actions,"receipt.inspect.v1","case.report.v1"]))}}
+        invoke(admin,"operator-existing-acceptor","operator-enrollment","registry.register.v1",prior_role)
         profile = root/"profile.json"
         profile.write_text(json.dumps({"native_receiver":"fixture-native", "automatic_disposable":True}))
         keys = root/"keys"
@@ -68,6 +79,8 @@ def exercise(root):
         scoped = "enroll-"+hashlib.sha256(encode(["flow-registration",item]).encode()).hexdigest()[:32]
         assert admin.call("GET","/invocations/"+scoped)["state"] == "succeeded"
         assert admin.call("GET","/invocations/"+legacy)["job"]["id"] == "operator-enrollment"
+        same_role = next(role for role in admin.call("GET","/registry")["agent_roles"] if role["id"] == acceptor["role"])
+        assert same_role["purpose"] == acceptor["instruction"]
         installer_root = root/"installer"
         installer_root.mkdir()
         (installer_root/"versions").mkdir()
