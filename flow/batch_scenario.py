@@ -1,0 +1,114 @@
+"""Run reviewed multi-step scenarios through enrolled disposable actions."""
+import json
+from pathlib import Path
+import re
+import subprocess
+
+from ascin_flow import digest, encode
+from installed_checks import STEP_ID, scalar
+from runtime_install import digest as file_digest
+
+
+def checked_action(actions, name):
+    if not isinstance(actions, dict):
+        raise ValueError("disposable scenario actions must be keyed by enrolled action name")
+    action = actions.get(name)
+    if not isinstance(action, dict) or set(action) - {"program", "config", "inputs", "fields", "receipt_tools"}:
+        raise ValueError(f"enroll disposable scenario action {name}")
+    result = {}
+    for field in ("program", "config"):
+        if field in action:
+            item = action[field]
+            path = Path(item) if isinstance(item, str) else Path()
+            if not path.is_absolute() or not path.is_file():
+                raise ValueError(f"scenario action {name} needs an enrolled absolute {field}")
+            result[field] = str(path.resolve())
+            result[field + "_sha256"] = file_digest(path.read_bytes())
+        elif field == "program":
+            raise ValueError(f"scenario action {name} needs an enrolled program")
+    for field in ("inputs", "fields", "receipt_tools"):
+        values = action.get(field)
+        if (not isinstance(values, list) or len(values) > 32 or (not values and field != "inputs")
+                or not all(isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9._-]{0,95}", value)
+                           for value in values) or len(set(values)) != len(values)):
+            raise ValueError(f"invalid {field} for disposable scenario action {name}")
+        result[field] = values
+    return result
+
+
+def prepare(spec, assertions, actions):
+    if not isinstance(spec, list) or len(spec) != len(assertions) or not 1 <= len(spec) <= 8:
+        raise ValueError("a scenario needs one step for every required batch assertion")
+    seen, bound = set(), {}
+    for ident, step in zip(assertions, spec):
+        if (not isinstance(step, dict) or set(step) != {"id", "action", "arguments", "field", "equals"}
+                or step["id"] != ident or not isinstance(step["action"], str)
+                or not re.fullmatch(STEP_ID, step["action"]) or not isinstance(step["field"], str)
+                or not isinstance(step["arguments"], dict) or not scalar(step["equals"])):
+            raise ValueError(f"invalid disposable scenario step {ident}")
+        action = checked_action(actions, step["action"])
+        if step["field"] not in action["fields"] or not set(step["arguments"]).issubset(action["inputs"]):
+            raise ValueError(f"step {ident} uses arguments or a field outside the action policy")
+        for value in step["arguments"].values():
+            if not scalar(value) and not (isinstance(value, dict) and set(value) == {"from"}
+                                          and isinstance(value["from"], str) and value["from"] in seen):
+                raise ValueError(f"step {ident} needs a scalar argument or an earlier step reference")
+        seen.add(ident)
+        bound[step["action"]] = action
+    return {"steps":spec, "actions":bound}
+
+
+def run(api, prepared, identity, ledger, *, read, retain):
+    observations = []
+    values = {}
+    for step in prepared["steps"]:
+        ident = step["id"]
+        action = prepared["actions"][step["action"]]
+        request = {**identity, "operation":step["action"], "step":ident,
+                   "request_id":"scenario-"+digest([identity, ident])[:48],
+                   "arguments":{key:values[value["from"]] if isinstance(value, dict) else value
+                                for key,value in step["arguments"].items()}}
+        path = ledger/(request["request_id"]+".json")
+        if path.exists():
+            saved = read(path)
+            if saved["request"] != request:
+                raise ValueError("saved scenario operation has a different binding")
+            result = saved["result"]
+        else:
+            command = [action["program"]]
+            for field in ("program", "config"):
+                if field in action and file_digest(Path(action[field]).read_bytes()) != action[field+"_sha256"]:
+                    raise ValueError("an enrolled scenario action changed after batch review")
+            if "config" in action:
+                command.append(action["config"])
+            reply = subprocess.run(command, input=encode(request), text=True, capture_output=True,
+                                   timeout=40, env={"PATH":"/usr/bin:/bin"})
+            if reply.returncode == 75:
+                raise TimeoutError(f"waiting for batch scenario assertion {ident}")
+            if reply.returncode or len(reply.stdout.encode()) > 16384:
+                raise ValueError(f"enrolled scenario action failed at {ident}")
+            result = json.loads(reply.stdout)
+        if (not isinstance(result, dict) or set(result) != {"request_id", "fields", "receipts"}
+                or result["request_id"] != request["request_id"] or not isinstance(result["fields"], dict)
+                or not set(result["fields"]).issubset(action["fields"])
+                or not all(scalar(value) for value in result["fields"].values())
+                or step["field"] not in result["fields"] or not isinstance(result["receipts"], list)
+                or not 1 <= len(result["receipts"]) <= 16
+                or not all(isinstance(ref, str) and re.fullmatch(r"[A-Za-z0-9-]{1,96}", ref)
+                           for ref in result["receipts"])):
+            raise ValueError(f"batch scenario assertion {ident} has no bounded evidence")
+        receipts = []
+        for ref in result["receipts"]:
+            receipt = api.call("GET", "/invocations/"+ref)
+            if (receipt.get("id") != ref or receipt.get("state") != "succeeded"
+                    or receipt.get("tool") not in action["receipt_tools"]):
+                raise ValueError(f"batch scenario assertion {ident} lacks a settled enrolled receipt")
+            receipts.append({"id":ref,"tool":receipt["tool"]})
+        actual, expected = result["fields"][step["field"]], step["equals"]
+        if type(actual) is not type(expected) or actual != expected:
+            raise ValueError(f"installed batch behavior failed assertion {ident}")
+        retain(path, {"request":request, "result":result})
+        observations.append({"id":ident, "action":step["action"], "field":step["field"],
+                             "observed":actual, "passed":True, "receipts":receipts})
+        values[ident] = actual
+    return observations

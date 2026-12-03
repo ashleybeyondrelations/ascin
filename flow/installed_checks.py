@@ -13,6 +13,7 @@ MANIFEST_HISTORY_FIELDS = ("history_matches_publications", "empty_history")
 MANAGED_HINTS = "fixture.managed-hints.v1"
 MANAGED_HINTS_FIELDS = ("ordered_readback", "identical_retry", "unhinted_open")
 BOUND_FIELDS = ("generation", "release", "artifact_sha256", "commit")
+STEP_ID = r"[a-z][a-z0-9-]{0,39}"
 _UNENROLLED_OPERATION = "requests an unenrolled operation."
 _UNENROLLED_FIELD = "requests a field outside receiver policy."
 
@@ -46,6 +47,36 @@ def receipt(entry):
     return {"occurrence": entry["id"], "report": entry["report_id"]}
 
 
+def batch_plan(detail):
+    """An installed test obligation, independent of provisioning its runner."""
+    try:
+        outer = json.loads(detail)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(outer, dict) or "batch_acceptance" not in outer:
+        return None
+    plan = outer["batch_acceptance"]
+    if (set(outer) != {"batch_acceptance"} or not isinstance(plan, dict)
+            or set(plan) != {"criterion", "assertions", "reason"}
+            or any(not isinstance(plan[k], str) or not plan[k].strip() or len(plan[k].encode()) > 768
+                   for k in ("criterion", "reason"))
+            or not isinstance(plan["assertions"], list) or not 1 <= len(plan["assertions"]) <= 8
+            or not all(isinstance(name, str) and re.fullmatch(STEP_ID, name) for name in plan["assertions"])
+            or len(set(plan["assertions"])) != len(plan["assertions"])):
+        raise HandoffError("Mediator", "Record a criterion, reason and distinct batch assertion IDs.")
+    return plan
+
+
+def individual_recipe(checks, raw, reads):
+    if checks.get("batch_acceptance"):
+        if raw is not None or checks.get("recipe") is not None:
+            raise HandoffError("Reviewer", "A batch-only scenario cannot be executed at individual verification.")
+        return {"schema": SCHEMA, "steps": [
+            {"id": "serving-generation", "operation": "hub.field.v1", "field": "generation",
+             "equals": {"bound": "generation"}}]}
+    return {"schema": SCHEMA, "steps": decode_recipe(raw, checks["recipe"], reads)}
+
+
 def baseline(tester, *, required=True):
     for check in tester.get("exports", []):
         result = check.get("result") or {}
@@ -71,14 +102,15 @@ def recipe_reference(tester, original):
     return recipes[0]["result"]
 
 
-def reviewed(reviewer, original, tester, recipe, patch):
+def reviewed(reviewer, original, tester, recipe, patch, batch=None):
     try:
         approval = json.loads(reviewer["report"]["detail"])
     except (TypeError, ValueError):
         approval = None
-    if not isinstance(approval, dict) or set(approval) != {"recipe_sha256", "patch", "check", "reason"}:
-        raise HandoffError("Reviewer", "Record the approved recipe digest, exact patch, passing check and scope reason.")
-    if (approval["recipe_sha256"] != recipe["sha256"] or approval["patch"] != patch
+    field, required = ("batch_plan", batch["mediator"]["report"]) if batch else ("recipe_sha256", recipe["sha256"])
+    if not isinstance(approval, dict) or set(approval) != {field, "patch", "check", "reason"}:
+        raise HandoffError("Reviewer", "Record the approved test reference, exact patch, passing check and scope reason.")
+    if (approval[field] != required or approval["patch"] != patch
             or not isinstance(approval["reason"], str) or not approval["reason"].strip()):
         raise HandoffError("Reviewer", "Approval must name Tester's recipe digest and the exact candidate patch.")
     checks = exported(reviewer, "case.check.v1", lambda e: e["id"] == approval["check"])
@@ -89,6 +121,8 @@ def reviewed(reviewer, original, tester, recipe, patch):
         raise HandoffError("Reviewer", "Export the passing check for this exact patch on Tester's original failing regression.")
     bindings = {"original": original, "tester": receipt(tester), "recipe": recipe,
                 "reviewer": receipt(reviewer), "check": approval["check"], "patch": patch}
+    if batch:
+        bindings["batch_acceptance"] = batch
     return bindings, {key: checked[key] for key in ("base", "commit", "tree", "patch", "regression")}
 
 
@@ -123,6 +157,10 @@ def enrolled_fields(reads, operation):
 
 
 def decode_recipe(raw, ref, reads):
+    return decode_checked_recipe(raw, ref, reads)["steps"]
+
+
+def decode_checked_recipe(raw, ref, reads, *, combined=False):
     if (not reference(ref, MAX_BYTES) or len(raw) != ref["size"]
             or hashlib.sha256(raw).hexdigest() != ref["sha256"]):
         raise HandoffError("Reviewer", "Recipe bytes differ from the reviewed digest.")
@@ -136,7 +174,9 @@ def decode_recipe(raw, ref, reads):
         recipe = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     except (ValueError, RecursionError) as error:
         raise HandoffError("Tester", "Recipe must contain valid UTF-8 JSON with unique fields.") from error
-    if (not isinstance(recipe, dict) or set(recipe) != {"schema", "steps"} or recipe["schema"] != SCHEMA
+    keys = {"schema", "steps", "scenarios"} if combined and isinstance(recipe, dict) and "scenarios" in recipe else {"schema", "steps"}
+    if (not isinstance(recipe, dict) or set(recipe) != keys or recipe["schema"] != SCHEMA
+            or ("scenarios" in recipe and not isinstance(recipe["scenarios"], dict))
             or not isinstance(recipe["steps"], list) or not 1 <= len(recipe["steps"]) <= 7):
         raise HandoffError("Tester", "Recipe needs the installed-check schema and one to seven steps.")
     ids, fixtures = set(), 0
@@ -160,7 +200,7 @@ def decode_recipe(raw, ref, reads):
         fixtures += operation == "fixture.job-open.v1"
     if fixtures > 1:
         raise HandoffError("Tester", "A recipe may open at most one disposable fixture job.")
-    return recipe["steps"]
+    return recipe
 
 
 def operation_match(result, deployment, checks):

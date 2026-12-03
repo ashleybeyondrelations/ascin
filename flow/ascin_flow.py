@@ -387,6 +387,20 @@ class Flow:
             if batch["request"].get("workflow_version") in (2,3,4):
                 context["batch_evidence"] = decision["evidence"]
                 context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
+                if any(member.get("batch_acceptance") for member in batch["members"]):
+                    if decision["step"] == "plan_checks":
+                        context["instruction"] += (
+                            " Add a scenarios object to the combined recipe keyed by issue ID for the required "
+                            "batch_acceptance plans. For each, supply ordered steps with id (exact assertion ID), "
+                            "action (an enrolled alias from the composition receipt's scenario_actions), arguments "
+                            "object, field and equals. Arguments can be scalars or {\"from\":\"earlier-assertion-id\"}. "
+                            "Keep the ordinary combined interaction steps and report any missing action.")
+                    elif decision["step"] == "review":
+                        context["instruction"] += " Check the deferred plans and enrolled scenario actions against the exact combined recipe."
+                    elif decision["step"] == "accept_combined":
+                        context["instruction"] += (
+                            " Independently check every deferred assertion and its settled receipts under member_results."
+                            " Require the reviewed recipe and exact installed target for each.")
                 if decision["step"] == "migrator":
                     context["instruction"] += (
                         " Use the prior receipt for both starting releases. Inspect the composed source receipt too."
@@ -595,6 +609,15 @@ class Flow:
                 context["instruction"] += " Correct the routing request or ask the owner for the specific decision."
             if checks_enabled:
                 self.installed_context(stage, history, latest, context, evidence, mediator)
+                if (stage == mediator and spec.get("batch_acceptance_plans") and spec.get("batch_placement")
+                        and history and history[-1]["stage"] == "Tester"
+                        and any(entry.get("installed_baseline") for entry in history)):
+                    context["instruction"] += (
+                        ' When source regression work can proceed but installed proof belongs on the combined build, '
+                        'report passed with JSON {"batch_acceptance":{"criterion":"required behavior",'
+                        '"reason":"why the combined disposable build is required","assertions":["assertion-id"]}}. '
+                        'Use short distinct lowercase IDs. Keep every required assertion open until Batch Test Acceptor. '
+                        'Use this only within the existing case scope and authority.')
                 if spec.get("rehearsal_case") and stage == "Tester":
                     context["required_fixture_recipe"] = rehearsal.RECIPE
                     context["instruction"] += " Use required_fixture_recipe for this disposable rehearsal."
@@ -773,6 +796,8 @@ class Flow:
             required = set(node.get("requires", []))
             if checks_enabled and stage == "Tester":
                 required.discard("case.check.v1")  # The original failure may be from an earlier Tester occurrence.
+                if result.get("installed_tester", {}).get("batch_acceptance"):
+                    required.discard("artifact.put.v1")  # The saved regression and accepted plan are sufficient here.
             if not required.issubset(present):
                 self.block(issue,"required evidence missing from "+stage)
                 return
@@ -818,6 +843,12 @@ class Flow:
         if spec.get("mediation_routes") and stage == mediator and outcome == "passed":
             try:
                 plan = mediation_route(spec, history, result)
+                batch_plan = installed.batch_plan(result["report"]["detail"]) if spec.get("batch_acceptance_plans") else None
+                if batch_plan is not None:
+                    if (not spec.get("batch_placement") or successor != "Tester" or plan
+                            or not any(entry.get("installed_baseline") for entry in history)):
+                        raise ValueError("A batch acceptance plan needs a batched route and Tester's saved baseline.")
+                    result["batch_acceptance"] = {"mediator":installed.receipt(result),"plan":batch_plan}
             except ValueError as error:
                 result["mediation_route_error"] = str(error)
                 result["handoff_failure"] = str(error)
@@ -846,7 +877,14 @@ class Flow:
 
     @staticmethod
     def installed_context(stage, history, latest, context, evidence, mediator):
-        if stage == "Tester":
+        batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
+        if stage == "Tester" and batch:
+            context["batch_acceptance"] = batch
+            context["instruction"] += (
+                " The authorized installed check is required at Batch Test Acceptor on disposable. "
+                "Use the saved failing regression. Report passed to Coder when it proves the baseline gap. "
+                "The batch scenario will be prepared and reviewed for the combined candidate.")
+        elif stage == "Tester":
             context["instruction"] += (
                 " When reporting passed, export exactly one additional artifact with the case's installed check recipe."
                 ' The recipe has keys schema and steps. Use schema "ascin.installed-check-recipe.v1".'
@@ -876,12 +914,19 @@ class Flow:
             context["installed_check_contract"] = installed.SCHEMA
             context["installed_tester"] = latest["Tester"]["installed_tester"]
             context["candidate_patch"] = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
-            context["instruction"] += (
-                " Read the installed recipe artifact from Tester and assess its scope and enrolled operations."
-                " Use the original regression in installed_baseline and the exact candidate_patch."
-                ' On pass, set detail to a JSON object with keys recipe_sha256, patch, check and reason.'
-                " Use the full patch artifact reference, the exported passing check invocation ID and a scope rationale."
-                " Preserve supplemental check receipts.")
+            if context["installed_tester"].get("batch_acceptance"):
+                context["instruction"] += (
+                    " Review the saved batch acceptance plan and the exact patch with the original regression. "
+                    "On pass, report JSON with batch_plan (the Mediator report ID), patch (the full artifact reference), "
+                    "check (the passing check invocation) and reason. The installed behavioral check is still required "
+                    "at Batch Test Acceptor before publication.")
+            else:
+                context["instruction"] += (
+                    " Read the installed recipe artifact from Tester and assess its scope and enrolled operations."
+                    " Use the original regression in installed_baseline and the exact candidate_patch."
+                    ' On pass, set detail to a JSON object with keys recipe_sha256, patch, check and reason.'
+                    " Use the full patch artifact reference, the exported passing check invocation ID and a scope rationale."
+                    " Preserve supplemental check receipts.")
         if stage == "Acceptor":
             verify = latest["Verify"]
             deploy = latest["Deploy"]
@@ -906,10 +951,14 @@ class Flow:
             if "Compile" in latest:
                 context["reviewed_build_receipt"] = latest["Compile"]["id"]
             context["instruction"] += (
-                " Read the retained reviewed build receipt when supplied. Read the probe_result and Tester recipe via artifact.read.v1 and export both reads in your report."
-                " Independently compare its case, reviewer approval and recipe, passing check, build, delivery and"
-                " verification references, and serving generation, release and artifact digest with the deployed build."
-                " Read the Tester recipe and confirm every required observation meets its expectation before passing.")
+                " Read the retained reviewed build receipt when supplied. Read probe_result via artifact.read.v1 and "
+                "export the read. Compare the case, review, build, delivery and verification references and serving identity.")
+            if observed["installed_checks"].get("batch_acceptance"):
+                context["instruction"] += (
+                    " The supplied plan requires live behavior evidence at Batch Test Acceptor. Judge the original "
+                    "regression and serving-build verification for individual acceptance. Keep the batch obligation open.")
+            else:
+                context["instruction"] += " Read the Tester recipe too, export its read and verify all observations."
 
     @staticmethod
     def settle_installed_stage(stage, history, result):
@@ -921,8 +970,10 @@ class Flow:
                 if original is not None:
                     result["installed_baseline"] = original
             if passed:
+                batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
                 result["installed_tester"] = {
-                    "original": original, "recipe": installed.recipe_reference(result, original),
+                    "original": original, "recipe": None if batch else installed.recipe_reference(result, original),
+                    **({"batch_acceptance":batch} if batch else {}),
                 }
         if stage in ("Coder", "Repair"):
             original = next(r["installed_baseline"] for r in history if r.get("installed_baseline"))
@@ -939,7 +990,8 @@ class Flow:
             tester = next(r for r in reversed(history) if r.get("installed_tester"))
             spec = tester["installed_tester"]
             patch = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
-            checks, candidate = installed.reviewed(result, spec["original"], tester, spec["recipe"], patch)
+            checks, candidate = installed.reviewed(
+                result, spec["original"], tester, spec["recipe"], patch, spec.get("batch_acceptance"))
             result["installed_review"] = {"checks": checks, "candidate": candidate}
         if stage == "Acceptor":
             verify = next(r for r in reversed(history) if r["stage"] == "Verify")
@@ -956,13 +1008,15 @@ class Flow:
                     and entry["result"].get("state") == "succeeded"
                     and entry["result"].get("tool") == "coordination.check.v1"):
                 raise installed.HandoffError("Acceptor", "Inspect and export the passing suite receipt for the reviewed release.")
-            required_refs = (ref, checks["recipe"])
+            required_refs = (ref,) if checks.get("batch_acceptance") else (ref, checks["recipe"])
             if any(reads.get(r["invocation"], {}).get("reference") != r for r in required_refs):
                 raise installed.HandoffError("Acceptor", "Export reads of the exact installed probe proof and Tester recipe.")
             raw = [installed.artifact_bytes(r, reads[r["invocation"]].get("content"), "Acceptor")
                    for r in required_refs]
             try:
-                proof, recipe = map(json.loads, raw)
+                proof = json.loads(raw[0])
+                recipe = (installed.individual_recipe(checks, None, {}) if checks.get("batch_acceptance")
+                          else json.loads(raw[1]))
             except (ValueError, RecursionError) as error:
                 raise installed.HandoffError("Deployer", "The retained probe proof or recipe is unreadable.") from error
             if (not installed.proof_matches(proof, observed, deploy["observed"], checks, verify["id"], deploy["id"])

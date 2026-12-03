@@ -184,13 +184,24 @@ pub async fn eligible(
     {
         return Err(conflict("disposable receipts do not verify the reviewed publication"));
     }
-    let member = json!({
+    let mut member = json!({
         "issue": issue, "definition": definition, "dispatcher": dispatcher,
         "publication_receipt": input.publication, "publication": publication,
         "disposable_deployment": input.deployment, "disposable_verification": input.verification,
         "disposable_acceptance": input.acceptance, "disposable_occurrence": acceptor,
         "artifact_sha256": verification["artifact_sha256"],
     });
+    let obligation = &deployment["installed_checks"]["batch_acceptance"];
+    if !obligation.is_null() || !verification["installed_checks"]["batch_acceptance"].is_null() {
+        let checks = &deployment["installed_checks"];
+        if !obligation.is_object() || verification["installed_checks"] != *checks
+            || checks["issue"] != issue || checks["definition"] != definition
+            || !checks["recipe"].is_null() || verification["passed"] != true
+        {
+            return Err(conflict("the batch acceptance obligation differs from individual verification"));
+        }
+        member["batch_acceptance"] = obligation.clone();
+    }
     let changed = tx.execute(
         "INSERT INTO production_eligibility VALUES(?1,?2)
          ON CONFLICT(issue) DO UPDATE SET issue=excluded.issue WHERE member=excluded.member",
@@ -340,7 +351,11 @@ fn admit_in(db: &Connection, actor: &Actor, id: &str, input: Trigger) -> Result<
             [issue], |r| r.get(0),
         ).optional().map_err(internal)?
             .ok_or_else(|| conflict("every selected issue must be eligible and available"))?;
-        members.push(decode(&member)?);
+        let member = decode(&member)?;
+        if !member["batch_acceptance"].is_null() && request["workflow_version"] != 4 {
+            return Err(conflict("use a batch definition that enforces deferred installed checks"));
+        }
+        members.push(member);
     }
     db.execute(
         "INSERT INTO production_batches(id,request,members,disposable_revision,production_revision) VALUES(?,?,?,?,?)",
@@ -603,12 +618,16 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
     for member in batch["members"].as_array().ok_or_else(missing)? {
         let observation = member["disposable_verification"].as_str().ok_or_else(missing)?;
         let verified = settled(db, observation, "maintenance.observe.v1")?;
-        members.push(json!({
+        let mut evidence = json!({
             "issue":member["issue"],"publication":member["publication_receipt"],
             "acceptance":member["disposable_acceptance"],"verification":observation,
             "regression":member["publication"]["regression"],"review_check":member["publication"]["check"],
             "recipe":verified["installed_checks"]["recipe"],"probe_result":verified["probe_result"],
-        }));
+        });
+        if !member["batch_acceptance"].is_null() {
+            evidence["batch_acceptance"] = member["batch_acceptance"].clone();
+        }
+        members.push(evidence);
     }
     let compose = &batch["proof"]["compose"];
     let source = if batch["stage"] == "planning-repair" { Value::Null } else { compose["id"].clone() };
@@ -648,6 +667,24 @@ fn checks_cover_members(batch: &Value, results: &Value, expected: impl Fn(&Value
     results.as_object().is_some_and(|checks| checks.len() == members.len() && members.iter().all(|member| {
         member["issue"].as_str().and_then(|issue| checks.get(issue)).is_some_and(&expected)
     }))
+}
+
+fn has_batch_acceptance_evidence(member: &Value, check: &Value, selected: &Value, recipe: &Value) -> bool {
+    let obligation = &member["batch_acceptance"];
+    if obligation.is_null() {
+        return true;
+    }
+    let scenario = &check["batch_acceptance"];
+    scenario["binding"] == *obligation
+        && scenario["target"] == *selected
+        && scenario["recipe"] == *recipe && recipe.is_object()
+        && obligation["plan"]["assertions"].as_array().zip(scenario["steps"].as_array())
+            .is_some_and(|(assertions, evidence)| !assertions.is_empty()
+                && assertions.len() == evidence.len()
+                && assertions.iter().zip(evidence).all(|(id, result)| {
+                    result["id"] == *id && result["passed"] == true
+                        && result["receipts"].as_array().is_some_and(|items| !items.is_empty())
+                }))
 }
 
 fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Result<(), HttpError> {
@@ -977,7 +1014,9 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                         let members=batch["members"].as_array().expect("validated members");
                         results.len()!=members.len() || members.iter().any(|member| {
                             member["issue"].as_str().and_then(|key|results.get(key))
-                                .is_none_or(|check|check["passed"]!=true)
+                                .is_none_or(|check|check["passed"]!=true
+                                    || !has_batch_acceptance_evidence(member, check, &prepared["result"]["selected"],
+                                        &batch["proof"]["disposable-readiness"]["result"]["combined_recipe"]))
                         })
                     })
                 {
@@ -1222,7 +1261,8 @@ pub(crate) fn decision_context(
     for member in evidence["members"].as_array().ok_or_else(missing)? {
         for reference in [ &member["publication"], &member["acceptance"], &member["verification"],
             &member["regression"]["invocation"], &member["recipe"]["invocation"],
-            &member["probe_result"]["invocation"], &member["review_check"] ] {
+            &member["probe_result"]["invocation"], &member["review_check"],
+            &member["batch_acceptance"]["mediator"]["report"] ] {
             if let Some(id) = reference.as_str() {
                 references.push(id.to_owned());
             }
@@ -1316,6 +1356,26 @@ mod tests {
     fn trigger(issues: &[&str], generation: u64) -> Trigger {
         Trigger { issues: issues.iter().map(|s| (*s).into()).collect(), expected_generation: generation,
             batch_job:None, revision:None, expected_main:None, expected_release:None, definition:None }
+    }
+
+    #[test]
+    fn deferred_checks_require_the_reviewed_scenario_and_installed_target() {
+        let obligation = json!({"plan":{"assertions":["notice","resume"]},"mediator":{"report":"scope"}});
+        let member = json!({"issue":"alpha","batch_acceptance":obligation});
+        let target = json!({"commit":"source","generation":12,"artifact_sha256":"installed"});
+        let recipe = json!({"invocation":"recipe"});
+        let mut check = json!({"passed":true,"batch_acceptance":{"binding":obligation,"target":target,
+            "recipe":recipe,"steps":[
+                {"id":"notice","passed":true,"receipts":[{"id":"notice-receipt"}]},
+                {"id":"resume","passed":true,"receipts":[{"id":"resume-receipt"}]}]}});
+        assert!(!has_batch_acceptance_evidence(&member,&json!({"passed":true}),&target,&recipe));
+        assert!(has_batch_acceptance_evidence(&member,&check,&target,&recipe));
+        assert!(!has_batch_acceptance_evidence(&member,&check,&target,&json!({"invocation":"other"})));
+        check["batch_acceptance"]["target"]["generation"] = json!(11);
+        assert!(!has_batch_acceptance_evidence(&member,&check,&target,&recipe));
+        check["batch_acceptance"]["target"] = target.clone();
+        check["batch_acceptance"]["steps"][1]["receipts"] = json!([]);
+        assert!(!has_batch_acceptance_evidence(&member,&check,&target,&recipe));
     }
 
     #[test]

@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 
 import installed_checks as installed
 import runtime_install as runtime
+import batch_scenario
 from ascin_flow import Client, digest, encode
 from native_release import invoke, snapshot_input
 from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read
@@ -280,6 +281,13 @@ class BatchTargets:
             raise ValueError(result.stderr.strip()[-512:])
         composition = json.loads(result.stdout) if managed else {"commit":result.stdout.strip()}
         oid(composition.get("commit", composition.get("checkpoint")))
+        if any(member.get("batch_acceptance") for member in input["members"]):
+            actions = self.policy.get("batch_scenario_actions", {})
+            catalog = {}
+            for name in sorted(actions):
+                action = batch_scenario.checked_action(actions, name)
+                catalog[name] = {key:action[key] for key in ("inputs", "fields")}
+            composition["scenario_actions"] = catalog
         return {**composition,"main":input["main"],"membership_sha256":input["membership_sha256"]}
 
     def migration_source(self, ident, input, batch):
@@ -527,20 +535,29 @@ class BatchTargets:
         job = "batch-recipes-" + digest(batch["id"])[:23]
         self.open(job, "ascin.case.v1")
 
-        def recipe(ref, label):
+        def recipe(ref, label, *, combined=False):
             raw = self.native.read_probe_artifact(job, ref, label, "Implementer")
-            steps = installed.decode_recipe(raw, ref, reads)
+            decoded = installed.decode_checked_recipe(raw, ref, reads, combined=combined)
+            steps = decoded["steps"]
             if any(step["operation"] == "fixture.handoff-marker.v1" for step in steps):
                 raise ValueError("the individual handoff rehearsal marker cannot prove batch behavior")
-            return {"recipe":ref, "steps":steps}
+            return {"recipe":ref, "steps":steps}, decoded.get("scenarios", {})
 
-        recipes = {"members":{}, "combined":recipe(combined, "combined")}
+        combined_recipe, scenarios = recipe(combined, "combined", combined=True)
+        recipes = {"members":{}, "combined":combined_recipe}
+        obligations = {member["issue"]:member["batch_acceptance"] for member in input["members"]
+                       if member.get("batch_acceptance")}
+        if set(scenarios) != set(obligations):
+            raise ValueError("the combined recipe must cover exactly the members with required batch scenarios")
         for member in input["members"]:
             issue = member["issue"]
             verify = self.core.call("GET","/invocations/"+member["disposable_verification"])
             result = verify["result"]
             checks = result.get("installed_checks")
+            obligation = obligations.get(issue)
             if checks is None:
+                if obligation:
+                    raise ValueError("missing individual verification for deferred member " + issue)
                 probes = self.policy.get("probes", {}).get(issue)
                 if not probes:
                     raise ValueError("missing legacy acceptance probe for " + issue)
@@ -553,7 +570,14 @@ class BatchTargets:
                     or result["artifact_sha256"] != member["artifact_sha256"]
                     or result["commit"] != member["publication"]["commit"]):
                 raise ValueError("accepted recipe does not match member " + issue)
-            recipes["members"][issue] = recipe(checks["recipe"], "m-"+digest(issue)[:20])
+            if checks.get("batch_acceptance") != obligation:
+                raise ValueError("batch scenario was not carried from individual acceptance for " + issue)
+            if obligation:
+                scenario = batch_scenario.prepare(scenarios[issue], obligation["plan"]["assertions"],
+                                                  self.policy.get("batch_scenario_actions", {}))
+                recipes["members"][issue] = {"batch_acceptance":obligation, "scenario":scenario}
+            else:
+                recipes["members"][issue] = recipe(checks["recipe"], "m-"+digest(issue)[:20])[0]
         launchers = {side:self.launcher_for(self.native.hosts[side], baseline["schema_version"], schema)
                      for side, baseline in (("disposable",disposable),("production",batch["proof"]["previous"]))}
         component, runtime_baselines = None, {}
@@ -735,6 +759,11 @@ class BatchTargets:
         recipes = plan.get("recipes")
         if recipes and plan["runner_policy_sha256"] != digest(self.native.disposable.installed_reads):
             raise ValueError("disposable runner policy changed after Reviewer approval")
+        if component := plan.get("flow_runtime"):
+            policy = self.runtime_policy()
+            installer = runtime.Installer(policy["root"],policy["unit"],policy["hub"])
+            if installer.observe(component["sha256"], selected["generation"]) is None:
+                raise TimeoutError("waiting for the approved Flow runtime before installed scenarios")
 
         def run_recipe(issue, binding):
             if "legacy_probes" in binding:
@@ -753,7 +782,23 @@ class BatchTargets:
         results={}
         for member in input["members"]:
             issue=member["issue"]
-            observations = (run_recipe(issue, recipes["members"][issue]) if recipes else
+            binding = recipes["members"][issue] if recipes else {}
+            if binding.get("batch_acceptance"):
+                scenario = binding["scenario"]
+                reviewed = batch_scenario.prepare(scenario["steps"], binding["batch_acceptance"]["plan"]["assertions"],
+                                                  self.policy.get("batch_scenario_actions", {}))
+                if reviewed != scenario:
+                    raise ValueError("disposable scenario action policy changed after Reviewer approval")
+                observed = api.call("GET","/hub")
+                identity = {"batch":batch["id"], "issue":issue, "target":selected, "hub":observed["hub"],
+                            "combined_recipe":recipes["combined"]["recipe"], "component":plan.get("flow_runtime")}
+                steps = batch_scenario.run(api, scenario, identity, self.plan_path(batch).parent/"scenarios",
+                                           read=read, retain=write_once)
+                results[issue] = {"passed":True,"regression":plan["regressions"][issue],
+                                  "batch_acceptance":{"binding":binding["batch_acceptance"], "target":selected,
+                                                      "recipe":identity["combined_recipe"],"steps":steps}}
+                continue
+            observations = (run_recipe(issue, binding) if recipes else
                             self.acceptance(api,self.policy["probes"][issue],values))
             results[issue]={"passed":True,"regression":plan["regressions"][issue],
                             "observations":observations}

@@ -103,7 +103,8 @@ class InstalledChecks(unittest.TestCase):
                   "hub_id": "launcher-fixture"}
         for name, value in (("stage", stage), ("disposable", signed), ("installed-checks", checks)):
             (directory / (name + ".json")).write_text(encode(value))
-        (directory / "recipe.json").write_bytes(raw_recipe)
+        if raw_recipe is not None:
+            (directory / "recipe.json").write_bytes(raw_recipe)
 
     def activate(self, command, **_):
         self.installs += 1
@@ -326,6 +327,61 @@ class InstalledChecks(unittest.TestCase):
             self.assertEqual(step["mediation_route"]["work"], "Verify the readback step.")
             self.flow.advance(self.current())
             self.assertEqual(self.current()["stage"], "Compile")
+
+    def test_mediator_assigns_live_behavior_to_batch_acceptance(self):
+        original = self.occurrence
+        plan = {"criterion":"The originating thread receives a confirmed notice.",
+                "reason":"The reviewed Flow runtime is installed during batch delivery.",
+                "assertions":["scope-notice", "owner-resumed", "acceptance-notice"]}
+        definition = json.loads(self.current()["definition"])
+        definition["batch_placement"] = True
+        with self.db:
+            self.db.execute("UPDATE issues SET definition=? WHERE id=?", (encode(definition), self.issue))
+        first_tester = True
+        mediator_report = None
+
+        def route(ident, body):
+            nonlocal first_tester, mediator_report
+            context = json.loads(body["instructions"])
+            stage = context["stage"]
+            if stage == "Acceptor" or stage == "Tester" and not first_tester:
+                result = original(ident, {**body,"instructions":encode({**context,"stage":"Scoper"})})
+            else:
+                result = original(ident, body)
+            if stage == "Tester":
+                if first_tester:
+                    first_tester = False
+                    result["exports"] = [e for e in result["exports"] if e["id"] != self.recipe["invocation"]]
+                    result["report"].update(outcome="mediate", detail="The installed operation is unavailable.")
+                else:
+                    self.assertEqual(context["batch_acceptance"]["plan"], plan)
+                    self.assertNotIn("export exactly one additional artifact", context["instruction"])
+            if stage == "Mediator":
+                result["report"]["detail"] = encode({"batch_acceptance":plan})
+                mediator_report = result["report_id"]
+            if stage == "Reviewer":
+                report = json.loads(result["report"]["detail"])
+                report.pop("recipe_sha256")
+                report["batch_plan"] = mediator_report
+                result["report"]["detail"] = encode(report)
+            if stage == "Acceptor":
+                proof = context["installed_verification"]["result"]["probe_result"]
+                result["exports"] = [entry("proof-read","artifact.read.v1",
+                    {"reference":proof, "content":self.contents[proof["invocation"]]})]
+            self.save("work-"+ident,result["report_id"],"case.report.v1",result["report"])
+            return result
+
+        with patch.object(self, "occurrence", side_effect=route):
+            self.advance_to("Deploy")
+            self.flow.advance(self.current())
+            self.flow.advance(self.current())
+            self.assertEqual(self.current()["stage"], "Acceptor")
+            self.flow.advance(self.current())
+            self.assertEqual(self.current()["state"], "eligible")
+        proof = next(r["result"] for r in self.receipts.values() if r["tool"] == "maintenance.observe.v1")
+        self.assertIsNone(proof["installed_checks"]["recipe"])
+        self.assertEqual(proof["installed_checks"]["batch_acceptance"]["plan"], plan)
+        self.assertEqual([step["id"] for step in proof["api_evidence"]], ["serving-generation"])
 
     def test_fresh_handoff_and_interrupted_effects(self):
         self.advance_to("Deploy")

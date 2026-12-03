@@ -7,7 +7,20 @@
 - [ ] **Phase 4.** Enforce security provenance and scoped access. [Phase 4 plan](DEPLOYMENT-PLAN.md#phase-4-enforce-security-provenance-and-scoped-access)
 - [ ] **Phase 5.** Bring in specialist-led issue workflows. [Phase 5 plan](DEPLOYMENT-PLAN.md#phase-5-bring-in-specialist-led-issue-workflows)
 
-## First batch
+## Next end-to-end batch
+
+1. [P3-08.3 owner-gate callback](IMPLEMENTATION-BRIEFS.md#p3-083-route-callbacks-to-the-job-owner). Limit the first case to a scope decision delivered once to the originating thread, one authenticated continuation of the same case, and a passing Test Acceptor notice. Verify delivery and continuation on the installed disposable Flow runtime, including replay after restart.
+2. [P3-07A.3e batch status](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a3e-report-the-batch-and-member-lifecycle). From the existing owner interface, look up a batch by job number and show its revision, members, current stage, reason for a hold and the receipts for acceptance and the serving release. Use the live run to compare the reported state with Coordination's receipts.
+
+Enroll the originating-thread relay and reusable behavior verifier on disposable before the installed checks. Submit the two English briefs sequentially and let each reach Test Acceptor before Batcher groups them. Run combined acceptance and rehearse interruption and recovery on isolated targets. Confirm a production verification path for both members before the owner approves the batch by job number. Follow publication, signed install, Production Acceptance and cleanup, recording any manual steps for follow-up.
+
+The first callback case `p3-08-3-owner-gate-callback` reached Tester. Its source regression reproduced the missing Test Acceptor follow-up. Tester and Mediator found that disposable had no enrolled check that could observe callback delivery, authenticated continuation and the acceptance follow-up. Mediator permitted source work, but Flow returned the case to Tester, which required an installed recipe before it could pass. The owner closed the case at gate `occ-21c1a34beb78c72471b5e27e1a7612435e7c` before Coder. Keep the regression and require installed evidence for a fresh case after rollout.
+
+The maintenance route carries a Mediator-approved requirement through source review and individual acceptance to Batch Test Acceptor. The batch runner executes reviewed scenarios with enrolled disposable actions. The callback scenario still needs a scoped disposable fixture and installed evidence.
+
+## Revision 6 rehearsal
+
+The owner superseded the remaining cases after their changes were incorporated separately. Revision 7 is empty. Revision 6 and its rejected delivery attempt remain in history.
 
 Batch revision 6 retains the three individually accepted changes from revision 5: manifest history, scope-decision routing, and managed job-open hints. The first attempt stopped because Implementer could not read the member receipts. The retry verified all six after a manual handoff, then stopped because Implementer was instructed to call the composition operation that Flow dispatches after source review passes. The live attempt stopped before composition. An isolated run of the installed composition executable against the same frozen inputs confirmed one conflicting path, `src/jobs.rs`, when applying managed job-open hints. The conflicting checkout and diagnostics are in local scratch. [Member evidence and composition dispatch](docs/BATCH-ROLLOUT-BRIEFS.md#p3-07a2e-compose-the-candidate-and-revise-membership)
 

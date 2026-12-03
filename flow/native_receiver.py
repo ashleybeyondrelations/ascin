@@ -345,7 +345,8 @@ class DisposablePreparation:
             (package/"stage.json").write_text(encode(stage))
             if checks:
                 (package/"installed-checks.json").write_text(encode(checks))
-                (package/"recipe.json").write_bytes(raw_recipe)
+                if raw_recipe is not None:
+                    (package/"recipe.json").write_bytes(raw_recipe)
             else:
                 (package/"probe.json").write_text(encode({"artifact_sha256": artifact, "requests": requests}))
             doc = package/"disposable.json"
@@ -429,14 +430,14 @@ class NativeTargets:
             origin = self.occurrence(publication_record)
             self.approved_checks(work, host, origin, publication, checks)
             if tamper is not False:
-                if tamper is not True or not checks or self.rehearsal is None:
+                if tamper is not True or not checks or checks.get("batch_acceptance") or self.rehearsal is None:
                     raise installed.HandoffError("Deployer", "Tamper challenge requires the enrolled disposable rehearsal.")
                 raw = self.read_probe_artifact(self.probe_job(work), checks["recipe"], "recipe", "Reviewer")
                 installed.decode_recipe(raw, checks["recipe"], self.disposable.installed_reads)
                 self.rehearsal.tamper(work, checks, raw, self.disposable.installed_reads)
             if self.disposable and not directory.exists():
                 raw = None
-                if checks:
+                if checks and not checks.get("batch_acceptance"):
                     read_job = self.probe_job(work)
                     raw = self.read_probe_artifact(read_job, checks["recipe"], "recipe", "Reviewer")
                     installed.decode_recipe(raw, checks["recipe"], self.disposable.installed_reads)
@@ -736,23 +737,37 @@ class NativeTargets:
                 or not self.receiver or work.get("job") != "flow-deployment"):
             raise installed.HandoffError("Deployer", "Recipe delivery needs the enrolled disposable host and receiver.")
         recipe = binding.get("recipe")
-        if not installed.reference(recipe, installed.MAX_BYTES):
+        batch = binding.get("batch_acceptance")
+        if not batch and not installed.reference(recipe, installed.MAX_BYTES):
             raise installed.HandoffError("Reviewer", "Missing or malformed approved recipe reference.")
         try:
-            recipe_record = self.record(recipe["invocation"], "artifact.put.v1")
-            recipe_tester = self.occurrence(recipe_record)
+            if batch:
+                packet = instructions["installed_tester"]
+                if recipe is not None or packet["batch_acceptance"] != batch:
+                    raise ValueError("review context differs from the requested batch acceptance plan")
+                mediator = self.occurrence(self.record(batch["mediator"]["report"], "case.report.v1"))
+                if (mediator.get("role") != "mediator.flow.v1" or mediator["issue"] != origin["issue"]
+                        or mediator["definition"] != origin["definition"]
+                        or mediator["state"] != "succeeded" or mediator["report"]["outcome"] != "passed"
+                        or installed.receipt(mediator) != batch["mediator"]
+                        or installed.batch_plan(mediator["report"]["detail"]) != batch["plan"]):
+                    raise ValueError("the batch acceptance plan must be authorized by this case's Mediator")
+                recipe_tester = self.occurrence(self.record(binding["tester"]["report"], "case.report.v1"))
+            else:
+                recipe_tester = self.occurrence(self.record(recipe["invocation"], "artifact.put.v1"))
             original_tester = self.occurrence(self.record(publication["regression"]["invocation"], "artifact.put.v1"))
-        except ValueError as error:
-            raise installed.HandoffError("Tester", "Recipe and original regression need settled artifacts.") from error
-        for tester in (recipe_tester, original_tester):
+        except (ValueError, KeyError, TypeError) as error:
+            raise installed.HandoffError("Reviewer", "The test references need settled same-case evidence.") from error
+        for tester, outcomes in ((recipe_tester, ("passed",)),
+                                 (original_tester, ("passed", "mediate", "blocked") if batch else ("passed",))):
             if (tester.get("role") != "tester.flow.v1" or tester["issue"] != origin["issue"]
                     or tester["definition"] != origin["definition"]
-                    or (tester.get("report") or {}).get("outcome") != "passed"):
+                    or tester["state"] != "succeeded" or (tester.get("report") or {}).get("outcome") not in outcomes):
                 raise installed.HandoffError("Tester", "Recipe and baseline must come from this case's settled Tester reports.")
         original = installed.baseline(original_tester)
-        if installed.recipe_reference(recipe_tester, original) != recipe:
+        if not batch and installed.recipe_reference(recipe_tester, original) != recipe:
             raise installed.HandoffError("Reviewer", "The supplied recipe differs from this Tester's exported artifact.")
-        reviewed, candidate = installed.reviewed(origin, original, recipe_tester, recipe, publication["patch"])
+        reviewed, candidate = installed.reviewed(origin, original, recipe_tester, recipe, publication["patch"], batch)
         expected = {**reviewed, "issue": origin["issue"], "definition": origin["definition"],
                     "target": {"kind": "disposable", "job": work["job"], "receiver": self.receiver},
                     "build": publication["build"], "artifact_sha256": publication["artifact_sha256"]}
@@ -764,11 +779,13 @@ class NativeTargets:
         try:
             if read(directory/"installed-checks.json") != checks:
                 raise installed.HandoffError("Reviewer", "The preparation differs from the reviewed check binding.")
-            with (directory/"recipe.json").open("rb") as recipe:
-                payload = recipe.read(installed.MAX_BYTES + 1)
+            payload = None
+            if not checks.get("batch_acceptance"):
+                with (directory/"recipe.json").open("rb") as recipe:
+                    payload = recipe.read(installed.MAX_BYTES + 1)
         except (FileNotFoundError, json.JSONDecodeError) as error:
             raise installed.HandoffError("Reviewer", "The prepared recipe or approval binding is missing or malformed.") from error
-        return installed.decode_recipe(payload, checks["recipe"], self.disposable.installed_reads)
+        return installed.individual_recipe(checks, payload, self.disposable.installed_reads)["steps"]
 
     def probe_job(self, work):
         job = "installed-check-" + digest(identifier(work["id"]))[:32]

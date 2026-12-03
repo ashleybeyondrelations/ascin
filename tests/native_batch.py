@@ -1,4 +1,5 @@
 """Guarded publication and native batch handoff checks using an isolated Git remote."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -357,6 +358,129 @@ class BatchNative(unittest.TestCase):
         runtime.current.return_value=(None,{**disposable,"generation":5})
         with self.assertRaisesRegex(ValueError, "changed after Migrator"):
             runtime.target_inputs("prepare",batch)
+
+    def test_deferred_scenario_requires_reviewed_actions_and_replays_settled_receipts(self):
+        import batch_scenario
+        import installed_checks
+        from ascin_flow import digest, encode
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            runner = target/"action"
+            runner.write_text("#!/usr/bin/python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "r=json.load(sys.stdin)\n"
+                "with Path(sys.argv[1]).open('a') as log: log.write(r['step']+'\\n')\n"
+                "observed = 'gate-one' if r['step']=='notice' else r['arguments']['gate']=='gate-one'\n"
+                "print(json.dumps({'request_id': r['request_id'], 'fields': {'value': observed}, "
+                "'receipts': ['cb-'+64*'a']}))\n")
+            runner.chmod(0o700)
+            count = target/"count"
+            count.touch()
+            policy = {"observe":{"program":str(runner),"config":str(count),"inputs":["gate"],
+                                 "fields":["value"],"receipt_tools":["flow.notice.v1"]}}
+            # The config digest is frozen at readiness. Use a separate effect log from the config.
+            log = target/"log"
+            count.write_text(str(log))
+            runner.write_text(runner.read_text().replace("Path(sys.argv[1]).open", "Path(Path(sys.argv[1]).read_text()).open"))
+            steps = [{"id":"notice","action":"observe","arguments":{},"field":"value","equals":"gate-one"},
+                     {"id":"resume","action":"observe","arguments":{"gate":{"from":"notice"}},"field":"value","equals":True}]
+            plan = {"plan":{"assertions":["notice","resume"]}}
+            artifact, source, member_source = "a"*64, "b"*40, "c"*40
+            selection = {"release":"batch-release","commit":source,"artifact_sha256":artifact,"generation":2}
+            member = {"issue":"member","disposable_verification":"individual-verify","artifact_sha256":artifact,
+                      "publication":{"commit":member_source},"batch_acceptance":plan}
+            runtime = object.__new__(BatchTargets)
+            runtime.ledger = runtime.host = target
+            runtime.policy = {"batch_scenario_actions":policy}
+            runtime.native = Mock()
+            runtime.native.disposable.installed_reads = {}
+            runtime.open = Mock()
+            runtime.core = Mock()
+            runtime.core.call.return_value = {"state":"succeeded","result":{"passed":True,"commit":member_source,
+                "artifact_sha256":artifact,"installed_checks":{"issue":"member","recipe":None,"batch_acceptance":plan}}}
+            runtime.target_inputs = Mock(return_value=(selection, 40, {}))
+            runtime.launcher_for = Mock()
+            runtime.runtime_readiness = Mock(return_value=(None, {}))
+            runtime.native.hosts = {"production":target,"disposable":target}
+            prepared = {"id":"prepare","result":{"selected":selection}}
+            combined = {"schema":installed_checks.SCHEMA,"steps":[
+                {"id":"interaction","operation":"hub.field.v1","field":"generation","equals":2}]}
+            def combined_artifact(value):
+                raw = encode(value).encode()
+                runtime.native.read_probe_artifact.return_value = raw
+                batch["proof"]["plan_checks"]["recipe"] = {"invocation":"recipe","sha256":hashlib.sha256(raw).hexdigest(),
+                                                            "size":len(raw)}
+            batch = {"id":"batch","request":{"workflow_version":4},"proof":{"plan_checks":{},
+                     "previous":{**selection,"schema_version":40},"prepare":prepared}}
+            inputs = {"source":source,"membership_sha256":"d"*64,"members":[member],
+                      "deployment":"prepare","artifact_sha256":artifact}
+            runtime.target_inputs.return_value = ({**selection,"schema_version":40}, 40, {})
+            combined_artifact(combined)
+            with self.assertRaisesRegex(ValueError,"exactly the members"):
+                runtime.readiness("ready", inputs, batch)
+            combined_artifact({**combined, "scenarios":{"member":steps}})
+            with self.assertRaisesRegex(ValueError,"outside the action policy"):
+                batch_scenario.prepare([{**steps[0],"arguments":{"url":"https://invalid"}}, steps[1]],
+                                       plan["plan"]["assertions"], policy)
+            ready = runtime.readiness("ready", inputs, batch)
+            write_once(runtime.plan_path(batch), {**inputs,"recipes":ready["recipes"],
+                "targets":{"production":{"stage":{"publication":"public","manifest_sha256":"e"*64}},
+                           "disposable":{"stage":{"publication":"combined"},"rehearsal":"migration"}},
+                "runner_policy_sha256":digest({}),"regressions":{"member":"regression"}})
+            api = Mock()
+            api.call.side_effect = lambda method, path: {"hub":"scratch"} if path=="/hub" else {
+                "id":path.rsplit("/",1)[-1],"tool":"flow.notice.v1","state":"succeeded"}
+            runtime.current = Mock(return_value=(api,selection))
+            runtime.native.run_check.return_value = {"passed":True}
+            checked = runtime.verify("verify", inputs, batch)
+            self.assertEqual(runtime.verify("verify", inputs, batch), checked)
+            self.assertEqual(log.read_text().splitlines(), ["notice","resume"])
+            proof = checked["member_results"]["member"]["batch_acceptance"]
+            self.assertEqual(proof["binding"], plan)
+            self.assertEqual(proof["target"], selection)
+            self.assertEqual([item["id"] for item in proof["steps"]], ["notice","resume"])
+            count.write_text("different reviewed scope")
+            with self.assertRaisesRegex(ValueError,"policy changed after Reviewer"):
+                runtime.verify("verify", inputs, batch)
+
+    def test_flow_scenario_binds_continuation_and_desktop_receipt_to_the_fixture(self):
+        from ascin_flow import digest
+        from scenario_flow import Fixture
+
+        fixture = object.__new__(Fixture)
+        fixture.issue, fixture.job = "test-issue", "test-job"
+        fixture.owner, fixture.reader = Mock(), Mock()
+        fixture.policy = {"answer":"Continue on disposable.",
+            "originating_thread":{"thread":"test-thread"},
+            "notices":{"scope":{"job":"relay","topic":"owner-scope","sender":"relay-sender",
+                "reference_field":"gate","subscription":"owner-scope","tool":"scope-notice.v1"}}}
+        fixture.request = {"arguments":{"gate":"gate-one"}}
+        gate = {"issue":fixture.issue,"origin_job":fixture.job,"report_id":"gate-report",
+                "scope_gate":{"question":"Continue?"},"continuation":None}
+        fixture.owner.call.side_effect = [gate,None,{**gate,"scope_gate":None,"continuation":fixture.policy["answer"]}]
+        fixture.status = Mock(return_value=({"case_sources":{"owner_decisions":[
+            {"parent":"gate-one","decision":fixture.policy["answer"]}]}, "steps":[
+            {"receipt":{"parent":"gate-one","report_id":"resumed-report"}}]}, "status"))
+        fields, evidence = fixture.continue_owner()
+        self.assertTrue(fields["continued"])
+        self.assertEqual(evidence, ["status","gate-report","resumed-report"])
+        fixture.owner.call.side_effect = [{**gate,"issue":"neighbor"}]
+        with self.assertRaisesRegex(ValueError,"outside the enrolled fixture"):
+            fixture.continue_owner()
+
+        fixture.request["arguments"] = {"kind":"scope","reference":"gate-one"}
+        packet = {"topic":"owner-scope","body":{"issue":fixture.issue,"gate":"gate-one"},
+                  "id":"notice-one","position":4}
+        delivery = {"state":"succeeded","job":{"id":"relay"},"tool":"scope-notice.v1",
+                    "result":{"notice":"notice-one","thread":"test-thread","follow_up":"visible-item"}}
+        fixture.reader.call.side_effect = [[packet], delivery]
+        self.assertEqual(fixture.notice(), ({"delivered":True,"notice":"notice-one"},
+                                            ["cb-"+digest(["owner-scope",4])]))
+        fixture.reader.call.side_effect = [[packet], {**delivery,"result":{**delivery["result"],"thread":"neighbor"}}]
+        with self.assertRaisesRegex(ValueError,"intended thread"):
+            fixture.notice()
 
     def test_one_build_and_both_installed_acceptance_checks(self):
         with tempfile.TemporaryDirectory() as directory:

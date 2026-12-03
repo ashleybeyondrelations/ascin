@@ -11,6 +11,10 @@ from native_receiver import identifier
 
 
 def operation(core, ident, job, tool, inputs):
+    return operation_receipt(core, ident, job, tool, inputs)["result"]
+
+
+def operation_receipt(core, ident, job, tool, inputs):
     path = "/invocations/"+ident
     receipt = core.call("PUT",path,{"job":job,"tool":tool,"input":inputs})
     until = time.monotonic()+4
@@ -21,7 +25,7 @@ def operation(core, ident, job, tool, inputs):
         receipt = core.call("GET",path)
     if receipt["state"] != "succeeded":
         raise ValueError("Flow fixture operation failed: "+str(receipt.get("detail")))
-    return receipt["result"]
+    return receipt
 
 
 def probe(core, policy, binding):
