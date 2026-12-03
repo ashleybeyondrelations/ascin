@@ -32,20 +32,14 @@ def perform(context):
     def report(outcome,detail,receipts=()):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})
     lost_start = context.get("request") == "Exercise a lost turn-start reply."
-    if lost_start or context.get("request") == "Exercise a provider halt after saving evidence.":
-        if stage == "Scoper":
-            yield report("passed", "Check the disposable counter.")
-        elif stage == "Tester":
-            test = yield packet("assert False, 'fixture baseline'")
-            check = yield task("case.check.v1", {"regression":test["result"]})
-            assert check["result"]["passed"] is False
-            # The provider exits the turn before the role can file its report.
-        elif stage == "Mediator":
-            halt = context["unexpected_halt"]
-            assert halt["kind"] == "provider" and halt["stage"] == "Tester", halt
-            failed = yield task("receipt.inspect.v1", {"invocation":halt["receipt"]})
-            assert failed["result"]["state"] == "failed", failed
-            inspected = []
+    scripted_halt = lost_start or context.get("request") == "Exercise a provider halt after saving evidence."
+    halt = context.get("unexpected_halt", {})
+    if stage == "Mediator" and halt.get("kind") == "provider":
+        failed = yield task("receipt.inspect.v1", {"invocation":halt["receipt"]})
+        assert failed["result"]["state"] == "failed", failed
+        inspected = [failed]
+        if scripted_halt:
+            assert halt["stage"] == "Tester", halt
             if not lost_start:
                 baseline = next(ref for ref in evidence if ref["tool"] == "case.check.v1")
                 check = yield task("receipt.inspect.v1", {"invocation":baseline["id"]})
@@ -53,7 +47,16 @@ def perform(context):
                 inspected.append(check)
             denied = yield task("source.read.v1", {"path":"counter.py"})
             assert denied["state"] == "failed" and "report-only halt" in denied["detail"], denied
-            yield report("blocked", "Record a disposition pending provider review.", [failed, *inspected])
+        yield report("blocked", "Record a disposition pending provider review.", inspected)
+        return
+    if scripted_halt:
+        if stage == "Scoper":
+            yield report("passed", "Check the disposable counter.")
+        elif stage == "Tester":
+            test = yield packet("assert False, 'fixture baseline'")
+            check = yield task("case.check.v1", {"regression":test["result"]})
+            assert check["result"]["passed"] is False
+            # The provider exits the turn before the role can file its report.
         else:
             raise AssertionError("a report-only halt dispatched work")
         return
@@ -109,8 +112,12 @@ def perform(context):
     elif stage=="Implementer":
         assert [entry["decision"] for entry in context["case_owner_decisions"]]==[
             "The expected count is two.","Continue after two failed reviews."]
-        reviewed=next(r for r in reversed(evidence) if r["tool"]=="case.check.v1" and r["result"]["passed"])
-        published=yield task("case.publish.v1",{"check":reviewed["id"],"preflight":context["compile_receipt"]})
+        review = yield task("receipt.inspect.v1", {"invocation":context["history"]["Reviewer"]["receipt"]})
+        approved = review["result"]["result"]
+        assert approved["outcome"] == "passed", review
+        [check] = [entry["id"] for entry in evidence
+                   if entry["tool"] == "case.check.v1" and entry["id"] in approved["evidence"]]
+        published = yield task("case.publish.v1", {"check":check, "preflight":context["compile_receipt"]})
         yield report("passed","Integrated the exact reviewed source.",[published])
     elif stage in ("implementer","plan_checks","migrator","review","test_deployer","accept_combined"):
         reference=yield task("receipt.inspect.v1",{"invocation":context["prior"]["id"]})
