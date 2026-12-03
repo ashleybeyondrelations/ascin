@@ -611,6 +611,11 @@ class Flow:
                 context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
                 if any(member.get("batch_acceptance") for member in batch["members"]):
                     if decision["step"] == "plan_checks":
+                        if decision["evidence"].get("program_readiness_failure"):
+                            context["instruction"] += (
+                                " Inspect the program_readiness_failure receipt before replacing the plan. "
+                                "Keep each approved assertion and use only the enrolled operations. "
+                                "If an observation still needs enrollment, record the missing capability and affected member.")
                         context["instruction"] += (
                             " Use the combined recipe's programs array for every member whose approved "
                             "assertions need to run as a program. Include a member there even when Tester "

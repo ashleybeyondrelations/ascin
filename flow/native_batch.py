@@ -651,14 +651,14 @@ class BatchTargets:
         if set(scenarios) & set(programs) or set(scenarios) | set(programs) != set(obligations):
             raise ValueError("the combined recipe must cover exactly the members with required batch scenarios")
         if programs and not self.program_policy():
-            raise ValueError("disposable test programs require an enrolled fixture policy")
+            raise ValueError("Program readiness: disposable test programs require an enrolled fixture policy")
         utilities = self.scenario_utilities() if obligations else {}
         if names := decoded.get("program_actions"):
             actions = self.policy.get("batch_scenario_actions", {})
             recipes["program_actions"] = {name:batch_scenario.checked_action(actions, name) for name in names}
         selected_utilities = decoded.get("program_utilities", [])
         if not set(selected_utilities) <= utilities.keys():
-            raise ValueError("register the selected Batch Test Acceptor utilities before review")
+            raise ValueError("Program readiness: register the selected Batch Test Acceptor utilities before review")
         if selected_utilities:
             recipes["program_utilities"] = {name:utilities[name] for name in selected_utilities}
         for member in input["members"]:

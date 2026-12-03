@@ -647,10 +647,16 @@ fn operation_id(batch: &str, stage: &str, suffix: &str) -> String {
     format!("batch-op-{}", &digest[..40])
 }
 
+fn check_plan_parent(batch: &Value) -> &Value {
+    batch["proof"]["check_plan_replan"].get("parent").unwrap_or(&batch["proof"]["utility_parent"])
+}
+
 fn decision_id(batch: &Value, step: &str, prior: &str) -> String {
     let id = batch["id"].as_str().expect("stored batch ID");
     if step == "plan_checks" {
-        if let Some(report) = batch["proof"]["utility_replan"].as_str() {
+        if let Some(report) = batch["proof"]["check_plan_replan"]["epoch"].as_str()
+            .or(batch["proof"]["utility_replan"].as_str())
+        {
             return operation_id(id, step, &format!("{prior}:{report}"));
         }
     }
@@ -758,6 +764,10 @@ fn utility_operation_id(batch: &Value, id: &str, stage: &str, suffix: &str) -> S
         "disposable-readiness" | "prepare" | "disposable-runtime" | "verify" | "acceptance-testing") {
         format!("{suffix}:{epoch}")
     } else { suffix.to_owned() };
+    let suffix = match (stage, batch["proof"]["program_readiness_failure"]["id"].as_str()) {
+        ("disposable-readiness", Some(receipt)) => format!("{suffix}:{receipt}"),
+        _ => suffix,
+    };
     operation_id(id, stage, &suffix)
 }
 
@@ -995,6 +1005,9 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         }
     }
     if batch["stage"] == "planning-checks" {
+        if let Some(id) = batch["proof"]["program_readiness_failure"]["id"].as_str() {
+            evidence["program_readiness_failure"] = json!(id);
+        }
         if let Some(requests) = batch["proof"]["utility_requests"].as_object() {
             evidence["utility_requests"] = json!(requests.iter().map(|(tool, request)| (
                 tool.clone(), json!({"recipe":request["recipe"],"implementation":request["implementation"]})
@@ -1123,6 +1136,23 @@ fn retryable_program_read(db: &Connection, batch: &Value, receipt: &Value)
     ).map_err(internal)
 }
 
+fn recover_program_readiness(db: &Connection, batch: &mut Value, receipt: &Value)
+    -> Result<bool, HttpError>
+{
+    if batch["request"]["workflow_version"] != 4 || receipt["state"] != "failed"
+        || !batch["proof"]["program_readiness_failure"].is_null()
+        || !receipt["detail"].as_str().is_some_and(|detail| detail.starts_with("Program readiness: "))
+    {
+        return Ok(false);
+    }
+    let compose = batch["proof"]["compose"]["id"].as_str().ok_or_else(missing)?;
+    let parent = decision_id(batch, "plan_checks", compose);
+    batch["proof"]["check_plan_replan"] = json!({"epoch":receipt["id"],"parent":parent});
+    batch["proof"]["program_readiness_failure"] = receipt.clone();
+    set(db, batch, "planning-checks", "Resolve the saved program capability finding before disposable staging")?;
+    Ok(true)
+}
+
 fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Result<(), HttpError> {
     let id = batch["id"].as_str().ok_or_else(missing)?.to_owned();
     let stage = batch["stage"].as_str().ok_or_else(missing)?.to_owned();
@@ -1166,6 +1196,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             dependency["implementation"] = approved["implementation"].clone();
             let report = dependency["report"].clone();
             let occurrence = dependency["occurrence"].clone();
+            batch["proof"]["check_plan_replan"] = json!({"epoch":report,"parent":occurrence});
             batch["proof"]["utility_replan"] = report;
             batch["proof"]["utility_parent"] = occurrence;
             batch["proof"].as_object_mut().expect("stored batch proof").remove("awaiting_utility");
@@ -1319,7 +1350,8 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 if passed {
                     let next=match stage.as_str() {
                         "planning-source" | "planning-repair" => "compose",
-                        "planning-checks" if batch["proof"]["utility_acceptance_return"].is_string() => "disposable-readiness",
+                        "planning-checks" if batch["proof"]["utility_acceptance_return"].is_string()
+                            || batch["proof"]["program_readiness_failure"].is_object() => "disposable-readiness",
                         "planning-checks" => "migration-baselines",
                         "planning-migration" if batch["proof"]["migrator"]["artifact"].is_object() => "migration-source",
                         "planning-migration" if versioned(batch) => "disposable-readiness",
@@ -1445,6 +1477,9 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         }
         batch["proof"]["recovery_error"] = json!(true);
         return set(db, batch, "recover", "recovery remains unresolved; explicit recovery retry required");
+    }
+    if stage == "disposable-readiness" && recover_program_readiness(db, batch, &receipt)? {
+        return Ok(());
     }
     batch["proof"][stage.as_str()] = receipt.clone();
     match stage.as_str() {
@@ -1711,8 +1746,8 @@ pub async fn advance(
         {
             updated["decision"]["parent"] = updated["proof"]["migration_mediation"]["occurrence"].clone();
         }
-        if key == "plan_checks" && updated["proof"]["utility_parent"].is_string() {
-            updated["decision"]["parent"] = updated["proof"]["utility_parent"].clone();
+        if key == "plan_checks" && check_plan_parent(&updated).is_string() {
+            updated["decision"]["parent"] = check_plan_parent(&updated).clone();
         }
         if key == "accept_combined" && updated["proof"]["verify"]["result"]["deferred_programs"].is_object() {
             updated["decision"]["programs"] = true.into();
@@ -1920,6 +1955,9 @@ pub(crate) fn decision_context(
             }
         }
     }
+    if let Some(id) = evidence["program_readiness_failure"].as_str() {
+        references.push(id.to_owned());
+    }
     for id in references {
         db.execute("INSERT OR IGNORE INTO occurrence_handoffs SELECT ?2,id FROM calls WHERE id=?1 AND state IN ('succeeded','failed')",
             params![id,occurrence]).map_err(internal)?;
@@ -1941,7 +1979,7 @@ pub(crate) fn authorized_utility_replan(db: &Connection, occurrence: &str, issue
         return Ok(batch["stage"] == "combined-accepting" && batch["proof"]["program_request"]["parent"] == parent
             && batch["proof"]["verify"]["id"] == issue && decision_id(&batch,"accept_combined",issue) == occurrence);
     }
-    Ok(batch["stage"] == "planning-checks" && batch["proof"]["utility_parent"] == parent
+    Ok(batch["stage"] == "planning-checks" && check_plan_parent(&batch) == parent
         && batch["proof"]["compose"]["id"] == issue && decision_id(&batch, "plan_checks", issue) == occurrence)
 }
 
@@ -2139,6 +2177,31 @@ mod tests {
         check["batch_acceptance"]["target"] = target.clone();
         check["batch_acceptance"]["steps"][1]["receipts"] = json!([]);
         assert!(!has_batch_acceptance_evidence(&member,&check,&target,&recipe));
+    }
+
+    #[test]
+    fn unavailable_program_capability_replans_once_before_disposable_effects() {
+        let db = test_db();
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision)
+                    VALUES('fixture','{}','[]',1,2)", []).unwrap();
+        let mut batch = get_in(&db,"fixture").unwrap().unwrap();
+        batch["request"]["workflow_version"] = json!(4);
+        batch["proof"]["source"] = json!("reviewed-source");
+        batch["proof"]["compose"]["id"] = json!("composed");
+        let first = decision_id(&batch, "plan_checks", "composed");
+        let original_readiness = utility_operation_id(&batch, "fixture", "disposable-readiness", "");
+        let invalid = json!({"id":"other","state":"failed","detail":"The migration policy changed."});
+        assert!(!recover_program_readiness(&db,&mut batch,&invalid).unwrap());
+
+        let receipt = json!({"id":"failed-readiness","state":"failed",
+                            "detail":"Program readiness: the required observation is unavailable."});
+        assert!(recover_program_readiness(&db,&mut batch,&receipt).unwrap());
+        assert_eq!(get_in(&db,"fixture").unwrap().unwrap()["stage"],"planning-checks");
+        assert_eq!(batch["proof"]["source"],"reviewed-source");
+        assert_eq!(check_plan_parent(&batch), &json!(first));
+        assert_ne!(decision_id(&batch, "plan_checks", "composed"), first);
+        assert_ne!(utility_operation_id(&batch, "fixture", "disposable-readiness", ""), original_readiness);
+        assert!(!recover_program_readiness(&db,&mut batch,&receipt).unwrap());
     }
 
     #[test]
