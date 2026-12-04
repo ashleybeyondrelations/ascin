@@ -45,7 +45,7 @@ pub struct Receipt {
     pub deployment_failure: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 44] = [
+const MIGRATIONS: [(&str, &str); 45] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -111,6 +111,7 @@ const MIGRATIONS: [(&str, &str); 44] = [
     ("occurrence-handoffs.v42", include_str!("occurrence_handoffs.sql")),
     ("allowance-pauses.v43", include_str!("allowance_pauses.sql")),
     ("regression-replacements.v44", include_str!("regression_replacements.sql")),
+    ("case-records.v45", include_str!("case_records.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -674,9 +675,10 @@ mod tests {
         let prior_tool: Tool = serde_json::from_value(prior)?;
         db.execute("UPDATE tools SET definition=? WHERE id='case.route.v1'", [serde_json::to_string(&prior_tool)?])?;
         db.execute("INSERT INTO calls(id,tool,state,input,result) VALUES('saved-route','case.route.v1','succeeded','{\"revision\":3}','{\"retained\":true}')", [])?;
+        db.execute_batch("DROP TABLE case_record_revisions; DROP TABLE logical_cases; DELETE FROM job_actions WHERE tool IN ('case.record.read.v1','case.record.update.v1');")?;
         db.pragma_update(None, "user_version", 43)?;
         prepare(&mut db, "schema44-upgrade", false)?;
-        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))?, 44);
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))?, MIGRATIONS.len());
         assert_eq!(db.query_row("SELECT definition FROM tools WHERE id='case.route.v1'", [], |r| r.get::<_,String>(0))?, stored);
         assert_eq!(db.query_row("SELECT result FROM calls WHERE id='saved-route'", [], |r| r.get::<_,String>(0))?, "{\"retained\":true}");
         prepare(&mut db, "schema44-upgrade", false)?;

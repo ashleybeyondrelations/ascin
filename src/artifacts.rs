@@ -161,6 +161,7 @@ pub fn read(db: &Connection, state: &Path, call: &str, reference: &Value) -> Res
     if !imported
         && !capabilities::accessible(db, &job, &r.invocation)?
         && !installed_probe_readable(db, &job, &r)?
+        && !crate::case_records::artifact_readable(db, call, reference)?
     {
         return Err("artifact outside job authority".into());
     }

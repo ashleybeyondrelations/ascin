@@ -775,6 +775,8 @@ pub async fn start(
             .is_some_and(|context| context["routing_contract"]["schema"]=="ascin.route-override.v1") {
         crate::provision::attach_routing_action(&tx, &id).map_err(internal)?;
     }
+    crate::case_records::ensure_case(&tx, &req.issue).map_err(internal)?;
+    crate::case_records::attach(&tx, &id).map_err(internal)?;
     let response = status(&tx, &id).map_err(internal)?.unwrap();
     tx.commit().map_err(internal)?;
     let _ = h.provision_wake.try_send(());

@@ -1275,5 +1275,54 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "id": "case.record.read.v1",
+    "description": "Read a versioned logical-case section.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "section": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "section"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "case.record.update.v1",
+    "description": "Conditionally update your own role draft section; reviewed and restricted records remain machine owned.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "section": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "type": "integer"
+        },
+        "content": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "section",
+        "expected_revision",
+        "content"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

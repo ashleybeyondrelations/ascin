@@ -91,6 +91,15 @@ impl Actor {
         if !self.job(db, job)? {
             return Ok(false);
         }
+        if matches!(tool, "case.record.read.v1" | "case.record.update.v1") {
+            let Self::Assignment(id) = self else { return Ok(false); };
+            return db.query_row("SELECT EXISTS(SELECT 1 FROM assignments a
+                JOIN occurrences o ON o.id=a.invocation JOIN calls c ON c.id=a.invocation
+                JOIN jobs j ON j.id=c.job JOIN participants p ON p.id=j.owner AND p.id=o.worker
+                WHERE a.invocation=?1 AND c.job=?2 AND c.state='running'
+                AND p.role=json_extract(a.settings,'$.id') AND EXISTS(SELECT 1 FROM json_each(a.settings,'$.tools') t
+                    WHERE json_extract(t.value,'$.id')=?3))", params![id,job,tool], |r|r.get(0));
+        }
         if tool == "case.route.v1" {
             let Self::Assignment(id) = self else {
                 return Ok(false);
