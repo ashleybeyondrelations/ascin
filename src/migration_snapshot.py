@@ -14,6 +14,10 @@ import sqlite3
 # Queries and identities are fixed; none comes from a database or caller.
 # The version is when a category first became part of the coordination schema.
 _CATEGORIES = (
+    ("logical_cases", "SELECT * FROM logical_cases ORDER BY case_id", ("case_id",), 45),
+    ("case_record_revisions", "SELECT * FROM case_record_revisions ORDER BY case_id,section,revision", ("case_id", "section", "revision"), 45),
+    ("batch_case_occurrences", "SELECT * FROM batch_case_occurrences ORDER BY occurrence", ("occurrence",), 47),
+    ("batch_member_manifests", "SELECT * FROM batch_member_manifests ORDER BY job,placement_revision,issue", ("job", "placement_revision", "issue"), 47),
     ("job_start_here", "SELECT * FROM job_start_here ORDER BY job", ("job",), 37),
     ("assignment_usage", "SELECT * FROM assignment_usage ORDER BY assignment", ("assignment",), 30),
     ("office_usage", "SELECT * FROM office_usage ORDER BY day", ("day",), 30),
@@ -466,6 +470,27 @@ def _upgrade_regression_replacement(old: dict) -> dict:
     return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
 
 
+def _upgrade_source_sections(old: dict) -> dict:
+    """Mirror source_sections.sql's exact input-only seed transition at schema46."""
+    definition = json.loads(old["definition"])
+    prior = {"additionalProperties": False, "properties": {"path": {"type": "string"}},
+             "required": [], "type": "object"}
+    # SQL migration46 deliberately guards the exact stored JSON representation.
+    # Reordered/custom schemas that migration46 leaves intact must stay historical.
+    with closing(sqlite3.connect(":memory:")) as guard:
+        stored_schema = guard.execute("SELECT json_extract(?,'$.input_schema')",
+                                      (old["definition"],)).fetchone()[0]
+    if (definition.get("protocol") != "json-stdio.v1"
+            or stored_schema != json.dumps(prior, separators=(",", ":"))):
+        return old
+    definition["input_schema"] = {
+        **prior, "properties": {name: {"type": kind} for name, kind in (
+            ("blob", "string"), ("length", "integer"), ("offset", "integer"),
+            ("path", "string"), ("side", "string"))},
+    }
+    return {**old, "definition": json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
+
+
 def _upgrade_callback_queue_ack(old: dict) -> dict:
     definition = json.loads(old["definition"])
     if definition.get("protocol") != "receiver-json.v1" or definition.get("output_schema") != {'type': 'object', 'properties': {'follow_up': {'type': 'string'}, 'notice': {'type': 'string'}, 'thread': {'type': 'string'}}, 'required': ['thread', 'notice', 'follow_up'], 'additionalProperties': False}:
@@ -588,6 +613,9 @@ def verify_continuity(before: dict, after: dict, patch: dict | None = None) -> N
                         row["receiver"] == "flow-thread-relay" and row["tool"] == key[0]
                         for row in before["records"]["receiver_operations"]):
                     old = _upgrade_callback_queue_ack(old)
+            if (not patched_tool and category == "tools" and start < 46 <= end
+                    and key == ("source.read.v1",)):
+                old = _upgrade_source_sections(old)
             if key not in new_rows:
                 raise ValueError(f"missing historical record in {category}: {key!r}")
             new = new_rows[key]

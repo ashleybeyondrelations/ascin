@@ -1,5 +1,7 @@
 # Ascin deployment and Agent Workflows transition
 
+**Schema-47 rollout prerequisite (case records).** Build and review a new launcher package with this Core release before either host installs schema 47. The package builder derives its supported schemas from Core's migration catalog and includes the current `migration_snapshot.py`, which classifies the durable case tables and permits only the exact schema-46 source-read input extension. The installed production and disposable launcher bundles inspected on December 4 support schemas 5–44; those bundles cannot validate this release. Rehearse historical continuity against a WAL-aware private database copy, retain every case revision and frozen batch binding, then follow the authorized launcher/Core rollout with rollback ready. Source fixture and package checks do not establish installed acceptance; launcher refresh and Core rollout remain pending.
+
 The next Phase 3 release is an explicitly requested production batch built from independently accepted Ascin maintenance jobs. Deliver it using the single-worker authoring path, then exercise concurrent jobs. Core remains a standalone registry and command interface. Flow owns both maintenance workflows. [Architecture and handoffs](DESIGN.md#maintenance-and-batch-delivery) · [Batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md)
 
 ## Production target
