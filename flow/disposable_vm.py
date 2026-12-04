@@ -51,6 +51,14 @@ class Guest:
             state = self.systemd()
             start = state.get("LoadState") == "not-found" or state["ActiveState"] in ("inactive","failed")
             if start:
+                if self.config.get("accel", "kvm") == "kvm":
+                    # QEMU would otherwise exit before its control socket is ready.
+                    # Check from the account that will own the guest.
+                    try:
+                        with open("/dev/kvm", "rb+", buffering=0) as device:
+                            os.close(fcntl.ioctl(device, 0xAE01, 0))  # Linux KVM_CREATE_VM
+                    except OSError as error:
+                        raise RuntimeError(f"KVM is unavailable to the disposable worker: {error}") from error
                 with self.image.open("rb") as stream:
                     if hashlib.file_digest(stream,"sha256").hexdigest() != self.config["image_sha256"]:
                         raise ValueError("disposable VM base image digest differs")
