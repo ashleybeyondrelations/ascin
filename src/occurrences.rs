@@ -36,7 +36,7 @@ fn required_references(db: &Connection, assignment: &str, job: &str, instruction
             let reference = reference.as_str()
                 .ok_or_else(|| conflict("required reference must be a receipt ID"))?;
             let readable: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM calls c WHERE c.id=?2 AND c.state='succeeded'
+                "SELECT EXISTS(SELECT 1 FROM calls c WHERE c.id=?2
                  AND (c.job=?3 OR EXISTS(SELECT 1 FROM occurrence_handoffs h
                      WHERE h.assignment=?1 AND h.invocation=c.id)))",
                 params![assignment, reference, job], |row| row.get(0)).map_err(internal)?;
@@ -1403,9 +1403,12 @@ mod required_reference_tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE calls(id TEXT,job TEXT,state TEXT);
             CREATE TABLE occurrence_handoffs(assignment TEXT,invocation TEXT);
-            INSERT INTO calls VALUES('checkpoint','batch','succeeded'),('private','other','succeeded');
-            INSERT INTO occurrence_handoffs VALUES('repair','checkpoint');").unwrap();
+            INSERT INTO calls VALUES('checkpoint','batch','succeeded'),('private','other','succeeded'),
+                ('failed-composition','batch','failed');
+            INSERT INTO occurrence_handoffs VALUES('repair','checkpoint'),('mediator','failed-composition');").unwrap();
         assert!(required_references(&db,"repair","work-repair",r#"{"required_references":["checkpoint"]}"#).is_ok());
+        assert!(required_references(&db,"mediator","work-mediator",
+            r#"{"required_references":["failed-composition"]}"#).is_ok());
         for reference in ["private","missing"] {
             let error = required_references(&db,"repair","work-repair",
                 &json!({"required_references":[reference]}).to_string()).unwrap_err();
