@@ -30,20 +30,29 @@ class Target:
             raise ValueError("reserved VM identity has changed")
         return identity
 
+    def operation_failure(self, operation, detail, exit_code=None):
+        identity=self.host/"vm-instance.json"
+        failure={"operation":operation,"slot":self.host.name,"exit_code":exit_code,
+                 "instance":read(identity) if identity.exists() else None,"detail":detail[-1100:]}
+        sha=hashlib.sha256(json.dumps(failure,sort_keys=True).encode()).hexdigest()
+        evidence=self.host.parent/"vm-failures"/self.host.name
+        evidence.mkdir(parents=True,mode=0o700,exist_ok=True)
+        atomic_record(evidence/(sha+".json"),failure,private=True)
+        return ValueError(f"disposable VM {operation} failed ({sha}): {detail.splitlines()[-1][:350]}")
+
     def rpc(self, operation, *args):
         self.verify_instance()
-        result = self.guest.run(["/usr/bin/python3","-BEs","/opt/ascin-vm-controller/vm_slot_guest.py",
-                                 self.remote,operation],input=json.dumps(args),text=True,
-                                capture_output=True,timeout=150,check=False)
+        # The guest installer can spend 180s enrolling and a further 35s
+        # checking the running service before publishing its durable receipt.
+        timeout=300 if operation=="install" else 150
+        try:
+            result = self.guest.run(["/usr/bin/python3","-BEs","/opt/ascin-vm-controller/vm_slot_guest.py",
+                                    self.remote,operation],input=json.dumps(args),text=True,
+                                    capture_output=True,timeout=timeout,check=False)
+        except subprocess.TimeoutExpired as error:
+            raise self.operation_failure(operation,f"guest operation timed out after {timeout}s") from error
         if result.returncode:
-            detail=result.stderr.strip()[-1100:] or "guest disconnected"
-            failure={"operation":operation,"slot":self.host.name,"instance":self.verify_instance(),
-                     "exit_code":result.returncode,"detail":detail}
-            sha=hashlib.sha256(json.dumps(failure,sort_keys=True).encode()).hexdigest()
-            evidence=self.host.parent/"vm-failures"/self.host.name
-            evidence.mkdir(parents=True,mode=0o700,exist_ok=True)
-            atomic_record(evidence/(sha+".json"),failure,private=True)
-            raise ValueError(f"disposable VM {operation} failed ({sha}): {detail}")
+            raise self.operation_failure(operation,result.stderr.strip() or "guest disconnected",result.returncode)
         return json.loads(result.stdout)
 
     def initialize(self, repository, commit, artifact, launcher, schema):
@@ -53,7 +62,10 @@ class Target:
             raise ValueError("reserved VM identity is missing or has changed")
         if binding.exists():
             self.verify_instance()
-        self.guest.ensure()
+        try:
+            self.guest.ensure()
+        except (OSError,RuntimeError,subprocess.SubprocessError) as error:
+            raise self.operation_failure("boot",str(error) or type(error).__name__) from error
         if not binding.exists():
             atomic_record(binding, self.verify_instance())
         revision = {"commit":commit,"artifact":artifact,"launcher":launcher}
