@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -16,6 +17,13 @@ ENROLLMENT_CATALOGS = ("examples/maintenance-profiles.json","examples/maintenanc
 
 
 COMPONENT_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json", *ENROLLMENT_CATALOGS)
+
+
+def enrolled_command(program):
+    """Run installed Python drivers even when the signed package is stored data-only."""
+    if Path(program).suffix == ".py" and not os.access(program, os.X_OK):
+        return [sys.executable, "-B", program]
+    return [program]
 
 
 def changed(repository, base, candidate):

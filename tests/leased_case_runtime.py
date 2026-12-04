@@ -8,6 +8,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"flow"))
 from ascin_flow import digest
 from enroll import credential
+from leased_case_worker import VERIFY_FLOW_REQUEST
 import originating_thread as thread
 from runtime_install import Installer, atomic_record, package
 
@@ -35,7 +36,9 @@ def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal, nested)
         # before the enrolled Flow starts observing cases on this disposable hub.
         keys = runtime/"credentials"
         config = {"host":str(host),"hub":selected["hub"],"answer":"Continue the isolated fixture.",
-                  "nested_flow":str(nested)}
+                  "nested_flow":str(nested),
+                  "verification":{"brief":VERIFY_FLOW_REQUEST, "expected":[["Scoper","clarification"]],
+                                  "runtime":{"root":str(runtime),"unit":identity["unit"]}}}
         atomic_record(runtime/"enrollment.json",{"core":core.url,"token_file":str(host/"service.token"),
                       "credentials":str(keys),"profile":{"disposable_callback":config, "automatic_disposable":True,
                       "native_receiver":json.loads(nested.read_text())["native_receiver"]},

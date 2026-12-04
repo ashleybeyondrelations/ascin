@@ -19,6 +19,21 @@ class DisposablePrograms(unittest.TestCase):
             "generation":22, "release":"test-new"}, "recipe":"reviewed-recipe", "hub":"disposable"}
         self.issue = fixture_issue({**self.binding,"combined_recipe":self.binding["recipe"]})
 
+    def test_enrolled_drivers_run_from_the_package_with_scope_and_arguments_intact(self):
+        import subprocess
+        from runtime_install import enrolled_command
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory)/"scenario.py"
+            program.write_text("import sys\nprint(sys.argv[1])\n")
+            program.chmod(0o600)
+            self.assertEqual(subprocess.check_output([*enrolled_command(str(program)), "bound-config"],
+                                                     text=True).strip(), "bound-config")
+            # An executable with its own interpreter keeps that calling convention.
+            program.write_text("#!/bin/sh\nprintf '%s' \"$1\"\n")
+            program.chmod(0o700)
+            self.assertEqual(subprocess.check_output([*enrolled_command(str(program)), "custom"],
+                                                     text=True), "custom")
+
     def test_fixture_broker_preserves_distinct_steps_and_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

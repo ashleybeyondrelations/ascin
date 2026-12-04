@@ -693,13 +693,16 @@ class BatchTargets:
         inputs = {"batch":batch["id"],"component":component["sha256"],"source":component["source"],
                   "hub":policy["hub"],"generation":selected["generation"],"release":selected["release"],
                   "members":[m["issue"] for m in batch["members"]]}
-        command = [probe]
+        command = runtime.enrolled_command(probe)
         if config_file := policy.get("verification_config"):
             if not Path(config_file).is_absolute():
                 raise ValueError("Flow verifier configuration must be an enrolled absolute path")
             command.append(config_file)
-        reply = subprocess.run(command,input=encode(inputs),text=True,capture_output=True,timeout=90,
-                               env={"PATH":"/usr/bin:/bin"})
+        # The enrolled verifier can recheck the installed service PID. Keep its
+        # user-service socket available without handing it receiver credentials.
+        env = {"PATH":"/usr/bin:/bin",
+               "XDG_RUNTIME_DIR":os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")}
+        reply = subprocess.run(command,input=encode(inputs),text=True,capture_output=True,timeout=90,env=env)
         if reply.returncode == 75:
             raise TimeoutError("waiting for installed Flow behavioral evidence")
         if reply.returncode != 0:

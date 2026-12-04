@@ -7,6 +7,7 @@ ASSERTIONS = [
     "reserve-exact-candidates", "observe-concurrent-isolation", "queue-third-case",
     "replay-same-reservation", "enroll-from-reviewed-plan", "verify-reset-before-reuse",
 ]
+VERIFY_FLOW_REQUEST = "Open a scope decision to prove this installed Flow can route a fresh case."
 REQUEST = (
     "Assign an isolated disposable to each reviewed case, including same-schema changes. "
     "Retain the serving Core and Flow identity and case evidence through individual Test "
@@ -36,7 +37,9 @@ def export(content):
 
 def perform(context, inputs):
     stage = context["stage"]
-    if stage == "Scoper":
+    if stage == "Scoper" and context.get("request") == VERIFY_FLOW_REQUEST:
+        yield report("clarification", "Confirm the scope of this installed-runtime probe.")
+    elif stage == "Scoper":
         source = yield "source_read_v1", {"path":"flow/fresh_disposable.py"}
         yield report("passed", "Acceptance requires " + ", ".join(ASSERTIONS), [source])
     elif stage == "Tester":

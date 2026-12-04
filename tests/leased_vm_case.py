@@ -323,6 +323,10 @@ def run(args):
             service_list.append(process(stack, root, "flow", [sys.executable,flow/"ascin_flow.py",core.url,
                                 "flow",root/"flow.sqlite",flow/"patch-maintenance.json",
                                 "--automatic-disposable","--batch-delivery"],env))
+        # Receivers read their effective capabilities when they start. Finish
+        # enrollment (including the installed Flow verifier) first.
+        if runtimes:
+            runtimes["disposable"][1]()
         for side,host in hosts.items():
             identity = json.loads((host/"host.json").read_text())
             policy = root/(side+"-batch.json")
@@ -344,9 +348,8 @@ def run(args):
                     "fresh_pool":{"root":str(slots),"ports":ports,"approval_key":str(host/"signer.pem"),backend:profile}})
                 receiver.extend(["--disposable-policy",native])
             service_list.append(process(stack,root,side,receiver,env))
-        for side in ("production", "disposable"):
-            if runtimes:
-                runtimes[side][1]()
+        if runtimes:
+            runtimes["production"][1]()
         def healthy():
             if any(child.poll() is not None for child in service_list):
                 raise RuntimeError("rehearsal service exited, see the retained logs")

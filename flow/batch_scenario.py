@@ -6,7 +6,7 @@ import subprocess
 
 from ascin_flow import digest, encode
 from installed_checks import STEP_ID, scalar
-from runtime_install import digest as file_digest
+from runtime_install import digest as file_digest, enrolled_command
 
 
 UTILITY_ID = re.compile(r"utility\.[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.v[0-9]+")
@@ -103,7 +103,7 @@ def run_utility(registry, action, request, arguments):
 def observe(api, action, request, saved=None):
     ident = request["step"]
     if saved is None:
-        command = [action["program"]]
+        command = enrolled_command(action["program"])
         for field in ("program", "config"):
             if field in action and file_digest(Path(action[field]).read_bytes()) != action[field+"_sha256"]:
                 raise ValueError("an enrolled scenario action changed after batch review")
