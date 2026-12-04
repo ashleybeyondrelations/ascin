@@ -53,6 +53,7 @@ fn execute(
         cmd.args(["-IB", "-c", concat!(include_str!("../flow/disposable_vm.py"),
                                       "\n", include_str!("cargo_namespace.py"),
                                       "\n", include_str!("release_docker_check.py"),
+                                      "\n", include_str!("../flow/container_isolation.py"),
                                       "\n", include_str!("release_podman_check.py"),
                                       "\n", include_str!("release_vm_check.py")), id, &commit, image]);
         cmd
