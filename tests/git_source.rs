@@ -151,6 +151,7 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/route_handoff_custody.py",
         "tests/case_facts.py",
         "tests/composition_repair.py",
+        "tests/batch_case_transport.py",
     ] {
         let status = Command::new("python3")
             .args(["-B", script, binary])
