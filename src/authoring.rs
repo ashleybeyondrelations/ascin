@@ -28,6 +28,10 @@ struct Read {
 }
 
 pub(crate) fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
+    read_retained(tree, tree, base, input)
+}
+
+fn read_retained(tree: &Path, repository: &Path, base: &str, input: Value) -> Result<Value> {
     let Read { path, offset, length, blob, side } = serde_json::from_value(input)?;
     let section = offset.is_some() || length.is_some() || blob.is_some() || side.is_some();
     let Some(path) = path else {
@@ -51,17 +55,19 @@ pub(crate) fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
         if !["blob", "base", "current", "incoming"].contains(&side) {
             return Err("unknown conflict side".into());
         }
-        let manifest = git::conflict_manifest(tree, base)?;
+        // Invocation checkouts intentionally fetch only the checkpoint commit.
+        // Its side blobs and custody refs remain in the enrolled repository.
+        let manifest = git::conflict_manifest(repository, base)?;
         let expected = manifest["files"][&path][side].as_str().ok_or("path is outside retained conflict manifest")?;
         if blob.as_deref() != Some(expected) {
             return Err("section blob differs from exact checkpoint/path/side".into());
         }
-        let size = git::run(tree, &["cat-file", "-s", expected])?.parse::<usize>()?;
+        let size = git::run(repository, &["cat-file", "-s", expected])?.parse::<usize>()?;
         if size > git::BATCH_CONFLICT_FILE_BYTES || offset > size {
             return Err(format!("source section out of bounds: path={path} size={size} offset={offset} file_limit={}",
                 git::BATCH_CONFLICT_FILE_BYTES).into());
         }
-        let content = git::text(tree, &["cat-file", "blob", expected])?;
+        let content = git::text(repository, &["cat-file", "blob", expected])?;
         let mut end = offset.saturating_add(length).min(size);
         if !content.is_char_boundary(offset) {
             return Err("section offset is not a UTF-8 boundary".into());
@@ -182,7 +188,7 @@ pub fn command(args: &[OsString]) -> Result<()> {
         return Err("checkout differs from invocation pin".into());
     }
     let result = match operation.to_str() {
-        Some("read") => read(&tree, &request.commit, request.input)?,
+        Some("read") => read_retained(&tree, &request.repository, &request.commit, request.input)?,
         Some("apply") => apply(&tree, &request.repository, &request.commit, request.input)?,
         _ => return Err("unknown source operation".into()),
     };

@@ -261,16 +261,16 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
                 actions = ["source.read.v1", "receipt.inspect.v1", "artifact.read.v1", "case.report.v1"]
                 if role in ("batch-implementer.flow.v2","batch-migrator.flow.v2"):
                     actions.append("artifact.put.v1")
-                definition = {
+                role_definition = {
                     "name": name, "purpose": node["instruction"],
                     "handoff": "Return a case.report with the exact inspected evidence.",
                     "job_type": "ascin.case.v1", "source_set": "ascin.build-sources.v3", "receiver": RECEIVER,
                     "profile": node["profile"], "completion": "case.report.v1", "actions": actions}
-                register({"kind":"scoped-role", "id":role, "definition":definition})
+                register({"kind":"scoped-role", "id":role, "definition":role_definition})
                 if role == "batch-implementer.flow.v2":
                     from role_context import BATCH_IMPLEMENTER_PURPOSE, BATCH_IMPLEMENTER_BRIEF
                     register({"kind":"scoped-role", "id":BATCH_IMPLEMENTER_BRIEF,
-                              "definition":{**definition,"purpose":BATCH_IMPLEMENTER_PURPOSE}})
+                              "definition":{**role_definition,"purpose":BATCH_IMPLEMENTER_PURPOSE}})
                 participant(node["worker"], role, RECEIVER)
                 put("/dispatch-grants/flow-route/" + node["worker"])
                 enrolled.add(role)

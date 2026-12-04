@@ -38,6 +38,10 @@ class CompactContext(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch('enroll.Client', return_value=admin):
             enroll('http://fixture.invalid', Path(folder), route, admin=admin)
             enroll('http://fixture.invalid', Path(folder), route, admin=admin)
+        for definition in batch_definitions():
+            for step in ('implementer','migrator','review','test_deployer','accept_combined','installer'):
+                if step in definition:
+                    self.assertIn(definition[step]['role'], admin.roles)
         base = admin.roles['batch-implementer.flow.v2']
         revised = admin.roles[BATCH_IMPLEMENTER_BRIEF]
         self.assertEqual({k:v for k,v in base.items() if k not in ('purpose','handoff')},

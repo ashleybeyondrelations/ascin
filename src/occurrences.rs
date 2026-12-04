@@ -500,8 +500,9 @@ pub async fn start(
         JOIN dispatch_origins d ON d.receiver=j.receiver AND d.tool=c.tool WHERE c.id=?1 AND d.dispatcher=?2 AND
         (c.state='succeeded' OR (c.state='failed' AND (
             (?3='batch-installer.flow.v1' AND c.tool='maintenance.batch-recover.v1')
-            OR (?3='batch-test-deployer.flow.v1' AND c.tool IN ('maintenance.batch-prepare.v1','maintenance.batch-verify.v1')))))
-        AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job))",params![req.issue,dispatcher,req.role],|r|r.get(0)).map_err(internal)?;
+            OR (?3='batch-test-deployer.flow.v1' AND c.tool IN ('maintenance.batch-prepare.v1','maintenance.batch-verify.v1'))
+            OR (?3=?4 AND c.tool IN ('maintenance.batch-compose.v1','maintenance.batch-compose.v2')))))
+        AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=c.job))",params![req.issue,dispatcher,req.role,crate::production_batch::MIGRATION_MEDIATOR],|r|r.get(0)).map_err(internal)?;
     if !origin {
         return Err(forbidden());
     }

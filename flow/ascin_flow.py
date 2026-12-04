@@ -930,6 +930,31 @@ class Flow:
                      "previous":batch["proof"].get("previous"),"instruction":node["instruction"]}
             if batch["request"].get("workflow_version") in (2,3,4):
                 context["batch_evidence"] = decision["evidence"]
+                conflict = decision["prior"].get("result") or {}
+                if decision["step"] == "repair" and conflict.get("kind") == "conflict" and isinstance(conflict.get("files"), dict):
+                    context["repair_contract"] = {
+                        "schema":"ascin.composition-repair.v1", "kind":"conflict",
+                        "checkpoint":conflict["checkpoint"], "delta":conflict["delta"],
+                        "paths":conflict["paths"], "budgets":conflict["budgets"],
+                        "resolution_fields":["checkpoint", "blobs", "edits"],
+                        "range_units":"UTF-8 bytes, exclusive end, immutable marked blob",
+                    }
+                    context["instruction"] = (
+                        "The succeeded executor retained kind=conflict; it did not produce a completed candidate. "
+                        "Inspect the supplied conflict receipt. Your source pin is its exact checkpoint. "
+                        "Use source.read.v1 with path, exact blob, offset and length for bounded sections; "
+                        "side may select base, current or incoming with that side's exact blob. Read enough "
+                        "surrounding context to preserve all member intent. Export one artifact.put.v1 JSON "
+                        "resolution with checkpoint, blobs mapping every affected path to its marked blob, "
+                        "and edits mapping exactly those paths to ascending nonoverlapping start/end/text "
+                        "replacements against immutable checkpoint bytes. Observe repair_contract budgets. "
+                        "Include the conflict inspection and settled resolution artifact in case.report evidence. "
+                        "Report blocked with the precise denied read or unresolved limit when repair cannot proceed. "
+                        "Flow must consume the resolution and produce a candidate before independent review; "
+                        "all frozen member acceptance obligations remain due."
+                    )
+                    if migration_conflict:
+                        context["instruction"] += node["instruction"][len(route["repair"]["instruction"]):]
                 context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
                 if decision["step"] == "plan_checks" and "production_observation_reads" in (decision["prior"].get("result") or {}):
                     context["instruction"] += (
@@ -1036,7 +1061,7 @@ class Flow:
             context["assignment"] = decision["occurrence"]
             context["required_references"] = [decision["prior"]["id"]]
             body["instructions"] = encode(context)
-            if migration_conflict or (decision["step"] == "migrator"
+            if decision["step"] == "repair" or (decision["step"] == "migrator"
                     and decision["prior"]["result"].get("migration_review")):
                 body["mediate_blocked"] = True
             if len(body["instructions"].encode()) > 4096 and "batch_evidence" in context:

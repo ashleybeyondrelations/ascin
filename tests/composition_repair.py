@@ -53,8 +53,8 @@ class CompositionRepair(unittest.TestCase):
         return subprocess.run([HUB,"compose-batch-source",repo,repo/".git"/"private.index"],
             input=json.dumps({**inputs,"repairs":list(repairs)}),text=True,capture_output=True)
 
-    def section(self, repo, checkpoint, tracked_path, info, **extra):
-        payload = {"repository":str(repo),"commit":checkpoint,
+    def section(self, repo, checkpoint, tracked_path, info, source_repository=None, **extra):
+        payload = {"repository":str(source_repository or repo),"commit":checkpoint,
             "input":{"path":tracked_path,"offset":0,"length":32768,"blob":info["blob"],**extra}}
         return subprocess.run([HUB,"source-tool","read"],cwd=repo,input=json.dumps(payload),
             text=True,capture_output=True)
@@ -129,6 +129,27 @@ class CompositionRepair(unittest.TestCase):
                 self.assertNotEqual(self.compose(repo, inputs, [altered]).returncode, 0)
             self.assertEqual(git(repo,"rev-parse","main"), inputs["head"])
             self.assertEqual(git(repo,"status","--porcelain"), "")
+
+    def test_sections_use_enrolled_custody_from_shallow_invocation_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, inputs, _ = self.fixture(root, size=180*1024, paths=("large.txt",))
+            conflict = json.loads(self.compose(repo, inputs).stdout)
+            invocation = root/"invocation"
+            invocation.mkdir()
+            git(invocation, "init", "-q")
+            git(invocation, "fetch", "--quiet", "--depth=1", str(repo),
+                "refs/ascin/pins/"+conflict["checkpoint"])
+            git(invocation, "checkout", "--quiet", "--detach", conflict["checkpoint"])
+            retained = subprocess.run(["git", "-C", invocation, "show-ref", "--verify",
+                "refs/ascin/pins/"+conflict["checkpoint"]], capture_output=True)
+            self.assertNotEqual(retained.returncode, 0)
+            info = conflict["files"]["large.txt"]
+            for side in ("blob", "base", "current", "incoming"):
+                section = self.section(invocation, conflict["checkpoint"], "large.txt", info,
+                    source_repository=repo, side=side, blob=info[side])
+                self.assertEqual(section.returncode, 0, section.stderr)
+                self.assertEqual(json.loads(section.stdout)["blob"], info[side])
 
     def test_real_aggregate_budget_names_path_observed_limit_and_recovery(self):
         with tempfile.TemporaryDirectory() as directory:
