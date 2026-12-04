@@ -198,15 +198,25 @@ fn evidence(
 }
 
 /// Runtime-partitioned tests apply to candidate-bound release and batch jobs.
-pub(crate) fn requires_partitioned_check(db: &Connection, call: &str) -> rusqlite::Result<bool> {
-    if std::env::var_os("ASCIN_RELEASE_VM_CONFIG").is_none() {
-        return Ok(false);
-    }
+pub(crate) fn is_candidate_release(db: &Connection, call: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?
          AND j.job_type IN ('ascin.build-release.v1','ascin_maintenance_batch') AND j.candidate IS NOT NULL)",
         [call], |row| row.get(0),
     )
+}
+
+/// A pinned runtime policy remains mandatory if the host loses its enrollment.
+pub(crate) fn requires_partitioned_check(repository: &Path, commit: &str) -> Result<bool> {
+    Ok(std::env::var_os("ASCIN_RELEASE_VM_CONFIG").is_some()
+        || !crate::git::run(repository, &["ls-tree", commit, "--", "tests/release-runtimes.json"])?.is_empty())
+}
+
+pub(crate) fn runtime_profile() -> Result<Value> {
+    match std::env::var_os("ASCIN_RELEASE_VM_CONFIG") {
+        Some(path) => Ok(serde_json::from_reader(File::open(path)?)?),
+        None => Ok(serde_json::json!({})),
+    }
 }
 
 fn validate_test_partition(result: &Value, profile: &Value, repository: &Path, commit: &str) -> Result<()> {
@@ -343,9 +353,8 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
                 &work.source,
                 commit,
             )?;
-            if requires_partitioned_check(&db, &work.id)? {
-                let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing VM enrollment")?;
-                let profile: Value = serde_json::from_reader(File::open(config)?)?;
+            if is_candidate_release(&db, &work.id)? && requires_partitioned_check(&work.source, commit)? {
+                let profile = runtime_profile()?;
                 let raw: String = db.query_row("SELECT result FROM calls WHERE id=?", [&request.check], |row| row.get(0))?;
                 validate_test_partition(&serde_json::from_str(&raw)?, &profile, &work.source, commit)?;
             }
@@ -643,6 +652,27 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
 #[cfg(test)]
 mod release_runtime_tests {
     use super::*;
+
+    #[test]
+    fn reviewed_runtime_policy_remains_required_without_host_enrollment() {
+        let folder = std::env::temp_dir().join(format!("ascin-release-policy-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let git = |args: &[&str]| crate::git::run(&folder, args).unwrap();
+        git(&["init", "--quiet", "--template="]);
+        let commit = || git(&["-c", "user.name=Tester", "-c", "user.email=tester@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "reviewed"]);
+        commit();
+        let legacy = git(&["rev-parse", "HEAD"]);
+        fs::create_dir(folder.join("tests")).unwrap();
+        fs::write(folder.join("tests/release-runtimes.json"), "{}").unwrap();
+        assert_eq!(requires_partitioned_check(&folder, &legacy).unwrap(),
+                   std::env::var_os("ASCIN_RELEASE_VM_CONFIG").is_some());
+        git(&["add", "tests/release-runtimes.json"]);
+        commit();
+        fs::remove_file(folder.join("tests/release-runtimes.json")).unwrap();
+        assert!(requires_partitioned_check(&folder, "HEAD").unwrap());
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn publication_requires_every_planned_lane_and_enrolled_image() {

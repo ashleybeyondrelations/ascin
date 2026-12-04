@@ -47,8 +47,7 @@ fn execute(
     let mut command = if partitioned_check {
         let mut cmd = Command::new("/usr/bin/python3");
         let commit = crate::git::run(source, &["rev-parse", "--verify", "HEAD"])?;
-        let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing release VM config")?;
-        let profile: Value = serde_json::from_reader(File::open(config)?)?;
+        let profile = crate::release::runtime_profile()?;
         let image = profile["image_sha256"].as_str().unwrap_or("");
         cmd.env("ASCIN_RELEASE_PROOF", &proof_path);
         cmd.args(["-IB", "-c", concat!(include_str!("../flow/disposable_vm.py"),
@@ -235,17 +234,10 @@ pub fn run(
         if let Some(mut work) = next {
             let probe_build = work.tool.id == "coordination.build.v1"
                 && crate::scratch_probe::probe_build_id(&work.id);
-            let partitioned_check = work.tool.id == "coordination.check.v1" && work.tool.program == "cargo"
-                && crate::release::requires_partitioned_check(&db.lock().expect("database lock"), &work.id)?;
-            if partitioned_check {
-                work.tool.program = "@partitioned-release-check".into();
-            } else if (work.participant || probe_build) && work.tool.program == "cargo" {
+            let candidate_check = work.tool.id == "coordination.check.v1" && work.tool.program == "cargo"
+                && crate::release::is_candidate_release(&db.lock().expect("database lock"), &work.id)?;
+            if (work.participant || probe_build || candidate_check) && work.tool.program == "cargo" {
                 work.tool.program = "@isolated-cargo".into();
-                if work.tool.id == "coordination.check.v1" {
-                    work.tool
-                        .args
-                        .extend(["--", "--skip", "enrolled_linux_host_"].map(String::from));
-                }
             }
             if work.tool.id == "source.apply.v1" {
                 let db = db.lock().expect("database lock");
@@ -296,6 +288,13 @@ pub fn run(
             } else {
                 crate::artifacts::input(&db, &state_dir, &work.id, &work.tool, work.input).and_then(
                     |input| {
+                        if candidate_check && crate::release::requires_partitioned_check(
+                            &work.source, work.commit.as_deref().ok_or("candidate release lacks its source pin")?,
+                        )? {
+                            work.tool.program = "@partitioned-release-check".into();
+                        } else if work.participant && release_check && work.tool.program == "@isolated-cargo" {
+                            work.tool.args.extend(["--", "--skip", "enrolled_linux_host_"].map(String::from));
+                        }
                         execute_worktree(
                             &state_dir,
                             work.source,
@@ -448,7 +447,8 @@ pub(crate) fn execute_worktree(
                     Some(_) => Err("unsupported invocation protocol".into()),
                     None => {
                         let isolated_check =
-                            tool.id == "coordination.check.v1" && tool.program == "@isolated-cargo";
+                            tool.id == "coordination.check.v1" && tool.program == "@isolated-cargo"
+                                && tool.args.last().is_some_and(|arg| arg == "enrolled_linux_host_");
                         // Keep executable build targets until their handoff. Other targets
                         // leave with the checkout, in an untracked private directory.
                         let checkout_target = || path.join(".git").join("target");

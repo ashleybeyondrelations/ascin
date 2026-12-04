@@ -266,8 +266,10 @@ def check_release(profile, operation, commit, cargo_args):
 
 
 if __name__ == "__main__":
-    with open(os.environ["ASCIN_RELEASE_VM_CONFIG"], encoding="utf-8") as stream:
-        config = json.load(stream)
+    config = {}
+    if "ASCIN_RELEASE_VM_CONFIG" in os.environ:
+        with open(os.environ["ASCIN_RELEASE_VM_CONFIG"], encoding="utf-8") as stream:
+            config = json.load(stream)
     if (config.get("image_sha256") or "") != sys.argv[3]:
         raise ValueError("release VM enrollment changed before execution")
     outcome = check_release(config, sys.argv[1], sys.argv[2], sys.argv[4:])
