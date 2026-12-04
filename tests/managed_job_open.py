@@ -194,6 +194,7 @@ def exercise(root):
         db.execute("DELETE FROM job_actions WHERE tool='release.publish.v2'")
         db.execute("DELETE FROM tools WHERE id='release.publish.v2'")
         db.execute("DROP VIEW scratch_acceptance_evidence")
+        db.execute("DROP TABLE allowance_pauses")
         db.execute("DROP TABLE occurrence_handoffs")
         db.execute("DROP TABLE batch_followup_children")
         db.execute("DROP TABLE batch_followup_groups")

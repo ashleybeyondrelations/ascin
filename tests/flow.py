@@ -80,7 +80,7 @@ def exercise_managed_followups(admin, flow, owner, state, first_batch):
 
 def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False,
              unexpected_halt=False, archived_lane=False, headless=False, disconnect_worker=False,
-             lost_start=False, flow_launcher=None, busy_writer=False):
+             lost_start=False, flow_launcher=None, busy_writer=False, locked_continuation=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -108,6 +108,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             "ASCIN_PORT":port,"ASCIN_TOKEN":token,"ASCIN_SERVING_SOURCE":base,"ASCIN_SERVING_REPOSITORY":str(repo),
             "ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py"),
             "ASCIN_CODEX_HEADLESS_WORKERS":"1" if headless else "0",
+            "ASCIN_SCRIPTED_LOCKED_CONTINUATION":"1" if locked_continuation else "0",
             "ASCIN_SCRIPTED_DISCONNECT":"1" if disconnect_worker else "0"})
     heartbeats=ExitStack()
     core=launch_core()
@@ -384,6 +385,10 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                     archived = root/"core"/"sessions"/"archived-threads"/("fixture-"+assignment)
                     archived.parent.mkdir(exist_ok=True)
                     archived.touch()
+                if locked_continuation:
+                    busy = root/"core"/"sessions"/"busy-threads"/before["session"]
+                    busy.parent.mkdir(exist_ok=True)
+                    busy.touch()
                 reject(403,lambda:flow_client.call("PUT",path))
                 owner.call("PUT",path)
                 owner.call("PUT",path)
@@ -416,8 +421,10 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 sessions = root/"core"/"sessions"
                 assert len(completed["calls"]) == 3 and not (sessions/"role-thread-numbers.json").exists()
                 assert (sessions/"released-threads"/completed["session"]).exists()
-                if disconnect_worker:
+                if disconnect_worker or locked_continuation:
                     assert worker["replaced"] and worker["retired_session"] != completed["session"], completed
+                    if locked_continuation:
+                        assert busy.exists() and worker["fresh_thread"] and worker["retired_session"] == before["session"]
                 else:
                     assert completed["session"] == before["session"] and not worker.get("replaced"), completed
                     assert completed["allowance"]["assignment_tokens"] == 8_000_000
@@ -866,5 +873,7 @@ if __name__=="__main__":
         exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv,
                  patch_only=patch_only,batching=batching,legacy_batch=legacy_batch,
                  unexpected_halt="--unexpected-halt" in sys.argv, archived_lane="--archived-lane" in sys.argv,
-                 headless="--headless" in sys.argv, disconnect_worker="--headless-disconnect" in sys.argv,
-                 lost_start="--lost-turn-start" in sys.argv,busy_writer="--busy-mediator" in sys.argv)
+                 headless="--headless" in sys.argv or "--locked-continuation" in sys.argv,
+                 disconnect_worker="--headless-disconnect" in sys.argv,
+                 lost_start="--lost-turn-start" in sys.argv,busy_writer="--busy-mediator" in sys.argv,
+                 locked_continuation="--locked-continuation" in sys.argv)

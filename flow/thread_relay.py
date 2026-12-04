@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start an opted-in Core Flow from Codex and deliver its owner scope gate."""
+"""Start an opted-in Core Flow from Codex and deliver its owner notices."""
 import argparse
 from contextlib import closing, contextmanager
 import json
@@ -179,7 +179,19 @@ class CodexApp:
                         or target.get("parentThreadId") or target.get("attachedToThreadId")):
                     raise AppError("a release target is outside the enrolled role project")
 
-    def post(self, text):
+    def recorded_post(self, text):
+        with self.connect() as rpc:
+            self.check_account(rpc)
+            stored = self.read_thread(rpc, history=True)
+            for turn in stored["turns"]:
+                for item in turn["items"]:
+                    if item["type"] == "userMessage" and len(item["content"]) == 1:
+                        part = item["content"][0]
+                        if (part["type"], part["text"]) == ("text", text):
+                            return item["id"]
+        return None
+
+    def post(self, text, *, before_send=None):
         content = [{"type": "text", "text": text, "text_elements": []}]
         with self.connect() as rpc:
             self.check_account(rpc)
@@ -188,6 +200,8 @@ class CodexApp:
             restored = rpc.call("thread/resume", threadId=self.thread_id)["thread"]
             if restored["id"] != self.thread_id or restored["status"]["type"] != "idle":
                 raise AppError("the enrolled thread could not be opened for delivery")
+            if before_send:
+                before_send()
             turn_id = rpc.call("turn/start", threadId=self.thread_id, input=content,
                                approvalPolicy="never", sandboxPolicy={"type": "readOnly"})["turn"]["id"]
             for _ in range(15):
@@ -247,6 +261,29 @@ def follow_up_text(notice, core_url):
     )
 
 
+def allowance_text(notice, allowance, core_url):
+    label, units = thread.ALLOWANCE_LABELS[allowance["kind"]]
+    lines = [
+        "Ascin assignment paused for an allowance",
+        f"Case: {notice['issue']}",
+        f"Assignment: {allowance['assignment']}",
+        f"Role: {notice['role']}",
+        f"Notice: {notice['notice']}",
+        f"Allowance: {label}. {allowance['detail']}",
+    ]
+    for key, heading in (("usage", "Recorded usage"), ("limit", "Limit")):
+        value = f"{allowance[key]} {units}" if key in allowance else "unavailable"
+        lines.append(f"{heading}: {value}")
+    if reopen := allowance.get("reopens_at"):
+        lines.append(f"Daily capacity reopens at {reopen} (UTC).")
+    lines.append("Only the case owner can submit a decision using their authenticated Core connection.")
+    for choice, action in allowance["decisions"].items():
+        body = " with JSON " + encode(action["body"]) if "body" in action else ""
+        lines.append(f"{choice}: {action['method']} {core_url.rstrip('/')}{action['path']}{body}")
+    lines.append("Acknowledge this notice without using tools.")
+    return "\n".join(lines)
+
+
 def acceptance_text(notice):
     return (
         "Ascin disposable Test Acceptance passed\n"
@@ -294,6 +331,11 @@ class ThreadRelay:
             raise ValueError("notice does not match its originating-thread enrollment")
         notice_id = notice["notice"]
         fields = notice.keys() - {"enrollment"}
+        if "allowance" in fields:
+            allowance = thread.allowance_notice(notice)
+            message = allowance_text(notice, allowance, self.core_url)
+            item = self.post_allowance(notice_id, encode([binding, message]), message)
+            return {"notice": notice_id, "thread": binding["thread"], "follow_up": item}
         if "report" in fields:
             report = notice["report"]
             if (fields != set(thread.ACCEPTANCE_FIELDS) or notice["outcome"] != "passed"
@@ -302,14 +344,36 @@ class ThreadRelay:
                 raise ValueError("invalid passing acceptance notice")
             message = acceptance_text(notice)
         else:
-            gate = notice.get("gate")
-            if (fields - {"evidence"} != {"issue", "notice", "gate", "role", "question", "decisions"}
-                    or not thread.core_reference(gate)
-                    or notice_id != thread.packet_id(binding["issue"], gate)):
-                raise ValueError("invalid owner scope notice")
+            thread.scope_notice_reference(notice)
             message = follow_up_text(notice, self.core_url)
         item = self.post_once(notice_id, encode([binding, message]), lambda: self.app.post(message))
         return {"notice": notice_id, "thread": binding["thread"], "follow_up": item}
+
+    def post_allowance(self, notice, content, message):
+        prior = self.posts.execute("SELECT content,item FROM follow_ups WHERE notice=?", (notice,)).fetchone()
+        if prior:
+            if prior[0] != content:
+                raise ValueError("notice content differs from the recorded follow-up")
+            if prior[1] is not None:
+                return prior[1]
+            item = self.app.recorded_post(message)
+            if item is None:
+                raise AppError("allowance follow-up is not yet confirmed in thread history")
+        else:
+            def reserve():
+                with self.posts:
+                    inserted = self.posts.execute(
+                        "INSERT INTO follow_ups VALUES(?,?,NULL) ON CONFLICT(notice) DO NOTHING",
+                        (notice, content)).rowcount
+                    if not inserted:
+                        raise AppError("another relay reserved the allowance follow-up")
+
+            # Reserve immediately before turn/start. On replay an unconfirmed
+            # reservation can be reconciled by the exact notice in app history.
+            item = self.app.post(message, before_send=reserve)
+        with self.posts:
+            self.posts.execute("UPDATE follow_ups SET item=? WHERE notice=?", (item, notice))
+        return item
 
     def wake(self, request):
         lanes = provisioner.target_lanes({key:request[key] for key in ("request_id", "threads")},
@@ -354,7 +418,12 @@ class ThreadRelay:
                 outcome = self.wake(work["input"])
             else:
                 outcome = {"error": "operation outside the desktop relay contract"}
-        except (AppError, ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+        except (AppError, OSError, subprocess.TimeoutExpired):
+            if (work["tool"], work["job"]) == (thread.TOOL, thread.JOB) and "allowance" in work["input"]:
+                # Keep the Core delivery attempt open for confirmation on replay.
+                return
+            outcome = {"error": "the desktop follow-up was not confirmed"}
+        except (ValueError, KeyError, TypeError):
             outcome = {"error": "the desktop follow-up was not confirmed"}
         return receiver.call("PUT", "/outcomes/" + work["id"], {"attempt": work["attempt"], "outcome": outcome})
 

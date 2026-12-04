@@ -91,7 +91,8 @@ pub(crate) fn checkpoint(db: &Connection, id: &str) -> Result<Value> {
     let mut statement = db.prepare(
         "SELECT c.id,c.tool,c.state FROM assignment_calls a JOIN calls c ON c.id=a.invocation
          WHERE a.assignment=?1 AND c.state IN ('succeeded','failed')
-         ORDER BY c.rowid DESC LIMIT 32",
+         ORDER BY CASE c.tool WHEN 'artifact.put.v1' THEN 0 WHEN 'case.check.v1' THEN 0
+                    WHEN 'case.report.v1' THEN 0 ELSE 1 END, c.rowid DESC LIMIT 32",
     )?;
     let rows = statement
         .query_map([id], |row| {
@@ -169,8 +170,7 @@ pub(crate) fn fresh_thread_after_contention(db: &Connection, id: &str) -> Result
 }
 
 pub(crate) fn replace(db: &Connection, id: &str, kind: Stop) -> Result<bool> {
-    // Only positive evidence of a missing or stopped transport can reach here.
-    if !matches!(kind, Stop::Missing | Stop::Archived | Stop::Disconnected)
+    if !matches!(kind, Stop::Missing | Stop::Archived | Stop::Disconnected | Stop::WriterBusy)
         || !safe_checkpoint(db, id)?
     {
         return Ok(false);
@@ -200,12 +200,33 @@ pub(crate) fn replace(db: &Connection, id: &str, kind: Stop) -> Result<bool> {
     {
         return Ok(false);
     }
+    let locked_continuation = kind == Stop::WriterBusy;
+    if locked_continuation {
+        let worker = &settings["worker"];
+        let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+        if session.is_none()
+            || worker["phase"] != "settled"
+            || worker["turn"].as_str().is_none()
+            || !matches!(worker["turn_status"].as_str(), Some("completed" | "interrupted" | "failed"))
+            || worker["reconcile"] == true
+            || !worker["outcome"].is_null()
+            || !worker["retry_deadline"].as_i64().is_some_and(|deadline| deadline <= now)
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM occurrences WHERE id=?1 AND report IS NULL)
+                   AND NOT EXISTS(SELECT 1 FROM recoverable_sessions WHERE assignment=?1)",
+                [id], |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
+    }
     change(
         db,
         id,
         json!({"replaced":true,"retired_session":retired,"reuse":null,"turn":null,
                        "phase":"ready","reconcile":null,"retry_deadline":null,
-                       "previous_failure":settings["worker"]["outcome"]}),
+                       "previous_failure":settings["worker"]["outcome"],
+                       "fresh_thread":locked_continuation || settings["worker"]["fresh_thread"] == true}),
     )?;
     db.execute("UPDATE assignments SET session=NULL,settings=json_remove(settings,
         '$.role_thread_reuse','$.role_thread_number','$.role_thread_project','$.role_thread_scope',
@@ -388,6 +409,44 @@ mod tests {
         let saved: String = db.query_row("SELECT settings FROM assignments", [], |r| r.get(0)).unwrap();
         let saved: Value = serde_json::from_str(&saved).unwrap();
         assert!(saved["role_thread_number"].is_null() && saved["role_thread_reuse"].is_null());
+    }
+
+    #[test]
+    fn locked_continuation_replaces_one_settled_worker_with_its_saved_receipts() {
+        let db = fixture();
+        save_worker(&db, "settled", Value::Null);
+        change(&db, "worker", json!({"mode":"desktop","turn":"old-turn","turn_status":"interrupted"})).unwrap();
+        assert!(!replace(&db, "worker", Stop::WriterBusy).unwrap());
+        db.execute_batch("UPDATE assignments SET settings=json_set(settings,'$.worker.retry_deadline',unixepoch()-1);
+             INSERT INTO calls VALUES('patch','succeeded',NULL,'job','artifact.put.v1');
+             INSERT INTO calls VALUES('check','running',NULL,'job','case.check.v1');
+             INSERT INTO assignment_calls VALUES('patch','worker'),('check','worker');").unwrap();
+        assert!(!replace(&db, "worker", Stop::WriterBusy).unwrap());
+        db.execute("UPDATE calls SET state='succeeded' WHERE id='check'", []).unwrap();
+        for guard in [json!({"phase":"active"}), json!({"reconcile":true}),
+                      json!({"outcome":{"kind":"policy"}}), json!({"outcome":{"kind":"unknown"}})] {
+            change(&db, "worker", guard).unwrap();
+            assert!(!replace(&db, "worker", Stop::WriterBusy).unwrap());
+            change(&db, "worker", json!({"phase":"settled","reconcile":null,"outcome":null})).unwrap();
+        }
+        assert!(replace(&db, "worker", Stop::WriterBusy).unwrap());
+        assert!(!active(&db, "worker", 1).unwrap());
+        let (queued, worker) = state(&db);
+        assert_eq!(queued, "queued");
+        assert_eq!(worker["fresh_thread"], true);
+        assert_eq!(worker["retired_session"], "old-thread");
+        recover_after_restart(&db).unwrap();
+        let mut settings = json!({"worker":worker});
+        assert_eq!(begin(&db, "worker", &mut settings).unwrap(), 2);
+        db.execute("UPDATE calls SET state='running' WHERE id='worker'", []).unwrap();
+        assert!(!active(&db, "worker", 1).unwrap());
+        assert!(active(&db, "worker", 2).unwrap());
+        assert_eq!(checkpoint(&db, "worker").unwrap(), json!([
+            {"id":"check","tool":"case.check.v1","state":"succeeded"},
+            {"id":"patch","tool":"artifact.put.v1","state":"succeeded"}
+        ]));
+        assert!(!replace(&db, "worker", Stop::WriterBusy).unwrap());
+        assert!(!fresh_thread_after_contention(&db, "worker").unwrap());
     }
 
     #[test]

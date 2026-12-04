@@ -18,6 +18,7 @@ _CATEGORIES = (
     ("assignment_usage", "SELECT * FROM assignment_usage ORDER BY assignment", ("assignment",), 30),
     ("office_usage", "SELECT * FROM office_usage ORDER BY day", ("day",), 30),
     ("allowance_extensions", "SELECT * FROM allowance_extensions ORDER BY assignment,request", ("assignment","request"), 30),
+    ("allowance_pauses", "SELECT * FROM allowance_pauses ORDER BY id", ("id",), 43),
     ("production_eligibility", "SELECT * FROM production_eligibility ORDER BY issue", ("issue",), 31),
     ("production_batches", "SELECT * FROM production_batches ORDER BY id", ("id",), 31),
     ("dispatch_origins", "SELECT * FROM dispatch_origins ORDER BY dispatcher,receiver,tool", ("dispatcher","receiver","tool"), 29),
@@ -374,6 +375,22 @@ def _upgrade_owner_scope_notice(old: dict) -> dict:
     return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
 
 
+def _upgrade_allowance_notice(old: dict) -> dict:
+    definition = json.loads(old["definition"])
+    schema = definition.get("input_schema", {})
+    properties = schema.get("properties", {})
+    base = ["issue", "notice", "enrollment"]
+    desktop = old["id"] == "flow.owner-scope-notice.v1"
+    required = base if desktop else ["issue", "gate", "notice", "question", "role", "enrollment", "decisions"]
+    if (definition.get("protocol") != "receiver-json.v1" or schema.get("required") != required
+            or schema.get("additionalProperties") is not False or len(properties) != (13 if desktop else 8)
+            or not isinstance(properties.get("evidence"), dict) or "allowance" in properties):
+        return old
+    schema["properties"] = dict(sorted({**properties, "allowance":{"type":"object"}}.items()))
+    schema["required"] = base
+    return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
+
+
 def _upgrade_managed_job_open(old: dict) -> dict:
     definition = json.loads(old["definition"])
     prior = {
@@ -476,6 +493,11 @@ def verify_continuity(before: dict, after: dict, patch: dict | None = None) -> N
                     and any(row["receiver"] == _OWNER_SCOPE_RECEIVERS[key[0]] and row["tool"] == key[0]
                             for row in before["records"]["receiver_operations"])):
                 old = _upgrade_owner_scope_notice(old)
+            if (not patched_tool and category == "tools" and start < 43 <= end
+                    and key[0] in _OWNER_SCOPE_RECEIVERS
+                    and any(row["receiver"] == _OWNER_SCOPE_RECEIVERS[key[0]] and row["tool"] == key[0]
+                            for row in before["records"]["receiver_operations"])):
+                old = _upgrade_allowance_notice(old)
             if key not in new_rows:
                 raise ValueError(f"missing historical record in {category}: {key!r}")
             new = new_rows[key]

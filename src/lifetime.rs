@@ -55,13 +55,16 @@ pub fn deadline(
 pub struct Cancel {
     #[serde(default)]
     linked: bool,
+    pause: Option<String>,
 }
 
 pub(crate) fn cancel(db: &Connection, id: &str, linked: bool) -> rusqlite::Result<()> {
     db.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation=?1 OR (?2 AND invocation IN(
         SELECT child FROM tool_set_dependencies WHERE parent=?1 UNION SELECT invocation FROM assignment_calls WHERE assignment=?1))",params![id,linked])?;
-    db.execute("UPDATE calls SET state='cancelled',detail='Cancelled before dispatch' WHERE state IN('queued','remote-queued') AND id IN(
-        SELECT invocation FROM call_lifetimes WHERE cancel_requested=1)",[])?;
+    db.execute("UPDATE calls SET state='cancelled',detail=CASE WHEN state='allowance-paused'
+                  THEN 'Assignment cancelled while paused for an allowance' ELSE 'Cancelled before dispatch' END
+                WHERE state IN('queued','remote-queued','allowance-paused') AND id IN(
+                  SELECT invocation FROM call_lifetimes WHERE cancel_requested=1)",[])?;
     Ok(())
 }
 pub async fn cancel_call(
@@ -78,16 +81,39 @@ pub async fn cancel_call(
     let receipt = store::receipt(&tx, &id)
         .map_err(internal)?
         .ok_or_else(forbidden)?;
-    if !actor
-        .job(
-            &tx,
-            receipt.job.as_ref().map(|j| j.id.as_str()).unwrap_or(""),
-        )
-        .map_err(internal)?
-    {
+    let origin_job: Option<String> = tx.query_row(
+        "SELECT origin.job FROM occurrences o JOIN calls origin ON origin.id=o.issue WHERE o.id=?",
+        [&id], |row| row.get(0),
+    ).optional().map_err(internal)?;
+    let pause = if req.pause.is_some() || matches!(receipt.state.as_str(), "allowance-paused" | "cancelled") {
+        crate::allowances::latest_pause(&tx, &id).map_err(internal)?
+    } else {
+        None
+    };
+    let allowance_decision = req.pause.is_some() || receipt.state == "allowance-paused" || pause.is_some();
+    let assignment_job = receipt.job.as_ref().map(|j| j.id.as_str()).unwrap_or("");
+    let owner_job = if allowance_decision {
+        if origin_job.is_some() && !matches!(actor, Actor::Participant(_)) {
+            return Err(forbidden());
+        }
+        origin_job.as_deref().unwrap_or(assignment_job)
+    } else {
+        assignment_job
+    };
+    if !actor.job(&tx, owner_job).map_err(internal)? {
         return Err(forbidden());
     }
+    if let Some(expected) = req.pause {
+        if pause.as_deref() != Some(expected.as_str())
+            || !matches!(receipt.state.as_str(), "allowance-paused" | "cancelled")
+        {
+            return Err((StatusCode::CONFLICT, "allowance pause has changed".into()));
+        }
+    }
     cancel(&tx, &id, req.linked).map_err(internal)?;
+    if receipt.state == "allowance-paused" {
+        crate::provision_wake::assignment_settled(&tx, &id);
+    }
     let receipt = store::receipt(&tx, &id)
         .map_err(internal)?
         .ok_or_else(forbidden)?;
@@ -122,6 +148,22 @@ pub async fn cancel_job(
         || crate::jobs::lookup(&tx, &id).map_err(internal)?.is_none()
     {
         return Err(forbidden());
+    }
+    if matches!(actor, Actor::Participant(_)) {
+        // A role participant owns the work job, but only the originating case
+        // owner can cancel its paused occurrence. Job cancellation must not
+        // provide a second route around that decision.
+        let mut origins = tx.prepare(
+            "SELECT DISTINCT origin.job FROM occurrences o JOIN calls c ON c.id=o.id
+             JOIN calls origin ON origin.id=o.issue
+             WHERE c.job=? AND c.state='allowance-paused' AND origin.job<>c.job",
+        ).map_err(internal)?;
+        let jobs = origins.query_map([&id], |row| row.get::<_, String>(0)).map_err(internal)?;
+        for job in jobs {
+            if !actor.job(&tx, &job.map_err(internal)?).map_err(internal)? {
+                return Err(forbidden());
+            }
+        }
     }
     tx.execute(
         "INSERT OR IGNORE INTO cancelled_jobs VALUES(?,?)",

@@ -21,6 +21,7 @@ SCOPE_SENDER = "flow-disposable-scope-delivery"
 ACCEPTANCE_SENDER = "flow-disposable-acceptance-delivery"
 SCOPE_SUBSCRIPTION = "flow-disposable-scope-notices"
 ACCEPTANCE_SUBSCRIPTION = "flow-disposable-acceptance-notices"
+ALLOWANCE_SUBSCRIPTION = "flow-disposable-allowance-notices"
 
 
 class Inbox:
@@ -33,15 +34,22 @@ class Inbox:
 
     def store(self, job, tool, payload):
         if (job, tool) == (SCOPE_JOB, SCOPE_TOOL):
-            kind, ref, packet_id = "scope", payload["gate"], thread.packet_id
+            if "allowance" in payload:
+                kind, ref = "allowance", thread.allowance_notice(payload)["id"]
+            else:
+                kind, ref = "scope", payload["gate"]
+                if thread.packet_id(payload["issue"], ref) != payload["notice"]:
+                    raise ValueError("callback does not match the enrolled case and destination")
         elif (job, tool) == (ACCEPTANCE_JOB, ACCEPTANCE_TOOL):
-            kind, ref, packet_id = "acceptance", payload["report"], thread.acceptance_packet_id
+            kind, ref = "acceptance", payload["report"]
+            if thread.acceptance_packet_id(payload["issue"], ref) != payload["notice"]:
+                raise ValueError("invalid acceptance notice")
         else:
             raise ValueError("callback is outside the enrolled inbox operations")
         binding = thread.verify_enrollment(payload["enrollment"], self.config["public_key"])
         recipient = self.config["binding"]
         if (binding != {**recipient, "job":self.config["fixture_job"], "issue":payload["issue"]}
-                or not thread.core_reference(ref) or packet_id(binding["issue"], ref) != payload["notice"]):
+                or not thread.core_reference(ref)):
             raise ValueError("callback does not match the enrolled case and destination")
         notice = payload["notice"]
         destination = binding["thread"]

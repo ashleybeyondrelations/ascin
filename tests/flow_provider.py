@@ -277,6 +277,7 @@ def emit(**v):
 configured_project = os.environ.get("ASCIN_CODEX_PROJECT_ID", "").strip()
 headless = os.environ.get("ASCIN_CODEX_HEADLESS_WORKERS") == "1"
 busy_mediator = os.environ.get("ASCIN_SCRIPTED_BUSY_MEDIATOR") == "1"
+locked_continuation = os.environ.get("ASCIN_SCRIPTED_LOCKED_CONTINUATION") == "1"
 disconnect_worker = os.environ.get("ASCIN_SCRIPTED_DISCONNECT") == "1"
 rollouts = Path("../fake-provider-turns")
 rollouts.mkdir(exist_ok=True)
@@ -307,7 +308,7 @@ for line in sys.stdin:
             thread_id=p["threadId"]
             assert thread_id.startswith("fixture-") and "projectId" not in p
             assert (released/thread_id).is_file()
-            if busy_mediator and (Path("../busy-threads")/thread_id).is_file():
+            if (busy_mediator or locked_continuation) and (Path("../busy-threads")/thread_id).is_file():
                 emit(id=msg["id"],error={"code":-32000,"message":f"thread {thread_id} already has an active writer"})
                 continue
             if (Path("../archived-threads")/thread_id).is_file():

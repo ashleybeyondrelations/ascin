@@ -227,6 +227,25 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         return Ok(None);
     };
     let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
+    if !value["report_only_halt"].is_null() && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?1)",
+        [value["origin_job"].as_str()], |row| row.get::<_, bool>(0),
+    )? {
+        value["case_cancelled"] = json!(true);
+    }
+    let pauses: String = db.query_row(
+        "SELECT json_group_array(json(snapshot)) FROM (
+             SELECT json_set(snapshot,'$.id',id) AS snapshot FROM allowance_pauses
+             WHERE assignment=? ORDER BY rowid)",
+        [id], |row| row.get(0),
+    )?;
+    if pauses != "[]" {
+        value["allowance_pauses"] = serde_json::from_str(&pauses).expect("SQLite generated JSON");
+    }
+    if value["state"] == "allowance-paused" && crate::allowances::cancelled(db, id)? {
+        value["state"] = json!("cancelled");
+        value["detail"] = json!("Assignment cancelled while paused for an allowance");
+    }
     if value["state"] == "failed" {
         let mut evidence = db.prepare(
             "SELECT c.id,c.tool FROM assignment_calls a JOIN calls c ON c.id=a.invocation
@@ -263,7 +282,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         None
     };
     let awaiting_mediator = mediate_blocked && outcome == Some("blocked") && repeat.is_none();
-    let awaiting_owner = value["continuation"].is_null()
+    let awaiting_owner = value["case_cancelled"] != true && value["continuation"].is_null()
         && (repeat.is_some() || (matches!(outcome, Some("clarification" | "blocked")) && !awaiting_mediator)
             || ((outcome == Some("failed") || compile_failed) && failures >= 2));
     if let Some(repeat) = repeat {
@@ -1080,7 +1099,8 @@ mod repeated_blocker_tests {
              CREATE TABLE occurrences(id TEXT PRIMARY KEY,issue TEXT,dispatcher TEXT,worker TEXT,
                 definition TEXT,report TEXT,request TEXT,parent TEXT);
              CREATE TABLE continuations(parent TEXT,answer TEXT);
-             CREATE TABLE assignments(invocation TEXT PRIMARY KEY,settings TEXT);",
+             CREATE TABLE assignments(invocation TEXT PRIMARY KEY,settings TEXT);
+             CREATE TABLE allowance_pauses(id TEXT PRIMARY KEY,assignment TEXT,snapshot TEXT);",
         ).unwrap();
         for (case, prerequisite, correction, repair, gate) in [
             ("repeat", "stale-base", "refresh-pin", Some("passed"), true),

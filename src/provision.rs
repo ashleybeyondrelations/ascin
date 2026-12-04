@@ -575,14 +575,15 @@ fn execute(
     a: &Assignment,
     state: &Path,
 ) -> Result<Value> {
-    let limits = crate::allowances::limits(&db.lock().unwrap(), &a.id)?;
+    let budget = crate::allowances::Budget::read(&db.lock().unwrap(), &a.id)?;
+    let limits = budget.remaining();
     for (key, reason) in [
         ("seconds", "job time allowance exhausted"),
         ("job_tokens_left", "job token allowance exhausted"),
         ("office_tokens_left", "office token allowance exhausted"),
     ] {
         if limits[key] == 0 {
-            return Ok(json!({"allowance_paused":reason}));
+            return Ok(json!({"allowance_paused":reason,"snapshot":budget.snapshot(reason, None, false)}));
         }
     }
     let cwd = state.join("sessions").join(&a.id);
@@ -666,6 +667,7 @@ fn execute(
         let mut turn = None;
         let mut started = false;
         let mut completed = None;
+        let mut token_pause = None;
         for line in reader.lines() {
             let event: Value = serde_json::from_str(&line?)?;
             let name = event["event"].as_str();
@@ -819,8 +821,9 @@ fn execute(
                             crate::provision_recovery::change(&tx,&a.id,json!({"usage":{(turn):breakdown}}))?;
                         }
                     }
-                    let left = crate::allowances::limits(&tx, &a.id)?;
+                    let budget = crate::allowances::Budget::read(&tx, &a.id)?;
                     tx.commit()?;
+                    let left = budget.remaining();
                     let pause = if left["office_tokens_left"] == 0 {
                         Some("office token allowance exhausted")
                     } else if left["job_tokens_left"] == 0 {
@@ -828,13 +831,26 @@ fn execute(
                     } else {
                         None
                     };
+                    if let Some(reason) = pause {
+                        let snapshot = budget.snapshot(reason, None, false);
+                        // Retain the exhausted UTC window if interruption crosses midnight.
+                        if token_pause.as_ref().map_or(true, |saved: &Value| {
+                            saved["detail"] == reason && saved["reopens_at"] == snapshot["reopens_at"]
+                        }) {
+                            token_pause = Some(snapshot);
+                        }
+                    }
                     send(&mut output, &json!({"pause":pause}))?;
                 }
                 Some("allowance_pause") => {
                     let reason = event["detail"]
                         .as_str()
                         .ok_or("expected allowance reason")?;
-                    return Ok(completed.unwrap_or_else(|| json!({"allowance_paused":reason})));
+                    let snapshot = token_pause.filter(|snapshot| snapshot["detail"] == reason);
+                    return Ok(completed.unwrap_or_else(|| json!({
+                        "allowance_paused":reason, "snapshot":snapshot,
+                        "provider_time_limit":limits["seconds"],
+                    })));
                 }
                 Some("done") if started => {
                     return completed.ok_or_else(|| {
@@ -936,7 +952,9 @@ fn settle_attempt(db: &Connection, a: &Assignment, result: Result<Value>, elapse
             }
             return Ok(());
         }
-        if recovery::fresh_thread_after_contention(db, &a.id)? {
+        if recovery::replace(db, &a.id, Stop::WriterBusy)?
+            || recovery::fresh_thread_after_contention(db, &a.id)?
+        {
             return Ok(());
         }
         recovery::change(db,&a.id,json!({"outcome":{"kind":Stop::WriterBusy,"detail":detail}}))?;
@@ -981,6 +999,13 @@ fn settle_attempt(db: &Connection, a: &Assignment, result: Result<Value>, elapse
             // flag so an allowance extension cannot replay the original turn.
             recovery::change(db,&a.id,json!({"outcome":null}))?;
         }
+        let snapshot = if reply["snapshot"].is_object() {
+            reply["snapshot"].clone()
+        } else {
+            let provider_time = reply["provider_time_limit"].as_i64().map(|limit| (elapsed, limit));
+            crate::allowances::Budget::read(db, &a.id)?.snapshot(reason, provider_time, false)
+        };
+        crate::allowances::record_pause(db, &a.id, &snapshot)?;
         ("allowance-paused",None,Some(reason.to_owned()))
     } else if reply["stop"].is_object() {
         let kind: Stop = serde_json::from_value(reply["stop"]["kind"].clone())?;

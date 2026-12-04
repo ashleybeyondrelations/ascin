@@ -123,6 +123,8 @@ def open_store(path):
             packet TEXT PRIMARY KEY, issue TEXT NOT NULL REFERENCES originating_threads(issue),
             job TEXT NOT NULL, topic TEXT NOT NULL, body TEXT NOT NULL,
             sent INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS active_allowance_pauses(
+            issue TEXT PRIMARY KEY REFERENCES issues(id), body TEXT NOT NULL);
         -- Older Flow versions recorded a Core-approved decision only in its first handoff.
         INSERT OR IGNORE INTO case_decisions
             SELECT issue,json_extract(input,'$.parent'),position,
@@ -430,6 +432,11 @@ class Flow:
             "SELECT gate,packet FROM originating_thread_notices WHERE issue=? ORDER BY rowid", (issue["id"],))]
         if notices:
             status["owner_scope_notices"] = notices
+        if issue["state"] == "waiting":
+            pause = self.db.execute("SELECT body FROM active_allowance_pauses WHERE issue=?",
+                                    (issue["id"],)).fetchone()
+            if pause:
+                status["allowance_pause"] = json.loads(pause["body"])
         settled = [step["receipt"] for step in steps if step["receipt"] and step["position"] < issue["position"]]
         if scope := applied_scope(settled):
             status["applied_scope"] = scope
@@ -639,13 +646,53 @@ class Flow:
         self.enqueue_owner_notice(issue, self.acceptance_job, thread.ACCEPTANCE_TOPIC,
                                   thread.acceptance_packet_id(issue, report), fields)
 
+    def sync_allowance_pause(self, issue, assignment, receipt):
+        pauses = receipt.get("allowance_pauses", [])
+        paused = receipt["state"] == "allowance-paused"
+        if not pauses and paused:
+            # Older Coordinators expose only the reason. Preserve that information
+            # and the old decision paths without inventing a counter or UTC date.
+            reason = receipt["detail"]
+            kinds = {"provider time":"provider-time", "job time":"job-time",
+                     "job token":"job-token", "office token":"office-token"}
+            kind = next((kind for prefix, kind in kinds.items() if reason.startswith(prefix)), "unknown")
+            pauses = [{"id":"legacy-" + digest([assignment, reason])[:40], "kind":kind, "detail":reason}]
+        if not pauses and issue["state"] != "waiting":
+            return False
+
+        with self.db:
+            current = None
+            for pause in pauses:
+                role = receipt["role"]
+                current = {**pause, "assignment":assignment, "role":role,
+                           "decisions":thread.allowance_decisions(assignment, pause["id"])}
+                if self.thread_delivery:
+                    packet = thread.allowance_packet_id(issue["id"], assignment, pause["id"])
+                    allowance = {key:value for key,value in current.items() if key != "role"}
+                    self.enqueue_owner_notice(issue["id"], self.thread_job, thread.ALLOWANCE_TOPIC, packet,
+                                              {"role":role, "allowance":allowance})
+            if paused:
+                self.db.execute("INSERT INTO active_allowance_pauses VALUES(?,?) "
+                                "ON CONFLICT(issue) DO UPDATE SET body=excluded.body",
+                                (issue["id"], encode(current)))
+                self.db.execute("UPDATE issues SET state='waiting',detail=? WHERE id=?",
+                                (f"{current['detail']}; continue assignment {assignment}", issue["id"]))
+                return True
+            prior = self.db.execute("DELETE FROM active_allowance_pauses WHERE issue=?", (issue["id"],))
+            if receipt["state"] == "cancelled" and (pauses or prior.rowcount):
+                self.db.execute("UPDATE issues SET state='cancelled',detail=? WHERE id=?",
+                                (receipt.get("detail") or "Allowance pause cancelled by the owner", issue["id"]))
+                return True
+        return False
+
     def publish_owner_notice(self):
         routes = {thread.TOPIC:(self.thread_job, self.thread_delivery),
+                  thread.ALLOWANCE_TOPIC:(self.thread_job, self.thread_delivery),
                   thread.ACCEPTANCE_TOPIC:(self.acceptance_job, self.acceptance_delivery)}
         pending = self.db.execute(
             "SELECT * FROM originating_thread_outbox WHERE sent=0 "
-            "AND ((topic=? AND job=?) OR (topic=? AND job=?)) ORDER BY attempts,rowid LIMIT 1",
-            (thread.TOPIC, self.thread_job if self.thread_delivery else None,
+            "AND ((topic IN (?,?) AND job=?) OR (topic=? AND job=?)) ORDER BY attempts,rowid LIMIT 1",
+            (thread.TOPIC, thread.ALLOWANCE_TOPIC, self.thread_job if self.thread_delivery else None,
              thread.ACCEPTANCE_TOPIC, self.acceptance_job if self.acceptance_delivery else None)).fetchone()
         if not pending:
             return
@@ -1155,6 +1202,11 @@ class Flow:
         if previous.get("report_only_halt") and previous["id"] == issue["parent"]:
             # The owner can record a disposition. Core keeps the stopped operation paused.
             receipt = self.core.call("GET", "/occurrences/" + issue["parent"])
+            if receipt.get("case_cancelled"):
+                with self.db:
+                    self.db.execute("UPDATE issues SET state='cancelled',detail=? WHERE id=?",
+                                    ("Case cancelled by the owner", issue["id"]))
+                return
             if receipt["awaiting_owner"]:
                 return
             with self.db:
@@ -1521,10 +1573,7 @@ class Flow:
             if spec.get("route_overrides"):
                 with self.db:
                     routes.admitted(self.db, issue, ident, receipt)
-            if receipt["state"] == "allowance-paused":
-                with self.db:
-                    self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",
-                        (receipt["detail"] + "; continue assignment " + ident, issue["id"]))
+            if self.sync_allowance_pause(issue, ident, receipt):
                 return
             if receipt["state"] in ("queued","running"):
                 recovery_detail = receipt.get("detail") if receipt["state"] == "queued" else None
