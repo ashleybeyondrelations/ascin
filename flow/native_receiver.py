@@ -1,6 +1,6 @@
 """Deliver signed Ascin releases and verify the installed API through an enrolled receiver."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -10,6 +10,7 @@ import sqlite3
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -913,7 +914,7 @@ class NativeTargets:
                     if recovery is not None:
                         recovery["phase"] = "flow-activation"
                     result["flow_runtime"] = self.runtime(host, state["hub"]).install(
-                        signed["transaction_id"], flow_component, state["generation"])
+                        signed["transaction_id"], flow_component, state["generation"], work["id"])
                 if registry := recipe.get("disposable_registry"):
                     result["utility_enrollment"] = self.registry(host, control, state, registry)
                 enrollment = self.disposable.installed_reads.get(installed.MANAGED_HINTS)
@@ -1632,6 +1633,34 @@ def cycle(db, receiver, targets, after=None):
     return after
 
 
+@contextmanager
+def receiver_heartbeat(receiver, site, interval=20):
+    """Keep the connector binding healthy while a release check or install blocks."""
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def publish_health():
+        while not stop.is_set():
+            delay = interval
+            try:
+                for binding in receiver.call("GET", "/connectors"):
+                    if not binding["revoked"] and binding["spec"]["expected_site"] == site:
+                        receiver.call("PUT", f"/connectors/{binding['revision']}/health",
+                                      {"connected": True, "reported_site": site})
+                ready.set()
+            except (URLError, ConnectionError, TimeoutError):
+                delay = 1
+            stop.wait(delay)
+
+    thread = threading.Thread(target=publish_health, name="receiver-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield ready
+    finally:
+        stop.set()
+        thread.join(timeout=11)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core")
@@ -1693,30 +1722,23 @@ def main():
             targets.batch.observations = ProductionObservations(db)
         if args.handoff_rehearsal_owner:
             targets.rehearsal = rehearsal.ReceiverRehearsal(core, db, identifier(args.handoff_rehearsal_owner))
-        health_at=0
-        after=None
-        while True:
-            try:
-                if time.monotonic()>=health_at:
-                    try:
-                        bindings = receiver.call("GET","/connectors")
-                    except HTTPError as error:
-                        if not rehearsal_setup or error.code not in (401,403):
-                            raise
-                        time.sleep(1)
-                        continue
-                    for binding in bindings:
-                        if not binding["revoked"] and binding["spec"]["expected_site"]==args.receiver:
-                            receiver.call("PUT",f"/connectors/{binding['revision']}/health",
-                                          {"connected":True,"reported_site":args.receiver})
-                    targets.reclaim_cancelled()
-                    if targets.batch and targets.batch.side == "production":
-                        targets.batch.observations.reclaim(core)
-                    health_at=time.monotonic()+20
-                after = cycle(db,receiver,targets,after)
-            except (URLError,ConnectionError,FileNotFoundError,TimeoutError,subprocess.TimeoutExpired):
-                time.sleep(2)
-            time.sleep(.25)
+        # Give the heartbeat its own HTTP client. SQLite and target recovery
+        # stay on the single dispatch thread so installations never overlap.
+        with receiver_heartbeat(Client(receiver.url, receiver.token), args.receiver) as ready:
+            ready.wait()
+            after = None
+            reclaim_at = 0
+            while True:
+                try:
+                    if time.monotonic() >= reclaim_at:
+                        targets.reclaim_cancelled()
+                        if targets.batch and targets.batch.side == "production":
+                            targets.batch.observations.reclaim(core)
+                        reclaim_at = time.monotonic() + 20
+                    after = cycle(db, receiver, targets, after)
+                except (URLError, ConnectionError, FileNotFoundError, TimeoutError, subprocess.TimeoutExpired):
+                    time.sleep(2)
+                time.sleep(.25)
 
 
 if __name__=="__main__":

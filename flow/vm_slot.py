@@ -83,8 +83,11 @@ class Target:
     def stage(self, repository, commit):
         return self.rpc("stage",commit)
 
-    def install(self, request, component, generation):
-        return self.rpc("install",request,component,generation)
+    def install(self, request, component, generation, attempt=None):
+        args=(request,component,generation)
+        if attempt is not None:
+            args=(*args,attempt)
+        return self.rpc("install",*args)
 
     def observe(self, component, generation):
         return self.rpc("observe",component,generation)

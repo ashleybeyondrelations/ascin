@@ -78,7 +78,10 @@ def exercise(config, template, work, releases):
         return current.vm(slot)
     with ThreadPoolExecutor(max_workers=2) as threads:
         a,b=threads.map(install,[0,1])
-    assert a["hub"]!=b["hub"] and a["artifact"]!=b["artifact"]
+    assert a["hub"]!=b["hub"] and a["disposable_vm"]["instance"]!=b["disposable_vm"]["instance"]
+    assert a["commit"]!=b["commit"]
+    assert (a["artifact"],a["component"]["serving"]["component"]) != (
+        b["artifact"],b["component"]["serving"]["component"])
     try:
         pool().reserve(cases[2],a["publication"])
     except CapacityUnavailable:

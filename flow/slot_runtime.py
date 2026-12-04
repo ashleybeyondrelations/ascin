@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import tempfile
 
-from runtime_install import Installer, Service, atomic_record, package, read
+from runtime_install import Installer, Service, atomic_record, digest, encode, package, read
 
 
 class SlotService(Service):
@@ -80,7 +80,20 @@ class SlotRuntime:
             atomic_record(binding, component)
         return component
 
-    def install(self, request, component, generation):
+    def activation_request(self, transaction, attempt):
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}",transaction):
+            raise ValueError("invalid disposable Core transaction")
+        if attempt is None:
+            return transaction
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}",attempt):
+            raise ValueError("invalid disposable deployment attempt")
+        legacy=self.root/("activation-"+transaction+".json")
+        if legacy.is_file() and read(legacy)["phase"] != "rolled-back":
+            return transaction
+        return "case-flow-"+digest(encode([transaction,attempt]))[:40]
+
+    def install(self, request, component, generation, attempt=None):
+        request=self.activation_request(request,attempt)
         installer = Installer(self.root, self.service.unit, self.hub, self.service)
         try:
             installer.activate(request, component["sha256"], generation, fresh=True)

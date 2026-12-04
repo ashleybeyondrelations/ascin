@@ -124,6 +124,21 @@ class Lifecycle(unittest.TestCase):
         with patch.object(Guest,"systemd",return_value={"LoadState":"not-found"}):
             self.assertEqual(pool.release("case-a",CASES["case-a"]),reset)
 
+    def test_new_deploy_retry_can_follow_rolled_back_flow_without_reopening_the_old_attempt(self):
+        from runtime_install import atomic_record
+        from slot_runtime import SlotRuntime
+        slot=SlotRuntime(self.pool_root/("case-"+"a"*36),"fixture-hub")
+        slot.root.mkdir(parents=True)
+        first=slot.activation_request("signed-core","deploy-one")
+        self.assertEqual(first,slot.activation_request("signed-core","deploy-one"))
+        atomic_record(slot.root/("activation-"+first+".json"),{"phase":"rolled-back"})
+        self.assertNotEqual(first,slot.activation_request("signed-core","deploy-two"))
+        legacy=slot.root/"activation-signed-core.json"
+        atomic_record(legacy,{"phase":"switching"})
+        self.assertEqual(slot.activation_request("signed-core","deploy-two"),"signed-core")
+        atomic_record(legacy,{"phase":"rolled-back"})
+        self.assertNotEqual(slot.activation_request("signed-core","deploy-two"),"signed-core")
+
     def start(self, host, issue):
         cfg = read(host/"host.json")
         (host/"scratch").mkdir()
