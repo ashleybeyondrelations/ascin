@@ -174,6 +174,7 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/notice_delivery.py",
         "tests/compact_context.py",
         "tests/case_record_migration.py",
+        "tests/flow_provider_denial.py",
     ] {
         let status = Command::new("python3")
             .args(["-B", script])
