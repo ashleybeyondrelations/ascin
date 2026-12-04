@@ -467,7 +467,9 @@ for line in sys.stdin:
                     and step[0] == "case_route_v1" and receipt["state"] == "failed")
                 or (os.environ.get("ASCIN_TEST_COMPOSITION_REPAIR") == "1" and context["stage"] == "repair"
                     and receipt["state"] == "failed" and step[0] == "receipt_inspect_v1")
-                or (context["stage"] == "Deployer" and count == 100 and receipt["state"] == "failed")
+                or (context["stage"] == "Deployer" and step == (
+                    "receipt_inspect_v1", {"invocation":"manual-observe"})
+                    and receipt["state"] == "failed" and "outside job authority" in receipt.get("detail", ""))
                 or (context.get("unexpected_halt", {}).get("kind") == "provider"
                     and receipt["state"] == "failed")), receipt
         if pause_after_artifact and step[0] == "artifact_put_v1":
