@@ -1352,8 +1352,9 @@ class Flow:
                             "publication":deployed["observed"]["publication_receipt"],
                             "artifact_sha256":deployed["observed"]["artifact_sha256"], "deployment":deployed["id"],
                             "acceptance":result["report_id"], "released":True, "baseline":"empty"}
-                if deployed["observed"].get("flow_runtime"):
-                    expected["flow_runtime"] = deployed["observed"]["flow_runtime"]
+                for field in ("flow_runtime", "disposable_vm"):
+                    if field in deployed["observed"]:
+                        expected[field] = deployed["observed"][field]
                 if receipt["state"] != "succeeded" or any(reset.get(key) != value for key, value in expected.items()):
                     self.block(issue, "Disposable reset requires reconciliation: " + release)
                     return
@@ -1635,9 +1636,10 @@ class Flow:
             if observed.get("fresh_target"):
                 context["installed_verification"]["deployed"]["fresh_target"] = deployed["fresh_target"]
                 context["installed_verification"]["result"]["fresh_target"] = observed["fresh_target"]
-                if deployed.get("flow_runtime"):
-                    context["installed_verification"]["deployed"]["flow_runtime"] = deployed["flow_runtime"]
-                    context["installed_verification"]["result"]["flow_runtime"] = observed["flow_runtime"]
+                for field in ("flow_runtime", "disposable_vm"):
+                    if field in deployed:
+                        context["installed_verification"]["deployed"][field] = deployed[field]
+                        context["installed_verification"]["result"][field] = observed[field]
                 readiness = next((entry["disposable_utility_readiness"] for entry in reversed(history)
                                   if entry.get("disposable_utility_readiness")), None)
                 if readiness:

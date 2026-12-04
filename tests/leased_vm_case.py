@@ -192,15 +192,16 @@ def evidence(root, issue):
                for export in accept["exports"])
     assert selected["fresh_target"] and selected["flow_runtime"]
     assert selected["installed_checks"]["issue"] == issue
-    for field in ("commit","artifact_sha256","fresh_target","flow_runtime","generation","target_hub"):
+    for field in ("commit","artifact_sha256","fresh_target","flow_runtime","disposable_vm","generation","target_hub"):
         assert selected[field] == observed[field], field
     reset = json.loads((root/"slots"/(selected["fresh_target"]+".release.json")).read_text())
     assert reset["released"] and reset["baseline"]=="empty" and reset["issue"]==issue
+    assert reset["instance"] == selected["disposable_vm"]
     assert not (root/"vm-state"/selected["fresh_target"]).exists()
     return {"issue":issue,"deploy":deploy["id"],"verify":verify["id"],"acceptance":accept["report_id"],
             "probe":observed["probe_result"],"slot":reset["slot"],"commit":selected["commit"],
             "artifact_sha256":selected["artifact_sha256"],"flow_runtime":selected["flow_runtime"],
-            "batch_assertions_due":ASSERTIONS,"placement":records["Batcher"]["placement"]}
+            "disposable_vm":selected["disposable_vm"], "batch_assertions_due":ASSERTIONS,"placement":records["Batcher"]["placement"]}
 
 
 def run_combined(root, core, issue, timeout):

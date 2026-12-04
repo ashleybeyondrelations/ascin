@@ -493,6 +493,30 @@ class InstalledChecks(unittest.TestCase):
         self.flow.advance(self.current())
         self.assertEqual(self.current()["state"], "eligible")
 
+    def test_verify_requires_the_vm_instance_named_by_deployment(self):
+        self.advance_to("Acceptor")
+        work = self.work["maintenance.observe.v1"]
+        result = self.receipts[work["id"]]["result"]
+        deployment = self.receipts[work["input"]["deployment_receipt"]]["result"]
+        identity = {"image_sha256":"d"*64, "instance":"vm-one"}
+        deployed = {**deployment, "disposable_vm":identity}
+        observed = {**result, "disposable_vm":identity}
+        checks = deployment["installed_checks"]
+        self.assertTrue(installed.operation_match(observed, deployed, checks))
+        self.assertFalse(installed.operation_match(result, deployed, checks))
+        foreign = {**identity, "instance":"vm-two"}
+        self.assertFalse(installed.operation_match({**observed,"disposable_vm":foreign}, deployed, checks))
+
+        guest = SimpleNamespace(verify_instance=lambda:identity, rpc=lambda *args:{"serving":True})
+        with patch.object(self.targets, "vm", return_value=guest):
+            self.assertEqual(native.NativeTargets.inspect(self.targets, None, deployed), (guest, {"serving":True}))
+            for receipt in ({"fresh_target":"slot"}, {**deployed,"disposable_vm":foreign}):
+                with self.assertRaisesRegex(ValueError, "different VM instance"):
+                    native.NativeTargets.inspect(self.targets, None, receipt)
+        with patch.object(self.targets, "vm", return_value=None):
+            with self.assertRaisesRegex(ValueError, "original VM reservation"):
+                native.NativeTargets.inspect(self.targets, None, deployed)
+
     def enable_manifest_history_fixture(self):
         self.targets.disposable.installed_reads[installed.MANIFEST_HISTORY] = {"prepare": True}
         self.recipe_steps = [

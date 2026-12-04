@@ -638,9 +638,12 @@ class NativeTargets:
 
     def inspect(self, host, expected):
         if guest := self.vm(host):
-            if expected.get("disposable_vm") and expected["disposable_vm"] != guest.verify_instance():
+            if (("disposable_vm" in expected or expected.get("fresh_target"))
+                    and expected.get("disposable_vm") != guest.verify_instance()):
                 raise ValueError("installed evidence belongs to a different VM instance")
             return guest, guest.rpc("inspect", expected)
+        if expected.get("disposable_vm"):
+            raise ValueError("installed evidence requires its original VM reservation")
         config = read(host/"host.json")
         api = Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
         state = api.call("GET","/hub")
@@ -885,6 +888,8 @@ class NativeTargets:
                 "publication_receipt":publication_id}
         if recovery is not None:
             recovery["phase"] = "observation"
+        if guest := self.vm(host):
+            result["disposable_vm"] = guest.verify_instance()
         control, state=self.inspect(host,result)
         if "drain_seconds" in signed:
             transaction=read(host/"journal.json")["transactions"][signed["transaction_id"]]
@@ -1474,7 +1479,8 @@ class NativeTargets:
                     and proof.get("installed_checks") == checks and proof.get("passed") is True
                     and all(proof.get(field) == deployment[field] for field in (
                         "fresh_target", "artifact_sha256", "publication_receipt", "commit", "generation", "target_hub"))
-                    and proof.get("flow_runtime") == deployment.get("flow_runtime")):
+                    and proof.get("flow_runtime") == deployment.get("flow_runtime")
+                    and proof.get("disposable_vm") == deployment.get("disposable_vm")):
                 verified = True
                 break
         if not verified:

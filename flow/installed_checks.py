@@ -399,6 +399,7 @@ def operation_match(result, deployment, checks):
         return False
     return (result.get("installed_checks") == checks
             and result.get("flow_runtime") == deployment.get("flow_runtime") and flow_runtime_matches(deployment)
+            and result.get("disposable_vm") == deployment.get("disposable_vm")
             and all(result.get(k) is not None and result[k] == deployment.get(k)
                     for k in ("commit", "generation", "release", "artifact_sha256", "publication_receipt",
                               "target_hub"))
