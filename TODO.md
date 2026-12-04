@@ -94,6 +94,10 @@ Batcher originally placed managed hints in a separate draft after flagging a pot
 
 ## Operational follow-ups
 
+- [ ] Plan a dedicated permissioned logical-case data store and separate it from Flow-owned state, shared role context, handoff envelopes and scratch. [P3-08.8.4](IMPLEMENTATION-BRIEFS.md#p3-0884-separate-case-records-flow-state-role-context-and-compact-handoffs). Runtime evidence is already durable, but current writable scratch is work-job scoped; general case-record tools remain to implement. Draft only; not submitted with the current two-member batch.
+
+- [ ] Automatically archive settled case workers after individual Test Acceptance and settled batch workers after Batch Test Acceptance, with durable cleanup receipts and protected active/recovery sessions. [P3-05A.3a](IMPLEMENTATION-BRIEFS.md#p3-05a3a-archive-settled-workers-after-individual-and-batch-acceptance). Drafted separately from the current two-member batch. Immediate cleanup archived twelve inactive workers; current run sessions remain available.
+
 - [ ] Have Tester author the batch acceptance plan in its first report, using Mediator only when criteria remain unclear; apply the same schema validation to both paths. [P3-08.8.2](IMPLEMENTATION-BRIEFS.md#p3-0882-have-tester-author-batch-plans-with-mediator-fallback)
 
 - [ ] Deliver token and time pause notices to the registered owner interface and prove Continue and Cancel on both paths. [P3-08.3.1](IMPLEMENTATION-BRIEFS.md#p3-0831-deliver-callbacks-for-token-and-time-pauses)
