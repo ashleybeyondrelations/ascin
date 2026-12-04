@@ -95,6 +95,35 @@ class Lifecycle(unittest.TestCase):
         config = {"root":self.pool_root, "approval_key":self.key, "ports":self.ports}
         return disposable.Pool(config, self.template, self.prod, self.root)
 
+    def test_vm_reset_rejects_changed_identity_and_recovers_after_directory_removal(self):
+        from disposable_vm import Guest
+        from runtime_install import atomic_record
+        vm_root=self.root/"guests"
+        vm_root.mkdir(mode=0o700)
+        image=self.root/"image"
+        image.write_bytes(b"image")
+        vm={"root":str(vm_root),"image":str(image),"image_sha256":sha256(b"image").hexdigest()}
+        config={"root":self.pool_root,"approval_key":self.key,"ports":self.ports,"vm":vm}
+        pool=disposable.Pool(config,self.template,self.prod,self.root)
+        host=pool.reserve("case-a",CASES["case-a"])
+        target=pool.vm(host)
+        target.guest.folder.mkdir()
+        identity={"instance":"first","image_sha256":vm["image_sha256"]}
+        atomic_record(host/"vm-instance.json",identity)
+        atomic_record(target.guest.folder/"vm.json",{**identity,"instance":"other","port":34567})
+        with self.assertRaisesRegex(ValueError,"identity has changed"):
+            pool.release("case-a",CASES["case-a"])
+        self.assertTrue(target.guest.folder.exists())
+        atomic_record(target.guest.folder/"vm.json",{**identity,"port":45678})
+        with patch.object(Guest,"systemd",return_value={"LoadState":"not-found"}):
+            reset=pool.release("case-a",CASES["case-a"])
+        self.assertEqual(reset["instance"],identity)
+        self.assertFalse(host.exists())
+        self.assertFalse(target.guest.folder.exists())
+        atomic_record(pool.release_record(host.name),{**reset,"released":False})
+        with patch.object(Guest,"systemd",return_value={"LoadState":"not-found"}):
+            self.assertEqual(pool.release("case-a",CASES["case-a"]),reset)
+
     def start(self, host, issue):
         cfg = read(host/"host.json")
         (host/"scratch").mkdir()

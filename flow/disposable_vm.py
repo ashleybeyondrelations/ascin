@@ -77,6 +77,9 @@ class Guest:
         # QEMU selects an available forwarding port at bind time. Read it from
         # the guest's private QMP socket so concurrent guests cannot collide.
         cfg = self.config
+        with self.image.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != cfg["image_sha256"]:
+                raise ValueError("disposable VM base image digest differs")
         accel = cfg.get("accel", "kvm")
         if accel not in ("kvm", "tcg"):
             raise ValueError("unsupported QEMU accelerator")
@@ -141,9 +144,6 @@ class Guest:
 
     def initialize(self):
         cfg = self.config
-        with self.image.open("rb") as stream:
-            if hashlib.file_digest(stream,"sha256").hexdigest() != cfg["image_sha256"]:
-                raise ValueError("disposable VM base image digest differs")
         img=cfg.get("qemu_img","qemu-img")
         info=json.loads(subprocess.check_output([img,"info","--output=json",self.image],timeout=20))
         if info["format"] != "qcow2" or info.get("backing-filename") or info.get("encrypted"):
