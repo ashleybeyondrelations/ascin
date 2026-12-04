@@ -33,6 +33,17 @@ STEPS = [
 ]
 
 
+def retained_context(body):
+    """Read the complete assignment retained for receipt.inspect.v1 overflow access."""
+    inline = json.loads(body["instructions"])
+    if inline.get("handoff_overflow"):
+        context = body["handoff_overflow"]
+        assert context["stage"] == inline["stage"]
+        assert context["issue"] == inline["issue"]
+        return context
+    return inline
+
+
 def ref(ident, content):
     data = content.encode()
     return {"invocation": ident, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
@@ -283,7 +294,7 @@ class InstalledChecks(unittest.TestCase):
             if self.omit_required_check:
                 exports.pop(0)
         if stage == "Acceptor":
-            observed = context["installed_verification"]["result"]
+            observed = retained_context(body)["installed_verification"]["result"]
             self.assertEqual(observed["generation"], 9)
             self.assertEqual(observed["release"], "release-new")
             self.assertEqual(observed["artifact_sha256"], ARTIFACT)
@@ -452,7 +463,7 @@ class InstalledChecks(unittest.TestCase):
                                   program_requirements_sha256=hashlib.sha256(encode(requirements).encode()).hexdigest())
                 result["report"]["detail"] = encode(report)
             if stage == "Acceptor":
-                proof = context["installed_verification"]["result"]["probe_result"]
+                proof = retained_context(body)["installed_verification"]["result"]["probe_result"]
                 result["exports"] = [entry("proof-read","artifact.read.v1",
                     {"reference":proof, "content":self.contents[proof["invocation"]]})]
             self.save("work-"+ident,result["report_id"],"case.report.v1",result["report"])

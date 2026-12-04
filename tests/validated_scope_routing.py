@@ -94,6 +94,19 @@ class Routing(unittest.TestCase):
         expected = gate["binding"]
         self.core.receipts[expected["gate"]]["continuation"] = encode({**(binding or expected), "choice": choice})
 
+    def test_restart_still_recovers_parent_bound_legacy_decision(self):
+        legacy = {"parent":"legacy-gate", "instructions":encode({"owner_decision":"Continue legacy work"})}
+        self.db.execute("UPDATE steps SET input=? WHERE issue=? AND position=0", (encode(legacy), ISSUE))
+        self.db.commit()
+        self.restart()
+        expected = [
+            {"parent":"earlier-gate", "decision":"Retain review"},
+            {"parent":"legacy-gate", "decision":"Continue legacy work"},
+        ]
+        self.assertEqual(self.flow.case_decisions(ISSUE), expected)
+        self.restart()
+        self.assertEqual(self.flow.case_decisions(ISSUE), expected)
+
     def test_delegated_verification_uses_dispatch_contract_and_review(self):
         status = self.advance(PROPOSAL)
         self.assertEqual((status["state"], status["stage"]), ("running", "Tester"))
@@ -132,6 +145,8 @@ class Routing(unittest.TestCase):
         self.assertEqual(settled["applied_scope"]["outstanding_checks"], OWNER_PROPOSAL["outstanding_checks"])
         self.flow.advance(waiting_snapshot)
         self.assertEqual(len(settled["case_sources"]["owner_decisions"]), 2)
+        self.assertEqual({decision["parent"] for decision in settled["case_sources"]["owner_decisions"]},
+                         {"earlier-gate", gate["binding"]["gate"]})
         self.assertEqual(self.db.execute("SELECT count(*) FROM case_decisions").fetchone()[0], 2)
         self.restart()
         tester_snapshot = self.issue()
@@ -149,7 +164,9 @@ class Routing(unittest.TestCase):
         second_status = self.advance(proposal)
         second = second_status["scope_change_gate"]
         request = self.core.requests[second["binding"]["gate"]]
-        self.assertEqual(json.loads(request["instructions"])["scope_change_revision"], first)
+        inline = json.loads(request["instructions"])
+        context = request["handoff_overflow"] if inline.get("handoff_overflow") else inline
+        self.assertEqual(context["scope_change_revision"], first)
         self.answer(second, "approve", first["binding"])
         self.restart()
         self.assertEqual(self.advance()["state"], "waiting")

@@ -137,7 +137,13 @@ def open_store(path):
                    json_extract(json_extract(input,'$.instructions'),'$.owner_decision')
             FROM steps
             WHERE json_type(input,'$.parent')='text'
-              AND json_type(json_extract(input,'$.instructions'),'$.owner_decision')='text';
+              AND json_type(json_extract(input,'$.instructions'),'$.owner_decision')='text'
+              -- Modern handoffs inherit the latest decision for context. It is
+              -- not necessarily a continuation of this handoff's parent.
+              AND json_type(json_extract(input,'$.instructions'),'$.continuation_delta') IS NULL
+              AND json_type(input,'$.handoff_overflow.continuation_delta') IS NULL
+              AND json_type(json_extract(input,'$.instructions'),'$.case_owner_decisions') IS NULL
+              AND json_type(input,'$.handoff_overflow.case_owner_decisions') IS NULL;
         -- Resume legacy cases stopped solely by a second rejected routing proposal.
         UPDATE issues AS i SET state='running'
         WHERE i.state='blocked' AND json_extract(i.definition,'$.mediate')=i.stage
