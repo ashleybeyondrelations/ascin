@@ -641,7 +641,10 @@ class NativeTargets:
             if (("disposable_vm" in expected or expected.get("fresh_target"))
                     and expected.get("disposable_vm") != guest.verify_instance()):
                 raise ValueError("installed evidence belongs to a different disposable instance")
-            return guest, guest.rpc("inspect", expected)
+            # Custody is checked at the host boundary. The guest verifies its
+            # serving release and binary without opening the host's pool.
+            serving = {key: value for key, value in expected.items() if key != "disposable_vm"}
+            return guest, guest.rpc("inspect", serving)
         if expected.get("disposable_vm"):
             raise ValueError("installed evidence requires its original disposable reservation")
         config = read(host/"host.json")

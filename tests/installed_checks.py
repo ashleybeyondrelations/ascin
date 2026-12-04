@@ -507,7 +507,14 @@ class InstalledChecks(unittest.TestCase):
         foreign = {**identity, "instance":"vm-two"}
         self.assertFalse(installed.operation_match({**observed,"disposable_vm":foreign}, deployed, checks))
 
-        guest = SimpleNamespace(verify_instance=lambda:identity, rpc=lambda *args:{"serving":True})
+        def inspect_inside_guest(operation, expected):
+            self.assertEqual(operation, "inspect")
+            self.assertNotIn("disposable_vm", expected)
+            self.assertEqual(expected["release"], deployed["release"])
+            self.assertEqual(expected["artifact_sha256"], deployed["artifact_sha256"])
+            return {"serving":True}
+
+        guest = SimpleNamespace(verify_instance=lambda:identity, rpc=inspect_inside_guest)
         with patch.object(self.targets, "vm", return_value=guest):
             self.assertEqual(native.NativeTargets.inspect(self.targets, None, deployed), (guest, {"serving":True}))
             for receipt in ({"fresh_target":"slot"}, {**deployed,"disposable_vm":foreign}):
