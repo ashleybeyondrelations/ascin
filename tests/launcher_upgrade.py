@@ -135,7 +135,8 @@ def check(root, systemd=False, registered=None):
         first, first_ref=release("initial",0)
         assert Launcher(root,service).submit(*first)["phase"]=="confirmed"
         live=service.pid()
-        assert boot.upgrade(*approval("initial-launcher",before,0))["phase"]=="confirmed"
+        initial_trial = boot.upgrade(*approval("initial-launcher",before,0))
+        assert initial_trial["phase"]=="confirmed", initial_trial
         assert service.pid()==live and boot.selection()["default"]==before
         failed=boot.upgrade(*approval("failed-trial",bad,1))
         assert failed["phase"]=="failed" and boot.selection()["default"]==before
