@@ -78,9 +78,54 @@ def exercise_managed_followups(admin, flow, owner, state, first_batch):
     print("Verified managed split and deferral dispatch with independently accepted child receipts.")
 
 
+def verify_repair_transport(admin, root, batch, candidate, failed_composition):
+    from role_context import BATCH_IMPLEMENTER_BRIEF, BATCH_MEDIATOR_BRIEF
+    proof = batch["proof"]
+    assert proof["source"] == candidate and proof["review"]["outcome"]["outcome"] == "passed", batch
+    assert len(proof["repairs"]) == 1, proof
+    repair = proof["repairs"][0]
+    assert repair["checkpoint"] != candidate
+    content = subprocess.check_output(["git", "-C", root/"source", "show", candidate+":counter.py"], text=True)
+    assert content.startswith("def count():\n    return 2\n")
+    assert content.count("# retained context\n") == 12000 and len(content.encode()) > 128*1024
+    assert "<<<<<<<" not in content
+    failed = admin.call("GET", "/invocations/" + failed_composition)
+    assert failed["state"] == "failed" and "source read temporarily unavailable" in failed["detail"], failed
+    recoveries = proof["composition_recoveries"]
+    assert [entry["hold"]["step"] for entry in recoveries] == ["compose", "repair"], recoveries
+    for entry in recoveries:
+        assignment = admin.call("GET", "/assignments/" + entry["mediation"]["occurrence"])
+        assert assignment["settings"]["brief_revision"] == BATCH_MEDIATOR_BRIEF, assignment
+        assert "composition execution" in assignment["settings"]["purpose"]
+    with sqlite3.connect(root/"core"/"coordination.sqlite") as db:
+        rows = db.execute("SELECT o.id,o.request,c.result FROM occurrences o JOIN calls c ON c.id=o.report WHERE json_extract(o.request,'$.role')='batch-implementer.flow.v2'").fetchall()
+        repaired = []
+        blocked = []
+        for occurrence, raw, report in rows:
+            request = json.loads(raw)
+            context = json.loads(request["instructions"])
+            if context["stage"] != "repair":
+                continue
+            settings = admin.call("GET", "/assignments/" + occurrence)["settings"]
+            assert settings["brief_revision"] == BATCH_IMPLEMENTER_BRIEF
+            assert "not a completed candidate" in settings["purpose"]
+            report = json.loads(report)
+            (repaired if report["outcome"] == "passed" else blocked).append(occurrence)
+        assert len(repaired) == len(blocked) == 1, (repaired, blocked)
+        reads = db.execute("SELECT c.state,c.input,c.result,c.detail FROM assignment_calls a JOIN calls c ON c.id=a.invocation WHERE a.assignment=? AND c.tool='source.read.v1'", repaired).fetchall()
+        assert reads and all(state == "succeeded" for state, *_ in reads), reads
+        retrieved = sum(len(json.loads(result)["content"].encode()) for _,_,result,_ in reads)
+        assert 0 < retrieved <= 65536, retrieved
+        denied = db.execute("SELECT c.detail FROM assignment_calls a JOIN calls c ON c.id=a.invocation WHERE a.assignment=? AND c.tool='receipt.inspect.v1' AND c.state='failed'", blocked).fetchall()
+        assert denied and any("outside job authority" in row[0] for row in denied), denied
+    print(json.dumps({"repair_transport":{"retrieved_bytes":retrieved,"repairs":1,"mediations":2,
+        "candidate":candidate,"independent_review":proof["review"]["report"]}}),flush=True)
+
+
 def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False,
              unexpected_halt=False, archived_lane=False, headless=False, disconnect_worker=False,
-             lost_start=False, flow_launcher=None, busy_writer=False, locked_continuation=False):
+             lost_start=False, flow_launcher=None, busy_writer=False, locked_continuation=False,
+             repair_transport=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -109,7 +154,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             "ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py"),
             "ASCIN_CODEX_HEADLESS_WORKERS":"1" if headless else "0",
             "ASCIN_SCRIPTED_LOCKED_CONTINUATION":"1" if locked_continuation else "0",
-            "ASCIN_SCRIPTED_DISCONNECT":"1" if disconnect_worker else "0"})
+            "ASCIN_SCRIPTED_DISCONNECT":"1" if disconnect_worker else "0",
+            "ASCIN_TEST_COMPOSITION_REPAIR":"1" if repair_transport else "0"})
     heartbeats=ExitStack()
     core=launch_core()
     flow=None
@@ -670,6 +716,10 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             os.environ["ASCIN_TOKEN"]=token
             enroll_native_delivery(url,keys,"target","fixture-production")
             del os.environ["ASCIN_TOKEN"]
+            if repair_transport:
+                (repo/"counter.py").write_text("def count():\n    return 4\n" + "# retained context\n" * 12000)
+                git("add", "counter.py")
+                git("-c","user.name=Fixture","-c","user.email=f@example.invalid","commit","-qm","canonical conflict")
             canonical=git("rev-parse","HEAD")
             git("update-ref","refs/ascin/pins/"+canonical,canonical)
             trigger={"issues":["feature-one"],"batch_job":placement["job"],"revision":placement["revision"],
@@ -678,7 +728,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             admitted = admin.call("PUT","/production-batches/attempt-one",trigger)
             assert admitted["stage"] == "queued"
             assert admitted["request"].get("workflow_version") == (None if legacy_batch else 4)
-            deadline=time.monotonic()+30
+            deadline=time.monotonic()+(90 if repair_transport else 30)
             remote=root/"bare-remote"
             remote.mkdir()
             subprocess.run(["git","init","--bare","-q",remote],check=True)
@@ -690,6 +740,19 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             main_selection={"generation":1,"commit":base,"deployment":"baseline",
                             "artifact_sha256":"a"*64,"schema_version":35}
             publisher.current=lambda *_:(None,main_selection)
+            if repair_transport:
+                from native_receiver import NativeTargets
+                publisher.core = admin
+                publisher.coordinator = root/"composition-coordinator"
+                binary = publisher.coordinator/"artifacts"/("a"*64)
+                binary.parent.mkdir(parents=True)
+                binary.symlink_to(HUB)
+                (publisher.coordinator/"journal.json").write_text(json.dumps({
+                    "pending":None,"selected":{"artifact_sha256":"a"*64}}))
+                publisher.ledger = root/"composition-ledger"
+                publisher.native = object.__new__(NativeTargets)
+                publisher.native.core = admin
+                failed_composition = None
             observed=[]
             selected=None
             verify_failure=None
@@ -754,6 +817,11 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                         settle(target,work,{"commit":candidate,"membership_sha256":args["membership_sha256"],
                             "combined_recipe":proof["plan_checks"]["recipe"]})
                     elif work["tool"]=="maintenance.batch-prepare.v1":
+                        if repair_transport:
+                            delivery = admin.call("GET","/production-batches/attempt-one")
+                            verify_repair_transport(admin,root,delivery,candidate,failed_composition)
+                            print("Verified actual Flow/Core repair, denied read, Mediator recovery and independent review.")
+                            return
                         observed.append("prepare")
                         if not legacy_batch:
                             proof=admin.call("GET","/production-batches/attempt-one")["proof"]
@@ -813,6 +881,21 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                         assert args["main"]==canonical
                         observed.append("compose")
                         composition_receipt=work["id"]
+                        if repair_transport:
+                            if failed_composition is None:
+                                failed_composition = work["id"]
+                                settle(target,work,{"error":"composition source read temporarily unavailable; retry exact pinned source after recovery"})
+                                reject(403, lambda: flow_client.call("PUT", "/occurrences/not-a-mediator", {
+                                    "issue":failed_composition,"definition":trigger["definition"],
+                                    "role":"batch-implementer.flow.v2","worker":"flow-batch-implementer-v2",
+                                    "instructions":"Do not broaden failed receipt authority.","evidence":[]}))
+                                continue
+                            current_batch = admin.call("GET","/production-batches/attempt-one")
+                            composed = publisher.compose(work["id"],args,current_batch)
+                            if composed["kind"] == "complete":
+                                candidate = composed["commit"]
+                            settle(target,work,composed)
+                            continue
                         delta=args["members"][0]["publication"]
                         composition={"head":canonical,"serving":base,"members":[[delta["base"],delta["commit"]]]}
                         if not legacy_batch:
@@ -822,6 +905,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                         candidate=output if legacy_batch else json.loads(output)["commit"]
                         settle(target,work,{"main":canonical,"commit":candidate,"membership_sha256":args["membership_sha256"]})
                 delivery=admin.call("GET","/production-batches/attempt-one")
+                if repair_transport and delivery["stage"] == "rejected":
+                    raise AssertionError((delivery["stage"],delivery.get("detail"),delivery["proof"].get("repair")))
                 if delivery["stage"]=="accepted":
                     break
                 time.sleep(.06)
@@ -873,7 +958,7 @@ if __name__=="__main__":
     (PROJECT/".ascin/scratch").mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(dir=PROJECT/".ascin/scratch",prefix="flow-") as temp:
         legacy_batch = "--legacy-batch-delivery" in sys.argv
-        batching = legacy_batch or "--batch-delivery" in sys.argv
+        batching = legacy_batch or "--batch-delivery" in sys.argv or "--repair-transport" in sys.argv
         patch_only = batching or "--patch-only" in sys.argv or "--busy-mediator" in sys.argv
         exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv,
                  patch_only=patch_only,batching=batching,legacy_batch=legacy_batch,
@@ -881,4 +966,5 @@ if __name__=="__main__":
                  headless="--headless" in sys.argv or "--locked-continuation" in sys.argv,
                  disconnect_worker="--headless-disconnect" in sys.argv,
                  lost_start="--lost-turn-start" in sys.argv,busy_writer="--busy-mediator" in sys.argv,
-                 locked_continuation="--locked-continuation" in sys.argv)
+                 locked_continuation="--locked-continuation" in sys.argv,
+                 repair_transport="--repair-transport" in sys.argv)

@@ -115,6 +115,59 @@ def perform(context):
     evidence=context.get("evidence",[])
     def report(outcome,detail,receipts=()):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})
+    if os.environ.get("ASCIN_TEST_COMPOSITION_REPAIR") == "1" and stage in ("repair", "migration_mediation"):
+        if context.get("handoff_overflow"):
+            overflow = yield task("receipt.inspect.v1", {"invocation":context["handoff_overflow"]})
+            context = overflow["result"]["handoff_overflow"]["content"]
+        prior = yield task("receipt.inspect.v1", {"invocation":context["prior"]["id"]})
+        citations = [prior]
+        batch = context["batch_evidence"]
+        hold = batch.get("migration_hold", {})
+        if stage == "migration_mediation":
+            if hold.get("report"):
+                inspected = yield task("receipt.inspect.v1", {"invocation":hold["report"]})
+                citations.append(inspected)
+                assert inspected["result"]["result"]["outcome"] == "blocked", inspected
+            else:
+                assert prior["result"]["state"] == "failed", prior
+                assert "source read temporarily unavailable" in prior["result"]["detail"], prior
+            yield report("passed", "Retry only the exact pinned composition or checkpoint section read; preserve independent review.", citations)
+            return
+        conflict = prior["result"]["result"]
+        assert conflict["kind"] == "conflict" and "commit" not in conflict, conflict
+        assert context["repair_contract"]["checkpoint"] == conflict["checkpoint"], context
+        assert context["repair_contract"]["schema"] == "ascin.composition-repair.v1", context
+        assert all(info["size"] > 128 * 1024 for info in conflict["files"].values())
+        if not hold:
+            # Reproduce the real stale-purpose denied generation read without treating
+            # succeeded checkpoint retention as completed composition.
+            denied = yield task("receipt.inspect.v1", {"invocation":context["previous"]["deployment"]})
+            assert denied["state"] == "failed" and "outside job authority" in denied["detail"], denied
+            inspected_denial = yield task("receipt.inspect.v1", {"invocation":denied["id"]})
+            assert inspected_denial["result"]["state"] == "failed", inspected_denial
+            yield report("blocked", "The generation receipt read was denied; use the supplied checkpoint-scoped section authority.", [*citations,inspected_denial])
+            return
+        resolution = {"checkpoint":conflict["checkpoint"],"blobs":{},"edits":{}}
+        for path, info in conflict["files"].items():
+            [bounds] = info["sections"]
+            section = yield task("source.read.v1", {"path":path,"blob":info["blob"],"offset":bounds["start"],"length":32768})
+            tail_offset = max(bounds["start"], bounds["end"] - 32768)
+            tail = yield task("source.read.v1", {"path":path,"blob":info["blob"],"offset":tail_offset,"length":32768})
+            assert section["result"]["checkpoint"] == conflict["checkpoint"], section
+            head = section["result"]["content"]
+            prefix = "<<<<<<< combined-so-far\n    return 4\n"
+            assert head.startswith(prefix), head[:200]
+            tail_text = tail["result"]["content"]
+            assert "    return 2\n>>>>>>> incoming-member" in tail_text, tail_text[-200:]
+            divider = tail_offset + tail_text.index("||||||| member-base\n")
+            citations.extend((section,tail))
+            resolution["blobs"][path] = info["blob"]
+            resolution["edits"][path] = [
+                {"start":bounds["start"],"end":bounds["start"]+len(prefix),"text":"    return 2\n"},
+                {"start":divider,"end":bounds["end"],"text":""}]
+        artifact = yield packet(json.dumps(resolution))
+        yield report("passed", "Reconciled the exact checkpoint with a compact bound resolution artifact.", [*citations,artifact])
+        return
     if context.get("request", "").startswith("Rehearse queued routing"):
         yield from perform_queued_route(context, report)
         return
@@ -227,6 +280,14 @@ def perform(context):
                 inspect.append(batch["compose"])
             elif stage=="review":
                 inspect.extend((batch["compose"],batch["migration"]))
+                if os.environ.get("ASCIN_TEST_COMPOSITION_REPAIR") == "1":
+                    source = yield task("source.read.v1", {})
+                    assert source["result"]["commit"] == context["source"], source
+                    assert "counter.py" in source["result"]["files"], source
+                    resolution = yield task("artifact.read.v1", batch["repairs"][0]["artifact"])
+                    saved = json.loads(resolution["result"]["content"])
+                    assert saved["checkpoint"] == batch["repairs"][0]["checkpoint"], saved
+                    receipts.extend((source,resolution))
             elif stage=="accept_combined":
                 for member in reference["result"]["result"]["member_results"].values():
                     inspect.append(member["regression"])
@@ -307,6 +368,7 @@ for line in sys.stdin:
         emit(id=msg["id"],result={"project":{"id":"ascin-flow-fixture"}})
     elif method in ("thread/start","thread/resume"):
         p=msg["params"]
+        developer_instructions = p.get("developerInstructions", "")
         title=None
         title_attempted=False
         creating=method=="thread/start"
@@ -349,7 +411,7 @@ for line in sys.stdin:
         else:
             title=msg["params"]["name"]
             role={"Repair":"Implementer","AcceptProduction":"Production-Acceptor","ProductionDeployer":"Production-Deployer",
-                  "implementer":"Implementer","plan_checks":"Implementer","migrator":"Migrator","review":"Reviewer","test_deployer":"Batch Test Deployer",
+                  "implementer":"Implementer","repair":"Implementer","migration_mediation":"Mediator","plan_checks":"Implementer","migrator":"Migrator","review":"Reviewer","test_deployer":"Batch Test Deployer",
                   "accept_combined":"Batch Test Acceptor"}.get(context["stage"],context["stage"])
             counts_path=Path("../role-thread-numbers.json")
             counts=json.loads(counts_path.read_text()) if counts_path.exists() else {}
@@ -373,6 +435,8 @@ for line in sys.stdin:
         resumed=text.startswith("Continue the interrupted assignment") or (
             "Continue the same assignment from these settled case receipts" in text)
         context,_=json.JSONDecoder().raw_decode(text[text.index("{"):])
+        if os.environ.get("ASCIN_TEST_COMPOSITION_REPAIR") == "1" and context["stage"] == "repair":
+            assert "During repair" in developer_instructions and "not a completed candidate" in developer_instructions, developer_instructions
         if busy_mediator and context["stage"] == "Mediator" and not context.get("case_addenda"):
             busy = Path("../busy-threads")
             busy.mkdir(exist_ok=True)
@@ -401,6 +465,8 @@ for line in sys.stdin:
         assert (receipt["state"]=="succeeded"
                 or (context.get("request", "").startswith("Rehearse queued routing")
                     and step[0] == "case_route_v1" and receipt["state"] == "failed")
+                or (os.environ.get("ASCIN_TEST_COMPOSITION_REPAIR") == "1" and context["stage"] == "repair"
+                    and receipt["state"] == "failed" and step[0] == "receipt_inspect_v1")
                 or (context["stage"] == "Deployer" and count == 100 and receipt["state"] == "failed")
                 or (context.get("unexpected_halt", {}).get("kind") == "provider"
                     and receipt["state"] == "failed")), receipt

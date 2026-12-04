@@ -52,7 +52,23 @@ batch tests retain full-resolution consumption above 128 KiB. The focused Core
 migration test proves exact old source-read schema upgrade without altering saved
 calls. Schema 46 follows case-record schema 45 at integration.
 
-Next action: integrate the reviewed context/storage changes, run the actual Flow
-repair-role and Mediator rehearsal, and carry the repaired candidate with the same
-two members and all sixteen assertions into independent combined acceptance.
-No installed or human acceptance is claimed by these source checks.
+The real transport check is `tests/flow.py --repair-transport` with the selected
+coordinator executable as its first argument. It admits the initial source case
+through normal tools, then runs actual Flow dispatch, Core occurrences, registered
+stage-aware Implementer and Mediator briefs, checkpoint-pinned source tools,
+artifact custody, native recomposition and the separate Reviewer role. Deterministic
+provider/receiver stand-ins deliberately fail the first composition read and deny
+an unrelated receipt read during repair; both retained failures reach Mediator.
+No accepted repair/review result is inserted directly into the database.
+
+The 2026-12-04 source rehearsal passed with one recorded repair, two mediated
+recoveries, 65,536 retrieved bytes in two bounded reads, a resolved file exceeding
+128 KiB with all 12,000 retained context lines, and a passing independent Reviewer
+report. It stops at Prepare before combined build or release. A shallow invocation
+checkout regression also proves that section reads use the enrolled repository's
+immutable custody rather than expecting side blobs and pin refs in the scratch
+checkout. Enrollment checks cover every role in every retained batch definition.
+
+Next action: carry the reviewed candidate with the same two members and all sixteen
+assertions into independent combined acceptance. These source/transport checks do
+not claim installed or human acceptance.
