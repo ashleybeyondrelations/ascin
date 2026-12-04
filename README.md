@@ -318,6 +318,12 @@ For a VM-backed pool, set `fresh_pool.vm` to an object with a second private, ex
 
 For paired Flow updates, enroll `flow_runtime` in the disposable and production batch receiver policies. Each runtime has its own `root`, Flow service `unit` and expected Core `hub`. The service runs Python from `root/current` and sets `ASCIN_FLOW_RUNTIME_STATUS` to `root/health.json`. Enroll the current package before the first switch. On disposable, set `verification_program` and `verification_config` for the reusable `flow/runtime_probe.py` driver, with a separately enrolled fixture credential, intake job, plain-English brief and expected stage/outcome pairs. The batch receiver stages only the reviewed component. Installed behavior receipts gate publication. The runtime installer uses the same journaled selection for a standalone Flow update.
 
+### Choose the runtime for a release check
+
+Set `ASCIN_RELEASE_VM_CONFIG` on the coordinating Core worker to enroll an isolated release-test profile. Cargo compiles the pinned source and its test binaries once in the native offline build sandbox. The worker enumerates those binaries and executes every required test in the runtime assigned by the reviewed [release runtime policy](tests/release-runtimes.json). It records the source commit, binary digests, runtime assignments, counts and enrolled image identities in the release receipt. A missing test, an uncategorized integration test or an unavailable required runtime stops publication with a diagnostic.
+
+Use `native` for compatible tests, `docker` for service checks that use a restricted container, and `container-userns` for tests that launch a nested Bubblewrap worker. The container runtimes require an enrolled immutable local image. Qualify the rootless runtime as the service account with the actual worker and its access restrictions. Use `vm` when the test needs its own kernel, boot sequence or guest services. A VM-backed case can use all of these release-test runtimes before the approved application is installed in its own leased guest. The installed case lifecycle and its Test Acceptor receipt are separate from the release suite.
+
 ## Run the Linux acceptance tests
 
 Run the repository suite with `cargo test --locked --offline` after preparing the local Rust toolchain. The additional rollout tests use disposable datasets under `.ascin/scratch`.
