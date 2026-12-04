@@ -94,7 +94,14 @@ Batcher originally placed managed hints in a separate draft after flagging a pot
 
 ## Operational follow-ups
 
-- [ ] Plan a dedicated permissioned logical-case data store and separate it from Flow-owned state, shared role context, handoff envelopes and scratch. [P3-08.8.4](IMPLEMENTATION-BRIEFS.md#p3-0884-separate-case-records-flow-state-role-context-and-compact-handoffs). Runtime evidence is already durable, but current writable scratch is work-job scoped; general case-record tools remain to implement. Draft only; not submitted with the current two-member batch.
+The [case-data and handoff plan](IMPLEMENTATION-BRIEFS.md#p3-0884-separate-case-records-flow-state-role-context-and-compact-handoffs) has six draft briefs. Large-conflict recovery can begin with the existing artifact tools and join the case-store interfaces as they become available.
+
+- [ ] [P3-08.8.4a](IMPLEMENTATION-BRIEFS.md#p3-0884a-store-versioned-records-for-each-case) Store versioned records for each case.
+- [ ] [P3-08.8.4b](IMPLEMENTATION-BRIEFS.md#p3-0884b-build-a-case-manifest-from-retained-evidence) Build a case manifest from retained evidence.
+- [ ] [P3-08.8.4c](IMPLEMENTATION-BRIEFS.md#p3-0884c-send-compact-assignments-with-readable-references) Send compact assignments with readable references.
+- [ ] [P3-08.8.4d](IMPLEMENTATION-BRIEFS.md#p3-0884d-bind-flow-decisions-to-validated-case-facts) Bind Flow decisions to validated case facts.
+- [ ] [P3-08.8.4e](IMPLEMENTATION-BRIEFS.md#p3-0884e-carry-frozen-member-evidence-into-batch-acceptance) Carry frozen member evidence into batch acceptance.
+- [ ] [P3-08.8.4f](IMPLEMENTATION-BRIEFS.md#p3-0884f-retain-large-composition-conflicts-for-managed-repair) Retain large composition conflicts for managed repair. Covers the rejected two-member batch and preserves all sixteen deferred assertions.
 
 - [ ] Automatically archive settled case workers after individual Test Acceptance and settled batch workers after Batch Test Acceptance, with durable cleanup receipts and protected active/recovery sessions. [P3-05A.3a](IMPLEMENTATION-BRIEFS.md#p3-05a3a-archive-settled-workers-after-individual-and-batch-acceptance). Drafted separately from the current two-member batch. Immediate cleanup archived twelve inactive workers; current run sessions remain available.
 

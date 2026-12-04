@@ -197,6 +197,8 @@ struct ConflictRepair {
     files: BTreeMap<String, String>,
 }
 
+const BATCH_CONFLICT_FILE_BYTES: usize = 256 * 1024;
+
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum Composition {
@@ -275,7 +277,7 @@ fn retain_batch_conflict(repo: &Path, index: &Path, parent: &str, delta: &str)
         }
         let markers = command(repo).args(["merge-file", "--object-id", "--stdout", "--diff3",
             "-L","combined-so-far","-L","member-base","-L","incoming-member",ours,base,theirs]).output()?;
-        if !matches!(markers.status.code(), Some(1..=127)) || markers.stdout.len() > 128 * 1024
+        if !matches!(markers.status.code(), Some(1..=127)) || markers.stdout.len() > BATCH_CONFLICT_FILE_BYTES
             || !std::str::from_utf8(&markers.stdout)?.contains("<<<<<<< combined-so-far")
         {
             return Err("could not retain a bounded text conflict for Implementer".into());
@@ -369,7 +371,7 @@ fn compose_with_installed(
                 }
                 for (path, mode) in paths {
                     let text = &repair.files[&path];
-                    if text.len() > 128 * 1024 || text.contains('\0') || text.lines().any(|line|
+                    if text.len() > BATCH_CONFLICT_FILE_BYTES || text.contains('\0') || text.lines().any(|line|
                         ["<<<<<<< combined-so-far","||||||| member-base",">>>>>>> incoming-member"]
                             .iter().any(|marker| line.starts_with(marker)))
                     {

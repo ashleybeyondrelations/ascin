@@ -420,13 +420,14 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
                 git(repo, "update-ref", "refs/ascin/pins/" + revision, revision)
                 return revision
 
-            (repo/"shared.py").write_text("feature = 'base'\n")
+            retained_context = "# retained context\n" * 10000
+            (repo/"shared.py").write_text("feature = 'base'\n" + retained_context)
             base = commit("base")
             git(repo, "switch", "-qc", "first", base)
-            (repo/"shared.py").write_text("feature = 'first'\n")
+            (repo/"shared.py").write_text("feature = 'first'\n" + retained_context)
             first = commit("first")
             git(repo, "switch", "-qc", "second", base)
-            (repo/"shared.py").write_text("feature = 'second'\n")
+            (repo/"shared.py").write_text("feature = 'second'\n" + retained_context)
             (repo/"second-only").write_text("keep this change")
             second = commit("second")
             git(repo, "switch", "-qc", "third", base)
@@ -438,14 +439,20 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
                 return subprocess.run([HUB,"compose-batch-source",repo,repo/".git"/"private.index"],
                                       input=json.dumps({**inputs,"repairs":repairs}),
                                       text=True,capture_output=True)
-            conflict = json.loads(compose([]).stdout)
+            conflicted = compose([])
+            self.assertEqual(conflicted.returncode, 0, conflicted.stderr)
+            conflict = json.loads(conflicted.stdout)
             self.assertEqual(conflict["paths"], ["shared.py"])
             self.assertEqual(conflict["delta"], second)
             checkpoint = conflict["checkpoint"]
-            self.assertIn(">>>>>>> incoming-member", git(repo, "show", checkpoint+":shared.py"))
-            repair = {"checkpoint":checkpoint,"files":{"shared.py":"feature = ('first', 'second')\n"}}
+            conflict_text = git(repo, "show", checkpoint+":shared.py")
+            self.assertGreater(len(conflict_text.encode()), 128 * 1024)
+            self.assertIn(">>>>>>> incoming-member", conflict_text)
+            repair = {"checkpoint":checkpoint,"files":{"shared.py":"feature = ('first', 'second')\n" + retained_context}}
             self.assertNotEqual(compose([{**repair,"checkpoint":first}]).returncode, 0)
             self.assertNotEqual(compose([{**repair,"files":{**repair["files"],"third-only":"bad"}}]).returncode, 0)
+            oversized = {**repair,"files":{"shared.py":"x" * (256 * 1024 + 1)}}
+            self.assertNotEqual(compose([oversized]).returncode, 0)
             fixed = compose([repair])
             self.assertEqual(fixed.returncode, 0, fixed.stderr)
             self.assertEqual(compose([repair]).stdout, fixed.stdout)
