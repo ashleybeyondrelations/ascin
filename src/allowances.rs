@@ -2,6 +2,7 @@
 use crate::{
     internal,
     participants::{forbidden, Actor},
+    runtime_settings::RuntimeSettings,
     HttpError, Hub,
 };
 use axum::{
@@ -12,11 +13,6 @@ use axum::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-const ASSIGNMENT_SECONDS: i64 = 600;
-const JOB_SECONDS: i64 = 24 * 60 * 60;
-const JOB_TOKENS: i64 = 8_000_000;
-const OFFICE_TOKENS: i64 = 120_000_000;
-
 pub(crate) struct Budget {
     tokens: i64,
     seconds: i64,
@@ -24,11 +20,17 @@ pub(crate) struct Budget {
     time_limit: i64,
     office_tokens: i64,
     office_reopens: String,
+    office_limit: i64,
+    assignment_seconds: i64,
     assignment_tokens: i64,
 }
 
 impl Budget {
-    pub(crate) fn read(db: &Connection, id: &str) -> rusqlite::Result<Self> {
+    pub(crate) fn read(
+        db: &Connection,
+        id: &str,
+        settings: &RuntimeSettings,
+    ) -> rusqlite::Result<Self> {
         db.query_row("WITH scope AS (
             SELECT a.invocation FROM assignments a JOIN calls c ON c.id=a.invocation
             LEFT JOIN occurrences o ON o.id=a.invocation
@@ -44,19 +46,21 @@ impl Budget {
             Ok(Self {
                 tokens: row.get(0)?,
                 seconds: row.get(1)?,
-                token_limit: JOB_TOKENS + row.get::<_, i64>(2)?,
-                time_limit: JOB_SECONDS + row.get::<_, i64>(3)?,
+                token_limit: settings.issue_tokens.saturating_add(row.get::<_, i64>(2)?),
+                time_limit: settings.issue_seconds.saturating_add(row.get::<_, i64>(3)?),
                 office_tokens: row.get(4)?,
                 assignment_tokens: row.get(5)?,
                 office_reopens: row.get(6)?,
+                office_limit: settings.office_tokens_per_utc_day,
+                assignment_seconds: settings.assignment_seconds,
             })
         })
     }
 
     pub(crate) fn remaining(&self) -> Value {
-        json!({"seconds":ASSIGNMENT_SECONDS.min((self.time_limit-self.seconds).max(0)),
+        json!({"seconds":self.assignment_seconds.min((self.time_limit-self.seconds).max(0)),
                "job_tokens_left":(self.token_limit-self.tokens).max(0),
-               "office_tokens_left":(OFFICE_TOKENS-self.office_tokens).max(0),
+               "office_tokens_left":(self.office_limit-self.office_tokens).max(0),
                "assignment_tokens":self.assignment_tokens})
     }
 
@@ -66,7 +70,7 @@ impl Budget {
             "job time allowance exhausted" => ("job-time", Some((self.seconds, self.time_limit))),
             "job token allowance exhausted" => ("job-token", Some((self.tokens, self.token_limit))),
             "office token allowance exhausted" | "office token allowance is exhausted for this UTC day" =>
-                ("office-token", (!legacy).then_some((self.office_tokens, OFFICE_TOKENS))),
+                ("office-token", (!legacy).then_some((self.office_tokens, self.office_limit))),
             _ => ("unknown", None),
         };
         let mut pause = json!({"kind":kind,"detail":reason});
@@ -79,10 +83,6 @@ impl Budget {
         }
         pause
     }
-}
-
-pub fn limits(db: &Connection, id: &str) -> rusqlite::Result<Value> {
-    Ok(Budget::read(db, id)?.remaining())
 }
 
 pub(crate) fn record_pause(db: &Connection, assignment: &str, snapshot: &Value) -> rusqlite::Result<()> {
@@ -104,7 +104,8 @@ pub(crate) fn backfill_pauses(db: &Connection) -> rusqlite::Result<()> {
     for (assignment, reason) in rows {
         // Legacy provider windows and the day of an office pause were never saved.
         // A job's usage and extensions still describe its last paused state.
-        let snapshot = Budget::read(db, &assignment)?.snapshot(&reason, None, true);
+        let snapshot = Budget::read(db, &assignment, &RuntimeSettings::default())?
+            .snapshot(&reason, None, true);
         record_pause(db, &assignment, &snapshot)?;
     }
     Ok(())
@@ -194,19 +195,20 @@ pub async fn resume(
     if cancelled(&tx, &id).map_err(internal)? {
         return Err(conflict("assignment was cancelled"));
     }
-    let remaining = limits(&tx, &id).map_err(internal)?;
+    let budget = Budget::read(&tx, &id, &h.settings).map_err(internal)?;
+    let remaining = budget.remaining();
     if remaining["office_tokens_left"] == 0 {
         return Err(conflict(
             "office token allowance is exhausted for this UTC day",
         ));
     }
     let extra_tokens = if remaining["job_tokens_left"] == 0 {
-        JOB_TOKENS
+        h.settings.issue_tokens.min(i64::MAX - budget.token_limit)
     } else {
         0
     };
     let extra_seconds = if remaining["seconds"] == 0 {
-        ASSIGNMENT_SECONDS
+        h.settings.assignment_seconds.min(i64::MAX - budget.time_limit)
     } else {
         0
     };

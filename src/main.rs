@@ -34,6 +34,7 @@ mod retirement;
 mod role_briefs;
 mod revisions;
 mod rollout;
+mod runtime_settings;
 mod schema;
 mod scratch_probe;
 mod source_sets;
@@ -54,6 +55,7 @@ use axum::{
     Json, Router,
 };
 use rusqlite::Connection;
+use runtime_settings::RuntimeSettings;
 use serde::Deserialize;
 use std::{
     fs::{self, OpenOptions},
@@ -65,6 +67,7 @@ use store::{Admission, Receipt, Tool};
 #[derive(Clone)]
 struct Hub {
     state: PathBuf,
+    settings: RuntimeSettings,
     db: Arc<Mutex<Connection>>,
     wake: mpsc::SyncSender<()>,
     provision_wake: mpsc::SyncSender<()>,
@@ -238,10 +241,14 @@ async fn assignment(
     if !actor.receipt(&db, &id).map_err(internal)? {
         return Err(participants::forbidden());
     }
-    provision::lookup(&db, &id)
+    provision::lookup(&db, &id, &hub.settings)
         .map_err(internal)?
         .map(Json)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown assignment".into()))
+}
+
+async fn effective_runtime_settings(State(hub): State<Hub>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({"applies_on": "service-restart", "settings": hub.settings}))
 }
 
 async fn get_release(
@@ -513,6 +520,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .write(true)
         .open(state.join("hub.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock)?;
+    let host_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from);
+    let settings = RuntimeSettings::load(host_root.as_deref().unwrap_or(&state))?;
     for dir in ["artifacts", "logs"] {
         fs::create_dir_all(state.join(dir))?;
     }
@@ -542,10 +551,10 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
     let rollout_wake = wake.clone();
     let rollout_provision = provision_wake.clone();
     let rollout_state = state.clone();
-    let host_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from);
     let rollout_revision = revision_wake.clone();
     let hub = Hub {
         state: state.clone(),
+        settings,
         revision_wake: revision_wake.clone(),
         provision_wake,
         db: db.clone(),
@@ -610,6 +619,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         )
         .route("/receivers/{receiver}/credential", put(receiver::enroll))
         .route("/releases/{id}", get(get_release))
+        .route("/runtime-settings", get(effective_runtime_settings))
         .layer(middleware::from_fn_with_state(hub.clone(), authorize))
         .route("/grants", get(grants::list))
         .route("/grant-managers", get(grants::managers))
@@ -728,25 +738,22 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             axum::routing::post(receiver::claim),
         )
         .route("/receivers/{receiver}/outcomes/{id}", put(receiver::report))
-        .with_state(hub);
+        .with_state(hub.clone());
     let port: u16 = std::env::var("ASCIN_PORT")
         .unwrap_or_else(|_| "0".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let provision_db = db.clone();
-    let provision_state = state.clone();
-    std::thread::spawn(move || {
-        if let Err(err) = provision::run(
-            provision_db,
-            provision_rx,
-            wake,
-            revision_wake,
-            provision_state,
-        ) {
-            eprintln!("provisioning worker stopped: {err}");
-            std::process::exit(1);
-        }
-    });
+    let provision_rx = Arc::new(Mutex::new(provision_rx));
+    for _ in 0..settings.worker_count {
+        let hub = hub.clone();
+        let rx = provision_rx.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = provision::run(hub, rx) {
+                eprintln!("provisioning worker stopped: {err}");
+                std::process::exit(1);
+            }
+        });
+    }
     let revision_rx = Arc::new(Mutex::new(revision_rx));
     for _ in 0..2 {
         let db = db.clone();

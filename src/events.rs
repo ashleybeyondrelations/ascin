@@ -469,7 +469,7 @@ mod dispatcher_tests {
         let (provision_wake,_)=mpsc::sync_channel(1);
         let (revision_wake,_)=mpsc::sync_channel(1);
         let hub=Hub{state:root.clone(),db:Arc::new(Mutex::new(db)),wake,provision_wake,revision_wake,
-            authorization:Arc::from("fixture")};
+            settings:Default::default(),authorization:Arc::from("fixture")};
         let shared=hub.db.clone();
         let running=Arc::new(AtomicBool::new(true));
         let stop=running.clone();
@@ -503,7 +503,8 @@ mod dispatcher_tests {
     fn dispatcher_propagates_non_contention_errors() {
         let (wake,_)=mpsc::sync_channel(1);
         let hub=Hub{state:std::env::temp_dir(),db:Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
-            provision_wake:wake.clone(),revision_wake:wake.clone(),wake,authorization:Arc::from("fixture")};
+            provision_wake:wake.clone(),revision_wake:wake.clone(),wake,
+            settings:Default::default(),authorization:Arc::from("fixture")};
         let error=dispatch_while(hub,||true).unwrap_err();
         assert!(!contention(error.as_ref()));
         assert!(error.to_string().contains("no such table"));

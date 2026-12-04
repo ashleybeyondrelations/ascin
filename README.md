@@ -74,11 +74,29 @@ The Linux rehearsal provisions a disposable repository, approval identities, dep
 cargo test --locked --offline enrolled_linux_host_flow_rehearses_a_feature
 ```
 
+### Provisioning runtime settings
+
+Core reads `runtime-settings.json` from the private state directory for a direct launch, or from the Launcher host root (`ASCIN_HOST_ROOT`) for a managed service. Keeping the installed file at the host root carries the operator settings across dataset selection. If the file is absent, Core creates it with these defaults.
+
+```json
+{
+  "worker_count": 6,
+  "assignment_seconds": 600,
+  "issue_seconds": 86400,
+  "issue_tokens": 8000000,
+  "office_tokens_per_utc_day": 120000000
+}
+```
+
+All five entries are required integers. Set `worker_count` from 1 through 64, `assignment_seconds` from 1 through `issue_seconds`, and `issue_tokens` from 1 through `office_tokens_per_utc_day`. Startup fails before dispatch if the file is unreadable, malformed or invalid. Edit the file as the service operator and restart Core to apply changes. Call `GET /runtime-settings` with the Core operator bearer credential to see the active settings and their application boundary. The response contains the five numbers and the restart boundary.
+
+A worker handles one provisioning attempt at a time. Independent cases can overlap up to `worker_count` while Core runs at most one active attempt per logical issue and preserves its durable claims. Headless mode for eligible new Flow assignments uses the existing `ASCIN_CODEX_HEADLESS_WORKERS=1` setting. Disposable reservations and logical-issue admission keep their own limits.
+
 ### Assignment allowances
 
-A provider attempt gets ten minutes. Core tracks assignment wall time against 24 hours per logical issue, observed provider usage against 8 million tokens per issue, and observed usage on this hub against 120 million tokens per UTC day. Token reporting arrives asynchronously. A provider can report a total after crossing the threshold, and the hub sees only usage from providers that report it through the adapter. Fleet-wide or strict pre-spend quotas require a provider-side or shared enforcement point.
+The configured assignment allowance limits a provider attempt. Core tracks assignment wall time and observed provider tokens by logical issue and counts observed provider tokens on this hub per UTC day. Token reporting arrives asynchronously. Concurrent providers may report after crossing the threshold. The hub sees the usage that adapters report. Fleet-wide or strict pre-spend quotas require a provider-side or shared enforcement point.
 
-An allowance pause keeps the assignment ID, provider thread and tool receipts. The issue owner or operator can authorize continuation with `PUT /assignments/{id}/continue/{request-id}`. Retrying the same request ID under the same identity replays the approval. Core grants a new attempt, adds another ten minutes if the logical issue has exhausted its time, or adds another 8 million tokens if it has exhausted its token allowance. The office limit reopens on the next UTC day. Flow waits on the same assignment and records no failed review for the pause. This continuation applies to assignments paused by the new adapter.
+An allowance pause keeps the assignment ID, provider thread and tool receipts. The issue owner, or the operator where authorized, can continue with `PUT /assignments/{id}/continue/{request-id}`. Retrying the same request ID under the same identity replays the approval. When the logical issue has exhausted a limit, Core grants another assignment time window for time exhaustion or adds the configured issue token allowance for token exhaustion. Existing extension amounts continue to apply to the same logical issue. The office limit reopens on the next UTC day. Flow waits on the same assignment and records no failed review for the pause.
 
 
 

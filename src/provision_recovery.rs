@@ -39,11 +39,12 @@ pub(crate) fn headless_session(db: &Connection, id: &str, scope: &str) -> Result
            AND json_extract(a.settings,'$.worker.scope')=?2
            AND json_extract(a.settings,'$.worker.phase')='settled'
            AND json_type(a.settings,'$.worker.outcome') IS NULL
-           AND NOT EXISTS(SELECT 1 FROM assignments newer JOIN calls n ON n.id=newer.invocation
-             WHERE newer.invocation<>?1 AND newer.rowid>a.rowid AND
-             (newer.session=a.session OR json_extract(newer.settings,'$.worker.retired_session')=a.session OR (
-                json_extract(newer.settings,'$.worker.reuse')=a.session AND
-                n.state IN ('queued','running','allowance-paused','waiting','handoff','interrupted'))))
+           AND NOT EXISTS(SELECT 1 FROM assignments other JOIN calls n ON n.id=other.invocation
+             WHERE other.invocation NOT IN (a.invocation,?1) AND (
+                (other.rowid>a.rowid AND other.session=a.session)
+                OR json_extract(other.settings,'$.worker.retired_session')=a.session
+                OR (n.state IN ('queued','running','allowance-paused','waiting','handoff','interrupted')
+                    AND (other.session=a.session OR json_extract(other.settings,'$.worker.reuse')=a.session))))
          ORDER BY a.rowid DESC LIMIT 1",
         params![id,scope], |r| r.get(0),
     ).optional()?)
@@ -323,6 +324,28 @@ mod tests {
             )
         })
         .unwrap()
+    }
+
+    #[test]
+    fn headless_reuse_respects_an_older_claim_and_the_case_boundary() -> Result<()> {
+        let db = fixture();
+        db.execute_batch(
+            "INSERT INTO calls VALUES
+                ('reserved','running',NULL,'job','assignment'),
+                ('settled','succeeded',NULL,'job','assignment'),
+                ('other-case','succeeded',NULL,'other','case'),
+                ('other','queued',NULL,'other','assignment');
+             INSERT INTO occurrences VALUES
+                ('reserved','issue',NULL), ('settled','issue',NULL), ('other','other-case',NULL);
+             INSERT INTO assignments VALUES
+                ('reserved','{\"worker\":{\"reuse\":\"thread\"}}',NULL),
+                ('settled','{\"worker\":{\"mode\":\"headless\",\"phase\":\"settled\",\"scope\":\"scope\"}}','thread');",
+        )?;
+        assert_eq!(headless_session(&db, "worker", "scope")?, None);
+        db.execute("UPDATE calls SET state='failed' WHERE id='reserved'", [])?;
+        assert_eq!(headless_session(&db, "worker", "scope")?.as_deref(), Some("thread"));
+        assert_eq!(headless_session(&db, "other", "scope")?, None);
+        Ok(())
     }
 
     #[test]

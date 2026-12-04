@@ -1,5 +1,7 @@
 use crate::provision_recovery::{self as recovery, Stop};
+use crate::runtime_settings::RuntimeSettings;
 use crate::store::{self, Admission, Result, Tool};
+use crate::Hub;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -87,7 +89,7 @@ pub(crate) fn attach_routing_action(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
+pub fn lookup(db: &Connection, id: &str, settings: &RuntimeSettings) -> Result<Option<Value>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT json_object('id',c.id,'job',c.job,'state',c.state,
@@ -105,7 +107,7 @@ pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
         return Ok(None);
     };
     let mut assignment: Value = serde_json::from_str(&raw)?;
-    assignment["allowance"] = crate::allowances::limits(db, id)?;
+    assignment["allowance"] = crate::allowances::Budget::read(db, id, settings)?.remaining();
     Ok(Some(assignment))
 }
 
@@ -209,10 +211,13 @@ fn reuse_role_thread(
                 OR (accepted.issue IS NOT NULL AND c.state='succeeded' AND report.state='succeeded'
                  AND json_extract(report.result,'$.outcome')='passed')
                 OR (closed.job IS NOT NULL AND c.state IN ('succeeded','failed','cancelled','allowance-paused')))
-           AND NOT EXISTS (SELECT 1 FROM assignments newer JOIN calls n ON n.id=newer.invocation
-               WHERE newer.rowid>a.rowid AND (newer.session=a.session OR (
-                 n.state IN ('queued','running','waiting','handoff','allowance-paused')
-                 AND json_extract(newer.settings,'$.role_thread_reuse')=a.session)))
+           AND NOT EXISTS (SELECT 1 FROM assignments other JOIN calls n ON n.id=other.invocation
+               WHERE other.invocation NOT IN (a.invocation,?1) AND (
+                 (other.rowid>a.rowid AND other.session=a.session)
+                 OR (other.session=a.session AND n.state IN ('queued','running','waiting','handoff','interrupted'))
+                 OR (json_extract(other.settings,'$.role_thread_reuse')=a.session AND (
+                     n.state IN ('queued','running','waiting','handoff','interrupted')
+                     OR (other.rowid>a.rowid AND n.state='allowance-paused')))))
          ORDER BY same_case DESC,busy,json_extract(a.settings,'$.role_thread_number'),a.rowid DESC LIMIT 1",
         params![id,project,scope], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     ).optional()?;
@@ -316,16 +321,22 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
             JOIN calls origin ON origin.id=o.issue JOIN cancelled_jobs j ON j.job=origin.job)",
         [],
     )?;
+    // Account for elapsed time before starting another attempt on the same logical issue.
     loop {
         let row = tx
         .query_row(
             "SELECT c.id,c.job,a.settings,json_extract(c.input,'$.instructions'),t.definition,a.completion_tool,
                     coalesce(reset.state IN ('remote-queued','remote-running'),0),a.session,
                     EXISTS(SELECT 1 FROM occurrences WHERE id=c.id)
-        FROM calls c JOIN assignments a ON c.id=a.invocation JOIN tools t ON t.id=c.tool
-        LEFT JOIN calls reset ON reset.id=json_extract(a.settings,'$.role_thread_initial_reset')
-        WHERE c.state='queued' AND coalesce(json_extract(a.settings,'$.role_thread_retry_at'),0)<=unixepoch()
-        ORDER BY c.rowid LIMIT 1",
+         FROM calls c JOIN assignments a ON c.id=a.invocation JOIN tools t ON t.id=c.tool
+         LEFT JOIN occurrences o ON o.id=c.id
+         LEFT JOIN calls reset ON reset.id=json_extract(a.settings,'$.role_thread_initial_reset')
+         WHERE c.state='queued' AND coalesce(json_extract(a.settings,'$.role_thread_retry_at'),0)<=unixepoch()
+           AND NOT EXISTS (
+               SELECT 1 FROM calls running JOIN assignments active ON active.invocation=running.id
+               LEFT JOIN occurrences scope ON scope.id=running.id
+               WHERE running.state='running' AND coalesce(scope.issue,running.job)=coalesce(o.issue,c.job))
+         ORDER BY c.rowid LIMIT 1",
             [],
             |r| {
                 Ok((
@@ -574,8 +585,9 @@ fn execute(
     revision_wake: &mpsc::SyncSender<()>,
     a: &Assignment,
     state: &Path,
+    settings: &RuntimeSettings,
 ) -> Result<Value> {
-    let budget = crate::allowances::Budget::read(&db.lock().unwrap(), &a.id)?;
+    let budget = crate::allowances::Budget::read(&db.lock().unwrap(), &a.id, settings)?;
     let limits = budget.remaining();
     for (key, reason) in [
         ("seconds", "job time allowance exhausted"),
@@ -821,7 +833,7 @@ fn execute(
                             crate::provision_recovery::change(&tx,&a.id,json!({"usage":{(turn):breakdown}}))?;
                         }
                     }
-                    let budget = crate::allowances::Budget::read(&tx, &a.id)?;
+                    let budget = crate::allowances::Budget::read(&tx, &a.id, settings)?;
                     tx.commit()?;
                     let left = budget.remaining();
                     let pause = if left["office_tokens_left"] == 0 {
@@ -914,7 +926,13 @@ fn diagnostic(event: &Value) -> String {
         .chars().take(2048).collect()
 }
 
-fn settle_attempt(db: &Connection, a: &Assignment, result: Result<Value>, elapsed: i64) -> Result<()> {
+fn settle_attempt(
+    db: &Connection,
+    a: &Assignment,
+    result: Result<Value>,
+    elapsed: i64,
+    settings: &RuntimeSettings,
+) -> Result<()> {
     if !recovery::active(db,&a.id,a.attempt)? {
         // A superseded worker cannot update the newer attempt. A cancelled
         // assignment may still have a call in running state until we settle it.
@@ -1003,7 +1021,7 @@ fn settle_attempt(db: &Connection, a: &Assignment, result: Result<Value>, elapse
             reply["snapshot"].clone()
         } else {
             let provider_time = reply["provider_time_limit"].as_i64().map(|limit| (elapsed, limit));
-            crate::allowances::Budget::read(db, &a.id)?.snapshot(reason, provider_time, false)
+            crate::allowances::Budget::read(db, &a.id, settings)?.snapshot(reason, provider_time, false)
         };
         crate::allowances::record_pause(db, &a.id, &snapshot)?;
         ("allowance-paused",None,Some(reason.to_owned()))
@@ -1036,38 +1054,26 @@ fn settle_attempt(db: &Connection, a: &Assignment, result: Result<Value>, elapse
     Ok(())
 }
 
-pub fn run(
-    db: Database,
-    rx: mpsc::Receiver<()>,
-    wake: mpsc::SyncSender<()>,
-    revision_wake: mpsc::SyncSender<()>,
-    state: std::path::PathBuf,
-) -> Result<()> {
+pub fn run(hub: Hub, rx: Arc<Mutex<mpsc::Receiver<()>>>) -> Result<()> {
     loop {
-        let next = claim(&mut db.lock().expect("database lock"))?;
+        let next = claim(&mut hub.db.lock().expect("database lock"))?;
         if let Some(a) = next {
+            // A wake can represent several queued assignments. Let another worker
+            // claim before this worker enters the provider.
+            let _ = hub.provision_wake.try_send(());
             let started = std::time::Instant::now();
-            let result = execute(&db, &wake, &revision_wake, &a, &state);
-            let mut conn = db.lock().unwrap();
+            let result = execute(
+                &hub.db, &hub.wake, &hub.revision_wake, &a, &hub.state, &hub.settings,
+            );
+            let mut conn = hub.db.lock().unwrap();
             let tx = conn.transaction()?;
-            settle_attempt(&tx,&a,result,started.elapsed().as_secs() as i64)?;
+            settle_attempt(&tx, &a, result, started.elapsed().as_secs() as i64, &hub.settings)?;
             tx.commit()?;
-            let _ = wake.try_send(());
-        } else {
-            let waiting: bool = db.lock().unwrap().query_row(
-                "SELECT EXISTS(SELECT 1 FROM assignments a JOIN calls c ON c.id=a.invocation
-                 WHERE c.state='queued' AND json_type(a.settings,'$.role_thread_retry_at')='integer')",
-                [], |row| row.get(0),
-            )?;
-            if waiting {
-                if rx.recv_timeout(Duration::from_secs(1))
-                    == Err(mpsc::RecvTimeoutError::Disconnected)
-                {
-                    return Ok(());
-                }
-            } else if rx.recv().is_err() {
-                return Ok(());
-            }
+            let _ = hub.wake.try_send(());
+        } else if rx.lock().expect("provisioning wake lock").recv_timeout(Duration::from_secs(1))
+            == Err(mpsc::RecvTimeoutError::Disconnected)
+        {
+            return Ok(());
         }
     }
 }
