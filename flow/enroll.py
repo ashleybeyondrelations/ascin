@@ -261,17 +261,29 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
                 actions = ["source.read.v1", "receipt.inspect.v1", "artifact.read.v1", "case.report.v1"]
                 if role in ("batch-implementer.flow.v2","batch-migrator.flow.v2"):
                     actions.append("artifact.put.v1")
-                register({"kind": "scoped-role", "id": role, "definition": {
+                definition = {
                     "name": name, "purpose": node["instruction"],
                     "handoff": "Return a case.report with the exact inspected evidence.",
                     "job_type": "ascin.case.v1", "source_set": "ascin.build-sources.v3", "receiver": RECEIVER,
-                    "profile": node["profile"], "completion": "case.report.v1", "actions": actions}})
+                    "profile": node["profile"], "completion": "case.report.v1", "actions": actions}
+                register({"kind":"scoped-role", "id":role, "definition":definition})
+                if role == "batch-implementer.flow.v2":
+                    from role_context import BATCH_IMPLEMENTER_PURPOSE, BATCH_IMPLEMENTER_BRIEF
+                    register({"kind":"scoped-role", "id":BATCH_IMPLEMENTER_BRIEF,
+                              "definition":{**definition,"purpose":BATCH_IMPLEMENTER_PURPOSE}})
                 participant(node["worker"], role, RECEIVER)
                 put("/dispatch-grants/flow-route/" + node["worker"])
                 enrolled.add(role)
         node = MIGRATION_MEDIATOR
         register({"kind":"scoped-role","id":node["role"],"definition":{
             "name":"Mediator","purpose":node["instruction"],
+            "handoff":"Record the migration disposition with exact receipts.",
+            "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
+            "profile":node["profile"],"completion":"case.report.v1",
+            "actions":["source.read.v1","receipt.inspect.v1","artifact.read.v1","case.report.v1"]}})
+        from role_context import BATCH_MEDIATOR_BRIEF, BATCH_MEDIATOR_PURPOSE
+        register({"kind":"scoped-role","id":BATCH_MEDIATOR_BRIEF,"definition":{
+            "name":"Mediator","purpose":BATCH_MEDIATOR_PURPOSE,
             "handoff":"Record the migration disposition with exact receipts.",
             "job_type":"ascin.case.v1","source_set":"ascin.build-sources.v3","receiver":RECEIVER,
             "profile":node["profile"],"completion":"case.report.v1",

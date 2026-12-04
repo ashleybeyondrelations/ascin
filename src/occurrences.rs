@@ -24,6 +24,30 @@ const OWNER_ANSWER_MAX_BYTES: usize = 4096;
 fn conflict(msg: &str) -> HttpError {
     (StatusCode::CONFLICT, msg.into())
 }
+fn required_references(db: &Connection, assignment: &str, job: &str, instructions: &str) -> Result<(), HttpError> {
+    let instructions: Value = serde_json::from_str(instructions).unwrap_or(Value::Null);
+    if let Some(references) = instructions.get("required_references") {
+        let references = references.as_array()
+            .ok_or_else(|| conflict("required_references must be an array of receipt IDs"))?;
+        if references.len() > 64 {
+            return Err(conflict("too many required references"));
+        }
+        for reference in references {
+            let reference = reference.as_str()
+                .ok_or_else(|| conflict("required reference must be a receipt ID"))?;
+            let readable: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM calls c WHERE c.id=?2 AND c.state='succeeded'
+                 AND (c.job=?3 OR EXISTS(SELECT 1 FROM occurrence_handoffs h
+                     WHERE h.assignment=?1 AND h.invocation=c.id)))",
+                params![assignment, reference, job], |row| row.get(0)).map_err(internal)?;
+            if !readable {
+                return Err(conflict(&format!("required reference unreadable: {reference}")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn writable(db: &Connection) -> Result<(), HttpError> {
     if crate::rollout::paused(db).map_err(internal)? {
         Err(crate::draining())
@@ -704,6 +728,8 @@ pub async fn start(
         )
         .map_err(internal)?;
     }
+    // Validate with the receiving custody; pointers never create grants.
+    required_references(&tx, &id, &newjob, &req.instructions)?;
     let worker = Actor::Participant(req.worker.clone());
     for grant in &req.required_grants {
         if crate::grants::eligible(&tx, &worker, &newjob, &grant.tool, &grant.input, &id)
@@ -1364,5 +1390,28 @@ mod repeated_blocker_tests {
                 assert_eq!(continued["repeated_blocker"],recorded["repeated_blocker"]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod required_reference_tests {
+    use super::*;
+    #[test]
+    fn admission_requires_receipt_under_receiving_custody() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE calls(id TEXT,job TEXT,state TEXT);
+            CREATE TABLE occurrence_handoffs(assignment TEXT,invocation TEXT);
+            INSERT INTO calls VALUES('checkpoint','batch','succeeded'),('private','other','succeeded');
+            INSERT INTO occurrence_handoffs VALUES('repair','checkpoint');").unwrap();
+        assert!(required_references(&db,"repair","work-repair",r#"{"required_references":["checkpoint"]}"#).is_ok());
+        for reference in ["private","missing"] {
+            let error = required_references(&db,"repair","work-repair",
+                &json!({"required_references":[reference]}).to_string()).unwrap_err();
+            assert_eq!(error.0,StatusCode::CONFLICT);
+            assert!(error.1.contains(reference));
+        }
+        assert!(required_references(&db,"replacement","work-replacement",
+            r#"{"required_references":["checkpoint"]}"#).is_err());
+        assert!(required_references(&db,"legacy","work-legacy",r#"{"handoff_overflow":"legacy"}"#).is_ok());
     }
 }

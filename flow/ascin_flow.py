@@ -1016,10 +1016,20 @@ class Flow:
                 context["prior"] = decision["prior"]
             body = {"issue":decision["prior"]["id"],"definition":digest(route),"parent":decision.get("parent"),
                     "role":node["role"],"worker":node["worker"],"instructions":encode(context),"evidence":[]}
+            if node["role"] == "batch-implementer.flow.v2":
+                from role_context import BATCH_IMPLEMENTER_BRIEF
+                body["brief_revision"] = BATCH_IMPLEMENTER_BRIEF
+            if decision["step"] == "migration_mediation":
+                from role_context import BATCH_MEDIATOR_BRIEF, BATCH_MEDIATOR_PURPOSE
+                body["brief_revision"] = BATCH_MEDIATOR_BRIEF
+                context["instruction"] = BATCH_MEDIATOR_PURPOSE
+            context["assignment"] = decision["occurrence"]
+            context["required_references"] = [decision["prior"]["id"]]
+            body["instructions"] = encode(context)
             if migration_conflict or (decision["step"] == "migrator"
                     and decision["prior"]["result"].get("migration_review")):
                 body["mediate_blocked"] = True
-            if len(body["instructions"].encode()) > 16000 and "batch_evidence" in context:
+            if len(body["instructions"].encode()) > 4096 and "batch_evidence" in context:
                 body["handoff_overflow"] = context.copy()
                 context.pop("batch_evidence")
                 context.pop("members")
@@ -1280,6 +1290,12 @@ class Flow:
                      "history":{key:{"outcome":r["report"]["outcome"],"detail":r["report"]["detail"],
                                      **({"receipt":r["report_id"]} if r.get("report_id") else {})}
                                 for key,r in latest.items()}}
+            context["assignment"] = ident
+            if issue["parent"]:
+                context["continuation_delta"] = {
+                    "checkpoint": issue["parent"], "position": issue["position"],
+                    "report": history[-1].get("report_id") if history else None,
+                }
             if halt:
                 context["unexpected_halt"] = halt
                 if halt["kind"] == "provider":
@@ -2387,7 +2403,7 @@ class Flow:
 
 def compact_handoff(context, history, evidence, *, occurrence=None):
     def fits():
-        return len(encode(context).encode("utf-8")) <= 16000
+        return len(encode(context).encode("utf-8")) <= (4096 if occurrence else 16000)
 
     if fits() and (not occurrence or len(evidence) <= 64):
         return
@@ -2439,7 +2455,13 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
             if fits():
                 break
             context.pop(key, None)
-    if not fits():
+    if not fits() and overflow:
+        for key in ("request", "history", "case_addenda", "case_owner_decisions", "evidence"):
+            context.pop(key, None)
+            if fits():
+                break
+    # Exact approval/routing contracts and immediate constraints may justify a larger envelope.
+    if len(encode(context).encode("utf-8")) > 16000:
         raise ValueError("required handoff fields exceed the assignment context limit")
     return overflow
 
