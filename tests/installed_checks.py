@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -46,6 +47,27 @@ def missing(path):
 
 
 class InstalledChecks(unittest.TestCase):
+    def test_heartbeat_continues_during_a_long_delivery(self):
+        from native_receiver import receiver_heartbeat
+
+        successive_updates = threading.Event()
+        renewals = []
+
+        def call(method, path, body=None):
+            if method == "GET":
+                return [{"revoked": False, "revision": 2, "spec": {"expected_site": "disposable"}},
+                        {"revoked": True, "revision": 1, "spec": {"expected_site": "disposable"}}]
+            renewals.append((path, body))
+            if len(renewals) >= 2:
+                successive_updates.set()
+
+        with receiver_heartbeat(SimpleNamespace(call=call), "disposable", interval=.02) as ready:
+            self.assertTrue(ready.wait(2))
+            self.assertTrue(successive_updates.wait(2))
+        self.assertTrue(all(update == ("/connectors/2/health",
+                                       {"connected": True, "reported_site": "disposable"})
+                            for update in renewals))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
