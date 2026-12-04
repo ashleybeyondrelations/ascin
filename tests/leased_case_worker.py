@@ -101,7 +101,7 @@ def perform(context, inputs):
         # supported late-authored path, including the scoped evidence inbox.
         declared = [{"operation":"fixture","action":"start-flow"},
                     {"operation":"fixture","action":"flow-stage","stage":"Acceptor"},
-                    {"operation":"request","identity":"observer","method":"GET","route":"acceptance-inbox"},
+                    {"operation":"request","identity":"acceptance","method":"GET","route":"acceptance-inbox-latest"},
                     {"operation":"restart"}]
         prior = yield "receipt_inspect_v1", {"invocation":context["prior"]["id"]}
         recipe = {"schema":"ascin.installed-check-recipe.v1",
