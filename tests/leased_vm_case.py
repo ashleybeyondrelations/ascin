@@ -372,7 +372,7 @@ def run(args):
                     result = json.loads(failure[0])
                     if result["report"]["outcome"]=="failed":
                         atomic_record(root/"failed-deployment-review.json",result)
-                        raise RuntimeError(f"Deployer reported a failed release; inspect {result['report_id']}")
+                        raise RuntimeError(f"Deployer reported a failed deployment or verification; inspect {result['report_id']}")
                 if row and row[1]=="blocked":
                     raise RuntimeError(f"fresh case blocked at {row[0]}: {row[2]}")
                 return db.execute("SELECT 1 FROM steps WHERE issue=? AND stage='Batcher' AND result IS NOT NULL",

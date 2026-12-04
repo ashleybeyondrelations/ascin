@@ -55,8 +55,11 @@ def perform(context, inputs):
         for key in ("receipt","release_check","deployment"):
             if call := recovery.get(key):
                 inspected.append((yield "receipt_inspect_v1", {"invocation":call}))
-        yield report("failed", "The retained release failed its registered checks. "
-                     "A corrected candidate and successful release receipt are required.", inspected)
+        if recovery.get("release_check"):
+            detail = "The registered release check failed. Inspect the retained release-check receipt."
+        else:
+            detail = "Deployment or installed verification failed. Inspect the target-state and receiver diagnostics."
+        yield report("failed", detail, inspected)
     elif stage == "Mediator" and context.get("batch_acceptance"):
         yield report("blocked", "The release is still blocked after failed deployment. "
                      "The six installed checks remain assigned to Batch Test Acceptor.")
