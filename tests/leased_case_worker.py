@@ -50,6 +50,16 @@ def perform(context, inputs):
             assert check["result"]["passed"] is False, check
             yield report("mediate", "The independently executed baseline failed the verified reset. "
                          "The combined installed service must prove the six lifecycle criteria.", [source_test, check])
+    elif stage == "Deployer" and (recovery := context.get("deployment_recovery")):
+        inspected = []
+        for key in ("receipt","release_check","deployment"):
+            if call := recovery.get(key):
+                inspected.append((yield "receipt_inspect_v1", {"invocation":call}))
+        yield report("failed", "The retained release failed its registered checks. "
+                     "A corrected candidate and successful release receipt are required.", inspected)
+    elif stage == "Mediator" and context.get("batch_acceptance"):
+        yield report("blocked", "The release is still blocked after failed deployment. "
+                     "The six installed checks remain assigned to Batch Test Acceptor.")
     elif stage == "Mediator" and not context.get("unexpected_halt"):
         yield report("passed", {"batch_acceptance":PLAN})
     elif stage == "Coder":
