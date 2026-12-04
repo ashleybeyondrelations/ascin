@@ -353,6 +353,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
         }
         let headless = settings["worker"]["mode"] == "headless";
         if headless && session.is_none() && settings["worker"]["replaced"] != true
+            && settings["worker"]["fresh_thread"] != true
             && settings["worker"]["reuse"].is_null() && settings["worker"]["reconcile"] != true
         {
             if let Some(scope) = role_thread_scope(&tx,&id,&settings,None)? {
@@ -371,12 +372,17 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
             } else {
                 None
             };
-            let selection = if let Some(scope) = &scope {
+            let selection = if settings["worker"]["fresh_thread"] == true {
+                RoleThread::Missing
+            } else if let Some(scope) = &scope {
                 reuse_role_thread(&tx, &id, project, scope)?
             } else {
                 RoleThread::Missing
             };
             if selection == RoleThread::Waiting {
+                if recovery::fresh_thread_after_contention(&tx, &id)? {
+                    continue;
+                }
                 defer_for_writer(&tx, &id, WRITER_RETRY_SECONDS)?;
                 continue;
             }
@@ -917,6 +923,9 @@ fn settle_attempt(db: &Connection, a: &Assignment, result: Result<Value>, elapse
                     writer_busy(db,&a.id,session)?;
                 }
             }
+            return Ok(());
+        }
+        if recovery::fresh_thread_after_contention(db, &a.id)? {
             return Ok(());
         }
         recovery::change(db,&a.id,json!({"outcome":{"kind":Stop::WriterBusy,"detail":detail}}))?;

@@ -70,6 +70,9 @@ def perform(context):
             read=yield task("source.read.v1",{"path":"counter.py"})
             yield report("passed","The deployed counter must return two.",[read])
     elif stage=="Mediator":
+        if busy_mediator and not context.get("mediation_route_error"):
+            yield report("passed",json.dumps({"next_stage":"Tester"}))
+            return
         decision = ("Use the settled disposable observation for installed acceptance."
                     if context["history"].get("Acceptor", {}).get("outcome") == "blocked"
                     else MEDIATOR_ADDENDUM)
@@ -201,6 +204,7 @@ def emit(**v):
 
 configured_project = os.environ.get("ASCIN_CODEX_PROJECT_ID", "").strip()
 headless = os.environ.get("ASCIN_CODEX_HEADLESS_WORKERS") == "1"
+busy_mediator = os.environ.get("ASCIN_SCRIPTED_BUSY_MEDIATOR") == "1"
 disconnect_worker = os.environ.get("ASCIN_SCRIPTED_DISCONNECT") == "1"
 rollouts = Path("../fake-provider-turns")
 rollouts.mkdir(exist_ok=True)
@@ -231,6 +235,9 @@ for line in sys.stdin:
             thread_id=p["threadId"]
             assert thread_id.startswith("fixture-") and "projectId" not in p
             assert (released/thread_id).is_file()
+            if busy_mediator and (Path("../busy-threads")/thread_id).is_file():
+                emit(id=msg["id"],error={"code":-32000,"message":f"thread {thread_id} already has an active writer"})
+                continue
             if (Path("../archived-threads")/thread_id).is_file():
                 emit(id=msg["id"],error={"code":-32000,
                     "message":f"session {thread_id} is archived. Run thread/unarchive first."})
@@ -278,6 +285,10 @@ for line in sys.stdin:
         resumed=text.startswith("Continue the interrupted assignment") or (
             "Continue the same assignment from these settled case receipts" in text)
         context,_=json.JSONDecoder().raw_decode(text[text.index("{"):])
+        if busy_mediator and context["stage"] == "Mediator" and not context.get("case_addenda"):
+            busy = Path("../busy-threads")
+            busy.mkdir(exist_ok=True)
+            (busy/thread_id).touch()
         if context.get("request") == "Exercise a lost turn-start reply." and context["stage"] == "Tester":
             # A turn can exist at the provider even though the reply never arrived.
             (rollouts/thread_id).write_text(json.dumps({"id":"turn","status":"inProgress"}))

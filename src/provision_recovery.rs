@@ -143,6 +143,31 @@ pub(crate) fn bounded_retry(db: &Connection, id: &str, detail: &str) -> Result<b
     Ok(true)
 }
 
+/// A refused pre-turn reservation can be discarded without touching its busy writer.
+pub(crate) fn fresh_thread_after_contention(db: &Connection, id: &str) -> Result<bool> {
+    let changed = db.execute(
+        "UPDATE assignments SET settings=json_remove(
+             json_set(settings,'$.worker.fresh_thread',json('true')),
+             '$.worker.retry_deadline','$.worker.reuse','$.role_thread_number',
+             '$.role_thread_reuse','$.role_thread_same_case','$.role_thread_retry_at')
+         WHERE invocation=?1 AND session IS NULL
+           AND json_extract(settings,'$.worker.retry_deadline') <= unixepoch()
+           AND coalesce(json_extract(settings,'$.worker.phase'),'ready')='ready'
+           AND json_extract(settings,'$.worker.turn') IS NULL
+           AND json_extract(settings,'$.worker.outcome') IS NULL
+           AND coalesce(json_extract(settings,'$.worker.reconcile'),0)=0
+           AND coalesce(json_extract(settings,'$.worker.fresh_thread'),0)=0
+           AND NOT EXISTS(SELECT 1 FROM assignment_calls WHERE assignment=?1)
+           AND NOT EXISTS(SELECT 1 FROM recoverable_sessions WHERE assignment=?1)",
+        [id],
+    )?;
+    if changed == 1 {
+        db.execute("UPDATE calls SET state='queued',detail='Opening a fresh worker after writer contention'
+                    WHERE id=?", [id])?;
+    }
+    Ok(changed == 1)
+}
+
 pub(crate) fn replace(db: &Connection, id: &str, kind: Stop) -> Result<bool> {
     // Only positive evidence of a missing or stopped transport can reach here.
     if !matches!(kind, Stop::Missing | Stop::Archived | Stop::Disconnected)
@@ -328,6 +353,41 @@ mod tests {
         assert!(!active(&db, "worker", 1).unwrap());
         assert!(active(&db, "worker", 2).unwrap());
         assert!(!replace(&db, "worker", Stop::Missing).unwrap());
+    }
+
+    #[test]
+    fn busy_writer_recovery_only_reassigns_a_pristine_worker_after_timeout() {
+        let db = fixture();
+        db.execute_batch("INSERT INTO assignments VALUES('worker',
+              json_object('role_thread_reuse','occupied','role_thread_number',9,
+                'worker',json_object('mode','desktop','attempt',4,'retry_deadline',unixepoch()+45)),NULL)").unwrap();
+        assert!(!fresh_thread_after_contention(&db, "worker").unwrap());
+        db.execute("UPDATE assignments SET settings=json_set(settings,'$.worker.retry_deadline',unixepoch()-1)", []).unwrap();
+        let ready: String = db.query_row("SELECT settings FROM assignments", [], |r| r.get(0)).unwrap();
+        for patch in [
+            json!({"phase":"starting"}), json!({"phase":"active"}), json!({"phase":"settled"}),
+            json!({"reconcile":true}), json!({"outcome":{"kind":"policy"}}), json!({"turn":"claimed"}),
+        ] {
+            db.execute("UPDATE assignments SET settings=?", [&ready]).unwrap();
+            change(&db, "worker", patch).unwrap();
+            assert!(!fresh_thread_after_contention(&db, "worker").unwrap());
+        }
+        db.execute("UPDATE assignments SET settings=?,session='occupied'", [&ready]).unwrap();
+        assert!(!fresh_thread_after_contention(&db, "worker").unwrap());
+        db.execute_batch("UPDATE assignments SET session=NULL;
+            INSERT INTO assignment_calls VALUES('prior-effect','worker')").unwrap();
+        assert!(!fresh_thread_after_contention(&db, "worker").unwrap());
+        db.execute_batch("DELETE FROM assignment_calls; INSERT INTO recoverable_sessions VALUES('worker')").unwrap();
+        assert!(!fresh_thread_after_contention(&db, "worker").unwrap());
+        db.execute_batch("DELETE FROM recoverable_sessions").unwrap();
+        assert!(fresh_thread_after_contention(&db, "worker").unwrap());
+        assert!(!fresh_thread_after_contention(&db, "worker").unwrap());
+        let (status, worker) = state(&db);
+        assert_eq!(status, "queued");
+        assert_eq!(worker["fresh_thread"], true);
+        let saved: String = db.query_row("SELECT settings FROM assignments", [], |r| r.get(0)).unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert!(saved["role_thread_number"].is_null() && saved["role_thread_reuse"].is_null());
     }
 
     #[test]

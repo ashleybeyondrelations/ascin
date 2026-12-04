@@ -78,7 +78,7 @@ def exercise_managed_followups(admin, flow, owner, state, first_batch):
 
 def exercise(root, automatic=False, patch_only=False, batching=False, legacy_batch=False,
              unexpected_halt=False, archived_lane=False, headless=False, disconnect_worker=False,
-             lost_start=False, flow_launcher=None):
+             lost_start=False, flow_launcher=None, busy_writer=False):
     repo=root/"source"
     repo.mkdir()
     def git(*args):
@@ -100,7 +100,9 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
     assert git("rev-parse","HEAD")!=base and git("rev-parse","HEAD^{tree}")==git("rev-parse",base+"^{tree}")
     token=secrets.token_hex(32)
     def launch_core(port="0"):
-        return subprocess.Popen([HUB,repo,root/"core"],stdout=subprocess.PIPE,text=True,env={**os.environ,
+        worker_env = {"ASCIN_SCRIPTED_BUSY_MEDIATOR":"1","ASCIN_CODEX_REUSE_PROJECT_THREADS":"1",
+                      "ASCIN_CODEX_PROJECT_ID":"fixture-project","ASCIN_CODEX_OPEN_PROJECT_THREADS":"0"} if busy_writer else {}
+        return subprocess.Popen([HUB,repo,root/"core"],stdout=subprocess.PIPE,text=True,env={**os.environ,**worker_env,
             "ASCIN_PORT":port,"ASCIN_TOKEN":token,"ASCIN_SERVING_SOURCE":base,"ASCIN_SERVING_REPOSITORY":str(repo),
             "ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py"),
             "ASCIN_CODEX_HEADLESS_WORKERS":"1" if headless else "0",
@@ -279,6 +281,16 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             issue,stage,status,detail,position=rows[0]
             state=rows[0]
             if status=="blocked":raise AssertionError(state)
+            if busy_writer:
+                mediation = [r for r in history if r["stage"] == "Mediator"]
+                if len(mediation) == 2:
+                    first, second = [admin.call("GET","/assignments/"+r["id"]) for r in mediation]
+                    assert second["state"] == "succeeded" and second["worker_session"]["fresh_thread"], second
+                    assert second["session"] != first["session"] and second["worker_session"]["attempt"] >= 2
+                    assert (root/"core"/"sessions"/"busy-threads"/first["session"]).is_file()
+                    assert len(second["calls"]) == 1 and mediation[1]["report"]["outcome"] == "passed"
+                    print("A busy Mediator reservation expired and the same assignment reported once on a fresh thread.")
+                    return
             if relay:
                 relay_ack=relay.receive(relay_receiver) or relay_ack
             if scope_proof:
@@ -833,9 +845,9 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory(dir=PROJECT/".ascin/scratch",prefix="flow-") as temp:
         legacy_batch = "--legacy-batch-delivery" in sys.argv
         batching = legacy_batch or "--batch-delivery" in sys.argv
-        patch_only = batching or "--patch-only" in sys.argv
+        patch_only = batching or "--patch-only" in sys.argv or "--busy-mediator" in sys.argv
         exercise(Path(temp), automatic=patch_only or "--automatic-disposable" in sys.argv,
                  patch_only=patch_only,batching=batching,legacy_batch=legacy_batch,
                  unexpected_halt="--unexpected-halt" in sys.argv, archived_lane="--archived-lane" in sys.argv,
                  headless="--headless" in sys.argv, disconnect_worker="--headless-disconnect" in sys.argv,
-                 lost_start="--lost-turn-start" in sys.argv)
+                 lost_start="--lost-turn-start" in sys.argv,busy_writer="--busy-mediator" in sys.argv)
