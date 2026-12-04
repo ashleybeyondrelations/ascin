@@ -141,7 +141,9 @@ class Pool:
                     (work/entry).mkdir()
                 shutil.copytree(self.template/"bootstrap",work/"bootstrap")
                 (work/"approval.pub").write_bytes(self.public)
-                (work/"service.token").write_text(secrets.token_hex(32))
+                token = os.open(work/"service.token", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(token, "w") as credential:
+                    credential.write(secrets.token_hex(32))
                 atomic_record(work/"host.json",{"host_id":slot,"hub_id":slot,"repository":str(self.repository),
                                                 "port":port,"unit":unit})
                 atomic_record(work/"reservation.json",{"issue":issue,"publication":publication,"slot":slot,**self.backend()})
