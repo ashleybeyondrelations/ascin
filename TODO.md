@@ -22,9 +22,11 @@ The callback walkthrough also exposed [failed deployment evidence custody](IMPLE
 
 ### Cases for the next batch
 
-**Next coding brief after the six-worker case:** [P3-08.8.3 Reviewer approval contract](IMPLEMENTATION-BRIEFS.md#p3-0883-have-reviewer-produce-the-exact-acceptance-approval-contract). Fix extra approval fields, generic diagnostics and unnecessary re-confirmation of an accepted batch-only testing stage observed during `p3-08a0-six-worker-settings`, so the first valid independent review advances without routine Mediator repair. Keep all deferred batch checks open.
+**Imported candidates.** The six-worker settings case and P3-08.8.3 Reviewer approval-contract case both passed individual acceptance and Batcher placement. Their retained source commits were integrated into local main after batch revisions 15 and 16 exposed composition recovery gaps. The draft was cleared at revision 17. Preserve all sixteen original combined assertions for a future managed installed run.
 
-**Current release and retry.** The owner cancelled `p3-08-8-2-mediator-batch-plan-schema` after its Tester-first patch, both approved regressions and historical evidence were retained. Integrate that patch with structured owner-approved regression replacement and [P3-08.3.2 queued owner callbacks](IMPLEMENTATION-BRIEFS.md#p3-0832-recover-owner-notices-after-a-desktop-writer-conflict) in one rollout. The corrected-regression fixture reaches individual acceptance, and the copied production and disposable registries pass schema 43 to 44 continuity checks. After rollout, retry the managed flow with this thread's signed callback opt-in. P3-08.6 repeated-blocker escalation remains a source-complete live checkpoint.
+**Current source integration.** P3-08.8.4a–f now cover durable case records, manifests and read-first scope, compact shared context, validated Flow facts, frozen batch evidence and large-conflict repair. Source integration and isolated rehearsals are recorded under `.ascin/retained/implementation/case-data-20261204/`. The new Core data schema is 47. Deployment requires the matching launcher and continuity helper described in DEPLOYMENT-PLAN.md.
+
+**Earlier Tester-first integration.** The owner cancelled `p3-08-8-2-mediator-batch-plan-schema` after its Tester-first patch, both approved regressions and historical evidence were retained. Integrate that patch with structured owner-approved regression replacement and [P3-08.3.2 queued owner callbacks](IMPLEMENTATION-BRIEFS.md#p3-0832-recover-owner-notices-after-a-desktop-writer-conflict) in one rollout. The corrected-regression fixture reaches individual acceptance, and the copied production and disposable registries pass schema 43 to 44 continuity checks. After rollout, retry the managed flow with this thread's signed callback opt-in. P3-08.6 repeated-blocker escalation remains a source-complete live checkpoint.
 
 1. [P3-08.3.1 token and time pause callbacks](IMPLEMENTATION-BRIEFS.md#p3-0831-deliver-callbacks-for-token-and-time-pauses). Flow admitted `p3-08-3-1-allowance-pause-callbacks` with the originating thread's signed opt-in. Use any real owner gate during the case to verify desktop callback delivery.
 2. [P3-08.6 repeated-blocker escalation](IMPLEMENTATION-BRIEFS.md#p3-086-escalate-repeated-blockers). Source correction is complete. The installed owner gate and once-only continuation are evidence checkpoints.
@@ -94,14 +96,14 @@ Batcher originally placed managed hints in a separate draft after flagging a pot
 
 ## Operational follow-ups
 
-The [case-data and handoff plan](IMPLEMENTATION-BRIEFS.md#p3-0884-separate-case-records-flow-state-role-context-and-compact-handoffs) has six draft briefs. Large-conflict recovery can begin with the existing artifact tools and join the case-store interfaces as they become available.
+The [case-data and handoff plan](IMPLEMENTATION-BRIEFS.md#p3-0884-separate-case-records-flow-state-role-context-and-compact-handoffs) has six source implementations integrated locally. The completed items below track implementation; managed installed acceptance remains a separate checkpoint.
 
-- [ ] [P3-08.8.4a](IMPLEMENTATION-BRIEFS.md#p3-0884a-store-versioned-records-for-each-case) Store versioned records for each case.
-- [ ] [P3-08.8.4b](IMPLEMENTATION-BRIEFS.md#p3-0884b-build-a-case-manifest-from-retained-evidence) Build a case manifest from retained evidence.
-- [ ] [P3-08.8.4c](IMPLEMENTATION-BRIEFS.md#p3-0884c-send-compact-assignments-with-readable-references) Send compact assignments with readable references.
-- [ ] [P3-08.8.4d](IMPLEMENTATION-BRIEFS.md#p3-0884d-bind-flow-decisions-to-validated-case-facts) Bind Flow decisions to validated case facts.
-- [ ] [P3-08.8.4e](IMPLEMENTATION-BRIEFS.md#p3-0884e-carry-frozen-member-evidence-into-batch-acceptance) Carry frozen member evidence into batch acceptance.
-- [ ] [P3-08.8.4f](IMPLEMENTATION-BRIEFS.md#p3-0884f-retain-large-composition-conflicts-for-managed-repair) Retain large composition conflicts for managed repair. The temporary 256 KiB fix is deployed as `01ed33e`; revision 16 reached repair, then exposed conflicting shared Implementer guidance, a denied generation read and confusion between checkpoint creation and completed composition. Cover these with P3-08.8.4c. Both accepted members and all sixteen deferred assertions are retained.
+- [x] [P3-08.8.4a](IMPLEMENTATION-BRIEFS.md#p3-0884a-store-versioned-records-for-each-case) Store versioned records for each case.
+- [x] [P3-08.8.4b](IMPLEMENTATION-BRIEFS.md#p3-0884b-build-a-case-manifest-from-retained-evidence) Build a case manifest from retained evidence.
+- [x] [P3-08.8.4c](IMPLEMENTATION-BRIEFS.md#p3-0884c-send-compact-assignments-with-readable-references) Send compact assignments with readable references.
+- [x] [P3-08.8.4d](IMPLEMENTATION-BRIEFS.md#p3-0884d-bind-flow-decisions-to-validated-case-facts) Bind Flow decisions to validated case facts.
+- [x] [P3-08.8.4e](IMPLEMENTATION-BRIEFS.md#p3-0884e-carry-frozen-member-evidence-into-batch-acceptance) Carry frozen member evidence into batch acceptance.
+- [x] [P3-08.8.4f](IMPLEMENTATION-BRIEFS.md#p3-0884f-retain-large-composition-conflicts-for-managed-repair) Retain large composition conflicts for managed repair. The temporary 256 KiB fix is deployed as `01ed33e`; revision 16 reached repair, then exposed conflicting shared Implementer guidance, a denied generation read and confusion between checkpoint creation and completed composition. Cover these with P3-08.8.4c. Both accepted members and all sixteen deferred assertions are retained.
 
 - [ ] Automatically archive settled case workers after individual Test Acceptance and settled batch workers after Batch Test Acceptance, with durable cleanup receipts and protected active/recovery sessions. [P3-05A.3a](IMPLEMENTATION-BRIEFS.md#p3-05a3a-archive-settled-workers-after-individual-and-batch-acceptance). Drafted separately from the current two-member batch. Immediate cleanup archived twelve inactive workers; current run sessions remain available.
 
