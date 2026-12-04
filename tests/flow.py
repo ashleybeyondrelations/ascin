@@ -468,9 +468,14 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 flow.kill();flow.wait(5)
                 check_new_case(root, route, admin, owner, flow_client,
                                Client(url+"/receivers/flow",member("flow-receiver").token))
-                # Rebuild case decisions from the original admitted handoff after upgrading older state.
+                # Modern handoffs pin their decision index. Preserve that durable
+                # index across restart; legacy backfill has its own focused test.
                 with sqlite3.connect(root/"flow.sqlite") as db:
-                    db.execute("DROP TABLE case_decisions")
+                    saved_decisions = db.execute(
+                        "SELECT parent,decision FROM case_decisions WHERE issue=? ORDER BY position,parent",
+                        (issue,),
+                    ).fetchall()
+                    assert saved_decisions, "the authenticated owner answer must be durable before restart"
                 assert owner.call("PUT","/invocations/feature-one",start)["state"]=="succeeded"
                 # Core remains independently usable while Flow is down.
                 owner.call("PUT","/jobs/manual",{"receiver":"flow","job_type":"ascin.monitor.v1"})
