@@ -363,6 +363,16 @@ def run(args):
                 raise RuntimeError("rehearsal service exited, see the retained logs")
             with closing(sqlite3.connect((root/"flow.sqlite").as_uri()+"?mode=ro",uri=True)) as db:
                 row = db.execute("SELECT stage,state,detail FROM issues WHERE id=?",(issue,)).fetchone()
+                # A scripted Coder has no new repair after Deployer inspects and
+                # reports a failed suite. Preserve this exact failure before the
+                # route can spend a second release run on the same patch.
+                failure = db.execute("SELECT result FROM steps WHERE issue=? AND stage='Deployer' "
+                                     "AND result IS NOT NULL ORDER BY position DESC LIMIT 1",(issue,)).fetchone()
+                if failure:
+                    result = json.loads(failure[0])
+                    if result["report"]["outcome"]=="failed":
+                        atomic_record(root/"failed-deployment-review.json",result)
+                        raise RuntimeError(f"Deployer reported a failed release; inspect {result['report_id']}")
                 if row and row[1]=="blocked":
                     raise RuntimeError(f"fresh case blocked at {row[0]}: {row[2]}")
                 return db.execute("SELECT 1 FROM steps WHERE issue=? AND stage='Batcher' AND result IS NOT NULL",
