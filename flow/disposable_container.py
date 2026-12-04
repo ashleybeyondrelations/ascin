@@ -7,10 +7,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
 
 from container_isolation import podman_namespace_options, verify_nested_container
-from runtime_install import atomic_record, read
+from runtime_install import atomic_record, digest, encode, package, read, verify
 
 
 # PID 1 reaps children from case services and exits on the engine stop signal.
@@ -26,6 +27,29 @@ signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 while True:
     signal.pause()
 """
+
+
+def stage_controller(directory, destination):
+    with tempfile.TemporaryDirectory() as temporary:
+        if (directory / "component.json").is_file():
+            expected = digest(encode(read(directory / "component.json")))
+            if re.fullmatch(r"[0-9a-f]{64}", directory.name) and expected != directory.name:
+                raise ValueError("installed Flow controller differs from its enrolled component")
+        else:
+            # A development receiver can be launched from its Git checkout.
+            # Package the selected commit through the ordinary Flow installer.
+            repository = directory.parent
+            if directory.name != "flow" or not (repository / ".git").exists():
+                raise ValueError("case controller requires an installed Flow component or its Git checkout")
+            commit = subprocess.check_output(["git", "-C", repository, "rev-parse", "HEAD"], text=True).strip()
+            expected = package(repository, commit, Path(temporary))["sha256"]
+            directory = Path(temporary) / expected
+        manifest = verify(directory, expected)
+        destination.mkdir(mode=0o700)
+        for name in [*manifest["files"], "component.json"]:
+            shutil.copyfile(directory / name, destination / name)
+            (destination / name).chmod(0o444)
+        verify(destination, expected)
 
 
 class Guest:
@@ -154,12 +178,8 @@ class Guest:
             staged = self.folder / "controller.next"
             if staged.exists():
                 shutil.rmtree(staged)
-            staged.mkdir(mode=0o700)
-            directory = Path(self.config.get("controller_directory", Path(__file__).parent))
-            for file in directory.iterdir():
-                if not file.is_symlink() and file.is_file() and file.suffix in (".py", ".json"):
-                    shutil.copyfile(file, staged / file.name)
-                    (staged / file.name).chmod(0o444)
+            directory = Path(self.config.get("controller_directory", Path(__file__).parent)).resolve(strict=True)
+            stage_controller(directory, staged)
             staged.rename(controller)
         data = self.volume("data", lease, create=True)
         repo = self.volume("repo", lease, create=True)

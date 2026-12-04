@@ -7,12 +7,23 @@ import tempfile
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "flow"))
-from disposable_container import Guest
+from disposable_container import Guest, stage_controller
+from runtime_install import digest
 
 
 def rehearse(profile):
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
+        component = base / "installed-controller"
+        component.mkdir()
+        controller = component / "ascin_flow.py"
+        controller.write_text("# pinned controller\n")
+        manifest = {"version":1, "source":"a"*40, "files":{"ascin_flow.py":digest(controller.read_bytes())}}
+        (component / "component.json").write_text(json.dumps(manifest))
+        (component / "local-credentials.json").write_text('{"local":"fixture"}')
+        export = base / "export"
+        stage_controller(component, export)
+        assert {path.name for path in export.iterdir()} == {"ascin_flow.py", "component.json"}
         config = {**profile, "root":directory, "guest_repository":"/workspace/candidate"}
         guest = Guest(config, "case-" + uuid.uuid4().hex + "0000")
         try:
