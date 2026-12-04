@@ -15,12 +15,14 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 from zipfile import ZipFile
 
-from fresh_disposable import Pool
+from fresh_disposable import CapacityUnavailable, Pool, ResetPending
 import handoff_rehearsal as rehearsal
 import installed_checks as installed
 import migration_package as migrations
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
 from native_release import invoke, prepare, reviewed_candidate, reviewed_schema, snapshot_input
+import runtime_install as runtime
+from slot_runtime import SlotRuntime
 
 
 OPERATIONS = {
@@ -376,10 +378,7 @@ class DisposablePreparation:
         self.pool = Pool(policy["fresh_pool"],host,production,Path(config["repository"]).resolve(strict=True)) if policy.get("fresh_pool") else None
 
     def fresh_host(self, issue, publication, slot=None):
-        host = self.pool.reserve(issue,publication)
-        if slot is not None and host.name != slot:
-            raise ValueError("case reservation differs from the prepared target")
-        return host
+        return self.pool.reserve(issue, publication, expected_slot=slot)
 
     def fresh_package(self, issue, publication, receipt, schema, previous):
         host = self.fresh_host(issue,publication)
@@ -673,6 +672,12 @@ class NativeTargets:
         if recovery is not None and recovery.get("host") != host:
             recovery.update(host=host, before=self.deployment_snapshot(host))
 
+    def track_reservation(self, recovery, host, origin, publication, artifact):
+        if recovery is not None:
+            self.track_target(recovery, host)
+            recovery["reservation"] = {"issue":origin["issue"], "definition":origin["definition"],
+                                       "publication":publication, "slot":host.name, "artifact_sha256":artifact}
+
     def migration_case(self, work):
         if self.disposable is None or work["job"] != "flow-deployment":
             raise ValueError("migration preparation requires the enrolled disposable delivery job")
@@ -756,19 +761,25 @@ class NativeTargets:
                     installed.decode_recipe(raw, checks["recipe"], self.disposable.installed_reads)
                 migration = self.deployment_migration(migration_link, migration_required,
                                                       origin, publication, publication_id)
+                if checks and self.disposable.pool:
+                    reserved = self.disposable.fresh_host(origin["issue"], publication_id)
+                    self.track_reservation(recovery, reserved, origin, publication_id, publication["artifact_sha256"])
                 self.disposable.package(directory, publication_id, publication, origin["issue"], attempt=work["id"],
                                         checks=checks, raw_recipe=raw, migration=migration,
                                         migration_link=migration_link)
             if checks:
-                self.packaged_checks(directory, checks)
+                recipe = self.packaged_checks(directory, checks)
         elif checks is not None or tamper is not False or migration_link is not None:
             raise ValueError("case recipes are limited to disposable delivery")
         stage=read(directory/"stage.json")
+        flow_component = None
         if stage.get("fresh_target"):
             if target != "disposable" or not checks or not self.disposable.pool:
                 raise ValueError("fresh targets are restricted to reviewed disposable checks")
             host = self.disposable.fresh_host(origin["issue"],publication_id,stage["fresh_target"])
-            self.track_target(recovery, host)
+            self.track_reservation(recovery, host, origin, publication_id, publication["artifact_sha256"])
+        elif checks and recipe.get("disposable_registry"):
+            raise installed.HandoffError("Deployer", "The reviewed registry checks require a fresh disposable reservation.")
         if stage["commit"]!=publication["commit"]:
             raise ValueError("prepared release does not match the reviewed commit")
         if "artifact_sha256" in publication and stage["artifact_sha256"]!=publication["artifact_sha256"]:
@@ -784,6 +795,12 @@ class NativeTargets:
                 or verified["artifact_sha256"]!=inputs["accepted_artifact"]
                 or inputs["accepted_artifact"]!=stage["artifact_sha256"]):
                 raise ValueError("production requires passing disposable evidence for the same artifact")
+        if stage.get("fresh_target"):
+            repository = self.disposable.pool.repository
+            if runtime.changed(repository, publication["base"], publication["commit"]):
+                flow_component = SlotRuntime(host, host.name).stage(repository, publication["commit"])
+                if recovery is not None:
+                    recovery["reservation"]["flow_component"] = flow_component
         if target == "disposable" and self.disposable:
             self.disposable.transfer_staged(stage,host)
         request=directory/(target+".json")
@@ -856,14 +873,14 @@ class NativeTargets:
                 result["migration_package"] = stage["migration_package"]
             if stage.get("fresh_target"):
                 result["fresh_target"] = stage["fresh_target"]
-                if self.disposable.pool.utility_enrollment:
-                    from utility_enrollment import DISPOSABLE_VALIDATOR, provision_disposable
-                    provision_disposable(host,control,state)
-                    trusted = control.call("GET", "/hub")
-                    if trusted["draining"] or any(trusted[key] != state[key] for key in ("hub","release","generation")):
-                        raise TimeoutError("fresh disposable selection changed during utility enrollment")
-                    result["utility_enrollment"] = {"hub":trusted["hub"], "generation":trusted["generation"],
-                        "validator":DISPOSABLE_VALIDATOR, "signer_sha256":trusted["tool_approval_sha256"]}
+                if flow_component is not None:
+                    if recovery is not None:
+                        recovery["phase"] = "flow-activation"
+                    result["flow_runtime"] = SlotRuntime(host, state["hub"]).install(
+                        signed["transaction_id"], flow_component, state["generation"])
+                if registry := recipe.get("disposable_registry"):
+                    from utility_enrollment import prepare_registry
+                    result["utility_enrollment"] = prepare_registry(host, control, state, registry)
                 enrollment = self.disposable.installed_reads.get(installed.MANAGED_HINTS)
                 if enrollment:
                     key = Path(enrollment["credential_file"]).read_text().strip()
@@ -1124,7 +1141,7 @@ class NativeTargets:
                     payload = recipe.read(installed.MAX_BYTES + 1)
         except (FileNotFoundError, json.JSONDecodeError) as error:
             raise installed.HandoffError("Reviewer", "The prepared recipe or approval binding is missing or malformed.") from error
-        return installed.individual_recipe(checks, payload, self.disposable.installed_reads)["steps"]
+        return installed.individual_recipe(checks, payload, self.disposable.installed_reads)
 
     def probe_job(self, work):
         job = "installed-check-" + digest(identifier(work["id"]))[:32]
@@ -1244,7 +1261,15 @@ class NativeTargets:
             result["fixture_receipts"] = managed_evidence["receipts"]
         return result
 
+    @staticmethod
+    def verify_flow_runtime(host, deployed):
+        if (evidence := deployed.get("flow_runtime")) is not None:
+            runtime = SlotRuntime(host, deployed["target_hub"])
+            if runtime.observe(evidence["reviewed"], deployed["generation"]) != evidence:
+                raise installed.HandoffError("Deployer", "Serving Flow identity differs from the deployment receipt.")
+
     def observe_checks(self, work, host, deployed, checks, steps):
+        self.verify_flow_runtime(host, deployed)
         job = self.probe_job(work)
         proof_id = job + "-proof"
         link = {"verification": work["id"], "deployment": work["input"]["deployment_receipt"],
@@ -1279,6 +1304,7 @@ class NativeTargets:
                 raise installed.HandoffError("Deployer", "Rehearsal serving schema differs from the same-schema install.")
             observations = [self.run_check(api, state, deployed, checks, step, work["attempt"]) for step in steps]
             _, after = self.inspect(host, deployed)
+            self.verify_flow_runtime(host, deployed)
             if (state["generation"], state["release"], state["hub"]) != (after["generation"], after["release"], after["hub"]):
                 raise installed.HandoffError("Deployer", "The serving target changed while installed checks ran.")
             result = {**deployed, "passed": all(step["passed"] for step in observations), "api_evidence": observations}
@@ -1315,9 +1341,11 @@ class NativeTargets:
                     raise installed.HandoffError("Deployer", "Deployment receipt differs from the reviewed build.")
                 if deployed.get("fresh_target"):
                     host = self.disposable.fresh_host(case["issue"],deployed["publication_receipt"],deployed["fresh_target"])
-                    self.track_target(recovery, host)
-                steps = self.packaged_checks(directory, checks)
-                return self.observe_checks(work, host, deployed, checks, steps)
+                    self.track_reservation(recovery, host, case, deployed["publication_receipt"], deployed["artifact_sha256"])
+                    if recovery is not None and deployed.get("flow_runtime"):
+                        recovery["reservation"]["flow_component"] = deployed["flow_runtime"]["reviewed"]
+                recipe = self.packaged_checks(directory, checks)
+                return self.observe_checks(work, host, deployed, checks, recipe["steps"])
         api, state = self.inspect(host, deployed)
         probe = read(directory/"probe.json")
         if not probe or probe["artifact_sha256"]!=deployed["artifact_sha256"] or not probe["requests"]:
@@ -1368,8 +1396,7 @@ class NativeTargets:
         if self.disposable is None or self.disposable.pool is None:
             return
         pool = self.disposable.pool
-        for path in pool.root.glob("case-*/reservation.json"):
-            slot = read(path)
+        for slot in pool.reservations():
             issue = identifier(slot["issue"])
             try:
                 origin = self.core.call("GET","/invocations/"+issue)
@@ -1380,20 +1407,24 @@ class NativeTargets:
                     continue
                 raise
             if status["cancelled"]:
-                pool.release(issue,identifier(slot["publication"]))
+                try:
+                    pool.release(issue, identifier(slot["publication"]))
+                except ResetPending:
+                    continue  # A hold on one slot must not block the other case.
 
-    def release_fresh(self, work):
+    def accepted_reservation(self, work, outcome):
         if self.disposable is None or self.disposable.pool is None or work["job"] != "flow-deployment":
-            raise ValueError("fresh disposable release requires the enrolled disposable receiver")
+            raise ValueError("this operation requires the enrolled fresh disposable receiver")
         data = work["input"]
         deployment = self.receipt(data["deployment"],"maintenance.deploy.v1")
         acceptance = self.record(data["acceptance"],"case.report.v1")
         accepted = self.occurrence(acceptance)
         checks = deployment.get("installed_checks",{})
-        if (not deployment.get("fresh_target") or acceptance["result"]["outcome"] != "passed"
+        if (not deployment.get("fresh_target") or acceptance["result"]["outcome"] != outcome
+                or accepted["state"] != "succeeded"
                 or accepted["role"] != "acceptor.flow.v1" or accepted["report_id"] != acceptance["id"]
                 or accepted["issue"] != checks.get("issue") or accepted["definition"] != checks.get("definition")):
-            raise ValueError("fresh disposable release requires passing acceptance for the same case")
+            raise ValueError("fresh disposable action requires a settled Test Acceptor report for the same case")
         verified = False
         for exported in accepted["exports"]:
             if exported["tool"] != "artifact.read.v1":
@@ -1403,19 +1434,99 @@ class NativeTargets:
             except (KeyError,TypeError,ValueError):
                 continue
             if (isinstance(proof,dict) and proof.get("deployment") == data["deployment"]
-                    and proof.get("installed_checks") == checks and proof.get("passed") is True):
+                    and proof.get("installed_checks") == checks and proof.get("passed") is True
+                    and all(proof.get(field) == deployment[field] for field in (
+                        "fresh_target", "artifact_sha256", "publication_receipt", "commit", "generation", "target_hub"))
+                    and proof.get("flow_runtime") == deployment.get("flow_runtime")):
                 verified = True
                 break
         if not verified:
             raise ValueError("acceptance did not inspect the exact disposable verification proof")
-        self.disposable.pool.release(checks["issue"],deployment["publication_receipt"])
-        return {"issue":checks["issue"],"slot":deployment["fresh_target"],"released":True}
+        issue, publication = checks["issue"], deployment["publication_receipt"]
+        if self.disposable.pool.slot(issue, publication) != deployment["fresh_target"]:
+            raise ValueError("deployment names the wrong disposable reservation")
+        return deployment, acceptance, issue, publication
+
+    def prepare_fresh_utility(self, work):
+        from utility_enrollment import prepare_registry
+        deployment, acceptance, issue, publication = self.accepted_reservation(work, "mediate")
+        registry = installed.late_registry_checks(acceptance["result"]["detail"])
+        if not registry:
+            raise ValueError("a late disposable registry request must declare exact utility checks")
+        host = self.disposable.fresh_host(issue, publication, deployment["fresh_target"])
+        admin, state = self.inspect(host, deployment)
+        if (state["hub"], state["generation"]) != (deployment["target_hub"], deployment["generation"]):
+            raise ValueError("late utility readiness requires the original serving selection")
+        self.verify_flow_runtime(host, deployment)
+        return {**prepare_registry(host, admin, state, registry), "issue":issue, "publication":publication,
+                "slot":host.name, "artifact_sha256":deployment["artifact_sha256"],
+                "deployment":work["input"]["deployment"], "acceptance":acceptance["id"]}
+
+    def release_fresh(self, work):
+        deployment, acceptance, issue, publication = self.accepted_reservation(work, "passed")
+        reset = self.disposable.pool.release(issue, publication)
+        return {key: reset[key] for key in ("issue", "publication", "slot", "port", "released", "baseline")} | {
+            "deployment": work["input"]["deployment"], "acceptance": acceptance["id"],
+            "artifact_sha256": deployment["artifact_sha256"],
+            **({"flow_runtime":deployment["flow_runtime"]} if deployment.get("flow_runtime") else {}),
+        }
+
+    @staticmethod
+    def confirm_failed_target_reconciled(host, failure):
+        journal = host/"journal.json"
+        if journal.exists():
+            if read(journal)["pending"] is not None:
+                raise ResetPending("the failed Core activation still requires reconciliation")
+        elif failure.get("after", {}).get("selected") is not None:
+            raise ResetPending("the failed Core activation journal is unavailable")
+        for path in (host/"flow/runtime").glob("activation-*.json"):
+            if read(path)["phase"] not in ("confirmed", "rolled-back"):
+                raise ResetPending("the failed Flow switch still requires reconciliation")
+
+    def release_failed(self, work):
+        if self.disposable is None or self.disposable.pool is None or work["job"] != "flow-deployment":
+            raise ValueError("failed disposable release requires an enrolled fresh target")
+        inputs = work["input"]
+        failed = self.core.call("GET", "/invocations/"+identifier(inputs["failure"]))
+        report = self.record(inputs["reconciliation"], "case.report.v1")
+        occurrence = self.occurrence(report)
+        assignment = self.core.call("GET", "/assignments/"+identifier(occurrence["id"]))
+        instructions = json.loads(assignment["instructions"])
+        failure = failed.get("deployment_failure") or {}
+        binding = failure.get("reservation") or {}
+        if (failed["id"] != inputs["failure"] or failed["state"] != "failed"
+                or failed["tool"] not in ("maintenance.deploy.v1", "maintenance.observe.v1")
+                or failed["job"]["id"] != work["job"] or failed["caller"] != "participant:flow-native-delivery"
+                or occurrence["state"] != "succeeded" or occurrence["role"] != "deployer.flow.v1"
+                or occurrence["report_id"] != report["id"] or report["result"]["outcome"] != "failed"
+                or not installed.terminal_deployment(report["result"]["detail"])
+                or instructions.get("deployment_recovery", {}).get("receipt") != failed["id"]
+                or occurrence["issue"] != binding.get("issue") or occurrence["definition"] != binding.get("definition")
+                or not any(item["tool"] == "receipt.inspect.v1"
+                           and (item.get("result") or {}).get("id") == failed["id"]
+                           for item in occurrence["exports"])):
+            raise ValueError("reset requires the same case's inspected failure and settled terminal Deployer report")
+        issue, publication = binding["issue"], identifier(binding["publication"])
+        pool = self.disposable.pool
+        if pool.slot(issue, publication) != binding["slot"]:
+            raise ValueError("the failed receipt names a different disposable reservation")
+        _, reviewed = reviewed_candidate(self.core, publication, allow_preflight=True)
+        if reviewed["artifact_sha256"] != binding["artifact_sha256"]:
+            raise ValueError("the failed reservation differs from its reviewed executable")
+        reset = pool.release(issue, publication,
+                             reconciled=lambda host: self.confirm_failed_target_reconciled(host, failure))
+        return {**binding, "failure":failed["id"], "reconciliation":report["id"], "port":reset["port"],
+                "released":reset["released"], "baseline":reset["baseline"]}
 
     def run(self, work, recovery=None):
         if work["tool"] in ("maintenance.inspect-migration.v1", "maintenance.rehearse-migration.v1"):
             return self.prepare_migration(work)
+        if work["tool"] == "maintenance.prepare-disposable-utility.v1":
+            return self.prepare_fresh_utility(work)
         if work["tool"] == "maintenance.release-disposable.v1":
             return self.release_fresh(work)
+        if work["tool"] == "maintenance.release-failed-disposable.v1":
+            return self.release_failed(work)
         if work["tool"].startswith("maintenance.batch-"):
             if self.batch is None:
                 raise ValueError("native receiver has no enrolled batch policy")
@@ -1430,10 +1541,11 @@ class NativeTargets:
         return self.observe(work,target,host,recovery)
 
 
-def cycle(db, receiver, targets):
-    work=receiver.call("POST","/claim")
-    if not work:
-        return
+def cycle(db, receiver, targets, after=None):
+    path = "/claim?after="+identifier(after) if after else "/claim"
+    work=receiver.call("POST",path)
+    if not work or work["id"] == after:
+        return None
     saved=db.execute("SELECT attempt,outcome FROM deliveries WHERE id=?",(work["id"],)).fetchone()
     if saved:
         attempt,outcome=saved
@@ -1446,6 +1558,9 @@ def cycle(db, receiver, targets):
             recovery = {"phase": "preparation" if work["tool"] == "maintenance.deploy.v1" else "observation"}
         try:
             result = targets.run(work, recovery) if recovery is not None else targets.run(work)
+        except (CapacityUnavailable, ResetPending):
+            # Keep the original attempt open and let later Verify and release calls run.
+            return work["id"]
         except HTTPError as error:
             if error.code>=500:
                 raise
@@ -1455,6 +1570,8 @@ def cycle(db, receiver, targets):
         if recovery and "host" in recovery and "error" in result:
             after = targets.deployment_snapshot(recovery["host"], recovery.get("transaction"))
             result["target_evidence"] = {"before":recovery["before"], "after":after, "phase":recovery["phase"]}
+            if "reservation" in recovery:
+                result["target_evidence"]["reservation"] = recovery["reservation"]
         outcome = encode(result)
         # Missing staging files and service interruptions leave the attempt open.
         with db:
@@ -1462,6 +1579,7 @@ def cycle(db, receiver, targets):
             if targets.batch and targets.batch.side == "production":
                 targets.batch.observations.retire(work["id"])
     receiver.call("PUT","/outcomes/"+work["id"],{"attempt":attempt,"outcome":json.loads(outcome)})
+    return after
 
 
 def main():
@@ -1526,6 +1644,7 @@ def main():
         if args.handoff_rehearsal_owner:
             targets.rehearsal = rehearsal.ReceiverRehearsal(core, db, identifier(args.handoff_rehearsal_owner))
         health_at=0
+        after=None
         while True:
             try:
                 if time.monotonic()>=health_at:
@@ -1544,7 +1663,7 @@ def main():
                     if targets.batch and targets.batch.side == "production":
                         targets.batch.observations.reclaim(core)
                     health_at=time.monotonic()+20
-                cycle(db,receiver,targets)
+                after = cycle(db,receiver,targets,after)
             except (URLError,ConnectionError,FileNotFoundError,TimeoutError,subprocess.TimeoutExpired):
                 time.sleep(2)
             time.sleep(.25)

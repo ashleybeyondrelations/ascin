@@ -998,6 +998,11 @@ class Flow:
                         " can proceed. If activation is uncertain, request reconciliation or a specific owner"
                         " decision when it requires additional authority. Flow owns dispatch."
                     )
+                    if attempt.get("deployment_failure", {}).get("reservation"):
+                        context["instruction"] += (
+                            ' For a reconciled failure that cannot be retried, report failed with JSON detail '
+                            '{"disposition":"terminal","reason":"explain the reconciled outcome"}. '
+                            "Flow will verify reset on the original reservation before rework.")
             routing = history[-1].get("mediation_route") if history else None
             if routing and routing["next_stage"] == stage:
                 context["mediation_route"] = routing
@@ -1163,7 +1168,8 @@ class Flow:
                 if stage == "Deploy":
                     passed = (observed.get("installed_checks") == checks and observed.get("target_hub")
                               and type(observed.get("generation")) is int and observed.get("release")
-                              and observed.get("publication_receipt") == checks["build"])
+                              and observed.get("publication_receipt") == checks["build"]
+                              and installed.flow_runtime_matches(observed))
                     if managed_migration:
                         binding = body["input"]["publication"]["migration"]
                         passed = passed and observed.get("migration_binding") == binding
@@ -1236,6 +1242,15 @@ class Flow:
                 self.settle_step(issue, result, stage, "waiting", detail, parent)
                 self.queue_scope_notice(issue["id"], result)
             return
+        if checks_enabled and stage == "Acceptor" and outcome == "mediate":
+            try:
+                registry = installed.late_registry_checks(result["report"]["detail"])
+            except installed.HandoffError as error:
+                self.block(issue, str(error))
+                return
+            if registry and not any(entry.get("disposable_utility_readiness") for entry in history):
+                self.advance_disposable_registry(issue, history, result, parent, registry)
+                return
         handoff_role = None
         if checks_enabled and outcome == "failed" and stage in ("Deploy", "Verify", "RehearsalTamper"):
             handoff_role = next((role for role in ("Tester", "Reviewer", "Coder", "Deployer")
@@ -1272,6 +1287,12 @@ class Flow:
                 handoff_role = self.installed_handoff_recovery(stage, history, result, error, mediator)
                 result["handoff_failure"] = str(error)
                 outcome = "failed"
+        if checks_enabled and stage == "Deployer" and outcome == "failed" and installed.terminal_deployment(
+                result["report"]["detail"]):
+            failure = next((entry for entry in reversed(history) if entry["id"] == body.get("deployment_failure")), {})
+            if binding := failure.get("deployment_failure", {}).get("reservation"):
+                if not self.reset_failed_disposable(issue, failure, binding, result):
+                    return
         if outcome == "passed":
             if stage == "Deployer" and body.get("deployment_failure"):
                 references = json.loads(body["instructions"])["deployment_recovery"]
@@ -1313,9 +1334,22 @@ class Flow:
             deployed = next(entry for entry in reversed(history) if entry["stage"] == "Deploy")
             if deployed["observed"].get("fresh_target"):
                 release = "release-disposable-" + digest([issue["id"],result["report_id"]])[:32]
-                self.delivery.call("PUT","/invocations/"+release,{"job":"flow-deployment",
+                receipt = self.delivery.call("PUT","/invocations/"+release,{"job":"flow-deployment",
                     "tool":"maintenance.release-disposable.v1",
                     "input":{"deployment":deployed["id"],"acceptance":result["report_id"]}})
+                if receipt["state"] in ("queued","running","remote-queued","remote-running","waiting","handoff"):
+                    return
+                reset = receipt.get("result") or {}
+                expected = {"issue":issue["id"], "slot":deployed["observed"]["fresh_target"],
+                            "publication":deployed["observed"]["publication_receipt"],
+                            "artifact_sha256":deployed["observed"]["artifact_sha256"], "deployment":deployed["id"],
+                            "acceptance":result["report_id"], "released":True, "baseline":"empty"}
+                if deployed["observed"].get("flow_runtime"):
+                    expected["flow_runtime"] = deployed["observed"]["flow_runtime"]
+                if receipt["state"] != "succeeded" or any(reset.get(key) != value for key, value in expected.items()):
+                    self.block(issue, "Disposable reset requires reconciliation: " + release)
+                    return
+                result["disposable_reset"] = {"receipt":release, **reset}
         successor = handoff_role or (stage if outcome in ("clarification","blocked") else node.get(outcome))
         if (mediator and stage != mediator and outcome == "failed"
                 and (spec.get("mediate_halts") or spec.get("repeat_blockers")) and successor is None):
@@ -1398,6 +1432,51 @@ class Flow:
                     next_action = "Review the passing disposable acceptance receipt."
                 self.queue_acceptance_notice(issue["id"], result, history, next_action)
 
+    def reset_failed_disposable(self, issue, failure, binding, result):
+        inspected = {entry["result"]["id"] for entry in result.get("exports", [])
+                     if entry["tool"] == "receipt.inspect.v1" and entry.get("result")}
+        if failure["id"] not in inspected:
+            self.block(issue, "Deployer must inspect the original failure before releasing its reservation.")
+            return False
+        request = "reset-disposable-" + digest([issue["id"], result["report_id"]])[:32]
+        inputs = {"failure":failure["id"], "reconciliation":result["report_id"]}
+        receipt = self.delivery.call("PUT","/invocations/"+request,{"job":"flow-deployment",
+                                     "tool":"maintenance.release-failed-disposable.v1","input":inputs})
+        if receipt["state"] in ("queued","running","remote-queued","remote-running","waiting","handoff"):
+            return False
+        observed = receipt.get("result") or {}
+        expected = {**binding, **inputs, "issue":issue["id"], "released":True, "baseline":"empty"}
+        if receipt["state"] != "succeeded" or any(observed.get(key) != value for key, value in expected.items()):
+            self.block(issue, "Failed disposable reset requires reconciliation: " + request)
+            return False
+        result["disposable_reset"] = {"receipt":request, **observed}
+        return True
+
+    def advance_disposable_registry(self, issue, history, result, parent, registry):
+        deployed = next(entry for entry in reversed(history) if entry["stage"] == "Deploy")
+        reservation = deployed["observed"].get("fresh_target")
+        if not reservation:
+            self.block(issue, "Late utility readiness requires the original fresh disposable reservation.")
+            return
+        readiness = "prepare-registry-" + digest([issue["id"], result["report_id"]])[:32]
+        inputs = {"deployment":deployed["id"], "acceptance":result["report_id"]}
+        receipt = self.delivery.call("PUT","/invocations/"+readiness,{"job":"flow-deployment",
+                                     "tool":"maintenance.prepare-disposable-utility.v1", "input":inputs})
+        if receipt["state"] in ("queued","running","remote-queued","remote-running","waiting","handoff"):
+            return
+        observed = receipt.get("result") or {}
+        expected = {**inputs, "issue":issue["id"], "slot":reservation,
+                    "publication":deployed["observed"]["publication_receipt"],
+                    "artifact_sha256":deployed["observed"]["artifact_sha256"],
+                    "hub":deployed["observed"]["target_hub"], "generation":deployed["observed"]["generation"],
+                    "operations_sha256":digest(registry)}
+        if receipt["state"] != "succeeded" or any(observed.get(k) != value for k, value in expected.items()):
+            self.block(issue, "Disposable registry readiness requires reconciliation: " + readiness)
+            return
+        result["disposable_utility_readiness"] = {"receipt":readiness, **observed}
+        with self.db:
+            self.settle_step(issue, result, "Acceptor", "running", "Disposable registry enrollment verified.", parent)
+
     def settle_step(self, issue, result, successor, state, detail, parent):
         self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
                         (encode(result),issue["id"],issue["position"]))
@@ -1436,6 +1515,8 @@ class Flow:
                 "For a flow-stage fixture, name the stage it must reach. For owner-notice, name the kind (scope or acceptance). "
                 "When exporting a separate installed program, "
                 'name its artifact ID in JSON report detail as {"program":"artifact invocation ID"}. '
+                "If the individual reservation needs its own registry, include disposable_registry with "
+                "exact utility tool-check registrations, each giving id and definition with input and expected. "
                 "Retain saved source regression references after mediation without exporting copies. "
                 "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
                 "finish any deferred test steps when the combined candidate is running. "
@@ -1462,6 +1543,8 @@ class Flow:
                 " If the proposed operation or field is unavailable or its enrollment cannot be confirmed,"
                 " report mediate before review with the criterion, proposed check, missing capability and requested proof."
                 " Export the regression and failing baseline with that report if they are available."
+                " For own-Core utility registration, add disposable_registry with exact tool-check registrations, "
+                "each giving a versioned utility id and definition with input and expected. "
                 " Keep the recipe within 8192 UTF-8 bytes. When replacing a recipe, retain the original regression and baseline"
                 " and export only the replacement recipe."
                 " For an originating-thread callback, assert delivery to the enrolled inbox, an authenticated answer"
@@ -1513,6 +1596,8 @@ class Flow:
             if context["installed_tester"].get("batch_acceptance"):
                 if context["installed_tester"]["batch_acceptance"].get("program"):
                     context["instruction"] += " Independently read the Tester program and include program_sha256 in your approval."
+                if context["installed_tester"]["batch_acceptance"].get("disposable_registry") is not None:
+                    context["instruction"] += " Review disposable_registry and include its canonical JSON SHA256 as disposable_registry_sha256."
                 if context["installed_tester"]["batch_acceptance"].get("program_requirements") is not None:
                     context["instruction"] += " Review the declared operations and include program_requirements_sha256, the canonical JSON SHA256 of program_requirements, in approval."
                 context["instruction"] += (
@@ -1539,6 +1624,24 @@ class Flow:
                 "result": {key: observed[key] for key in (*identity_fields, "installed_checks", "probe_result")},
                 "deployed": {key: deployed[key] for key in identity_fields},
             }
+            if observed.get("fresh_target"):
+                context["installed_verification"]["deployed"]["fresh_target"] = deployed["fresh_target"]
+                context["installed_verification"]["result"]["fresh_target"] = observed["fresh_target"]
+                if deployed.get("flow_runtime"):
+                    context["installed_verification"]["deployed"]["flow_runtime"] = deployed["flow_runtime"]
+                    context["installed_verification"]["result"]["flow_runtime"] = observed["flow_runtime"]
+                readiness = next((entry["disposable_utility_readiness"] for entry in reversed(history)
+                                  if entry.get("disposable_utility_readiness")), None)
+                if readiness:
+                    context["disposable_utility_readiness"] = readiness
+                    context["instruction"] += " Resume on the same reservation using the retained utility readiness receipt."
+                elif observed.get("utility_enrollment"):
+                    context["disposable_utility_readiness"] = observed["utility_enrollment"]
+                else:
+                    context["instruction"] += (
+                        " If this reservation needs its own utility validator, export the probe proof read "
+                        "and report mediate with disposable_registry in JSON detail. List each exact versioned "
+                        "utility id and definition with input and expected. Flow will prepare the same reservation.")
             if observed.get("schema_observation"):
                 context["installed_schema"] = {"observed":observed["schema_observation"],
                     "serving":observed["schema_version"],"launcher":observed.get("launcher")}
@@ -1594,6 +1697,10 @@ class Flow:
                         detail = json.loads(result["report"]["detail"])
                     except (ValueError, TypeError):
                         detail = {}
+                    if prior_batch.get("mediator") == batch["mediator"] and prior_batch.get("disposable_registry"):
+                        batch = {**batch, "disposable_registry":prior_batch["disposable_registry"]}
+                    if isinstance(detail, dict) and "disposable_registry" in detail:
+                        batch = {**batch, "disposable_registry":installed.registry_checks(detail["disposable_registry"])}
                     if isinstance(detail, dict) and "utility_requests" in detail:
                         batch = {**batch, "utility_requests":installed.utility_requests(
                             detail["utility_requests"], issue or result.get("issue"), batch["plan"]["assertions"])}

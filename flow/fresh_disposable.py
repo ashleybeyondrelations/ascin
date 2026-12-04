@@ -1,7 +1,8 @@
 """Reserve an isolated, launcher-managed disposable target for a reviewed case."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
+import os
 from pathlib import Path
 import re
 import secrets
@@ -14,45 +15,98 @@ import tempfile
 from runtime_install import atomic_record, digest, encode, read
 
 
+
+class CapacityUnavailable(TimeoutError):
+    """No isolated target is available for this deployment yet."""
+
+
+class ResetPending(TimeoutError):
+    """The reservation still holds capacity while its reset is reconciled."""
+
+
 class Pool:
     def __init__(self, config, template, production, repository):
         self.root = Path(config["root"]).resolve(strict=True)
         self.key = Path(config["approval_key"]).resolve(strict=True)
         self.ports = config["ports"]
-        self.utility_enrollment = config.get("utility_enrollment",False)
+        legacy_enrollment = config.get("utility_enrollment", False)
         self.template, self.repository = template, repository
         if (any(self.root == host or self.root.is_relative_to(host) or host.is_relative_to(self.root)
                 for host in (template,production))
                 or not isinstance(self.ports,list) or not 1 <= len(self.ports) <= 32
                 or any(type(port) is not int or not 1024 <= port <= 65535 for port in self.ports)
-                or len(set(self.ports)) != len(self.ports) or type(self.utility_enrollment) is not bool):
+                or len(set(self.ports)) != len(self.ports) or type(legacy_enrollment) is not bool):
             raise ValueError("fresh disposable pool needs separate storage and explicit loopback ports")
         self.public = subprocess.check_output(["openssl","pkey","-in",self.key,"-pubout"],timeout=5)
         if (production/"approval.pub").read_bytes() == self.public:
             raise ValueError("fresh disposable targets need a disposable-only approval key")
 
-    def reserve(self, issue, publication):
-        slot = "case-" + digest(encode([issue,publication]))[:36]
-        host = self.root/slot
+    @contextmanager
+    def locked(self):
         with (self.root/"pool.lock").open("a") as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    @staticmethod
+    def slot(issue, publication):
+        return "case-" + digest(encode([issue, publication]))[:36]
+
+    def release_record(self, slot):
+        return self.root/(slot+".release.json")
+
+    @staticmethod
+    def endpoint_free(port):
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                return False
+        return True
+
+    def allocations(self):
+        """Read under the pool lock, including resets interrupted during deletion."""
+        active = {}
+        for record in self.root.glob("case-*.release.json"):
+            reset = read(record)
+            if not reset["released"]:
+                active[reset["slot"]] = reset
+        for host in self.root.glob("case-*"):
+            if host.is_dir() and host.name not in active:
+                active[host.name] = {**read(host/"reservation.json"), "port": read(host/"host.json")["port"]}
+        return active
+
+    def reservations(self):
+        with self.locked():
+            return list(self.allocations().values())
+
+    def reserve(self, issue, publication, *, expected_slot=None):
+        slot = self.slot(issue, publication)
+        if expected_slot is not None and expected_slot != slot:
+            raise ValueError("case reservation differs from the prepared target")
+        host = self.root/slot
+        with self.locked():
+            record = self.release_record(slot)
+            if record.exists():
+                if read(record)["released"]:
+                    raise ValueError("the exact disposable reservation has already been reset")
+                raise ResetPending("the exact disposable reservation is being reset")
             if host.exists():
                 prior = read(host/"reservation.json")
-                if prior["issue"] != issue or prior["publication"] != publication:
+                if (prior["issue"], prior["publication"], prior["slot"]) != (issue, publication, slot):
                     raise ValueError("disposable reservation belongs to a different case or build")
                 return host
-            used = {read(path)["port"] for path in self.root.glob("case-*/host.json")}
+            if expected_slot is not None:
+                raise ValueError("the exact disposable reservation is missing")
+            allocated = self.allocations().values()
+            if any(entry["issue"] == issue for entry in allocated):
+                raise CapacityUnavailable("this case still holds a reservation for another publication")
+            used = {entry["port"] for entry in allocated}
             for port in self.ports:
-                if port in used:
-                    continue
-                with socket.socket() as probe:
-                    try:
-                        probe.bind(("127.0.0.1",port))
-                    except OSError:
-                        continue
-                break
+                if port not in used and self.endpoint_free(port):
+                    break
             else:
-                raise TimeoutError("all enrolled fresh disposable slots are occupied")
+                raise CapacityUnavailable("all enrolled fresh disposable slots are occupied")
             unit = subprocess.check_output(["systemd-escape","--path","--template=ascin-hub@.service",host],
                                            text=True,timeout=5).strip()
             with tempfile.TemporaryDirectory(dir=self.root) as temporary:
@@ -67,6 +121,11 @@ class Pool:
                                                 "port":port,"unit":unit})
                 atomic_record(work/"reservation.json",{"issue":issue,"publication":publication,"slot":slot})
                 work.rename(host)
+                fd = os.open(self.root, os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         return host
 
     def stage_launcher(self, host, launcher):
@@ -105,17 +164,61 @@ class Pool:
         with database.open("rb") as stream:
             return hashlib.file_digest(stream,"sha256").hexdigest()
 
-    def release(self, issue, publication):
-        slot = "case-" + digest(encode([issue,publication]))[:36]
+    def release(self, issue, publication, *, reconciled=None):
+        slot = self.slot(issue, publication)
         host = self.root/slot
-        with (self.root/"pool.lock").open("a") as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            if not host.exists():
-                return
-            prior = read(host/"reservation.json")
-            config = read(host/"host.json")
-            if (prior["issue"],prior["publication"],config["host_id"]) != (issue,publication,slot):
-                raise ValueError("release requires the exact disposable reservation")
-            subprocess.run(["systemctl","--user","--no-ask-password","stop",config["unit"]],
-                           check=True,timeout=30)
-            shutil.rmtree(host)
+        path = self.release_record(slot)
+        with self.locked():
+            if path.exists():
+                reset = read(path)
+                if (reset["issue"], reset["publication"], reset["slot"]) != (issue, publication, slot):
+                    raise ValueError("reset journal belongs to a different reservation")
+                if reset["released"]:
+                    if host.exists() or host.is_symlink():
+                        raise ValueError("a settled disposable reservation reappeared")
+                    return reset
+            else:
+                prior = read(host/"reservation.json")
+                config = read(host/"host.json")
+                if ((prior["issue"], prior["publication"], prior["slot"], config["host_id"])
+                        != (issue, publication, slot, slot) or config["port"] not in self.ports):
+                    raise ValueError("release requires the exact disposable reservation")
+                if reconciled is not None:
+                    reconciled(host)
+                reset = {**prior, "port": config["port"], "unit": config["unit"], "released": False}
+                if (host/"flow/runtime/enrollment.json").exists():
+                    reset["flow_service"] = True
+                atomic_record(path, reset)
+            try:
+                flow = None
+                if reset.get("flow_service"):
+                    from slot_runtime import SlotService
+                    flow = SlotService(host)
+                    flow.stop()
+                self.verify_stop(reset, request_stop=True)
+                if host.exists() or host.is_symlink():
+                    shutil.rmtree(host)
+                if host.exists() or host.is_symlink():
+                    raise ResetPending("the disposable target still exists after reset")
+                self.verify_stop(reset)
+                if flow is not None and not flow.stopped():
+                    raise ResetPending("the disposable Flow service reappeared during reset")
+                reset = {**reset, "released": True, "baseline": "empty"}
+                atomic_record(path, reset)
+            except ResetPending:
+                raise
+            except (OSError, subprocess.SubprocessError) as error:
+                raise ResetPending("disposable stop or reset is unconfirmed: " + str(error)) from error
+            return reset
+
+    def verify_stop(self, reset, *, request_stop=False):
+        control = ["systemctl", "--user", "--no-ask-password"]
+        unit = reset["unit"]
+        if request_stop:
+            subprocess.run([*control, "stop", unit], check=True, timeout=30)
+        if not self.endpoint_free(reset["port"]):
+            raise ResetPending("the disposable endpoint is still occupied after stop")
+        state = subprocess.run([*control, "show", "--property=ActiveState,MainPID,ControlPID", unit],
+                               check=True, capture_output=True, text=True, timeout=5)
+        if not {"ActiveState=inactive", "MainPID=0", "ControlPID=0"}.issubset(state.stdout.splitlines()):
+            raise ResetPending("systemd has not confirmed the disposable unit stopped")

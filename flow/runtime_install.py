@@ -15,6 +15,23 @@ import fcntl
 ENROLLMENT_CATALOGS = ("examples/maintenance-profiles.json","examples/maintenance-role-briefs.json")
 
 
+COMPONENT_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json", *ENROLLMENT_CATALOGS)
+
+
+def changed(repository, base, candidate):
+    for commit in (base, candidate):
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
+            raise ValueError("Flow change detection needs exact reviewed commits")
+    env = {key:value for key,value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+    result = subprocess.run(["git", "-C", repository, "diff", "--quiet", "--no-ext-diff",
+                             base, candidate, "--", *COMPONENT_PATHS],
+                            env=env, capture_output=True, timeout=20)
+    if result.returncode != 1:
+        result.check_returncode()
+    return result.returncode == 1
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
@@ -27,10 +44,12 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def atomic_record(path, value):
+def atomic_record(path, value, *, private=False):
     with tempfile.TemporaryDirectory(dir=path.parent) as folder:
         temporary = Path(folder)/"record"
         with temporary.open("wb") as output:
+            if private:
+                os.fchmod(output.fileno(), 0o600)
             output.write(encode(value))
             output.flush()
             os.fsync(output.fileno())
@@ -228,19 +247,24 @@ class Installer:
                 "--profile", profile], env=env, timeout=180, stderr=subprocess.PIPE)
         return json.loads(result)
 
-    def activate(self, request, sha, generation):
+    def activate(self, request, sha, generation, *, fresh=False):
         if not re.fullmatch(r"[A-Za-z0-9-]{1,64}",request) or not re.fullmatch(r"[a-f0-9]{64}",sha):
             raise ValueError("invalid Flow activation ID or component digest")
         verify(self.versions/sha,sha)
         record = self.root/("activation-"+request+".json")
         with self.lock():
-            current = self.selected()
+            selection = self.root/"current"
+            current = None if fresh and not selection.exists() and not selection.is_symlink() else self.selected()
             if record.exists():
                 attempt = read(record)
                 if (attempt["component"],attempt["generation"]) != (sha,generation):
                     raise ValueError("Flow activation ID is already bound")
                 if attempt["phase"] == "confirmed":
-                    if current != sha or self.observe(sha,generation) is None:
+                    if current != sha:
+                        raise ValueError("the previously confirmed Flow runtime is no longer selected")
+                    if fresh:
+                        self._wait(sha, generation)
+                    elif self.observe(sha,generation) is None:
                         raise ValueError("the previously confirmed Flow runtime is no longer serving")
                     self.reconcile_enrollment(sha)
                     return attempt
@@ -251,15 +275,22 @@ class Installer:
                 atomic_record(record,attempt)
             if current not in (attempt["previous"],sha):
                 raise ValueError("Flow selection changed during activation")
-            enrollment = self.reconcile_enrollment(sha)
+            enrollment = None if fresh else self.reconcile_enrollment(sha)
             try:
+                if fresh:
+                    enrollment = self.reconcile_enrollment(sha)
                 evidence = self.observe(sha,generation) if current == sha else None
                 if evidence is None:
                     self._switch(sha)
                     evidence = self._wait(sha,generation)
             except (OSError,ValueError,KeyError,subprocess.SubprocessError):
-                self._switch(attempt["previous"])
-                restored = self._wait(attempt["previous"],None)
+                if attempt["previous"] is None and fresh:
+                    self.service.stop()
+                    selection.unlink(missing_ok=True)
+                    restored = None
+                else:
+                    self._switch(attempt["previous"])
+                    restored = self._wait(attempt["previous"],None)
                 atomic_record(record,{**attempt,"phase":"rolled-back","restored":restored})
                 raise
             confirmed = {**attempt,"phase":"confirmed","evidence":evidence}
@@ -267,6 +298,24 @@ class Installer:
                 confirmed["enrollment"] = enrollment
             atomic_record(record,confirmed)
             return confirmed
+
+
+def serve_disposable(root):
+    """Start the selected Flow with only the slot's scoped service credentials."""
+    config = read(root/"enrollment.json")
+    directory = (root/"current").resolve(strict=True)
+    if directory.parent != root/"versions":
+        raise ValueError("disposable Flow selection escaped its versions root")
+    verify(directory, directory.name)
+    env = {"PATH":"/usr/bin:/bin", "ASCIN_FLOW_RUNTIME_STATUS":str(root/"health.json")}
+    for variable, name in (("ASCIN_FLOW_TOKEN","flow-route"), ("ASCIN_RECEIVER_TOKEN","flow-receiver")):
+        token = root/"credentials"/name
+        if token.is_symlink() or token.stat().st_mode & 0o077:
+            raise ValueError("disposable Flow service credential must be private")
+        env[variable] = token.read_text().strip()
+    python = "/usr/bin/python3"
+    os.execve(python, [python, "-B", str(directory/"ascin_flow.py"), config["core"],
+                       "flow", str(root/"scheduler.sqlite"), str(directory/config["definition"])], env)
 
 
 def main():
@@ -283,7 +332,12 @@ def main():
     activation.add_argument("request")
     activation.add_argument("component")
     activation.add_argument("generation",type=int)
+    serve = commands.add_parser("serve-disposable")
+    serve.add_argument("root",type=Path)
     args = parser.parse_args()
+    if args.command == "serve-disposable":
+        serve_disposable(args.root.resolve(strict=True))
+        return
     if args.command == "package":
         result = package(args.repository,args.commit,args.destination)
     else:

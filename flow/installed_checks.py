@@ -71,10 +71,41 @@ def individual_recipe(checks, raw, reads):
     if checks.get("batch_acceptance"):
         if raw is not None or checks.get("recipe") is not None:
             raise HandoffError("Reviewer", "A batch-only scenario cannot be executed at individual verification.")
-        return {"schema": SCHEMA, "steps": [
+        recipe = {"schema": SCHEMA, "steps": [
             {"id": "serving-generation", "operation": "hub.field.v1", "field": "generation",
              "equals": {"bound": "generation"}}]}
-    return {"schema": SCHEMA, "steps": decode_recipe(raw, checks["recipe"], reads)}
+        if "disposable_registry" in checks["batch_acceptance"]:
+            recipe["disposable_registry"] = registry_checks(checks["batch_acceptance"]["disposable_registry"])
+        return recipe
+    return decode_checked_recipe(raw, checks["recipe"], reads)
+
+
+def registry_checks(value, role="Tester"):
+    """Allow only exact utility tool-check registrations by the disposable validator."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise HandoffError(role, "Declare one to eight exact disposable utility checks.")
+    tools = set()
+    for check in value:
+        if (not isinstance(check, dict) or set(check) != {"id", "definition"}
+                or not isinstance(check["id"], str) or len(check["id"]) > 80
+                or not re.fullmatch(r"utility\.[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.v[0-9]+", check["id"])
+                or not isinstance(check["definition"], dict)
+                or set(check["definition"]) != {"input", "expected"}
+                or len(json.dumps(check, ensure_ascii=False).encode()) > 4096
+                or check["id"] in tools):
+            raise HandoffError(role, "Disposable utility checks need distinct versioned IDs and exact input and expected values.")
+        tools.add(check["id"])
+    return value
+
+
+def late_registry_checks(detail):
+    try:
+        report = json.loads(detail)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(report, dict) and "disposable_registry" in report:
+        return registry_checks(report["disposable_registry"], "Acceptor")
+    return None
 
 
 def baseline(tester, *, required=True):
@@ -199,7 +230,12 @@ def reviewed(reviewer, original, tester, recipe, patch, batch=None):
     requirements = batch.get("program_requirements") if batch else None
     requirements_digest = (hashlib.sha256(json.dumps(requirements, sort_keys=True, separators=(",", ":"),
         ensure_ascii=False).encode()).hexdigest() if requirements is not None else None)
+    registry = batch.get("disposable_registry") if batch else None
+    registry_digest = (hashlib.sha256(json.dumps(registry_checks(registry), sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode()).hexdigest() if registry is not None else None)
     expected_fields = {field, "patch", "check", "reason"}
+    if registry_digest is not None:
+        expected_fields.add("disposable_registry_sha256")
     if requirements is not None:
         expected_fields.add("program_requirements_sha256")
     if program:
@@ -209,6 +245,7 @@ def reviewed(reviewer, original, tester, recipe, patch, batch=None):
     if (approval[field] != required or approval["patch"] != patch
             or (program and approval["program_sha256"] != program["sha256"])
             or (requirements is not None and approval["program_requirements_sha256"] != requirements_digest)
+            or (registry_digest is not None and approval["disposable_registry_sha256"] != registry_digest)
             or not isinstance(approval["reason"], str) or not approval["reason"].strip()):
         raise HandoffError("Reviewer", "Approval must name Tester's recipe digest and the exact candidate patch.")
     checks = exported(reviewer, "case.check.v1", lambda e: e["id"] == approval["check"])
@@ -282,7 +319,7 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
         recipe = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     except (ValueError, RecursionError) as error:
         raise HandoffError("Tester", "Recipe must contain valid UTF-8 JSON with unique fields.") from error
-    optional = {"scenarios", "programs", "program_utilities", "program_actions", "program_requirements", "production_observations"} if combined else set()
+    optional = {"scenarios", "programs", "program_utilities", "program_actions", "program_requirements", "production_observations"} if combined else {"disposable_registry"}
     if (not isinstance(recipe, dict) or not {"schema", "steps"} <= set(recipe)
             or set(recipe)-{"schema", "steps"}-optional or recipe["schema"] != SCHEMA
             or ("scenarios" in recipe and not isinstance(recipe["scenarios"], dict))
@@ -291,6 +328,8 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
                 or len(set(recipe["programs"])) != len(recipe["programs"])))
             or not isinstance(recipe["steps"], list) or not 1 <= len(recipe["steps"]) <= 7):
         raise HandoffError("Tester", "Recipe needs the installed-check schema and one to seven steps.")
+    if "disposable_registry" in recipe:
+        registry_checks(recipe["disposable_registry"])
     for field, pattern in (("program_actions", STEP_ID), ("program_utilities", r"utility\.[a-z0-9.-]+")):
         if field not in recipe:
             continue
@@ -329,10 +368,37 @@ def decode_checked_recipe(raw, ref, reads, *, combined=False):
     return recipe
 
 
+def terminal_deployment(detail):
+    try:
+        record = json.loads(detail)
+    except (TypeError, ValueError):
+        return False
+    return (isinstance(record, dict) and set(record) == {"disposition", "reason"}
+            and record["disposition"] == "terminal" and isinstance(record["reason"], str)
+            and bool(record["reason"].strip()))
+
+
+def flow_runtime_matches(deployment):
+    evidence = deployment.get("flow_runtime")
+    if evidence is None:
+        return True
+    if not isinstance(evidence, dict):
+        return False
+    reviewed, serving = evidence.get("reviewed"), evidence.get("serving")
+    if not isinstance(reviewed, dict) or not isinstance(serving, dict):
+        return False
+    sha = reviewed.get("sha256")
+    return (bool(deployment.get("fresh_target")) and reviewed.get("source") == deployment.get("commit")
+            and isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha) is not None
+            and (serving.get("component"), serving.get("source"), serving.get("hub"), serving.get("generation"))
+            == (sha, reviewed["source"], deployment.get("target_hub"), deployment.get("generation")))
+
+
 def operation_match(result, deployment, checks):
     if not isinstance(result, dict):
         return False
     return (result.get("installed_checks") == checks
+            and result.get("flow_runtime") == deployment.get("flow_runtime") and flow_runtime_matches(deployment)
             and all(result.get(k) is not None and result[k] == deployment.get(k)
                     for k in ("commit", "generation", "release", "artifact_sha256", "publication_receipt",
                               "target_hub"))

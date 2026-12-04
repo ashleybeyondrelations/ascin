@@ -72,7 +72,7 @@ class InstalledChecks(unittest.TestCase):
             node.pop("brief_revision", None)
         self.flow = Flow(self.db, self, None, definition, self, self)
         reads = {"fixture.marker.v1": {"path": "/fixture-marker", "fields": ["value"]}}
-        policy = SimpleNamespace(host=self.host, policy={"hub_id": "launcher-fixture"}, installed_reads=reads,
+        policy = SimpleNamespace(host=self.host, pool=None, policy={"hub_id": "launcher-fixture"}, installed_reads=reads,
                                  package=self.package, transfer_staged=lambda *_: None,
                                  migration_inspection=self.migration_inspection)
         hosts = {"disposable": self.host, "production": self.root / "production"}

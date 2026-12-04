@@ -1,7 +1,7 @@
 //! Receiver-scoped delivery. A receiver resumes the same attempt until it acknowledges it.
 use crate::{internal, rollout, tool_sets, HttpError, Hub};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -127,9 +127,15 @@ pub async fn named_binding(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct ClaimQuery {
+    after: Option<String>,
+}
+
 pub async fn claim(
     State(hub): State<Hub>,
     Path(receiver): Path<String>,
+    Query(query): Query<ClaimQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HttpError> {
     let mut db = hub.db.lock().expect("database lock");
@@ -143,8 +149,9 @@ pub async fn claim(
         .query_row(
             "SELECT c.id,coalesce(s.tool,c.tool),coalesce(s.input,c.input),c.job FROM calls c JOIN call_context j ON j.id=c.id LEFT JOIN resolved_source_queries s ON s.invocation=c.id
         WHERE coalesce(s.receiver,j.receiver)=? AND NOT EXISTS(SELECT 1 FROM pool_calls pc WHERE pc.invocation=c.id) AND c.state IN ('remote-running','remote-queued') AND NOT EXISTS(SELECT 1 FROM connector_pins p JOIN connector_bindings b USING(receiver,revision) WHERE p.invocation=c.id AND (b.revoked OR NOT b.connected OR coalesce(b.checked_until,0)<=unixepoch() OR b.confirmation IS NULL))
+        AND (?2 IS NULL OR c.rowid > coalesce((SELECT rowid FROM calls WHERE id=?2),0))
         ORDER BY c.state='remote-running' DESC,c.rowid LIMIT 1",
-            [&receiver],
+            params![receiver, query.after],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()

@@ -32,6 +32,8 @@ NATIVE_OPERATIONS = {
     "deploy": {"publication": "object", "publication_receipt": "string"},
     "observe": {"deployment_receipt": "string"},
     "release-disposable": {"deployment":"string", "acceptance":"string"},
+    "release-failed-disposable": {"failure":"string", "reconciliation":"string"},
+    "prepare-disposable-utility": {"deployment":"string", "acceptance":"string"},
     "inspect-migration": {"publication_receipt":"string"},
     "rehearse-migration": {"publication_receipt":"string","inspection":"string","migrator_report":"string"},
 }
@@ -98,7 +100,7 @@ def enroll_native_delivery(url, keys, receiver, production_receiver=None, *, adm
         "recipient": "flow-native-delivery", "job": "flow-deployment", "tool": "maintenance.observe.v1"})
     admin.call("PUT", "/grants/flow-native-release-disposable", {
         "recipient":"flow-native-delivery","job":"flow-deployment","tool":"maintenance.release-disposable.v1"})
-    for operation in ("inspect-migration", "rehearse-migration"):
+    for operation in ("inspect-migration", "rehearse-migration", "prepare-disposable-utility", "release-failed-disposable"):
         admin.call("PUT", "/grants/flow-native-" + operation, {
             "recipient":"flow-native-delivery","job":"flow-deployment","tool":"maintenance."+operation+".v1"})
     # Individual disposable deploy still needs a single-use exact grant.

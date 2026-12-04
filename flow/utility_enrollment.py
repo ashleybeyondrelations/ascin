@@ -59,6 +59,26 @@ def provision_disposable(host, admin, selected):
     return Enrollment(admin, tester, key)
 
 
+def prepare_registry(host, admin, selected, checks):
+    """Reconcile and attest only the validator operations approved for this reservation."""
+    enrollment = provision_disposable(host, admin, selected)
+    job = "disposable-registry-" + digest([host.name, checks])[:28]
+    enrollment.job(enrollment.tester, job, "ascin.testing.v1")
+    grants = []
+    for check in checks:
+        registration = {"kind":"tool-check", **check}
+        grant = job + "-" + digest(registration)[:14]
+        admin.call("PUT", "/grants/"+grant, {"recipient":DISPOSABLE_VALIDATOR, "job":job,
+                   "tool":REGISTER, "input":registration, "single_use":True})
+        grants.append(grant)
+    trusted = admin.call("GET", "/hub")
+    if trusted["draining"] or any(trusted[key] != selected[key] for key in ("hub", "release", "generation")):
+        raise EnrollmentUnavailable("disposable selection changed during utility enrollment")
+    return {"hub":trusted["hub"], "generation":trusted["generation"], "validator":DISPOSABLE_VALIDATOR,
+            "signer_sha256":trusted["tool_approval_sha256"], "job":job, "grants":grants,
+            "operations_sha256":digest(checks)}
+
+
 class Enrollment:
     def __init__(self, manager, tester, key):
         self.manager = manager
