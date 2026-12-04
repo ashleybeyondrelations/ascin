@@ -1012,6 +1012,23 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             reruns = verified["member_results"]["first"]["source_regressions"]
             self.assertEqual([{key:value for key,value in item.items() if key != "rerun"} for item in reruns], approved)
             self.assertTrue(all(item["rerun"] for item in reruns))
+
+            launchers = {"disposable":"disposable-launcher","production":"production-launcher"}
+            reviewed = {"disposable":disposable,"schema_version":35,"migration_paths":{},
+                        "flow_runtime":None,"recipes":{"combined":{},"members":{}},
+                        "launchers":launchers,"runner_policy_sha256":"policy-digest"}
+            runtime.readiness = Mock(return_value=reviewed)
+            runtime.launcher_for = Mock(return_value=launchers["disposable"])
+            reviewed_batch = {**batch,"id":"reviewed-attempt","request":{"workflow_version":2},
+                "proof":{**batch["proof"],"disposable-readiness":{
+                    "id":"ready","result":{**reviewed,"batch":"reviewed-attempt"}}}}
+            self.assertEqual(runtime.prepare("reviewed-prepare",inputs,reviewed_batch)["selected"],installed)
+            reviewed_plan = json.loads(runtime.plan_path(reviewed_batch).read_text())
+            self.assertEqual(reviewed_plan["launchers"],launchers)
+            self.assertEqual(reviewed_plan["recipes"],reviewed["recipes"])
+            self.assertEqual(
+                [{key:value for key,value in item.items() if key != "rerun"}
+                 for item in reviewed_plan["source_regressions"]["first"]], approved)
             self.assertEqual(api.call.call_count,3)
             runtime.current.return_value=(api,{**installed,"generation":5})
             with self.assertRaises(ValueError):

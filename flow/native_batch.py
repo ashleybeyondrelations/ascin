@@ -895,19 +895,19 @@ class BatchTargets:
                         raise ValueError("missing reviewed source regressions for " + issue)
                     reruns = []
                     current_checks = {digest(regression):check}
-                    for position, approved in enumerate(ledger):
-                        regression = approved["regression"]
+                    for position, entry in enumerate(ledger):
+                        regression = entry["regression"]
                         key = digest(regression)
                         rerun = current_checks.get(key)
                         if rerun is None:
-                            rerun = self.reusable(prefix+"-r-"+digest([issue,position,approved])[:20],
+                            rerun = self.reusable(prefix+"-r-"+digest([issue,position,entry])[:20],
                                                   test_job,"case.check.v1",{"regression":regression})
                             current_checks[key] = rerun
                         result = rerun["result"]
                         if (result.get("passed") is not True or result.get("base") != input["source"]
                                 or result.get("regression") != regression):
                             raise ValueError("combined candidate failed reviewed regression for " + issue)
-                        reruns.append({**approved, "rerun":rerun["id"]})
+                        reruns.append({**entry, "rerun":rerun["id"]})
                     source_regressions[issue] = reruns
             checked=self.reusable(prefix+"-suite",build_job,"coordination.check.v1")
             built=self.reusable(prefix+"-binary",build_job,"coordination.build.v1")
