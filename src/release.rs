@@ -222,14 +222,32 @@ fn validate_test_partition(result: &Value, profile: &Value, repository: &Path, c
     if proof["fixture_tree"] != tree || proof["policy_sha256"] != policy_sha256 {
         return Err("release test fixtures or runtime policy differ from the reviewed candidate".into());
     }
+    let plan: Value = serde_json::from_str(&policy)?;
+    validate_test_coverage(proof, &plan, profile)
+}
+
+fn validate_test_coverage(proof: &Value, plan: &Value, profile: &Value) -> Result<()> {
+    let targets = plan["targets"].as_object().ok_or("invalid release runtime policy")?;
     let harnesses = proof["harnesses"].as_object().ok_or("release check lacks discovered harnesses")?;
+    if harnesses.len() != targets.len() {
+        return Err("release check and reviewed policy require the same harnesses".into());
+    }
     let mut counts = std::collections::BTreeMap::from([("native", 0usize), ("docker", 0), ("vm", 0)]);
-    for harness in harnesses.values() {
+    for (name, harness) in harnesses {
+        let rule = targets.get(name).ok_or("unexpected release test harness")?;
         let file = harness["executable"].as_str().ok_or("release check lacks its compiled harness path")?;
         if !proof["binaries"][file].as_str().is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())) {
             return Err("release check lacks its compiled harness digest".into());
         }
-        for lane in harness["tests"].as_object().ok_or("release check lacks its test inventory")?.values() {
+        let tests = harness["tests"].as_object().ok_or("release check lacks its test inventory")?;
+        if rule["tests"].as_object().is_some_and(|required| required.keys().any(|test| !tests.contains_key(test))) {
+            return Err("release check omitted a named test from the reviewed policy".into());
+        }
+        for (test, lane) in tests {
+            let required = rule["tests"].get(test).unwrap_or(&rule["default"]);
+            if lane != required {
+                return Err("release test ran in a different runtime than its reviewed policy".into());
+            }
             let count = lane.as_str().and_then(|name| counts.get_mut(name)).ok_or("unknown release test runtime")?;
             *count += 1;
         }
@@ -612,5 +630,35 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
         "release.validate.v1" => validate(db, state, work),
         "release.schema.v1" => candidate_schema(db, state, work),
         _ => Err("unknown release operation".into()),
+    }
+}
+
+#[cfg(test)]
+mod release_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn publication_requires_every_planned_lane_and_enrolled_image() {
+        let image = "sha256:fixture";
+        let plan = json!({"targets":{"test:service":{"tests":{"start":"docker","nested":"vm"}}}});
+        let profile = json!({"docker_image":image,"image_sha256":"vm-fixture"});
+        let proof = json!({
+            "completed":{"native":0,"docker":1,"vm":1},
+            "binaries":{"target/debug/service":"a".repeat(64)},
+            "harnesses":{"test:service":{"executable":"target/debug/service","tests":{"start":"docker","nested":"vm"}}},
+            "docker_image":image,"vm_image_sha256":"vm-fixture"
+        });
+        assert!(validate_test_coverage(&proof, &plan, &profile).is_ok());
+        let mut changed = proof.clone();
+        changed["harnesses"]["test:service"]["tests"].as_object_mut().unwrap().remove("nested");
+        changed["completed"]["vm"] = json!(0);
+        changed["vm_image_sha256"] = Value::Null;
+        assert!(validate_test_coverage(&changed, &plan, &profile).is_err());
+        let mut changed = proof.clone();
+        changed["harnesses"]["test:service"]["tests"]["start"] = json!("native");
+        assert!(validate_test_coverage(&changed, &plan, &profile).is_err());
+        let mut changed = profile;
+        changed["docker_image"] = json!("changed");
+        assert!(validate_test_coverage(&proof, &plan, &changed).is_err());
     }
 }
