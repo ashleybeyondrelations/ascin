@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "targets": {
+    "bin:ascin": {
+      "default": "native"
+    },
+    "test:git_source": {
+      "tests": {
+        "disconnected_sessions_resume_or_hand_off_once": "docker",
+        "enrolled_linux_host_flow_rehearses_a_feature": "vm",
+        "enrolled_linux_host_participants_extend_the_registered_toolset": "vm",
+        "enrolled_linux_host_validates_composed_tools": "docker",
+        "host_launcher_recovers_both_selection_boundaries": "docker",
+        "launcher_upgrade_recovers_last_confirmed_package": "docker",
+        "maintainer_provisions_and_returns_a_candidate": "vm",
+        "maintenance_jobs_build_their_original_commits": "vm",
+        "managed_job_open_preserves_ordered_hints_and_original_pins": "docker",
+        "monitor_and_peer_hubs_reconcile": "docker",
+        "published_release_records_exact_binary_validation": "vm",
+        "reviewed_batch_programs_reach_the_installed_acceptance_gate": "vm",
+        "tool_rollout_keeps_existing_implementation_pins": "docker",
+        "tool_set_rollout_preserves_dependency_pins": "docker"
+      }
+    }
+  }
+}

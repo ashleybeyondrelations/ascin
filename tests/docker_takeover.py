@@ -113,6 +113,7 @@ def exercise(root, image):
     shutil.copy2(PROJECT / "host/ascin-recover", root)
     for name in ("host_launcher", "host_journal", "migration_snapshot", "release_check", "rollout_host"):
         shutil.copy2(PROJECT / f"src/{name}.py", root / "launcher")
+    shutil.copy2(PROJECT / "src/store.rs", root / "launcher/store.rs")
     for path in ("src/host_journal.py", "src/launcher_bundle.py", "host/launcher_bootstrap.py"):
         shutil.copy2(PROJECT / path, root / "bootstrap")
     run("git", "init", "-qb", "main", root / "repository")
