@@ -19,7 +19,7 @@ from fresh_disposable import CapacityUnavailable, Pool
 from runtime_install import atomic_record, read
 
 
-def exercise(config, template, work, releases):
+def exercise(config, template, work, releases, *, backend="vm"):
     work.mkdir(mode=0o700,parents=True,exist_ok=True)
     storage=work/"reservations"
     storage.mkdir(exist_ok=True)
@@ -27,7 +27,7 @@ def exercise(config, template, work, releases):
     key=work/"approval.pem"
     if not key.exists():
         subprocess.run(["openssl","genpkey","-algorithm","ed25519","-out",key],check=True)
-    pool_cfg={"root":str(storage),"approval_key":str(key),"ports":[48121,48122],"vm":config}
+    pool_cfg={"root":str(storage),"approval_key":str(key),"ports":[48121,48122],backend:config}
     def pool():
         return Pool(pool_cfg,template,template.parent/"production",repository)
     cases=["vm-case-a","vm-case-b","vm-case-c"]
@@ -123,6 +123,8 @@ if __name__=="__main__":
     cli.add_argument("template",type=Path)
     cli.add_argument("work",type=Path)
     cli.add_argument("releases",nargs=2,type=Path)
+    cli.add_argument("--container",action="store_true")
     args=cli.parse_args()
     os.umask(0o077)
-    exercise(read(args.vm),args.template.resolve(),args.work.resolve(),args.releases)
+    exercise(read(args.vm),args.template.resolve(),args.work.resolve(),args.releases,
+             backend="container" if args.container else "vm")
