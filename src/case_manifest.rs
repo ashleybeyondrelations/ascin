@@ -303,6 +303,16 @@ pub fn readable_artifact(db: &Connection, job: &str, reference: &Value) -> Resul
     Ok(allowed)
 }
 
+/// Receipt catalog access uses the same logical-case custody as retained artifacts.
+pub fn readable_receipt(db: &Connection, assignment: &str, receipt: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls a ON a.id=o.id
+        JOIN case_record_revisions r ON r.case_id=o.issue JOIN json_each(r.content,'$.entries') e
+        JOIN calls c ON c.id=?2 AND c.state='succeeded'
+        WHERE o.id=?1 AND a.state='running' AND r.section GLOB 'reviewed/manifest-*/page-*'
+        AND (json_extract(e.value,'$.reference.invocation')=?2 OR json_extract(e.value,'$.provenance.receipt')=?2))",
+        params![assignment,receipt],|r|r.get(0))?)
+}
+
 /// Persist scope text and order before a provider starts. Assignment retries reuse this pin.
 pub fn bind_handoff(db: &Connection, assignment: &str, instructions: &str) -> Result<Value> {
     let (case, job): (String, String) = db.query_row(
@@ -536,6 +546,8 @@ mod tests {
             program
         );
         assert!(readable_artifact(&db, "jr", &regression).unwrap());
+        assert!(readable_receipt(&db, "reviewer", "plan").unwrap());
+        assert!(!readable_receipt(&db, "other", "plan").unwrap());
         assert!(!readable_artifact(&db, "jo", &regression).unwrap());
         assert!(!readable_artifact(
             &db,
