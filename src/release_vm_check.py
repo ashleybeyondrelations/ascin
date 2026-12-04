@@ -15,6 +15,8 @@ SOURCE = WORK + "/source"
 TARGET = WORK + "/target"
 POLICY = "tests/release-runtimes.json"
 LANES = ("native", "docker", "container-userns", "vm")
+PODMAN_FIRST = "container-userns-or-vm"
+POLICY_LANES = (*LANES, PODMAN_FIRST)
 
 
 def file_digest(path):
@@ -46,11 +48,11 @@ def classify(target, names, rule):
         raise ValueError(f"invalid release runtime policy for {target}")
     specific = rule.get("tests", {})
     default = rule.get("default")
-    if not isinstance(specific, dict) or (default is not None and default not in LANES):
+    if not isinstance(specific, dict) or (default is not None and default not in POLICY_LANES):
         raise ValueError(f"invalid runtime assignment for {target}")
     if set(specific) - set(names):
         raise ValueError(f"reviewed tests missing from {target}: {sorted(set(specific) - set(names))}")
-    if any(value not in LANES for value in specific.values()):
+    if any(value not in POLICY_LANES for value in specific.values()):
         raise ValueError(f"unrecognized runtime for {target}")
     unclassified = sorted(name for name in names if name not in specific and default is None)
     if unclassified:
@@ -188,6 +190,28 @@ def vm_tests(profile, slot, archive, bindings, groups, timeout):
         guest.destroy()
 
 
+def run_nested_checks(profile, groups, slot, archive, bindings, timeout):
+    preferred = groups[PODMAN_FIRST]
+    required = groups["container-userns"]
+    podman_image = None
+    fallback = None
+    if required or preferred:
+        try:
+            podman_image = nested_container_tests(profile, archive, bindings, required + preferred, timeout)
+        except PodmanUnavailable as error:
+            if required:
+                raise
+            fallback = {"from": "container-userns", "reason": error.reason}
+            print(f"Podman preflight unavailable ({error.reason}); running the reviewed checks in the VM",
+                  flush=True)
+            groups["vm"].extend(preferred)
+        else:
+            groups["container-userns"].extend(preferred)
+    if groups["vm"]:
+        vm_tests(profile, slot, archive, bindings, groups["vm"], timeout)
+    return podman_image, fallback
+
+
 def check_release(profile, operation, commit, cargo_args):
     if cargo_args != ["test", "--locked"] or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
         raise ValueError("release check needs the registered full cargo test --locked suite and exact commit")
@@ -223,20 +247,20 @@ def check_release(profile, operation, commit, cargo_args):
                                     writable_source=False, writable_target=False)
         def listing(argv, **kwargs):
             return subprocess.run([*discovery, "--", *argv], **kwargs)
-        groups = {lane:[] for lane in LANES}
+        groups = {lane:[] for lane in POLICY_LANES}
         decisions = {}
         for key,file in sorted(harnesses.items()):
             names = installed_inventory(listing, file, timeout)
             lanes = classify(key, names, policy["targets"][key])
             decisions[key] = {"executable":file, "tests":lanes}
-            for lane in LANES:
+            for lane in POLICY_LANES:
                 selected = [name for name, assignment in lanes.items() if assignment == lane]
                 if selected:
                     groups[lane].append((file, selected))
         if not any(groups.values()):
             raise ValueError("release checked no tests")
         archive = folder / "inputs.tar"
-        if any(groups[lane] for lane in ("docker", "container-userns", "vm")):
+        if any(groups[lane] for lane in POLICY_LANES if lane != "native"):
             with tarfile.open(archive, "w") as pack:
                 pack.add(source, arcname="source")
                 for file,path in sorted(artifacts.items()):
@@ -247,20 +271,22 @@ def check_release(profile, operation, commit, cargo_args):
         docker_image = None
         if groups["docker"]:
             docker_image = docker_tests(profile, archive, bindings, groups["docker"], timeout)
-        podman_image = None
-        if groups["container-userns"]:
-            podman_image = nested_container_tests(profile, archive, bindings, groups["container-userns"], timeout)
-        if groups["vm"]:
-            identity = json.dumps([str(original), operation, commit]).encode()
-            slot = "case-" + hashlib.sha256(identity).hexdigest()[:36]
-            vm_tests(profile, slot, archive, bindings, groups["vm"], timeout)
+        identity = json.dumps([str(original), operation, commit]).encode()
+        slot = "case-" + hashlib.sha256(identity).hexdigest()[:36]
+        podman_image, fallback = run_nested_checks(profile, groups, slot, archive, bindings, timeout)
+        actual_runtime = "vm" if fallback else "container-userns"
+        for harness in decisions.values():
+            for test, lane in harness["tests"].items():
+                if lane == PODMAN_FIRST:
+                    harness["tests"][test] = actual_runtime
         tree = subprocess.check_output(["git", "rev-parse", commit + "^{tree}"], text=True).strip()
         return {"version":1, "commit":commit, "fixture_tree":tree, "compiler_runtime":"native-sandbox",
                 "compiler":compiler, "cargo_lock_sha256":hashlib.sha256(
                     subprocess.check_output(["git", "show", commit + ":Cargo.lock"])).hexdigest(),
-                "completed":{lane:sum(len(names) for _,names in jobs) for lane,jobs in groups.items()},
+                "completed":{lane:sum(len(names) for _,names in groups[lane]) for lane in LANES},
                 "policy_sha256":hashlib.sha256(policy_bytes).hexdigest(), "binaries":bindings["files"],
                 "harnesses":decisions, "docker_image":docker_image, "podman_image":podman_image,
+                **({"vm_fallback":fallback} if fallback else {}),
                 "container_userns_engine":"rootless-podman" if groups["container-userns"] else None,
                 "vm_image_sha256":profile["image_sha256"] if groups["vm"] else None}
 

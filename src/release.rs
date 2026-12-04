@@ -242,6 +242,20 @@ fn validate_test_coverage(proof: &Value, plan: &Value, profile: &Value) -> Resul
     if harnesses.len() != targets.len() {
         return Err("release check and reviewed policy require the same harnesses".into());
     }
+    let fallback = proof.get("vm_fallback");
+    if let Some(receipt) = fallback {
+        let valid_reason = matches!(
+            receipt["reason"].as_str(),
+            Some("image-not-enrolled" | "engine-unavailable" | "image-unavailable"
+                | "container-unavailable" | "nested-userns-unavailable")
+        );
+        if receipt.as_object().map(|fields| fields.len()) != Some(2)
+            || receipt["from"] != "container-userns" || !valid_reason
+        {
+            return Err("VM fallback requires a Podman preflight unavailability receipt".into());
+        }
+    }
+    let mut used_fallback = false;
     let mut counts = std::collections::BTreeMap::from([("native", 0usize), ("docker", 0), ("container-userns", 0), ("vm", 0)]);
     for (name, harness) in harnesses {
         let rule = targets.get(name).ok_or("unexpected release test harness")?;
@@ -255,12 +269,25 @@ fn validate_test_coverage(proof: &Value, plan: &Value, profile: &Value) -> Resul
         }
         for (test, lane) in tests {
             let required = rule["tests"].get(test).unwrap_or(&rule["default"]);
-            if lane != required {
+            let expected = if required == "container-userns-or-vm" {
+                if fallback.is_some() {
+                    used_fallback = true;
+                    Some("vm")
+                } else {
+                    Some("container-userns")
+                }
+            } else {
+                required.as_str()
+            };
+            if lane.as_str() != expected {
                 return Err("release test ran in a different runtime than its reviewed policy".into());
             }
             let count = lane.as_str().and_then(|name| counts.get_mut(name)).ok_or("unknown release test runtime")?;
             *count += 1;
         }
+    }
+    if fallback.is_some() && (!used_fallback || counts["container-userns"] > 0) {
+        return Err("VM fallback must match the Podman-first tests that used it".into());
     }
     if counts.values().sum::<usize>() == 0 || proof["completed"] != json!(counts) {
         return Err("release check did not complete its required test inventory".into());
@@ -710,4 +737,86 @@ mod release_runtime_tests {
         changed["docker_image"] = json!("changed");
         assert!(validate_test_coverage(&proof, &plan, &changed).is_err());
     }
+    fn preferred_fixture(lane: &str) -> (Value, Value, Value) {
+        let plan = json!({"targets":{"test:service":{"default":"native", "tests":{
+            "nested_a":"container-userns-or-vm", "nested_b":"container-userns-or-vm"}}}});
+        let profile = json!({"podman_image":"qualified-podman", "image_sha256":"qualified-vm"});
+        let mut proof = json!({
+            "completed":{"native":1,"docker":0,"container-userns":0,"vm":0},
+            "binaries":{"target/debug/service":"a".repeat(64)},
+            "harnesses":{"test:service":{"executable":"target/debug/service", "tests":{
+                "ordinary":"native", "nested_a":lane, "nested_b":lane}}}
+        });
+        proof["completed"][lane] = json!(2);
+        if lane == "vm" {
+            proof["vm_image_sha256"] = profile["image_sha256"].clone();
+            proof["vm_fallback"] = json!({"from":"container-userns", "reason":"nested-userns-unavailable"});
+        } else {
+            proof["podman_image"] = profile["podman_image"].clone();
+            proof["container_userns_engine"] = json!("rootless-podman");
+        }
+        (proof, plan, profile)
+    }
+
+    #[test]
+    fn preferred_runtime_requires_podman_or_typed_vm_fallback() {
+        for lane in ["container-userns", "vm"] {
+            let (proof, plan, profile) = preferred_fixture(lane);
+            assert!(validate_test_coverage(&proof, &plan, &profile).is_ok());
+            let mut wrong_image = proof.clone();
+            wrong_image[if lane == "vm" { "vm_image_sha256" } else { "podman_image" }] = json!("wrong");
+            assert!(validate_test_coverage(&wrong_image, &plan, &profile).is_err());
+        }
+        let (proof, plan, profile) = preferred_fixture("vm");
+        for reason in ["image-not-enrolled", "engine-unavailable", "image-unavailable",
+                       "container-unavailable", "nested-userns-unavailable"] {
+            let mut approved = proof.clone();
+            approved["vm_fallback"]["reason"] = json!(reason);
+            assert!(validate_test_coverage(&approved, &plan, &profile).is_ok());
+        }
+        for receipt in [Value::Null, json!({"from":"docker", "reason":"engine-unavailable"}),
+                        json!({"from":"container-userns", "reason":"unknown"}),
+                        json!({"from":"container-userns"})] {
+            let mut changed = proof.clone();
+            changed["vm_fallback"] = receipt;
+            assert!(validate_test_coverage(&changed, &plan, &profile).is_err());
+        }
+        let mut missing = proof.clone();
+        missing.as_object_mut().unwrap().remove("vm_fallback");
+        assert!(validate_test_coverage(&missing, &plan, &profile).is_err());
+        let (mut podman, _, _) = preferred_fixture("container-userns");
+        podman["vm_fallback"] = proof["vm_fallback"].clone();
+        assert!(validate_test_coverage(&podman, &plan, &profile).is_err());
+        let mut mixed = proof.clone();
+        mixed["harnesses"]["test:service"]["tests"]["nested_b"] = json!("container-userns");
+        mixed["completed"]["vm"] = json!(1);
+        mixed["completed"]["container-userns"] = json!(1);
+        mixed["podman_image"] = profile["podman_image"].clone();
+        mixed["container_userns_engine"] = json!("rootless-podman");
+        assert!(validate_test_coverage(&mixed, &plan, &profile).is_err());
+        let mut strict = plan.clone();
+        strict["targets"]["test:service"]["tests"]["nested_b"] = json!("container-userns");
+        assert!(validate_test_coverage(&mixed, &strict, &profile).is_err());
+    }
+
+    #[test]
+    fn legacy_runtime_policies_reject_fallback_metadata() {
+        for lane in ["native", "vm", "container-userns"] {
+            let (mut proof, mut plan, profile) = preferred_fixture(if lane == "native" { "vm" } else { lane });
+            for test in ["nested_a", "nested_b"] {
+                plan["targets"]["test:service"]["tests"][test] = json!(lane);
+                proof["harnesses"]["test:service"]["tests"][test] = json!(lane);
+            }
+            if lane == "native" {
+                proof["completed"]["native"] = json!(3);
+                proof["completed"]["vm"] = json!(0);
+                proof.as_object_mut().unwrap().remove("vm_image_sha256");
+            }
+            proof.as_object_mut().unwrap().remove("vm_fallback");
+            assert!(validate_test_coverage(&proof, &plan, &profile).is_ok());
+            proof["vm_fallback"] = json!({"from":"container-userns", "reason":"engine-unavailable"});
+            assert!(validate_test_coverage(&proof, &plan, &profile).is_err());
+        }
+    }
+
 }

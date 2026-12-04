@@ -7,9 +7,9 @@
     "test:git_source": {
       "tests": {
         "disconnected_sessions_resume_or_hand_off_once": "native",
-        "enrolled_linux_host_flow_rehearses_a_feature": "vm",
-        "enrolled_linux_host_participants_extend_the_registered_toolset": "vm",
-        "enrolled_linux_host_validates_composed_tools": "vm",
+        "enrolled_linux_host_flow_rehearses_a_feature": "container-userns-or-vm",
+        "enrolled_linux_host_participants_extend_the_registered_toolset": "container-userns-or-vm",
+        "enrolled_linux_host_validates_composed_tools": "container-userns-or-vm",
         "host_launcher_recovers_both_selection_boundaries": "native",
         "launcher_upgrade_recovers_last_confirmed_package": "native",
         "maintainer_provisions_and_returns_a_candidate": "native",
@@ -17,7 +17,7 @@
         "managed_job_open_preserves_ordered_hints_and_original_pins": "native",
         "monitor_and_peer_hubs_reconcile": "native",
         "published_release_records_exact_binary_validation": "native",
-        "reviewed_batch_programs_reach_the_installed_acceptance_gate": "vm",
+        "reviewed_batch_programs_reach_the_installed_acceptance_gate": "container-userns-or-vm",
         "tool_rollout_keeps_existing_implementation_pins": "native",
         "tool_set_rollout_preserves_dependency_pins": "native"
       }
