@@ -13,6 +13,7 @@ use axum::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 const OWNER_ANSWER_MAX_BYTES: usize = 4096;
@@ -165,6 +166,46 @@ fn repeated_blocker(db: &Connection, id: &str, current: &Value) -> rusqlite::Res
     Ok(None)
 }
 
+// The dispatcher validates and presents the proposal. Core authenticates the
+// answer and binds it to the immutable report and occurrence at this position.
+fn scope_change_binding(occurrence: &Value) -> Option<Value> {
+    if occurrence["role"] != MEDIATOR_ROLE
+        || occurrence["report"]["outcome"] != "passed"
+        || !occurrence["report_only_halt"].is_null()
+    {
+        return None;
+    }
+    let detail = occurrence["report"]["detail"].as_str()?;
+    let proposal: Value = serde_json::from_str(detail).ok()?;
+    let fields = proposal.as_object()?;
+    if proposal["action"] != "scope_change"
+        || !(fields.contains_key("revised_criteria") || fields.contains_key("outstanding_checks"))
+    {
+        return None;
+    }
+    Some(json!({
+        "issue": occurrence["issue"],
+        "gate": occurrence["id"],
+        "definition": occurrence["definition"],
+        "report": occurrence["report_id"],
+        "proposal_sha256": format!("{:x}", Sha256::digest(detail.as_bytes())),
+    }))
+}
+
+fn scope_change_answer(answer: &str, mut binding: Value) -> bool {
+    let Ok(decision) = serde_json::from_str::<Value>(answer) else {
+        return false;
+    };
+    if !matches!(
+        decision["choice"].as_str(),
+        Some("approve" | "request_revision" | "cancel")
+    ) {
+        return false;
+    }
+    binding["choice"] = decision["choice"].clone();
+    decision == binding
+}
+
 fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     let row:Option<(String, bool, bool)>=db.query_row("SELECT json_object('id',o.id,'issue',o.issue,'parent',o.parent,'definition',o.definition,
         'dispatcher',o.dispatcher,'worker',o.worker,'job',c.job,'state',c.state,'detail',c.detail,'report_id',o.report,
@@ -286,7 +327,14 @@ pub async fn resume(
         return Err(forbidden());
     }
     let current = status(&db, &id).map_err(internal)?.ok_or_else(forbidden)?;
-    if current["awaiting_owner"] != true && current["continuation"].is_null() {
+    if let Some(binding) = scope_change_binding(&current) {
+        if !matches!(&actor, Actor::Participant(_)) {
+            return Err(forbidden());
+        }
+        if !scope_change_answer(&answer, binding) {
+            return Err(conflict("expected an exact scope proposal decision"));
+        }
+    } else if current["awaiting_owner"] != true && current["continuation"].is_null() {
         return Err(conflict("occurrence is not awaiting continuation"));
     }
     if db.execute("INSERT INTO continuations SELECT o.id,?2,?3 FROM occurrences o JOIN calls r ON r.id=o.report
@@ -827,6 +875,30 @@ mod repeated_blocker_tests {
         assert!(!has_deployment_receipt(&db,"other-coder","release-check").unwrap());
         db.execute("UPDATE jobs SET candidate='different'", []).unwrap();
         assert!(!has_deployment_receipt(&db,"coder","release-check").unwrap());
+    }
+
+    #[test]
+    fn scope_change_answer_binds_report_case_and_proposal() {
+        let mut occurrence = json!({
+            "role": MEDIATOR_ROLE, "id": "gate", "issue": "case",
+            "definition": "definition", "report_id": "report",
+            "report": {"outcome": "passed", "detail":
+                r#"{"action":"scope_change","revised_criteria":["Keep review."]}"#}
+        });
+        let binding = scope_change_binding(&occurrence).unwrap();
+        for choice in ["approve", "request_revision", "cancel"] {
+            let mut decision = binding.clone();
+            decision["choice"] = json!(choice);
+            assert!(scope_change_answer(&decision.to_string(), binding.clone()));
+            for field in ["issue", "gate", "definition", "report", "proposal_sha256"] {
+                let mut stale = decision.clone();
+                stale[field] = json!("stale");
+                assert!(!scope_change_answer(&stale.to_string(), binding.clone()));
+            }
+        }
+        assert!(!scope_change_answer("approve", binding));
+        occurrence["report"]["detail"] = json!(r#"{"action":"scope_change","next_stage":"Tester"}"#);
+        assert!(scope_change_binding(&occurrence).is_none());
     }
 
     #[test]

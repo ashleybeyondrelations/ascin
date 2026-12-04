@@ -129,6 +129,19 @@ def open_store(path):
             FROM steps
             WHERE json_type(input,'$.parent')='text'
               AND json_type(json_extract(input,'$.instructions'),'$.owner_decision')='text';
+        -- Resume legacy cases stopped solely by a second rejected routing proposal.
+        UPDATE issues AS i SET state='running'
+        WHERE i.state='blocked' AND json_extract(i.definition,'$.mediate')=i.stage
+          AND json_type(i.definition,'$.mediation_routes')='object'
+          AND EXISTS (
+            SELECT 1 FROM steps s JOIN steps prior
+              ON prior.issue=s.issue AND prior.position=s.position-1
+            WHERE s.issue=i.id AND s.position=i.position-1 AND s.stage=i.stage AND prior.stage=i.stage
+              AND json_extract(s.result,'$.id')=i.parent
+              AND json_extract(s.result,'$.mediation_route_error')=i.detail
+              AND json_type(prior.result,'$.mediation_route_error')='text'
+          )
+          AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.issue=i.id AND s.position=i.position);
     """)
     return db
 
@@ -142,6 +155,7 @@ def mediator_addenda(definition, history):
          "decision": entry["report"]["detail"]}
         for entry in history
         if entry["stage"] == mediator and entry["report"]["outcome"] == "passed"
+        and not any(key in entry for key in ("mediation_route", "mediation_route_error", "scope_change_gate"))
     ]
 
 
@@ -162,38 +176,179 @@ def recovery_for(history, mediator):
     return None
 
 
-def mediation_route(spec, history, result):
-    """Accept a scoped repair route while preserving the normal approval chain."""
+SCOPE_CHANGE_ACTION = "scope_change"
+SCOPE_FIELDS = ("revised_criteria", "outstanding_checks")
+SCOPE_CHOICES = ("approve", "request_revision", "cancel")
+ROUTING_FIELDS = {
+    "next_stage": {"type": "string"},
+    "return_stage": {"type": ["string", "null"]},
+    "reason": {"type": "string", "non_blank": True, "max_bytes": 512},
+    "work": {"type": "string", "non_blank": True, "max_bytes": 1024},
+    "evidence": {"type": "array", "items": "distinct case receipt IDs", "min_items": 1, "max_items": 16},
+}
+ROUTING_OPTIONS = {
+    "work_kind": {"enum": ["correction", "verify_unchanged", "coverage_only"]},
+    **{field: {"type": "array", "items": "non-blank strings up to 256 UTF-8 bytes",
+               "min_items": 1, "max_items": 4} for field in SCOPE_FIELDS},
+}
+
+
+def routing_destinations(spec, history):
+    origin = next((entry["stage"] for entry in reversed(history) if entry["stage"] != spec["mediate"]), None)
+    routes = spec["mediation_routes"].get(origin, {})
+    retained = any(entry.get("installed_patch") for entry in history)
+    return origin, {stage: [None, *(target for target in returns if retained)]
+                    for stage, returns in routes.items() if spec["steps"].get(stage, {}).get("role")}
+
+
+def routing_dispatch(spec, history, issue):
+    origin, destinations = routing_destinations(spec, history)
+    return {
+        "schema": "ascin.scope-change.v1",
+        "action": SCOPE_CHANGE_ACTION,
+        "required": ROUTING_FIELDS,
+        "optional": ROUTING_OPTIONS,
+        "case_state": {field: issue[field] for field in ("id", "digest", "stage", "position", "state", "parent")},
+        "origin_stage": origin,
+        "allowed_destinations": destinations,
+        "prerequisites": {
+            "return_stage": "A direct return requires the retained candidate.",
+            "verify_unchanged_or_coverage_only": "Tester must return to independent Reviewer with the retained patch.",
+            "evidence": "Use exact receipt IDs from this case's settled history.",
+            "authority": "Revised criteria or added checks require the owner. Pinned stages and grants always apply.",
+        },
+    }
+
+
+def routing_receipts(history):
+    available = {entry["id"]: entry["tool"] for item in history for entry in item.get("exports", [])}
+    available.update({item["report_id"]: "case.report.v1" for item in history if item.get("report_id")})
+    return available
+
+
+def routing_text(value, limit):
     try:
-        plan = json.loads(result["report"]["detail"])
-    except ValueError:
+        return isinstance(value, str) and bool(value.strip()) and len(value.encode("utf-8")) <= limit
+    except UnicodeEncodeError:
+        return False
+
+
+def mediation_route(spec, history, result):
+    """Validate a proposal before granting it any routing or scope effect."""
+    detail = result["report"]["detail"]
+    duplicates = set()
+
+    def collect(pairs):
+        fields = {}
+        for key, value in pairs:
+            if key in fields:
+                duplicates.add(key)
+            fields[key] = value
+        return fields
+
+    try:
+        proposal = json.loads(detail, object_pairs_hook=collect)
+    except (TypeError, ValueError, RecursionError) as error:
+        if isinstance(detail, str) and detail.lstrip().startswith("{") and re.search(
+                r'"(?:action|next_stage|return_stage)"\s*:', detail):
+            raise ValueError("proposal: submit one valid JSON object") from error
         return None
-    if not isinstance(plan, dict) or "next_stage" not in plan:
-        return None
-    if (set(plan) != {"next_stage", "return_stage", "reason", "work", "evidence"}
-            or any(not isinstance(plan[key], str) or not plan[key].strip()
-                   for key in ("next_stage", "reason", "work"))
-            or not isinstance(plan["evidence"], list)
-            or len(plan["evidence"]) > 16 or any(not isinstance(item, str) for item in plan["evidence"])):
-        raise ValueError("an approved routing request needs a destination, work, reason and case receipt IDs")
-    origin = next((entry for entry in reversed(history)
-                   if entry["stage"] != spec["mediate"]), None)
-    stage = plan["next_stage"]
-    scope = spec["mediation_routes"].get(origin["stage"] if origin else "", {})
-    if stage not in scope or stage not in spec["steps"] or not spec["steps"][stage].get("role"):
-        raise ValueError("the destination is outside Mediator's delegated route")
-    target = plan["return_stage"]
-    if target is not None:
-        if target not in scope[stage]:
-            raise ValueError("the requested return would bypass a required stage")
-        if not any(entry.get("installed_patch") for entry in history):
-            raise ValueError("returning directly to Reviewer requires the retained candidate patch")
-    available = {entry["id"]:entry for item in history for entry in item.get("exports", [])}
-    available.update({item["report_id"]:{"id":item["report_id"],"tool":"case.report.v1"}
-                      for item in history if item.get("report_id")})
-    if any(ref not in available for ref in plan["evidence"]):
-        raise ValueError("the routing request names a receipt outside this case")
-    return {**plan, "evidence":[{"id":ref,"tool":available[ref]["tool"]} for ref in plan["evidence"]]}
+    if not isinstance(proposal, dict) or not (
+            set(proposal) & (ROUTING_FIELDS.keys() | ROUTING_OPTIONS.keys() | {"action"})):
+        return None  # Ordinary case addenda use the existing handoff.
+    errors = [f"{ascii(field)[:100]}: duplicate field" for field in sorted(duplicates)]
+    for field in sorted(ROUTING_FIELDS.keys() - proposal.keys()):
+        errors.append(f"{field}: required")
+    for field in sorted(proposal.keys() - ROUTING_FIELDS.keys() - ROUTING_OPTIONS.keys() - {"action"}):
+        errors.append(f"{ascii(field)[:100]}: unsupported field")
+    action = proposal.get("action")
+    if ("action" in proposal and action != SCOPE_CHANGE_ACTION
+            or action is None and any(field in proposal for field in SCOPE_FIELDS)):
+        errors.append(f"action: use {SCOPE_CHANGE_ACTION} for scope proposals")
+    for field in ("reason", "work"):
+        limit = ROUTING_FIELDS[field]["max_bytes"]
+        if field in proposal and not routing_text(proposal[field], limit):
+            errors.append(f"{field}: enter non-blank text up to {limit} UTF-8 bytes")
+    for field in SCOPE_FIELDS:
+        values = proposal.get(field)
+        if field in proposal and (not isinstance(values, list) or not 1 <= len(values) <= 4
+                                  or not all(routing_text(value, 256) for value in values)):
+            errors.append(f"{field}: enter one to four non-blank strings up to 256 UTF-8 bytes each")
+    _, destinations = routing_destinations(spec, history)
+    stage, target = proposal.get("next_stage"), proposal.get("return_stage")
+    allowed_stage = isinstance(stage, str) and stage in destinations
+    if "next_stage" in proposal and not allowed_stage:
+        errors.append("next_stage: choose an allowed destination from the pinned route")
+    if "return_stage" in proposal and target is not None and (
+            not isinstance(target, str) or not allowed_stage or target not in destinations[stage]):
+        errors.append("return_stage: choose an allowed return with its required evidence, or use null")
+    kind = proposal.get("work_kind", "correction")
+    if kind not in ROUTING_OPTIONS["work_kind"]["enum"]:
+        errors.append("work_kind: choose correction, verify_unchanged or coverage_only")
+    elif kind != "correction" and (stage, target) != ("Tester", "Reviewer"):
+        errors.append("work_kind: retained-candidate work requires Tester with return_stage Reviewer")
+    available = routing_receipts(history)
+    refs = proposal.get("evidence")
+    if "evidence" in proposal:
+        if not isinstance(refs, list) or not 1 <= len(refs) <= 16:
+            errors.append("evidence: list one to sixteen exact case receipt IDs")
+        else:
+            seen = set()
+            for index, ref in enumerate(refs):
+                if not isinstance(ref, str) or ref not in available:
+                    errors.append(f"evidence[{index}]: use a receipt from this case")
+                elif ref in seen:
+                    errors.append(f"evidence[{index}]: duplicate receipt")
+                else:
+                    seen.add(ref)
+    if errors:
+        raise ValueError("; ".join(errors[:24]))
+    return {**proposal, "evidence": [{"id":ref, "tool":available[ref]} for ref in refs]}
+
+
+def applied_scope(history):
+    scope = {}
+    for item in history:
+        if item.get("scope_change_decision", {}).get("choice") != "approve":
+            continue
+        plan = item["mediation_route"]
+        if "revised_criteria" in plan:
+            scope["revised_criteria"] = plan["revised_criteria"]
+        if "outstanding_checks" in plan:
+            scope["outstanding_checks"] = list(dict.fromkeys(
+                scope.get("outstanding_checks", []) + plan["outstanding_checks"]))
+    return scope
+
+
+def supplemental_coverage(history):
+    return list({ref["invocation"]: ref for step in history
+                 for ref in step.get("supplemental_coverage", [])}.values())
+
+
+def scope_change_gate(issue, spec, history, result, proposal):
+    binding = {
+        "issue": issue["id"], "gate": result["id"], "definition": issue["digest"],
+        "report": result["report_id"],
+        "proposal_sha256": hashlib.sha256(result["report"]["detail"].encode()).hexdigest(),
+    }
+    scope = applied_scope(history)
+    prior_checks = scope.get("outstanding_checks", [])
+    batch = next((item["batch_acceptance"] for item in reversed(history) if item.get("batch_acceptance")), None)
+    return {
+        "binding": binding,
+        "position": issue["position"],
+        "predecessor": issue["parent"],
+        "proposal": proposal,
+        "current_scope": scope,
+        "expected_remaining_checks": {
+            "pinned_stages": [stage for stage in (
+                "Reviewer", "Compile", "InspectMigration", "RehearseMigration", "Deploy", "Verify",
+                "Acceptor", "Batcher", "AcceptProduction") if stage in spec["steps"]],
+            "outstanding_checks": list(dict.fromkeys(prior_checks + proposal.get("outstanding_checks", []))),
+            "batch_assertions": batch["plan"]["assertions"] if batch else [],
+        },
+        "choices": list(SCOPE_CHOICES),
+    }
 
 
 class Flow:
@@ -271,6 +426,12 @@ class Flow:
             "SELECT gate,packet FROM originating_thread_notices WHERE issue=? ORDER BY rowid", (issue["id"],))]
         if notices:
             status["owner_scope_notices"] = notices
+        settled = [step["receipt"] for step in steps if step["receipt"] and step["position"] < issue["position"]]
+        if scope := applied_scope(settled):
+            status["applied_scope"] = scope
+        if issue["state"] == "waiting" and steps and steps[-1]["position"] == issue["position"]:
+            if gate := (steps[-1]["receipt"] or {}).get("scope_change_gate"):
+                status["scope_change_gate"] = gate
         if issue["state"] == "eligible" and self.eligibility_published(issue["id"]):
             batches = self.delivery.call("GET", "/production-eligibility/" + issue["id"])
             if isinstance(batches, dict):
@@ -384,6 +545,70 @@ class Flow:
         fields = {**scope, "gate":gate,
                   "evidence":[{"id":ref, "tool":evidence[ref]} for ref in sorted(evidence)]}
         self.enqueue_owner_notice(issue, self.thread_job, thread.TOPIC, thread.packet_id(issue, gate), fields)
+
+    def wait_for_scope_change(self, issue, result, gate):
+        result["scope_change_gate"] = gate
+        binding = gate["binding"]
+        detail = "Owner decision required for scope change " + binding["gate"]
+        with self.db:
+            updated = self.db.execute(
+                "UPDATE issues SET state='waiting',detail=? WHERE id=? AND position=? "
+                "AND state IN ('running','waiting') AND parent IS ? AND digest=? "
+                "AND EXISTS (SELECT 1 FROM steps WHERE issue=? AND position=? AND result IS NULL)",
+                (detail, issue["id"], issue["position"], issue["parent"], issue["digest"],
+                 issue["id"], issue["position"]))
+            if not updated.rowcount:
+                return
+            self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
+                            (encode(result), issue["id"], issue["position"]))
+            if self.thread_delivery:
+                choices = [encode({**binding, "choice": choice}) for choice in gate["choices"]]
+                fields = {
+                    "gate": binding["gate"], "role": result["role"],
+                    "question": ("Review this exact scope proposal and remaining checks: " + encode(gate)
+                                 + "\nSubmit one JSON string to Core /continue: " + " or ".join(choices)),
+                    "decisions": [{"type":"string", "non_blank":True, "max_bytes":4096}],
+                    "evidence": gate["proposal"]["evidence"],
+                }
+                self.enqueue_owner_notice(issue["id"], self.thread_job, thread.TOPIC,
+                                          thread.packet_id(issue["id"], binding["gate"]), fields)
+
+    def settle_scope_change(self, issue, result):
+        gate = result["scope_change_gate"]
+        binding = gate["binding"]
+        if result.get("scope_change_decision") or binding["issue"] != issue["id"]:
+            return
+        if (issue["state"], issue["position"], issue["parent"], issue["digest"]) != (
+                "waiting", gate["position"], gate["predecessor"], binding["definition"]):
+            return
+        occurrence = self.core.call("GET", "/occurrences/" + binding["gate"])
+        if (occurrence.get("id"), occurrence.get("issue"), occurrence.get("definition"),
+                occurrence.get("report_id"), occurrence.get("report")) != (
+                binding["gate"], binding["issue"], binding["definition"], binding["report"], result["report"]):
+            return
+        answer = occurrence.get("continuation")
+        if not answer:
+            return
+        try:
+            decision = json.loads(answer)
+        except (TypeError, ValueError, RecursionError):
+            return
+        if (not isinstance(decision, dict) or decision.get("choice") not in gate["choices"]
+                or decision != {**binding, "choice": decision["choice"]}):
+            return
+        choice = decision["choice"]
+        result["scope_change_decision"] = decision
+        if choice == "approve":
+            result["mediation_route"] = gate["proposal"]
+            successor, state = gate["proposal"]["next_stage"], "running"
+        elif choice == "request_revision":
+            successor, state = issue["stage"], "running"
+        else:
+            successor, state = None, "cancelled"
+        with self.db:
+            if self.settle_step(issue, result, successor, state, "Owner scope decision: " + choice, binding["gate"]):
+                self.db.execute("INSERT INTO case_decisions VALUES(?,?,?,?)",
+                                (issue["id"], binding["gate"], issue["position"], answer))
 
     def queue_acceptance_notice(self, issue, result, history, next_action):
         if self.acceptance_delivery is None or not self.db.execute(
@@ -899,8 +1124,22 @@ class Flow:
                     self.db.execute("UPDATE issues SET state='eligible',stage='Acceptor' WHERE id=?", (issue["id"],))
             return
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
-        history=[json.loads(r[0]) for r in self.db.execute("SELECT result FROM steps WHERE issue=? AND result IS NOT NULL ORDER BY position",(issue["id"],))]
+        current = self.db.execute("SELECT result FROM steps WHERE issue=? AND position=?",
+                                  (issue["id"], issue["position"])).fetchone()
+        if current and current["result"]:
+            pending = json.loads(current["result"])
+            if pending.get("scope_change_gate"):
+                self.settle_scope_change(issue, pending)
+            return
+        history = [json.loads(r[0]) for r in self.db.execute(
+            "SELECT result FROM steps WHERE issue=? AND position<? AND result IS NOT NULL ORDER BY position",
+            (issue["id"], issue["position"]))]
         previous = history[-1] if history else {}
+        revision = None
+        if stage == mediator:
+            last_proposal = next((entry for entry in reversed(history) if not entry.get("mediation_route_error")), {})
+            if last_proposal.get("scope_change_decision", {}).get("choice") == "request_revision":
+                revision = last_proposal["scope_change_gate"]
         halt = previous.get("halt") if stage == mediator else None
         if previous.get("report_only_halt") and previous["id"] == issue["parent"]:
             # The owner can record a disposition. Core keeps the stopped operation paused.
@@ -1017,9 +1256,33 @@ class Flow:
                 for reference in routing["evidence"]:
                     evidence.setdefault(reference["id"], reference)
                 context["instruction"] += " Complete the work in mediation_route and keep the agreed acceptance criteria."
-            if history and history[-1].get("mediation_route_error") and stage == mediator:
-                context["mediation_route_error"] = history[-1]["mediation_route_error"]
-                context["instruction"] += " Correct the routing request or ask the owner for the specific decision."
+                if routing.get("work_kind") == "verify_unchanged":
+                    context["instruction"] += (
+                        " Verify the retained candidate and reuse the saved test recipe when its inputs still match.")
+                if routing.get("work_kind") == "coverage_only":
+                    context["instruction"] += (
+                        " Export passing supplemental source coverage on the retained candidate."
+                        " Independent Reviewer will check the supplemental coverage.")
+            if scope := applied_scope(history):
+                context["applied_scope"] = scope
+                context["instruction"] += (
+                    " Apply the owner-approved criteria and outstanding checks in applied_scope."
+                    " Preserve the case's source, existing evidence, and pinned acceptance gates.")
+            if stage == mediator and spec.get("mediation_routes") and not (halt and halt["kind"] == "provider"):
+                context["scope_change_contract"] = routing_dispatch(spec, history, issue)
+                context["instruction"] += (
+                    " For a route proposal, report passed with one JSON object using action scope_change and"
+                    " the fields and allowed destinations in scope_change_contract. Include return_stage even"
+                    " when null. Flow presents revised_criteria or outstanding_checks to the owner before"
+                    " applying them. Ordinary evidence addenda and clarification retain their existing format.")
+                if previous.get("mediation_route_error"):
+                    context["mediation_route_error"] = previous["mediation_route_error"]
+                    context["instruction"] += " Correct each named field and submit the proposal again."
+                if revision:
+                    context["scope_change_revision"] = revision
+                    for reference in revision["proposal"]["evidence"]:
+                        evidence.setdefault(reference["id"], reference)
+                    context["instruction"] += " The owner requested revision of scope_change_revision. Submit a fresh proposal."
             if checks_enabled:
                 self.installed_context(stage, history, latest, context, evidence)
                 if managed_migration and stage == "Reviewer":
@@ -1103,7 +1366,7 @@ class Flow:
                         self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",("owner decision required: "+context.get("compile_diagnostic", predecessor["report"]["detail"]),issue["id"]))
                         self.queue_scope_notice(issue["id"], predecessor)
                     return
-                if predecessor["continuation"]:
+                if predecessor["continuation"] and not previous.get("scope_change_gate"):
                     decision=predecessor["continuation"]
                     with self.db:
                         self.db.execute("INSERT OR IGNORE INTO case_decisions VALUES(?,?,?,?)",
@@ -1394,15 +1657,18 @@ class Flow:
                 successor = "Deploy"
         if (outcome == "mediate" and stage != mediator) or (outcome == "blocked" and mediate_blocked):
             successor = mediator
-        if successor == "$waiting":
+        waiting_route = successor == "$waiting"
+        if waiting_route:
             mediation_outcomes = ("mediate", "blocked") if spec.get("mediate_blocked") else ("mediate",)
-            successor = next(
+            successor = next((
                 r.get("mediation_resume", r["stage"]) for r in reversed(history)
                 if r["stage"] != mediator
-                and (r.get("mediation_resume") or r["report"]["outcome"] in mediation_outcomes))
+                and (r.get("mediation_resume") or r["report"]["outcome"] in mediation_outcomes)), None)
         if spec.get("mediation_routes") and stage == mediator and outcome == "passed":
             try:
                 plan = mediation_route(spec, history, result)
+                if not plan and revision:
+                    raise ValueError("proposal: submit the revised routing request or ask for clarification")
                 batch_plan = installed.batch_plan(result["report"]["detail"]) if spec.get("batch_acceptance_plans") else None
                 if batch_plan is not None:
                     if (not spec.get("batch_placement") or successor != "Tester" or plan
@@ -1412,13 +1678,18 @@ class Flow:
             except ValueError as error:
                 result["mediation_route_error"] = str(error)
                 result["handoff_failure"] = str(error)
-                successor = None if history and history[-1].get("mediation_route_error") else mediator
-                if successor is None:
-                    outcome = "blocked"
+                successor = mediator
             else:
                 if plan:
+                    if any(field in plan for field in SCOPE_FIELDS):
+                        gate = scope_change_gate(issue, spec, history, result, plan)
+                        self.wait_for_scope_change(issue, result, gate)
+                        return
                     result["mediation_route"] = plan
                     successor = plan["next_stage"]
+        if waiting_route and not successor:
+            result["handoff_failure"] = "The pinned route has no waiting stage to resume."
+            outcome = "blocked"
         if outcome == "passed" and history:
             plan = history[-1].get("mediation_route")
             if plan and plan["next_stage"] == stage and plan["return_stage"]:
@@ -1431,8 +1702,8 @@ class Flow:
             state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
         detail = result.get("handoff_failure", result["report"]["detail"])
         with self.db:
-            self.settle_step(issue, result, successor, state, detail, parent)
-            if stage == "Acceptor" and outcome == "passed":
+            settled = self.settle_step(issue, result, successor, state, detail, parent)
+            if settled and stage == "Acceptor" and outcome == "passed":
                 if successor:
                     next_action = f"Continue to {successor}."
                 elif state == "eligible":
@@ -1487,10 +1758,15 @@ class Flow:
             self.settle_step(issue, result, "Acceptor", "running", "Disposable registry enrollment verified.", parent)
 
     def settle_step(self, issue, result, successor, state, detail, parent):
-        self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
-                        (encode(result),issue["id"],issue["position"]))
-        self.db.execute("UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? WHERE id=? AND position=?",
-                        (successor or issue["stage"],state,detail,parent,issue["id"],issue["position"]))
+        updated = self.db.execute(
+            "UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? "
+            "WHERE id=? AND position=? AND state=? AND parent IS ? AND digest=?",
+            (successor or issue["stage"], state, detail, parent, issue["id"], issue["position"],
+             issue["state"], issue["parent"], issue["digest"]))
+        if updated.rowcount:
+            self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
+                            (encode(result), issue["id"], issue["position"]))
+        return bool(updated.rowcount)
 
     @staticmethod
     def installed_handoff_recovery(stage, history, result, error, mediator):
@@ -1591,7 +1867,7 @@ class Flow:
         if correction:
             context["instruction"] += (
                 " If this correction adds a supplemental regression, export it and its settled check on candidate_patch. "
-                "The same Reviewer will rerun that regression on this patch.")
+                "Independent Reviewer will rerun that regression on this patch.")
         if stage == "Reviewer":
             context["installed_check_contract"] = installed.SCHEMA
             tester = next(r for r in reversed(history) if r.get("installed_tester"))
@@ -1602,6 +1878,11 @@ class Flow:
                     context["instruction"] += (
                         " If Tester supplied a supplemental regression for this correction, rerun it against candidate_patch "
                         "and export its check alongside the required original regression check.")
+            if coverage := supplemental_coverage(history):
+                context["supplemental_coverage"] = coverage
+                context["instruction"] += " Rerun each exact regression in supplemental_coverage."
+                for ref in coverage:
+                    evidence[ref["invocation"]] = {"id":ref["invocation"], "tool":"artifact.put.v1"}
             if context["installed_tester"].get("batch_acceptance"):
                 if context["installed_tester"]["batch_acceptance"].get("program"):
                     context["instruction"] += " Independently read the Tester program and include program_sha256 in your approval."
@@ -1688,6 +1969,20 @@ class Flow:
                 if original is not None:
                     result["installed_baseline"] = original
             if passed:
+                route = history[-1].get("mediation_route", {}) if history else {}
+                if route.get("next_stage") == "Tester" and route.get("work_kind") == "coverage_only":
+                    patch = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
+                    artifacts = [entry["result"] for entry in installed.exported(result, "artifact.put.v1", lambda e:
+                        installed.reference(e["result"]) and e["id"] == e["result"]["invocation"]
+                        and e["result"]["sha256"] != original["regression"]["sha256"])]
+                    checked = [entry["result"] for entry in installed.exported(
+                        result, "case.check.v1", lambda e: isinstance(e.get("result"), dict))]
+                    coverage = [ref for ref in artifacts if any(
+                        check.get("passed") is True and check.get("base") == original["base"]
+                        and check.get("patch") == patch and check.get("regression") == ref for check in checked)]
+                    if not coverage:
+                        raise installed.HandoffError("Tester", "Export supplemental coverage passing on the retained candidate.")
+                    result["supplemental_coverage"] = coverage
                 previous = next((r["installed_tester"] for r in reversed(history) if r.get("installed_tester")), {})
                 batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
                 if batch:
@@ -1758,6 +2053,9 @@ class Flow:
             patch = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
             checks, candidate = installed.reviewed(
                 result, spec["original"], tester, recipe, patch, spec.get("batch_acceptance"))
+            checked = [entry["regression"] for entry in checks["source_regressions"]]
+            if any(ref not in checked for ref in supplemental_coverage(history)):
+                raise installed.HandoffError("Reviewer", "Independently rerun and export the exact supplemental coverage checks.")
             result["installed_review"] = {"checks": checks, "candidate": candidate}
         if stage == "Acceptor":
             verify = next(r for r in reversed(history) if r["stage"] == "Verify")
@@ -1917,7 +2215,7 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
             halt.pop("reason", None)
         for key in ("evidence", "history", "case_owner_decisions", "case_addenda", "handoff_failure",
                     "compile_diagnostic", "installed_verification", "reviewed_release_suite", "open_batches",
-                    "accepted_member"):
+                    "accepted_member", "scope_change_revision", "applied_scope"):
             if fits():
                 break
             context.pop(key, None)
