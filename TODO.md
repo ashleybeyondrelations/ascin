@@ -22,6 +22,8 @@ The callback walkthrough also exposed [failed deployment evidence custody](IMPLE
 
 ### Cases for the next batch
 
+**Next coding brief after the six-worker case:** [P3-08.8.3 Reviewer approval contract](IMPLEMENTATION-BRIEFS.md#p3-0883-have-reviewer-produce-the-exact-acceptance-approval-contract). Fix extra approval fields, generic diagnostics and unnecessary re-confirmation of an accepted batch-only testing stage observed during `p3-08a0-six-worker-settings`, so the first valid independent review advances without routine Mediator repair. Keep all deferred batch checks open.
+
 **Current release and retry.** The owner cancelled `p3-08-8-2-mediator-batch-plan-schema` after its Tester-first patch, both approved regressions and historical evidence were retained. Integrate that patch with structured owner-approved regression replacement and [P3-08.3.2 queued owner callbacks](IMPLEMENTATION-BRIEFS.md#p3-0832-recover-owner-notices-after-a-desktop-writer-conflict) in one rollout. The corrected-regression fixture reaches individual acceptance, and the copied production and disposable registries pass schema 43 to 44 continuity checks. After rollout, retry the managed flow with this thread's signed callback opt-in. P3-08.6 repeated-blocker escalation remains a source-complete live checkpoint.
 
 1. [P3-08.3.1 token and time pause callbacks](IMPLEMENTATION-BRIEFS.md#p3-0831-deliver-callbacks-for-token-and-time-pauses). Flow admitted `p3-08-3-1-allowance-pause-callbacks` with the originating thread's signed opt-in. Use any real owner gate during the case to verify desktop callback delivery.
