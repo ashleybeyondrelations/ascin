@@ -20,7 +20,7 @@ import handoff_rehearsal as rehearsal
 import installed_checks as installed
 import migration_package as migrations
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
-from native_release import invoke, prepare, reviewed_candidate, reviewed_schema, snapshot_input
+from native_release import ReleaseCheckFailed, invoke, prepare, reviewed_candidate, reviewed_schema, snapshot_input
 import runtime_install as runtime
 from slot_runtime import SlotRuntime
 
@@ -1565,11 +1565,18 @@ def cycle(db, receiver, targets, after=None):
             if error.code>=500:
                 raise
             result = {"error": error.read(512).decode(errors="replace") or f"HTTP {error.code}"}
-        except (KeyError,ValueError,subprocess.CalledProcessError) as error:
+        except (KeyError,ValueError,ReleaseCheckFailed,subprocess.CalledProcessError) as error:
+            cause = error
+            while cause and not isinstance(cause, ReleaseCheckFailed):
+                cause = cause.__cause__
+            if cause and recovery is not None:
+                recovery["release_check"] = cause.receipt
             result = {"error": str(error).encode()[:512].decode(errors="ignore") or type(error).__name__}
         if recovery and "host" in recovery and "error" in result:
             after = targets.deployment_snapshot(recovery["host"], recovery.get("transaction"))
             result["target_evidence"] = {"before":recovery["before"], "after":after, "phase":recovery["phase"]}
+            if "release_check" in recovery:
+                result["target_evidence"]["release_check"] = recovery["release_check"]
             if "reservation" in recovery:
                 result["target_evidence"]["reservation"] = recovery["reservation"]
         outcome = encode(result)

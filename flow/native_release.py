@@ -11,6 +11,12 @@ import time
 from ascin_flow import Client, digest
 
 
+class ReleaseCheckFailed(RuntimeError):
+    def __init__(self, receipt):
+        self.receipt = receipt["id"]
+        super().__init__(f"{self.receipt} failed: {receipt.get('detail')}")
+
+
 def invoke(client, ident, job, tool, inputs=None):
     path = "/invocations/" + ident
     receipt = client.call("PUT", path, {"job": job, "tool": tool, "input": inputs})
@@ -18,6 +24,12 @@ def invoke(client, ident, job, tool, inputs=None):
     while receipt["state"] in ("queued", "running") and time.monotonic() < deadline:
         time.sleep(1)
         receipt = client.call("GET", path)
+    if tool == "coordination.check.v1" and receipt["state"] in ("queued", "running"):
+        # A cold emulated guest can exceed one receiver poll window. The
+        # delivery retries with the same invocation ID and keeps its reservation.
+        raise TimeoutError(f"waiting for release check {ident}")
+    if tool == "coordination.check.v1" and receipt["state"] == "failed":
+        raise ReleaseCheckFailed(receipt)
     if receipt["state"] != "succeeded":
         raise RuntimeError(f"{ident} {receipt['state']}: {receipt.get('detail')}")
     return receipt

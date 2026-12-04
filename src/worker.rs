@@ -42,7 +42,19 @@ fn execute(
 ) -> Result<(Option<String>, Option<Value>)> {
     let preflight = is_preflight(&tool.id);
     let log = File::create(state.join("logs").join(format!("call-{id}.log")))?;
-    let mut command = if tool.program == "@isolated-cargo" {
+    let vm_check = tool.program == "@vm-cargo";
+    let mut vm_image = None;
+    let mut command = if vm_check {
+        let mut cmd = Command::new("/usr/bin/python3");
+        let commit = crate::git::run(source, &["rev-parse", "--verify", "HEAD"])?;
+        let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing release VM config")?;
+        let profile: Value = serde_json::from_reader(File::open(config)?)?;
+        let image = profile["image_sha256"].as_str().ok_or("release VM needs a pinned image")?;
+        vm_image = Some(image.to_owned());
+        cmd.args(["-IB", "-c", concat!(include_str!("../flow/disposable_vm.py"),
+                                      "\n", include_str!("release_vm_check.py")), id, &commit, image]);
+        cmd
+    } else if tool.program == "@isolated-cargo" {
         let mut cmd = Command::new("/usr/bin/python3");
         cmd.args(["-IB", "-c", include_str!("cargo_worker.py")]);
         cmd
@@ -105,7 +117,12 @@ fn execute(
         if !status.success() {
             return Err(format!("process returned {status}; see logs/call-{id}.log").into());
         }
-        Some(serde_json::json!({"passed":true,"tests":tests}))
+        let mut proof = serde_json::json!({"passed":true,"tests":tests});
+        if let Some(image) = vm_image {
+            proof["suite"] = "disposable-vm".into();
+            proof["image_sha256"] = image.into();
+        }
+        Some(proof)
     } else {
         let status = command.stdout(log).status()?;
         if !status.success() {
@@ -192,6 +209,17 @@ fn json_tool(tool: &Tool, worktree: &Path, request: &ToolRequest) -> Result<Valu
     Ok(reply)
 }
 
+fn failed_check_output(state: &Path, id: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 12 * 1024;
+    let mut file = File::open(state.join("logs").join(format!("call-{id}.log"))).ok()?;
+    let offset = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail).ok()?;
+    Some(String::from_utf8_lossy(&tail).into_owned())
+}
+
 pub fn run(
     db: Arc<Mutex<Connection>>,
     wake: Arc<Mutex<Receiver<()>>>,
@@ -203,7 +231,11 @@ pub fn run(
         if let Some(mut work) = next {
             let probe_build = work.tool.id == "coordination.build.v1"
                 && crate::scratch_probe::probe_build_id(&work.id);
-            if (work.participant || probe_build) && work.tool.program == "cargo" {
+            let vm_check = work.tool.id == "coordination.check.v1" && work.tool.program == "cargo"
+                && crate::release::requires_vm_check(&db.lock().expect("database lock"), &work.id)?;
+            if vm_check {
+                work.tool.program = "@vm-cargo".into();
+            } else if (work.participant || probe_build) && work.tool.program == "cargo" {
                 work.tool.program = "@isolated-cargo".into();
                 if work.tool.id == "coordination.check.v1" {
                     work.tool
@@ -244,6 +276,8 @@ pub fn run(
                 }
                 continue;
             }
+            let release_check = work.tool.id == "coordination.check.v1";
+            let check_commit = work.commit.clone();
             let producer = work.tool.id == crate::tool_sets::PRODUCER;
             let consumer = work.tool.id == crate::tool_sets::CONSUMER;
             let original = if producer || consumer {
@@ -286,7 +320,17 @@ pub fn run(
             }
             let (state, detail, digest, reply) = match result {
                 Ok((digest, reply)) => ("succeeded", None, digest, reply),
-                Err(err) => ("failed", Some(err.to_string()), None, None),
+                Err(err) => {
+                    // Keep bounded process diagnostics on the original scoped receipt.
+                    // The native receiver carries its ID to the recovering assignment.
+                    let diagnostics = if release_check {
+                        failed_check_output(&state_dir, &work.id).map(|output|
+                            serde_json::json!({"passed":false, "commit":check_commit, "output":output}))
+                    } else {
+                        None
+                    };
+                    ("failed", Some(err.to_string()), None, diagnostics)
+                },
             };
             let mut conn = db.lock().expect("database lock");
             let tx = conn.transaction()?;

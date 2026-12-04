@@ -197,6 +197,18 @@ fn evidence(
     Ok(artifact)
 }
 
+/// Operator-enrolled VM checks apply to candidate-bound release and batch jobs.
+pub(crate) fn requires_vm_check(db: &Connection, call: &str) -> rusqlite::Result<bool> {
+    if std::env::var_os("ASCIN_RELEASE_VM_CONFIG").is_none() {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?
+         AND j.job_type IN ('ascin.build-release.v1','ascin_maintenance_batch') AND j.candidate IS NOT NULL)",
+        [call], |row| row.get(0),
+    )
+}
+
 fn artifact(state: &Path, digest: &str) -> Result<PathBuf> {
     if digest.len() != 64
         || !digest
@@ -267,6 +279,20 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
                 &work.source,
                 commit,
             )?;
+            if requires_vm_check(&db, &work.id)? {
+                let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing VM enrollment")?;
+                let profile: Value = serde_json::from_reader(File::open(config)?)?;
+                let image = profile["image_sha256"].as_str().ok_or("VM enrollment needs an image digest")?;
+                let matches: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM calls WHERE id=? AND json_extract(result,'$.passed')=1
+                     AND json_extract(result,'$.suite')='disposable-vm' AND json_extract(result,'$.image_sha256')=?
+                     AND json_extract(result,'$.commit')=?)",
+                    params![request.check, image, commit], |row| row.get(0),
+                )?;
+                if !matches {
+                    return Err("release requires the full check on the enrolled VM image and reviewed commit".into());
+                }
+            }
             // An artifact-bearing case publication selects its build receipt. Legacy
             // publications and operator-built releases continue using the release builder.
             let case_build: Option<(String, String)> = db.query_row(

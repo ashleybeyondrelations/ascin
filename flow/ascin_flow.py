@@ -977,10 +977,12 @@ class Flow:
                     context["recovery"] = recovery
                     context["instruction"] += " Attempt the correction identified in recovery and retain the result."
             deployment_failure = None
-            if stage == "Deployer":
+            if stage in ("Deployer", "Coder"):
                 attempt = next((entry for entry in reversed(history)
                                 if entry["stage"] in ("Deploy", "Verify", "RehearsalTamper")), None)
-                if (attempt and attempt["report"]["outcome"] == "failed"
+                failed_suite = (attempt or {}).get("deployment_failure", {}).get("release_check")
+                if (attempt and (stage == "Deployer" or (failed_suite and latest.get("Deployer")))
+                        and attempt["report"]["outcome"] == "failed"
                         and (checks_enabled or "publication_receipt" in spec["steps"]["Deploy"].get("input", {}))):
                     deployment_failure = attempt["id"]
                     context["deployment_recovery"] = {
@@ -989,16 +991,22 @@ class Flow:
                     }
                     if attempt["stage"] == "Verify":
                         context["deployment_recovery"]["deployment"] = latest["Deploy"]["id"]
+                    if failed_suite:
+                        context["deployment_recovery"]["release_check"] = failed_suite
+                        context["instruction"] += (
+                            " Read deployment_recovery.release_check with receipt.inspect.v1. Its result.output"
+                            " contains the bounded release worker log from the reviewed candidate.")
                     if attempt.get("deployment_failure"):
                         context["deployment_recovery"]["target_evidence"] = True
-                    context["instruction"] += (
-                        " Inspect deployment_recovery.receipt with receipt.inspect.v1 and include that inspection"
-                        " in your report evidence. For a failed Verify also inspect deployment_recovery.deployment."
-                        " Use the target evidence and the resolved prerequisite to decide whether the same build"
-                        " can proceed. If activation is uncertain, request reconciliation or a specific owner"
-                        " decision when it requires additional authority. Flow owns dispatch."
-                    )
-                    if attempt.get("deployment_failure", {}).get("reservation"):
+                    if stage == "Deployer":
+                        context["instruction"] += (
+                            " Inspect deployment_recovery.receipt with receipt.inspect.v1 and include that inspection"
+                            " in your report evidence. For a failed Verify also inspect deployment_recovery.deployment."
+                            " Use the target evidence and the resolved prerequisite to decide whether the same build"
+                            " can proceed. If activation is uncertain, request reconciliation or a specific owner"
+                            " decision when it requires additional authority. Flow owns dispatch."
+                        )
+                    if stage == "Deployer" and attempt.get("deployment_failure", {}).get("reservation"):
                         context["instruction"] += (
                             ' For a reconciled failure that cannot be retried, report failed with JSON detail '
                             '{"disposition":"terminal","reason":"explain the reconciled outcome"}. '

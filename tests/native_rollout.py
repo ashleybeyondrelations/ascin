@@ -31,6 +31,8 @@ def build_fixtures(out):
     for name in ("Cargo.toml", "Cargo.lock", "tools.json"):
         shutil.copy2(source / name, fixture / name)
     shutil.copytree(source / "src", fixture / "src")
+    (fixture / "flow").mkdir()
+    shutil.copy2(source / "flow/disposable_vm.py", fixture / "flow/disposable_vm.py")
     target = out / "target"
 
     def build(name):

@@ -3,6 +3,7 @@ from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
+import shutil
 from pathlib import Path
 import sqlite3
 import sys
@@ -713,6 +714,34 @@ class InstalledChecks(unittest.TestCase):
         self.assertEqual(evidence["before"]["serving"]["generation"], 8)
         self.assertEqual(evidence["after"]["serving"]["generation"], 9)
         self.assertEqual(evidence["after"]["transaction"]["phase"], "confirmed")
+
+    def test_prepare_failure_retains_the_exact_release_check_across_receiver_replay(self):
+        self.advance_to("Deploy")
+        self.flow.advance(self.current())
+        work = self.work["maintenance.deploy.v1"]
+        # The in-process Flow fixture performs delivery while generating work.
+        # Rewind only this fixture's native package to rehearse a failed prepare.
+        shutil.rmtree(self.local)
+        self.journal({"schema_version":37, "generation":8, "release_id":"release-old"}, {})
+        self.installs = 0
+        completions = []
+        receiver = SimpleNamespace(call=lambda method, path, body=None:
+                                   work if method == "POST" else completions.append(body))
+        def failed_package(*args, **kwargs):
+            check = native.ReleaseCheckFailed({"id":"failed-suite", "detail":"failed utility enrollment check"})
+            raise ValueError(str(check)) from check
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE deliveries(id TEXT PRIMARY KEY, attempt TEXT, outcome TEXT)")
+            with patch.object(self.targets.disposable, "package", side_effect=failed_package) as package:
+                native.cycle(db, receiver, self.targets)
+                native.cycle(db, receiver, self.targets)
+        package.assert_called_once()
+        self.assertEqual(self.installs, 0)
+        self.assertEqual(completions[0], completions[1])
+        evidence = completions[0]["outcome"]["target_evidence"]
+        self.assertEqual(evidence["phase"], "preparation")
+        self.assertEqual(evidence["release_check"], "failed-suite")
+        self.assertEqual(evidence["before"], evidence["after"])
 
     def test_other_owner_cannot_run_fixture_challenge(self):
         self.enable_rehearsal("participant:other-owner")

@@ -340,8 +340,13 @@ fn deployment_recovery(
 pub(crate) fn has_deployment_receipt(db: &Connection, assignment: &str, receipt: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls a ON a.id=json_extract(o.request,'$.deployment_failure')
-         WHERE o.id=?1 AND json_extract(o.request,'$.role')='deployer.flow.v1'
-           AND (a.id=?2 OR (a.tool='maintenance.observe.v1' AND json_extract(a.input,'$.deployment_receipt')=?2)))",
+         WHERE o.id=?1 AND json_extract(o.request,'$.role') IN ('deployer.flow.v1','coder.flow.v1')
+           AND (a.id=?2 OR (a.tool='maintenance.observe.v1' AND json_extract(a.input,'$.deployment_receipt')=?2)
+             OR EXISTS (SELECT 1 FROM receiver_attempts t JOIN calls c ON c.id=json_extract(t.outcome,'$.target_evidence.release_check')
+               JOIN jobs j ON j.id=c.job WHERE t.invocation=a.id AND c.id=?2 AND c.tool='coordination.check.v1'
+               AND c.state='failed' AND c.caller='participant:flow-native-builder'
+               AND j.job_type='ascin.build-release.v1'
+               AND j.candidate=json_extract(a.input,'$.publication_receipt'))))",
         params![assignment, receipt], |row| row.get(0),
     )
 }
@@ -462,7 +467,7 @@ pub async fn start(
         }
     }
     if let Some(attempt) = &req.deployment_failure {
-        if req.role != "deployer.flow.v1"
+        if !matches!(req.role.as_str(), "deployer.flow.v1" | "coder.flow.v1")
             || !deployment_recovery(&tx, attempt, &req.issue, &req.definition, &dispatcher)?
         {
             return Err(forbidden());
@@ -796,6 +801,32 @@ mod repeated_blocker_tests {
             "blocker":{"operation":"case.check.v1","prerequisite":prerequisite,"recovery":correction},
             "finding":finding
         }).to_string()})
+    }
+
+    #[test]
+    fn failed_release_check_access_follows_case_and_candidate() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE occurrences(id TEXT, request TEXT);
+            CREATE TABLE calls(id TEXT, job TEXT, tool TEXT, state TEXT, caller TEXT, input TEXT);
+            CREATE TABLE receiver_attempts(invocation TEXT, outcome TEXT);
+            CREATE TABLE jobs(id TEXT, job_type TEXT, candidate TEXT);
+            INSERT INTO jobs VALUES('build','ascin.build-release.v1','candidate');
+            INSERT INTO calls VALUES('deploy','deployment','maintenance.deploy.v1','failed','delivery',
+                '{"publication_receipt":"candidate"}');
+            INSERT INTO calls VALUES('release-check','build','coordination.check.v1','failed',
+                'participant:flow-native-builder','null');
+            INSERT INTO receiver_attempts VALUES('deploy','{"target_evidence":{"release_check":"release-check"}}');
+            INSERT INTO occurrences VALUES('coder','{"deployment_failure":"deploy","role":"coder.flow.v1"}');
+            INSERT INTO occurrences VALUES('deployer','{"deployment_failure":"deploy","role":"deployer.flow.v1"}');
+            INSERT INTO occurrences VALUES('other-coder','{"deployment_failure":"another","role":"coder.flow.v1"}');
+        "#).unwrap();
+        for role in ["coder","deployer"] {
+            assert!(has_deployment_receipt(&db,role,"release-check").unwrap());
+        }
+        assert!(!has_deployment_receipt(&db,"other-coder","release-check").unwrap());
+        db.execute("UPDATE jobs SET candidate='different'", []).unwrap();
+        assert!(!has_deployment_receipt(&db,"coder","release-check").unwrap());
     }
 
     #[test]
