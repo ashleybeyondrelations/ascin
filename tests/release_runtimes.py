@@ -43,7 +43,7 @@ class ReleaseRuntimeTests(unittest.TestCase):
                 with patch.dict("os.environ", {"ASCIN_TOKEN":"controller-only"}):
                     proof = release.check_release({}, "fixture", commit, ["test","--locked"])
             self.assertEqual(proof["commit"], commit)
-            self.assertEqual(proof["completed"], {"native":2,"docker":0,"vm":0})
+            self.assertEqual(proof["completed"], {"native":2,"docker":0,"container-userns":0,"vm":0})
             self.assertEqual(len(proof["binaries"]["target/debug/fixture"]), 64)
             self.assertIsNone(proof["vm_image_sha256"])
             self.assertIsNone(proof["docker_image"])
@@ -53,6 +53,13 @@ class ReleaseRuntimeTests(unittest.TestCase):
             release.classify("test:fixture", ["first","added"], {"tests":{"first":"native"}})
         with self.assertRaisesRegex(ValueError, "missing from"):
             release.classify("test:fixture", ["first"], {"tests":{"first":"native","removed":"vm"}})
+
+    def test_timeout_reports_the_last_application_diagnostic(self):
+        def stuck(argv, stdout, **kwargs):
+            stdout.write(b"waiting for service response")
+            raise subprocess.TimeoutExpired(argv, 30)
+        with self.assertRaisesRegex(TimeoutError, "waiting for service response"):
+            release.run_groups(stuck, [("target/debug/harness", ["required"])], 30)
 
     def test_zero_matches_or_ignored_tests_cannot_produce_a_pass(self):
         def skipped(argv, stdout, **kwargs):

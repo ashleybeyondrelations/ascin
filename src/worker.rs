@@ -42,9 +42,9 @@ fn execute(
 ) -> Result<(Option<String>, Option<Value>)> {
     let preflight = is_preflight(&tool.id);
     let log = File::create(state.join("logs").join(format!("call-{id}.log")))?;
-    let vm_check = tool.program == "@vm-cargo";
+    let partitioned_check = tool.program == "@partitioned-release-check";
     let proof_path = source.join(".git").join("release-test-result.json");
-    let mut command = if vm_check {
+    let mut command = if partitioned_check {
         let mut cmd = Command::new("/usr/bin/python3");
         let commit = crate::git::run(source, &["rev-parse", "--verify", "HEAD"])?;
         let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing release VM config")?;
@@ -54,6 +54,7 @@ fn execute(
         cmd.args(["-IB", "-c", concat!(include_str!("../flow/disposable_vm.py"),
                                       "\n", include_str!("cargo_namespace.py"),
                                       "\n", include_str!("release_docker_check.py"),
+                                      "\n", include_str!("release_podman_check.py"),
                                       "\n", include_str!("release_vm_check.py")), id, &commit, image]);
         cmd
     } else if tool.program == "@isolated-cargo" {
@@ -120,7 +121,7 @@ fn execute(
             return Err(format!("process returned {status}; see logs/call-{id}.log").into());
         }
         let mut proof = serde_json::json!({"passed":true,"tests":tests});
-        if vm_check {
+        if partitioned_check {
             let partition: Value = serde_json::from_reader(File::open(&proof_path)?)?;
             proof["suite"] = "partitioned-release".into();
             proof["partition"] = partition;
@@ -234,10 +235,10 @@ pub fn run(
         if let Some(mut work) = next {
             let probe_build = work.tool.id == "coordination.build.v1"
                 && crate::scratch_probe::probe_build_id(&work.id);
-            let vm_check = work.tool.id == "coordination.check.v1" && work.tool.program == "cargo"
-                && crate::release::requires_vm_check(&db.lock().expect("database lock"), &work.id)?;
-            if vm_check {
-                work.tool.program = "@vm-cargo".into();
+            let partitioned_check = work.tool.id == "coordination.check.v1" && work.tool.program == "cargo"
+                && crate::release::requires_partitioned_check(&db.lock().expect("database lock"), &work.id)?;
+            if partitioned_check {
+                work.tool.program = "@partitioned-release-check".into();
             } else if (work.participant || probe_build) && work.tool.program == "cargo" {
                 work.tool.program = "@isolated-cargo".into();
                 if work.tool.id == "coordination.check.v1" {

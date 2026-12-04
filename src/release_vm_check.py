@@ -14,7 +14,7 @@ WORK = "/var/lib/ascin/release-test"
 SOURCE = WORK + "/source"
 TARGET = WORK + "/target"
 POLICY = "tests/release-runtimes.json"
-LANES = ("native", "docker", "vm")
+LANES = ("native", "docker", "container-userns", "vm")
 
 
 def file_digest(path):
@@ -140,10 +140,16 @@ def run_groups(run, groups, timeout):
         print(f"Running {len(names)} registered checks in {harness}", flush=True)
         argv = [WORK + "/" + harness, "--exact", "--test-threads=1", "--format=terse", *names]
         with tempfile.TemporaryFile() as output:
-            proc = run(argv, stdout=output, stderr=subprocess.STDOUT, check=False, timeout=timeout)
+            timed_out = False
+            try:
+                proc = run(argv, stdout=output, stderr=subprocess.STDOUT, check=False, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
             size = output.seek(0, os.SEEK_END)
             output.seek(max(0, size - 32768))
             tail = output.read().decode(errors="replace").rstrip()
+        if timed_out:
+            raise TimeoutError(f"{harness} exceeded {timeout}s while checking {names}:\n{tail}")
         # libtest's final summary counts exactly the selected tests. A newly
         # ignored test or unmatched filter cannot silently satisfy the gate.
         summary = re.search(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;[^\n]*$",
@@ -230,7 +236,7 @@ def check_release(profile, operation, commit, cargo_args):
         if not any(groups.values()):
             raise ValueError("release checked no tests")
         archive = folder / "inputs.tar"
-        if groups["docker"] or groups["vm"]:
+        if any(groups[lane] for lane in ("docker", "container-userns", "vm")):
             with tarfile.open(archive, "w") as pack:
                 pack.add(source, arcname="source")
                 for file,path in sorted(artifacts.items()):
@@ -241,6 +247,9 @@ def check_release(profile, operation, commit, cargo_args):
         docker_image = None
         if groups["docker"]:
             docker_image = docker_tests(profile, archive, bindings, groups["docker"], timeout)
+        podman_image = None
+        if groups["container-userns"]:
+            podman_image = nested_container_tests(profile, archive, bindings, groups["container-userns"], timeout)
         if groups["vm"]:
             identity = json.dumps([str(original), operation, commit]).encode()
             slot = "case-" + hashlib.sha256(identity).hexdigest()[:36]
@@ -251,7 +260,8 @@ def check_release(profile, operation, commit, cargo_args):
                     subprocess.check_output(["git", "show", commit + ":Cargo.lock"])).hexdigest(),
                 "completed":{lane:sum(len(names) for _,names in jobs) for lane,jobs in groups.items()},
                 "policy_sha256":hashlib.sha256(policy_bytes).hexdigest(), "binaries":bindings["files"],
-                "harnesses":decisions, "docker_image":docker_image,
+                "harnesses":decisions, "docker_image":docker_image, "podman_image":podman_image,
+                "container_userns_engine":"rootless-podman" if groups["container-userns"] else None,
                 "vm_image_sha256":profile["image_sha256"] if groups["vm"] else None}
 
 

@@ -197,8 +197,8 @@ fn evidence(
     Ok(artifact)
 }
 
-/// Operator-enrolled VM checks apply to candidate-bound release and batch jobs.
-pub(crate) fn requires_vm_check(db: &Connection, call: &str) -> rusqlite::Result<bool> {
+/// Runtime-partitioned tests apply to candidate-bound release and batch jobs.
+pub(crate) fn requires_partitioned_check(db: &Connection, call: &str) -> rusqlite::Result<bool> {
     if std::env::var_os("ASCIN_RELEASE_VM_CONFIG").is_none() {
         return Ok(false);
     }
@@ -232,7 +232,7 @@ fn validate_test_coverage(proof: &Value, plan: &Value, profile: &Value) -> Resul
     if harnesses.len() != targets.len() {
         return Err("release check and reviewed policy require the same harnesses".into());
     }
-    let mut counts = std::collections::BTreeMap::from([("native", 0usize), ("docker", 0), ("vm", 0)]);
+    let mut counts = std::collections::BTreeMap::from([("native", 0usize), ("docker", 0), ("container-userns", 0), ("vm", 0)]);
     for (name, harness) in harnesses {
         let rule = targets.get(name).ok_or("unexpected release test harness")?;
         let file = harness["executable"].as_str().ok_or("release check lacks its compiled harness path")?;
@@ -255,13 +255,20 @@ fn validate_test_coverage(proof: &Value, plan: &Value, profile: &Value) -> Resul
     if counts.values().sum::<usize>() == 0 || proof["completed"] != json!(counts) {
         return Err("release check did not complete its required test inventory".into());
     }
-    for (lane, receipt_key, profile_key) in [("docker","docker_image","docker_image"), ("vm","vm_image_sha256","image_sha256")] {
+    for (lane, receipt_key, profile_key) in [
+        ("docker", "docker_image", "docker_image"),
+        ("container-userns", "podman_image", "podman_image"),
+        ("vm", "vm_image_sha256", "image_sha256"),
+    ] {
         let receipt = &proof[receipt_key];
         if counts[lane] == 0 && !receipt.is_null()
             || counts[lane] > 0 && (receipt.as_str().is_none() || receipt != &profile[profile_key])
         {
             return Err(format!("release tests require the enrolled {lane} image receipt").into());
         }
+    }
+    if counts["container-userns"] > 0 && proof["container_userns_engine"] != "rootless-podman" {
+        return Err("nested user namespace tests require the qualified rootless Podman engine".into());
     }
     Ok(())
 }
@@ -336,7 +343,7 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
                 &work.source,
                 commit,
             )?;
-            if requires_vm_check(&db, &work.id)? {
+            if requires_partitioned_check(&db, &work.id)? {
                 let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing VM enrollment")?;
                 let profile: Value = serde_json::from_reader(File::open(config)?)?;
                 let raw: String = db.query_row("SELECT result FROM calls WHERE id=?", [&request.check], |row| row.get(0))?;
@@ -643,7 +650,7 @@ mod release_runtime_tests {
         let plan = json!({"targets":{"test:service":{"tests":{"start":"docker","nested":"vm"}}}});
         let profile = json!({"docker_image":image,"image_sha256":"vm-fixture"});
         let proof = json!({
-            "completed":{"native":0,"docker":1,"vm":1},
+            "completed":{"native":0,"docker":1,"container-userns":0,"vm":1},
             "binaries":{"target/debug/service":"a".repeat(64)},
             "harnesses":{"test:service":{"executable":"target/debug/service","tests":{"start":"docker","nested":"vm"}}},
             "docker_image":image,"vm_image_sha256":"vm-fixture"
@@ -657,6 +664,18 @@ mod release_runtime_tests {
         let mut changed = proof.clone();
         changed["harnesses"]["test:service"]["tests"]["start"] = json!("native");
         assert!(validate_test_coverage(&changed, &plan, &profile).is_err());
+        let mut nested_plan = plan.clone();
+        nested_plan["targets"]["test:service"]["tests"]["nested"] = json!("container-userns");
+        let mut nested = proof.clone();
+        nested["harnesses"]["test:service"]["tests"]["nested"] = json!("container-userns");
+        nested["completed"] = json!({"native":0, "docker":1, "container-userns":1, "vm":0});
+        nested["vm_image_sha256"] = Value::Null;
+        nested["podman_image"] = json!("qualified");
+        let mut with_podman = profile.clone();
+        with_podman["podman_image"] = json!("qualified");
+        assert!(validate_test_coverage(&nested, &nested_plan, &with_podman).is_err());
+        nested["container_userns_engine"] = json!("rootless-podman");
+        assert!(validate_test_coverage(&nested, &nested_plan, &with_podman).is_ok());
         let mut changed = profile;
         changed["docker_image"] = json!("changed");
         assert!(validate_test_coverage(&proof, &plan, &changed).is_err());
