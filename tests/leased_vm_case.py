@@ -221,7 +221,7 @@ def run_combined(root, core, issue, timeout):
     return wait(terminal,timeout)
 
 
-def nested_receiver(stack, root, env, hub, hosts, repo, base, binary, vm_profile):
+def nested_receiver(stack, root, env, hub, hosts, repo, base, binary, vm_profile, backend):
     """Enroll real delivery targets and scoped credentials for the disposable child Flow."""
     keys = hosts["disposable"]/"flow"/"runtime"/"credentials"
     keys.mkdir(parents=True,mode=0o700)
@@ -253,7 +253,7 @@ def nested_receiver(stack, root, env, hub, hosts, repo, base, binary, vm_profile
     atomic_record(policy,{"host_id":config["host_id"],"hub_id":config["hub_id"],
                   "staging_root":str(root/"nested-staging"),"approval_key":str(host/"signer.pem"),
                   "fresh_pool":{"root":str(child_slots),"ports":ports,"approval_key":str(host/"signer.pem"),
-                                "vm":json.loads(vm_profile.read_text())}},private=True)
+                                backend:json.loads(vm_profile.read_text())}},private=True)
     scoped_env = {k:v for k,v in env.items() if not k.startswith("ASCIN_")}
     scoped_env.update(ASCIN_RECEIVER_TOKEN=token,ASCIN_NATIVE_CONTROL_TOKEN=hub.token)
     for role in ("builder","tester","deployer"):
@@ -316,7 +316,7 @@ def run(args):
         runtimes = {}
         if args.through_batch:
             nested = nested_receiver(stack,root,env,clients["disposable"],hosts,repo,base,
-                                     args.binary.resolve(strict=True),vm_profile)
+                                     args.binary.resolve(strict=True),vm_profile,backend)
             runtimes = {side:enroll_runtime(stack,root,host,side,clients[side],repo,base,rehearsal,nested)
                         for side,host in hosts.items()}
         else:
