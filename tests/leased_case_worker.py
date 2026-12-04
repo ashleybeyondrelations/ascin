@@ -93,6 +93,23 @@ def perform(context, inputs):
             if receipt:
                 evidence.append((yield "receipt_inspect_v1", {"invocation":receipt}))
         yield report("passed", "Inspected the exact serving VM. All six combined assertions remain due.", evidence)
+    elif stage == "plan_checks":
+        members = context["batch_evidence"]["members"]
+        assert len(members) == 1 and members[0]["batch_acceptance"]["plan"] == PLAN
+        issue = members[0]["issue"]
+        # The plan deliberately left the program for Batch Test Acceptor. Use the
+        # supported late-authored path, including the scoped evidence inbox.
+        declared = [{"operation":"fixture","action":"start-flow"},
+                    {"operation":"fixture","action":"flow-stage","stage":"Acceptor"},
+                    {"operation":"request","identity":"observer","method":"GET","route":"acceptance-inbox"},
+                    {"operation":"restart"}]
+        prior = yield "receipt_inspect_v1", {"invocation":context["prior"]["id"]}
+        recipe = {"schema":"ascin.installed-check-recipe.v1",
+                  "steps":[{"id":"serving","operation":"hub.field.v1","field":"draining","equals":False}],
+                  "programs":[issue], "program_requirements":{issue:declared}}
+        written = yield export(json.dumps(recipe))
+        yield report("passed", "Carry the six lifecycle assertions to combined acceptance. "
+                     "Request the enrolled nested Flow and evidence inbox operations.", [prior,written])
     elif stage == "Batcher":
         assert context["accepted_member"]["disposable_acceptance"] and not context.get("open_batches")
         yield report("passed", {"batch":None, "reason":"Place the accepted case in a new isolated rehearsal draft."})

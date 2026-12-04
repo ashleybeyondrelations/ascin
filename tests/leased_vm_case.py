@@ -3,8 +3,8 @@
 Usage: python3 tests/leased_vm_case.py VM_PROFILE CORE_BINARY NEW_EMPTY_DIRECTORY
 The environment needs a user systemd manager, the native build toolchain and an
 enrolled QEMU image. --regression may name a retained independent Tester script.
-No production installation or batch approval is requested. The six cross-case
-criteria remain due for combined acceptance after the individual receipt.
+By default the run stops after individual acceptance and draft placement.
+--through-batch also runs the private batch and retains its terminal evidence.
 """
 import argparse
 import ast
@@ -28,6 +28,7 @@ from urllib.error import URLError
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PROJECT/"flow"), str(PROJECT/"src")]
 from ascin_flow import Client, digest, encode
+from batch_approval import CanonicalGit, approve
 from disposable_vm import Guest
 import launcher_bundle
 from leased_case_worker import ASSERTIONS, REQUEST
@@ -202,6 +203,21 @@ def evidence(root, issue):
             "batch_assertions_due":ASSERTIONS,"placement":records["Batcher"]["placement"]}
 
 
+def run_combined(root, core, issue, timeout):
+    profile = json.loads((root/"profile.json").read_text())
+    delivery = Client(core.url,(root/"credentials/flow-native-delivery").read_text().strip())
+    placement = delivery.call("GET","/production-eligibility/"+issue)["waiting"]["placement"]
+    attempt = approve(core, CanonicalGit(root/"source",profile["canonical_remote"]),
+                      placement["job"], profile["production"]["hub"])
+    def terminal():
+        batch = core.call("GET","/production-batches/"+attempt["id"])
+        atomic_record(root/"batch-result.json",batch)
+        if batch["stage"] in ("rejected","recovered"):
+            raise RuntimeError(f"private batch {batch['stage']}: {batch['detail']}")
+        return batch if batch["stage"]=="accepted" else None
+    return wait(terminal,timeout)
+
+
 def run(args):
     os.umask(0o077)
     root = args.directory.resolve()
@@ -282,7 +298,9 @@ def run(args):
         wait(settled,args.timeout)
         result = evidence(root,issue)
         atomic_record(root/"result.json",result)
-        print(json.dumps(result,indent=2))
+        print(json.dumps(result,indent=2), flush=True)
+        if args.through_batch:
+            run_combined(root, core, issue, args.timeout)
 
 
 if __name__ == "__main__":
@@ -292,5 +310,6 @@ if __name__ == "__main__":
     parser.add_argument("directory",type=Path)
     parser.add_argument("--revision",default="HEAD")
     parser.add_argument("--regression",type=Path)
+    parser.add_argument("--through-batch",action="store_true")
     parser.add_argument("--timeout",type=int,default=3600)
     run(parser.parse_args())
