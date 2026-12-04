@@ -96,6 +96,9 @@ def perform_queued_route(context, report):
 
 
 def perform(context):
+    if context.get("handoff_overflow") and not context.get("request", "").startswith("Rehearse queued routing"):
+        retained = yield task("receipt.inspect.v1", {"invocation":context["handoff_overflow"]})
+        context = retained["result"]["handoff_overflow"]["content"]
     stage=context["stage"]
     if os.environ.get("ASCIN_TEST_CASE_RECORDS") == "1" and stage in ("Scoper", "Reviewer"):
         manifest = yield task("case.record.read.v1", {"section":"reviewed/manifest"})
@@ -401,7 +404,7 @@ for line in sys.stdin:
                 or (context["stage"] == "Deployer" and count == 100 and receipt["state"] == "failed")
                 or (context.get("unexpected_halt", {}).get("kind") == "provider"
                     and receipt["state"] == "failed")), receipt
-        if pause_after_artifact and count==100:
+        if pause_after_artifact and step[0] == "artifact_put_v1":
             if disconnect_worker:
                 failure = {"id":"turn","status":"failed","error":{"message":"Synthetic response disconnect.",
                            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":None}}}}
