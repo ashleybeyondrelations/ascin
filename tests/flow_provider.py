@@ -295,8 +295,13 @@ for line in sys.stdin:
             sys.exit(0)
         emit(id=msg["id"],result={"turn":{"id":"turn"}})
         assert title is None
-        program=perform(context)
-        pause_after_artifact=(not resumed and context["stage"]=="Tester"
+        lease_case = os.environ.get("ASCIN_TEST_LEASED_CASE")
+        if lease_case:
+            from leased_case_worker import perform as leased_case
+            program = leased_case(context, Path(lease_case))
+        else:
+            program = perform(context)
+        pause_after_artifact=(not lease_case and not resumed and context["stage"]=="Tester"
                               and context.get("request") != "Exercise a provider halt after saving evidence.")
         step=next(program)
         count=100

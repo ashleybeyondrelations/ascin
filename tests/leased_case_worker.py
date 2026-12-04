@@ -1,0 +1,100 @@
+"""Scripted role decisions for the individual leased-VM case rehearsal."""
+import hashlib
+import json
+
+
+ASSERTIONS = [
+    "reserve-exact-candidates", "observe-concurrent-isolation", "queue-third-case",
+    "replay-same-reservation", "enroll-from-reviewed-plan", "verify-reset-before-reuse",
+]
+REQUEST = (
+    "Assign an isolated disposable to each reviewed case, including same-schema changes. "
+    "Retain the serving Core and Flow identity and case evidence through individual Test "
+    "Acceptor. Two cases must serve independently while the third waits. Preserve a "
+    "reservation across restart and retry. Enroll utilities only when the plan requires "
+    "them, including a late request. Verify stop and cleanup before reusing a slot and "
+    "retain evidence while its peer stays up. Carry the combined installed checks forward."
+)
+PLAN = {
+    "criterion": REQUEST,
+    "reason": "Concurrent guests and verified reset require the combined installed receiver. "
+              "The individual target can establish which reviewed Core and Flow are serving.",
+    "assertions": ASSERTIONS,
+}
+
+
+def report(outcome, detail, evidence=()):
+    if isinstance(detail, dict):
+        detail = json.dumps(detail)
+    return "case_report_v1", {"outcome":outcome, "detail":detail,
+                              "evidence":[r["id"] for r in evidence]}
+
+
+def export(content):
+    return "artifact_put_v1", {"content":content, "sha256":hashlib.sha256(content.encode()).hexdigest()}
+
+
+def perform(context, inputs):
+    stage = context["stage"]
+    if stage == "Scoper":
+        source = yield "source_read_v1", {"path":"flow/fresh_disposable.py"}
+        yield report("passed", "Acceptance requires " + ", ".join(ASSERTIONS), [source])
+    elif stage == "Tester":
+        if context.get("batch_acceptance"):
+            assert context["batch_acceptance"]["plan"] == PLAN
+            assert context["installed_baseline"]["regression"]
+            yield report("passed", "Retain the original baseline and the six combined obligations.")
+        else:
+            source_test = yield export((inputs/"regression.py").read_text())
+            check = yield "case_check_v1", {"regression":source_test["result"]}
+            assert check["result"]["passed"] is False, check
+            yield report("mediate", "The independently executed baseline failed the verified reset. "
+                         "The combined installed service must prove the six lifecycle criteria.", [source_test, check])
+    elif stage == "Mediator" and not context.get("unexpected_halt"):
+        yield report("passed", {"batch_acceptance":PLAN})
+    elif stage == "Coder":
+        patch = yield export((inputs/"repair.patch").read_text())
+        check = yield "case_check_v1", {"regression":context["installed_baseline"]["regression"], "patch":patch["result"]}
+        assert check["result"]["passed"] is True, check
+        yield report("passed", "The reviewed reset correction passes the original regression.", [patch,check])
+    elif stage == "Reviewer":
+        regression = context["installed_baseline"]["regression"]
+        patch = context["candidate_patch"]
+        saved = context["installed_tester"]["batch_acceptance"]
+        assert saved["plan"] == PLAN
+        evidence = []
+        for reference in (regression, patch):
+            read = yield "artifact_read_v1", reference
+            assert read["result"]["reference"] == reference
+            assert hashlib.sha256(read["result"]["content"].encode()).hexdigest() == reference["sha256"]
+            evidence.append(read)
+        plan = yield "receipt_inspect_v1", {"invocation":saved["mediator"]["report"]}
+        check = yield "case_check_v1", {"regression":regression, "patch":patch}
+        assert check["result"]["passed"] and check["result"]["patch"] == patch
+        yield report("passed", {"batch_plan":saved["mediator"]["report"], "patch":patch, "check":check["id"],
+                                "reason":"Approved the exact reset patch and retained combined obligations."},
+                     [*evidence, plan, check])
+    elif stage == "Acceptor":
+        installed = context["installed_verification"]
+        verified = installed["result"]
+        reference = verified["probe_result"]
+        read = yield "artifact_read_v1", reference
+        content = read["result"]["content"]
+        assert hashlib.sha256(content.encode()).hexdigest() == reference["sha256"]
+        proof = json.loads(content)
+        assert proof["passed"] and proof["deployment"] == installed["deployment"]
+        assert proof["verification"] == installed["verification"] and proof["observations"]
+        assert proof["installed_checks"]["batch_acceptance"]["plan"] == PLAN
+        assert verified["fresh_target"] and verified["flow_runtime"]
+        for field in ("fresh_target","commit","artifact_sha256","generation","target_hub","flow_runtime"):
+            assert proof[field] == verified[field] == installed["deployed"][field], field
+        evidence = [read]
+        for receipt in (context.get("reviewed_build_receipt"), (context.get("reviewed_release_suite") or {}).get("check")):
+            if receipt:
+                evidence.append((yield "receipt_inspect_v1", {"invocation":receipt}))
+        yield report("passed", "Inspected the exact serving VM. All six combined assertions remain due.", evidence)
+    elif stage == "Batcher":
+        assert context["accepted_member"]["disposable_acceptance"] and not context.get("open_batches")
+        yield report("passed", {"batch":None, "reason":"Place the accepted case in a new isolated rehearsal draft."})
+    else:
+        yield report("blocked", f"The isolated rehearsal requires investigation at {stage}.")
