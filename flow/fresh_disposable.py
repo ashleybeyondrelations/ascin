@@ -29,12 +29,15 @@ class Pool:
         self.root = Path(config["root"]).resolve(strict=True)
         self.key = Path(config["approval_key"]).resolve(strict=True)
         self.ports = config["ports"]
+        self.container_config = config.get("container")
         self.vm_config = config.get("vm")
-        if self.vm_config is not None:
-            vm_root = Path(self.vm_config["root"]).resolve(strict=True)
-            if any(vm_root == path or vm_root.is_relative_to(path) or path.is_relative_to(vm_root)
+        if self.container_config is not None and self.vm_config is not None:
+            raise ValueError("select one disposable backend")
+        if guest := self.container_config or self.vm_config:
+            storage = Path(guest["root"]).resolve(strict=True)
+            if any(storage == path or storage.is_relative_to(path) or path.is_relative_to(storage)
                    for path in (production, template, self.root)):
-                raise ValueError("VM disk storage must be separate from target state")
+                raise ValueError("guest storage must be separate from target state")
         legacy_enrollment = config.get("utility_enrollment", False)
         self.template, self.repository = template, repository
         if (any(self.root == host or self.root.is_relative_to(host) or host.is_relative_to(self.root)
@@ -87,13 +90,18 @@ class Pool:
             return list(self.allocations().values())
 
     def backend(self):
+        if self.container_config is not None:
+            config = self.container_config
+            return {"container":{"image":config["podman_image"],
+                                 "storage":str(Path(config["root"]).resolve())}}
         if self.vm_config is None:
             return {}
         return {"vm":{"image":self.vm_config["image_sha256"],
                       "storage":str(Path(self.vm_config["root"]).resolve())}}
 
     def verify_backend(self, reservation):
-        if reservation.get("vm") != self.backend().get("vm"):
+        retained = {key:reservation[key] for key in ("vm", "container") if key in reservation}
+        if retained != self.backend():
             raise ValueError("disposable backend differs from the retained reservation")
 
     def reserve(self, issue, publication, *, expected_slot=None):
@@ -162,10 +170,15 @@ class Pool:
         atomic_record(selection,{"version":1,"default":launcher,"generation":0,"pending":None,"trials":{}})
 
     def vm(self, host):
-        if self.vm_config is None or host.parent != self.root:
+        if host.parent != self.root:
             return None
         from vm_slot import Target
-        return Target(self.vm_config, host)
+        if self.container_config is not None:
+            from disposable_container import Guest
+            return Target(self.container_config, host, guest_class=Guest)
+        if self.vm_config is not None:
+            return Target(self.vm_config, host)
+        return None
 
     def initialize(self, host, artifact, schema):
         return self.initialize_dataset(host, self.repository, artifact, schema)
@@ -215,15 +228,19 @@ class Pool:
                 if reconciled is not None:
                     reconciled(host)
                 reset = {**prior, "port": config["port"], "unit": config["unit"], "released": False}
-                if prior.get("vm") and (host/"vm-instance.json").is_file():
+                if (prior.get("vm") or prior.get("container")) and (host/"vm-instance.json").is_file():
                     reset["instance"] = read(host/"vm-instance.json")
                 if (host/"flow/runtime/enrollment.json").exists():
                     reset["flow_service"] = True
                 atomic_record(path, reset)
             try:
-                if reset.get("vm"):
-                    from disposable_vm import Guest
-                    guest=Guest(self.vm_config,slot)
+                if reset.get("vm") or reset.get("container"):
+                    if reset.get("container"):
+                        from disposable_container import Guest
+                        guest = Guest(self.container_config, slot)
+                    else:
+                        from disposable_vm import Guest
+                        guest = Guest(self.vm_config, slot)
                     binding=host/"vm-instance.json"
                     if guest.folder.exists() and binding.exists():
                         self.vm(host).verify_instance()

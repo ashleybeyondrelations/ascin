@@ -640,10 +640,10 @@ class NativeTargets:
         if guest := self.vm(host):
             if (("disposable_vm" in expected or expected.get("fresh_target"))
                     and expected.get("disposable_vm") != guest.verify_instance()):
-                raise ValueError("installed evidence belongs to a different VM instance")
+                raise ValueError("installed evidence belongs to a different disposable instance")
             return guest, guest.rpc("inspect", expected)
         if expected.get("disposable_vm"):
-            raise ValueError("installed evidence requires its original VM reservation")
+            raise ValueError("installed evidence requires its original disposable reservation")
         config = read(host/"host.json")
         api = Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
         state = api.call("GET","/hub")

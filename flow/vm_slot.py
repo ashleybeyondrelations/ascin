@@ -15,9 +15,9 @@ from runtime_install import atomic_record, read
 
 
 class Target:
-    def __init__(self, config, host):
+    def __init__(self, config, host, guest_class=Guest):
         self.host = host
-        self.guest = Guest({**config,"guest_repository":read(host/"host.json")["repository"],
+        self.guest = guest_class({**config,"guest_repository":read(host/"host.json")["repository"],
                             "controller_directory":str(Path(__file__).resolve().parent)}, host.name)
         self.base = Path("/var/lib/ascin")
         self.remote = self.base / host.name
@@ -25,9 +25,11 @@ class Target:
     def verify_instance(self):
         lease=read(self.guest.folder/"vm.json")
         identity={key:lease[key] for key in ("image_sha256","instance")}
+        if "runtime" in lease:
+            identity["runtime"] = lease["runtime"]
         binding=self.host/"vm-instance.json"
         if binding.exists() and read(binding)!=identity:
-            raise ValueError("reserved VM identity has changed")
+            raise ValueError("reserved disposable instance identity has changed")
         return identity
 
     def operation_failure(self, operation, detail, exit_code=None):
@@ -38,7 +40,7 @@ class Target:
         evidence=self.host.parent/"vm-failures"/self.host.name
         evidence.mkdir(parents=True,mode=0o700,exist_ok=True)
         atomic_record(evidence/(sha+".json"),failure,private=True)
-        return ValueError(f"disposable VM {operation} failed ({sha}): {detail.splitlines()[-1][:350]}")
+        return ValueError(f"disposable guest {operation} failed ({sha}): {detail.splitlines()[-1][:350]}")
 
     def rpc(self, operation, *args):
         self.verify_instance()
@@ -59,7 +61,7 @@ class Target:
         binding = self.host/"vm-instance.json"
         identity = self.guest.folder/"vm.json"
         if binding.exists() and not identity.is_file():
-            raise ValueError("reserved VM identity is missing or has changed")
+            raise ValueError("reserved disposable instance is missing or has changed")
         if binding.exists():
             self.verify_instance()
         try:

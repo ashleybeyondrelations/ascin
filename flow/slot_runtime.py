@@ -47,9 +47,9 @@ class SlotService(Service):
 
 
 class SlotRuntime:
-    def __init__(self, host, hub):
+    def __init__(self, host, hub, service=None):
         self.host, self.hub = host, hub
-        self.service = SlotService(host)
+        self.service = service if service is not None else SlotService(host)
         self.root = host/"flow"/"runtime"
 
     def stage(self, repository, commit):

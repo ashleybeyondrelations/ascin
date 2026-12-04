@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -14,8 +15,34 @@ from runtime_install import atomic_record, read
 from slot_runtime import SlotRuntime
 
 
+def container_service(host, component):
+    from container_service import ContainerService
+
+    if component == "core":
+        command = [sys.executable, "-B", host/"bootstrap/launcher_bootstrap.py", host, "exec", "serve"]
+    else:
+        root = host/"flow/runtime"
+        command = [sys.executable, "-IB", root/"launch.py", "serve-disposable", root]
+    return ContainerService(host/"service-state"/component, "ascin-"+component+".service", command)
+
+
+def container_activate(host, request, signature):
+    # Resolve the exact same authenticated launcher package as the normal bootstrap.
+    sys.path.insert(0, str(host/"bootstrap"))
+    from launcher_bootstrap import Bootstrap
+    boot = Bootstrap(host)
+    transaction = boot.host_transaction()
+    digest = transaction.get("launcher_digest") if transaction else boot.selection()["default"]
+    package, _ = boot.package(digest)
+    os.environ["ASCIN_LAUNCHER_DIGEST"] = digest
+    sys.path.insert(0, str(package))
+    from host_launcher import Launcher
+    Launcher(host, container_service(host, "core")).submit(request, signature)
+
+
 def dispatch(host, operation, args):
     base=host.parent
+    container = os.environ.get("ASCIN_DISPOSABLE_RUNTIME") == "container"
     config=read(host/"host.json")
     api=Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
     if operation == "initialize":
@@ -48,13 +75,14 @@ def dispatch(host, operation, args):
         atomic_record(host/"host.json",config)
         for folder in ("approvals","datasets"):
             (host/folder).mkdir(mode=0o700,exist_ok=True)
-        units=Path.home()/".config/systemd/user"
-        units.mkdir(parents=True,exist_ok=True)
-        # Unit contents are supplied with the controller, outside the candidate source tree.
-        (units/"ascin-hub@.service").write_text("[Unit]\nDescription=Ascin disposable (%f)\n[Service]\n"
-            'Type=exec\nExecStart=/usr/bin/python3 -B "%f/bootstrap/launcher_bootstrap.py" "%f" exec serve\n'
-            "KillMode=control-group\nTimeoutStartSec=15s\nTimeoutStopSec=15s\nUMask=0077\n")
-        subprocess.run(["systemctl","--user","daemon-reload"],check=True)
+        if not container:
+            units=Path.home()/".config/systemd/user"
+            units.mkdir(parents=True,exist_ok=True)
+            # Unit contents are supplied with the controller, outside the candidate source tree.
+            (units/"ascin-hub@.service").write_text("[Unit]\nDescription=Ascin disposable (%f)\n[Service]\n"
+                'Type=exec\nExecStart=/usr/bin/python3 -B "%f/bootstrap/launcher_bootstrap.py" "%f" exec serve\n'
+                "KillMode=control-group\nTimeoutStartSec=15s\nTimeoutStopSec=15s\nUMask=0077\n")
+            subprocess.run(["systemctl","--user","daemon-reload"],check=True)
         checksum=Pool.initialize_dataset(host,repo,revision["artifact"],schema)
         atomic_record(marker,{"revision":revision,"schema":schema,"database_sha256":checksum})
         return checksum
@@ -63,8 +91,11 @@ def dispatch(host, operation, args):
         req=base/"request.json"
         signed=read(req)
         if not NativeTargets.confirmed_activation(host,req,signed):
-            subprocess.run([sys.executable,"-B",host/"bootstrap/launcher_bootstrap.py",host,"exec",
-                            "submit",req,base/"request.sig"],stdout=subprocess.DEVNULL,check=True,timeout=90)
+            if container:
+                container_activate(host, req, base/"request.sig")
+            else:
+                subprocess.run([sys.executable,"-B",host/"bootstrap/launcher_bootstrap.py",host,"exec",
+                                "submit",req,base/"request.sig"],stdout=subprocess.DEVNULL,check=True,timeout=90)
         return None
     if operation == "snapshot":
         from native_receiver import NativeTargets
@@ -95,7 +126,8 @@ def dispatch(host, operation, args):
     if operation == "stage":
         return SlotRuntime(host,host.name).stage(Path(config["repository"]),args[0])
     if operation in ("install","observe"):
-        runtime=SlotRuntime(host,api.call("GET","/hub")["hub"])
+        service = container_service(host, "flow") if container else None
+        runtime=SlotRuntime(host,api.call("GET","/hub")["hub"],service)
         return getattr(runtime,operation)(*args)
     raise ValueError("unknown disposable VM operation")
 

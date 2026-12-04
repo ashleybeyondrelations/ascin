@@ -98,8 +98,8 @@ class Rehearsal:
             if pool := disposable_policy.get("fresh_pool"):
                 for name in ("root", "approval_key"):
                     self.local(Path(pool[name]).resolve())
-                if vm := pool.get("vm"):
-                    self.local(Path(vm["root"]).resolve(), exists=True)
+                if guest := pool.get("container") or pool.get("vm"):
+                    self.local(Path(guest["root"]).resolve(), exists=True)
         if runtime := batch_policy.get("flow_runtime"):
             # Runtime units must bring their own enrolled, disposable-only control.
             self.local(Path(runtime["root"]).resolve())

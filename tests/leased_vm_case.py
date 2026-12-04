@@ -33,6 +33,7 @@ from disposable_vm import Guest
 import launcher_bundle
 from leased_case_worker import ASSERTIONS, REQUEST
 from leased_case_runtime import enroll_runtime
+from enroll import credential, reconcile_profile
 from native_release import invoke
 from rehearsal_setup import RECEIVERS
 from runtime_install import atomic_record
@@ -220,6 +221,57 @@ def run_combined(root, core, issue, timeout):
     return wait(terminal,timeout)
 
 
+def nested_receiver(stack, root, env, hub, hosts, repo, base, binary, vm_profile):
+    """Enroll real delivery targets and scoped credentials for the disposable child Flow."""
+    keys = hosts["disposable"]/"flow"/"runtime"/"credentials"
+    keys.mkdir(parents=True,mode=0o700)
+    receiver = "rehearsal-nested-disposable"
+    targets = {side:root/("child-"+side) for side in ("disposable","baseline")}
+    for side,host in targets.items():
+        service(env,stack,host,"child-"+side,base,binary,repo,vm_profile)
+    route = repo/"flow"/"patch-maintenance.json"
+    nested = root/"nested.json"
+    atomic_record(nested,{"core":hub.url,"hub":hub.call("GET","/hub")["hub"],"host":str(hosts["disposable"]),
+                          "credentials":str(keys),"state":str(hosts["disposable"]/"flow"/"scheduler.sqlite"),
+                          "definition":str(route),"native_receiver":receiver,
+                          "targets":{side:str(host) for side,host in targets.items()}},private=True)
+    reconcile_profile(hub,keys,json.loads(route.read_text()),
+                      {"native_receiver":receiver,"automatic_disposable":True})
+    hub.call("PUT","/connectors/"+receiver+"/1",{"endpoint":"https://"+receiver+".invalid",
+             "credential_ref":"nested_delivery","expected_site":receiver})
+    token = credential(keys,receiver)
+    hub.call("PUT","/receivers/"+receiver+"/credential",{"token_sha256":hashlib.sha256(token.encode()).hexdigest()})
+    host = targets["disposable"]
+    config = json.loads((host/"host.json").read_text())
+    policy = root/"nested-disposable.json"
+    child_slots = root/"nested-slots"
+    child_slots.mkdir(mode=0o700)
+    with closing(socket.socket()) as a, closing(socket.socket()) as b:
+        for sock in (a,b):
+            sock.bind(("127.0.0.1",0))
+        ports = [sock.getsockname()[1] for sock in (a,b)]
+    atomic_record(policy,{"host_id":config["host_id"],"hub_id":config["hub_id"],
+                  "staging_root":str(root/"nested-staging"),"approval_key":str(host/"signer.pem"),
+                  "fresh_pool":{"root":str(child_slots),"ports":ports,"approval_key":str(host/"signer.pem"),
+                                "vm":json.loads(vm_profile.read_text())}},private=True)
+    scoped_env = {k:v for k,v in env.items() if not k.startswith("ASCIN_")}
+    scoped_env.update(ASCIN_RECEIVER_TOKEN=token,ASCIN_NATIVE_CONTROL_TOKEN=hub.token)
+    for role in ("builder","tester","deployer"):
+        scoped_env["ASCIN_NATIVE_"+role.upper()+"_TOKEN"] = credential(keys,"flow-native-"+role)
+    child = process(stack,root,"nested-delivery",[sys.executable,"-B",repo/"flow"/"native_receiver.py",
+                    hub.url,receiver,root/"nested-delivery.sqlite",root/"nested-approvals",host,targets["baseline"],
+                    "--disposable-policy",policy],scoped_env)
+    client = Client(hub.url+"/receivers/"+receiver,token)
+    def ready():
+        if child.poll() is not None:
+            raise RuntimeError("nested receiver exited during enrollment")
+        return any(binding["healthy"] and binding["reported_site"]==receiver
+                   for binding in client.call("GET","/connectors"))
+    wait(ready,60)
+    hub.call("PUT","/connectors/"+receiver+"/1/select",{"expected_serving":None})
+    return nested
+
+
 def run(args):
     os.umask(0o077)
     root = args.directory.resolve()
@@ -238,13 +290,18 @@ def run(args):
     slots.mkdir()
     vm_root.mkdir()
     profile = {**json.loads(args.vm_profile.read_text()),"root":str(vm_root)}
+    backend = "container" if getattr(args, "container", False) else "vm"
     vm_profile = root/"vm.json"
     atomic_record(vm_profile, profile)
     issue = "leased-vm-"+secrets.token_hex(8)
     with ExitStack() as stack:
         def clean_guests():
             for state in vm_root.glob("case-*/vm.json"):
-                Guest(profile,state.parent.name).destroy()
+                if backend == "container":
+                    from disposable_container import Guest as ContainerGuest
+                    ContainerGuest(profile, state.parent.name).destroy()
+                else:
+                    Guest(profile, state.parent.name).destroy()
         stack.callback(clean_guests)
         clients = {side:service(env,stack,host,side,base,args.binary.resolve(strict=True),repo,vm_profile)
                    for side,host in hosts.items()}
@@ -258,7 +315,9 @@ def run(args):
         service_list = []
         runtimes = {}
         if args.through_batch:
-            runtimes = {side:enroll_runtime(stack,root,host,side,clients[side],repo,base,rehearsal)
+            nested = nested_receiver(stack,root,env,clients["disposable"],hosts,repo,base,
+                                     args.binary.resolve(strict=True),vm_profile)
+            runtimes = {side:enroll_runtime(stack,root,host,side,clients[side],repo,base,rehearsal,nested)
                         for side,host in hosts.items()}
         else:
             service_list.append(process(stack, root, "flow", [sys.executable,flow/"ascin_flow.py",core.url,
@@ -282,7 +341,7 @@ def run(args):
                 native = root/"disposable.json"
                 atomic_record(native,{"host_id":identity["host_id"],"hub_id":identity["hub_id"],
                     "staging_root":str(root/"staging"),"approval_key":str(host/"signer.pem"),
-                    "fresh_pool":{"root":str(slots),"ports":ports,"approval_key":str(host/"signer.pem"),"vm":profile}})
+                    "fresh_pool":{"root":str(slots),"ports":ports,"approval_key":str(host/"signer.pem"),backend:profile}})
                 receiver.extend(["--disposable-policy",native])
             service_list.append(process(stack,root,side,receiver,env))
         for side in ("production", "disposable"):
@@ -323,6 +382,7 @@ if __name__ == "__main__":
     parser.add_argument("directory",type=Path)
     parser.add_argument("--revision",default="HEAD")
     parser.add_argument("--regression",type=Path)
+    parser.add_argument("--container",action="store_true",help="install into a rootless Podman case target")
     parser.add_argument("--through-batch",action="store_true")
     parser.add_argument("--timeout",type=int,default=3600)
     run(parser.parse_args())
