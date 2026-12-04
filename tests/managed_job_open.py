@@ -198,6 +198,12 @@ def exercise(root):
         db.execute("DROP TABLE occurrence_handoffs")
         db.execute("DROP TABLE batch_followup_children")
         db.execute("DROP TABLE batch_followup_groups")
+        db.execute("DROP TABLE batch_member_manifests")
+        db.execute("DROP TABLE batch_case_occurrences")
+        db.execute("DROP TABLE case_record_revisions")
+        db.execute("DROP TABLE logical_cases")
+        db.execute("DELETE FROM job_actions WHERE tool IN ('case.record.read.v1','case.record.update.v1')")
+        db.execute("DELETE FROM tools WHERE id IN ('case.record.read.v1','case.record.update.v1')")
         db.execute("PRAGMA user_version=37")
     with hub(repo, state) as admin:
         assert admin("/jobs/direct") == direct
