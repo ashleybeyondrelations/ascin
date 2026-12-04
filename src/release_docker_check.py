@@ -35,6 +35,7 @@ def docker_tests(profile, archive, bindings, groups, timeout):
                             "-C", WORK, "-xf", "-"], stdin=payload, check=True, timeout=timeout)
         verify_runtime(run, bindings, timeout)
         run_groups(run, groups, timeout)
+        verify_runtime(run, bindings, timeout)
         return image
     finally:
         # sleep also bounds lifetime if the controller exits before cleanup.
