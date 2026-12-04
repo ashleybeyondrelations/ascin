@@ -1573,8 +1573,8 @@ def cycle(db, receiver, targets, after=None):
                 recovery["release_check"] = cause.receipt
             result = {"error": str(error).encode()[:512].decode(errors="ignore") or type(error).__name__}
         if recovery and "host" in recovery and "error" in result:
-            after = targets.deployment_snapshot(recovery["host"], recovery.get("transaction"))
-            result["target_evidence"] = {"before":recovery["before"], "after":after, "phase":recovery["phase"]}
+            observed = targets.deployment_snapshot(recovery["host"], recovery.get("transaction"))
+            result["target_evidence"] = {"before":recovery["before"], "after":observed, "phase":recovery["phase"]}
             if "release_check" in recovery:
                 result["target_evidence"]["release_check"] = recovery["release_check"]
             if "reservation" in recovery:

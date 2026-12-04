@@ -733,8 +733,10 @@ class InstalledChecks(unittest.TestCase):
         with closing(sqlite3.connect(":memory:")) as db:
             db.execute("CREATE TABLE deliveries(id TEXT PRIMARY KEY, attempt TEXT, outcome TEXT)")
             with patch.object(self.targets.disposable, "package", side_effect=failed_package) as package:
-                native.cycle(db, receiver, self.targets)
-                native.cycle(db, receiver, self.targets)
+                cursor = "waiting-for-capacity"
+                cursor = native.cycle(db, receiver, self.targets, cursor)
+                self.assertEqual(cursor, "waiting-for-capacity")
+                self.assertEqual(native.cycle(db, receiver, self.targets, cursor), cursor)
         package.assert_called_once()
         self.assertEqual(self.installs, 0)
         self.assertEqual(completions[0], completions[1])
