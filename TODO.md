@@ -101,7 +101,7 @@ The [case-data and handoff plan](IMPLEMENTATION-BRIEFS.md#p3-0884-separate-case-
 - [ ] [P3-08.8.4c](IMPLEMENTATION-BRIEFS.md#p3-0884c-send-compact-assignments-with-readable-references) Send compact assignments with readable references.
 - [ ] [P3-08.8.4d](IMPLEMENTATION-BRIEFS.md#p3-0884d-bind-flow-decisions-to-validated-case-facts) Bind Flow decisions to validated case facts.
 - [ ] [P3-08.8.4e](IMPLEMENTATION-BRIEFS.md#p3-0884e-carry-frozen-member-evidence-into-batch-acceptance) Carry frozen member evidence into batch acceptance.
-- [ ] [P3-08.8.4f](IMPLEMENTATION-BRIEFS.md#p3-0884f-retain-large-composition-conflicts-for-managed-repair) Retain large composition conflicts for managed repair. Covers the rejected two-member batch and preserves all sixteen deferred assertions.
+- [ ] [P3-08.8.4f](IMPLEMENTATION-BRIEFS.md#p3-0884f-retain-large-composition-conflicts-for-managed-repair) Retain large composition conflicts for managed repair. The temporary 256 KiB fix is deployed as `01ed33e`; revision 16 reached repair, then exposed conflicting shared Implementer guidance, a denied generation read and confusion between checkpoint creation and completed composition. Cover these with P3-08.8.4c. Both accepted members and all sixteen deferred assertions are retained.
 
 - [ ] Automatically archive settled case workers after individual Test Acceptance and settled batch workers after Batch Test Acceptance, with durable cleanup receipts and protected active/recovery sessions. [P3-05A.3a](IMPLEMENTATION-BRIEFS.md#p3-05a3a-archive-settled-workers-after-individual-and-batch-acceptance). Drafted separately from the current two-member batch. Immediate cleanup archived twelve inactive workers; current run sessions remain available.
 
