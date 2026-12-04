@@ -184,14 +184,17 @@ class Pool:
         return self.initialize_dataset(host, self.repository, artifact, schema)
 
     @staticmethod
-    def initialize_dataset(host, repository, artifact, schema):
+    def initialize_dataset(host, repository, artifact, schema, *, in_container=False):
         dataset = host/"datasets"/"fresh"
         if not dataset.exists():
             with tempfile.TemporaryDirectory(dir=dataset.parent) as temporary:
                 staged = Path(temporary)
+                proc = [] if in_container else ["--proc", "/proc"]
+                # The initializer opens the pinned repo and a new SQLite file.
+                # It needs no procfs view when already inside the case container.
                 subprocess.run(["/usr/bin/bwrap","--unshare-all","--die-with-parent","--new-session",
                     "--ro-bind","/usr","/usr","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
-                    "--proc","/proc","--dev","/dev","--ro-bind",repository,repository,
+                    *proc,"--dev","/dev","--ro-bind",repository,repository,
                     "--bind",staged,"/dataset","--ro-bind",host/"artifacts"/artifact,"/candidate",
                     "--chdir","/dataset","/candidate","initialize-disposable",repository,"/dataset"],
                     check=True,capture_output=True,timeout=35,env={"PATH":"/usr/bin:/bin"})

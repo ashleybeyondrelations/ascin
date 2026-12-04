@@ -83,7 +83,7 @@ def dispatch(host, operation, args):
                 'Type=exec\nExecStart=/usr/bin/python3 -B "%f/bootstrap/launcher_bootstrap.py" "%f" exec serve\n'
                 "KillMode=control-group\nTimeoutStartSec=15s\nTimeoutStopSec=15s\nUMask=0077\n")
             subprocess.run(["systemctl","--user","daemon-reload"],check=True)
-        checksum=Pool.initialize_dataset(host,repo,revision["artifact"],schema)
+        checksum=Pool.initialize_dataset(host,repo,revision["artifact"],schema,in_container=container)
         atomic_record(marker,{"revision":revision,"schema":schema,"database_sha256":checksum})
         return checksum
     if operation == "activate":
