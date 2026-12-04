@@ -58,9 +58,15 @@ def check_in_guest(profile, operation, commit, cargo_args):
                 raise RuntimeError("guest checkout differs from reviewed candidate")
             # Guest profile supplies the independent Rust toolchain and registry.
             # The case code only executes after the guest has verified its pin.
-            guest.run(["bash", "-lc",
-                       'cd "$1" && export CARGO_NET_OFFLINE=true && exec cargo test --locked',
-                       "release-check", source], check=True, timeout=timeout)
+            # Software emulation can starve bounded service probes when the
+            # Rust harness starts multiple full-stack tests at once. Keep every
+            # test and its existing timeout, and run one harness thread on TCG.
+            environment = ["env", "CARGO_NET_OFFLINE=true"]
+            if profile.get("accel", "kvm") == "tcg":
+                environment.append("RUST_TEST_THREADS=1")
+            guest.run(["bash", "-lc", 'cd "$1" && shift && exec "$@"',
+                       "release-check", source, *environment, "cargo", "test", "--locked"],
+                      check=True, timeout=timeout)
         finally:
             guest.destroy()
 
