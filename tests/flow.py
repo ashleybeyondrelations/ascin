@@ -1,4 +1,5 @@
 """Rehearse a managed feature via separate Core, Flow and a disposable deployment receiver."""
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from ascin_flow import Client, batch_definitions, batch_route, digest as definit
 from enroll import enroll, enroll_native_delivery, enroll_disposable_approver
 from native_release import invoke, reviewed_candidate
 from native_batch import BatchTargets, CanonicalGit
+from native_receiver import receiver_heartbeat
 from role_briefs import check_new_case
 import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
@@ -107,6 +109,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             "ASCIN_CODEX_BIN":str(PROJECT/"tests/flow_provider.py"),
             "ASCIN_CODEX_HEADLESS_WORKERS":"1" if headless else "0",
             "ASCIN_SCRIPTED_DISCONNECT":"1" if disconnect_worker else "0"})
+    heartbeats=ExitStack()
     core=launch_core()
     flow=None
     relay=None
@@ -202,6 +205,9 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 response=owner.call("GET",path)
             raise AssertionError(response)
         flow=launch()
+        # Core's selected connector health expires after 90 seconds. The
+        # scripted receiver must keep its lease while slow guest stages run.
+        heartbeats.enter_context(receiver_heartbeat(target,"test"))
         if lost_start:
             start["input"]["request"] = "Exercise a lost turn-start reply."
         elif unexpected_halt:
@@ -647,6 +653,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             production=Client(url+"/receivers/fixture-production",production_key)
             production.call("PUT","/connectors/1/health",{"connected":True,"reported_site":"fixture-production"})
             admin.call("PUT","/connectors/fixture-production/1/select",{})
+            heartbeats.enter_context(receiver_heartbeat(production,"fixture-production"))
             os.environ["ASCIN_TOKEN"]=token
             enroll_native_delivery(url,keys,"target","fixture-production")
             del os.environ["ASCIN_TOKEN"]
@@ -841,6 +848,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
         print(json.dumps({"issue":issue,"definition":history[0]["definition"],"stages":[r["stage"] for r in history],
               "published":deployed,"serving_count":2,"state":"eligible"}),flush=True)
     finally:
+        heartbeats.close()
         if relay:
             relay.posts.close()
         if flow:

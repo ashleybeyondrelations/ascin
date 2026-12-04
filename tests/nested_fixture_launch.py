@@ -86,15 +86,18 @@ def launch(command, env, root, receiver, admin):
             raise AssertionError("revoked approval authority passed readiness")
         admin.call("PUT","/grant-managers/nested-restored-deploy",{"participant":"flow-disposable-approver",
             "role":"monitor.v1", "receiver":"target","tool":"maintenance.deploy.v1"})
-    receiver.call("PUT","/connectors/1/health",{"connected":False,"reported_site":"test"})
-    try:
-        nested.ready()
-    except TimeoutError:
-        CHECKS.append("unavailable native receiver held child launch")
-    else:
-        raise AssertionError("offline native delivery passed readiness")
-    receiver.call("PUT","/connectors/1/health",{"connected":True,"reported_site":"test"})
-    admin.call("PUT","/connectors/target/1/select",{"expected_serving":1})
+    # Exercise deliberate disconnection on the cold launch, before the
+    # receiver starts its real heartbeat for the remainder of the rehearsal.
+    if "offline native delivery held child launch" not in CHECKS:
+        receiver.call("PUT","/connectors/1/health",{"connected":False,"reported_site":"test"})
+        try:
+            nested.ready()
+        except TimeoutError:
+            CHECKS.append("unavailable native receiver held child launch")
+        else:
+            raise AssertionError("offline native delivery passed readiness")
+        receiver.call("PUT","/connectors/1/health",{"connected":True,"reported_site":"test"})
+        admin.call("PUT","/connectors/target/1/select",{"expected_serving":1})
     compiler = keys/"flow-compile"
     saved = compiler.read_bytes()
     compiler.unlink()
