@@ -175,7 +175,10 @@ fn collect(
     ) {
         let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE id=? AND state='succeeded' AND artifact_sha256=?)",
             params![id,sha],|r|r.get(0))?;
-        if !valid || !crate::capabilities::accessible(db, job, id)? {
+        if !valid
+            || !(crate::capabilities::accessible(db, job, id)?
+                || retained_artifact(db, job, value)?)
+        {
             return Err(format!("manifest artifact reference lacks settled custody: {id}").into());
         }
         entries.push(json!({"purpose":purpose(path),"field":path,"reference":{"invocation":id,"sha256":sha,"size":size},
@@ -207,6 +210,34 @@ fn collect(
         _ => (),
     }
     Ok(())
+}
+
+/// Projection may run after the producing assignment settled. Reuse only custody already
+/// retained by Core, never references in the result currently being projected.
+fn retained_artifact(db: &Connection, job: &str, reference: &Value) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls a ON a.id=o.id
+         JOIN case_record_revisions r ON r.case_id=COALESCE(
+             (SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue)
+         JOIN calls retained ON retained.id=r.receipt AND retained.state='succeeded'
+         WHERE a.job=?1 AND (
+             (r.section NOT LIKE 'restricted/%'
+              AND json_extract(r.content,'$.artifact.invocation')=?2
+              AND json_extract(r.content,'$.artifact.sha256')=?3
+              AND json_extract(r.content,'$.artifact.size')=?4)
+             OR (r.section GLOB 'reviewed/manifest-*/page-*' AND EXISTS(
+                 SELECT 1 FROM json_each(r.content,'$.entries') e
+                 WHERE json_extract(e.value,'$.reference.invocation')=?2
+                   AND json_extract(e.value,'$.reference.sha256')=?3
+                   AND json_extract(e.value,'$.reference.size')=?4))))",
+        params![
+            job,
+            reference["invocation"].as_str(),
+            reference["sha256"].as_str(),
+            reference["size"].as_u64()
+        ],
+        |r| r.get(0),
+    )?)
 }
 
 /// Refresh only the derived index. Its immutable pages preserve every approved historical pin.
@@ -500,6 +531,76 @@ mod tests {
         db.execute("INSERT INTO assignment_calls VALUES(?,'tester')", [id])
             .unwrap();
     }
+    #[test]
+    fn settled_role_can_project_established_case_custody_without_legacy_job_grant() {
+        for through_manifest in [false, true] {
+            let db = Connection::open_in_memory().unwrap();
+            fixture(&db);
+            db.execute_batch("UPDATE jobs SET owner=id; UPDATE calls SET state='succeeded' WHERE id IN ('tester','reviewer');").unwrap();
+            let artifact = json!({"invocation":"program","sha256":"a".repeat(64),"size":42});
+            call(
+                &db,
+                "program",
+                "artifact.put.v1",
+                artifact.clone(),
+                Some(&"a".repeat(64)),
+            );
+            if through_manifest {
+                refresh(&db, "case", "program").unwrap();
+            } else {
+                crate::case_records::ensure_case(&db, "case").unwrap();
+                crate::case_records::put_validated(
+                    &db,
+                    "case",
+                    "draft/tester.flow.v1/program",
+                    0,
+                    &json!({"artifact":artifact}),
+                    "tester",
+                    Some("tester"),
+                    "pin",
+                    "program",
+                )
+                .unwrap();
+            }
+            assert!(!crate::capabilities::accessible(&db, "jr", "program").unwrap());
+            assert!(retained_artifact(&db, "jr", &artifact).unwrap());
+            assert!(!retained_artifact(&db, "jo", &artifact).unwrap());
+            let check = json!({"regression":artifact,"passed":true});
+            db.execute("INSERT INTO calls VALUES('later-check','case.check.v1','jr','succeeded','{}',?,NULL)",[check.to_string()]).unwrap();
+            db.execute(
+                "INSERT INTO assignment_calls VALUES('later-check','reviewer')",
+                [],
+            )
+            .unwrap();
+            refresh(&db, "case", "later-check").unwrap();
+            // A forged current result cannot bootstrap custody for an unrelated artifact.
+            db.execute(
+                "INSERT INTO calls VALUES('secret','artifact.put.v1','jo','succeeded','{}',?,?)",
+                params![
+                    json!({"invocation":"secret","sha256":"b".repeat(64),"size":9}).to_string(),
+                    "b".repeat(64)
+                ],
+            )
+            .unwrap();
+            let forged =
+                json!({"regression":{"invocation":"secret","sha256":"b".repeat(64),"size":9}});
+            db.execute(
+                "INSERT INTO calls VALUES('forged','case.check.v1','jr','succeeded','{}',?,NULL)",
+                [forged.to_string()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO assignment_calls VALUES('forged','reviewer')",
+                [],
+            )
+            .unwrap();
+            assert!(refresh(&db, "case", "forged")
+                .unwrap_err()
+                .to_string()
+                .contains("lacks settled custody"));
+        }
+    }
+
     #[test]
     fn historical_catalog_registered_read_revision_immutability_and_case_custody() {
         let db = Connection::open_in_memory().unwrap();

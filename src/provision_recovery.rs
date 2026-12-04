@@ -78,14 +78,84 @@ pub(crate) fn change(db: &Connection, id: &str, patch: Value) -> Result<()> {
 pub(crate) fn safe_checkpoint(db: &Connection, id: &str) -> Result<bool> {
     // Artifacts and source checks remain in the occurrence. An operation with
     // a live, uncertain or non-replayable effect needs reconciliation instead.
-    Ok(db.query_row(
+    let ordinary_safe: bool = db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM assignment_calls a JOIN calls c ON c.id=a.invocation
-         WHERE a.assignment=?1 AND (
+         WHERE a.assignment=?1 AND c.tool<>'case.record.update.v1' AND (
             c.state NOT IN ('succeeded','failed','cancelled','expired')
             OR c.tool NOT IN ('source.read.v1','source.query.v1','artifact.read.v1','artifact.put.v1',
-                'case.check.v1','receipt.inspect.v1','scratch.read.v1','case.report.v1')))",
+                'case.check.v1','receipt.inspect.v1','scratch.read.v1','case.report.v1','case.record.read.v1')))",
         [id], |r| r.get(0),
-    )?)
+    )?;
+    if !ordinary_safe {
+        return Ok(false);
+    }
+    let mut updates=db.prepare("SELECT c.id,c.state FROM assignment_calls a JOIN calls c ON c.id=a.invocation WHERE a.assignment=? AND c.tool='case.record.update.v1'")?;
+    for update in updates.query_map([id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (call, state) = update?;
+        if state != "succeeded" || !settled_record_update(db, id, &call)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A conditional write is replayable only with its exact immutable outcome already retained.
+fn settled_record_update(db: &Connection, assignment: &str, call: &str) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    let (input,result,case):(String,String,String)=db.query_row(
+        "SELECT c.input,c.result,COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue)
+         FROM calls c JOIN assignment_calls ac ON ac.invocation=c.id JOIN occurrences o ON o.id=ac.assignment
+         WHERE c.id=?1 AND ac.assignment=?2",params![call,assignment],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (Ok(input), Ok(result)) = (
+        serde_json::from_str::<Value>(&input),
+        serde_json::from_str::<Value>(&result),
+    ) else {
+        return Ok(false);
+    };
+    let Some(section) = input["section"].as_str() else {
+        return Ok(false);
+    };
+    let Some(expected) = input["expected_revision"].as_u64() else {
+        return Ok(false);
+    };
+    if result["case"] != case || result["section"] != section {
+        return Ok(false);
+    };
+    if result["conflict"] == true {
+        let Some(current) = result["current_revision"].as_u64() else {
+            return Ok(false);
+        };
+        if current == expected || result["expected_revision"] != expected {
+            return Ok(false);
+        };
+        let has_write: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM case_record_revisions WHERE receipt=?)",
+            [call],
+            |r| r.get(0),
+        )?;
+        return Ok(!has_write
+            && (current == 0
+                || crate::case_records::read(db, &case, section, Some(current))?.is_some()));
+    }
+    let Some(next) = expected.checked_add(1) else {
+        return Ok(false);
+    };
+    let Some(record) = crate::case_records::read(db, &case, section, Some(next))? else {
+        return Ok(false);
+    };
+    Ok(result["revision"] == next
+        && result["receipt"] == call
+        && record["receipt"] == call
+        && record["writer"] == assignment
+        && record["occurrence"] == assignment
+        && record["content"] == input["content"]
+        && result["sha256"]
+            == format!(
+                "{:x}",
+                Sha256::digest(input["content"].to_string().as_bytes())
+            ))
 }
 
 pub(crate) fn checkpoint(db: &Connection, id: &str) -> Result<Value> {
@@ -324,6 +394,96 @@ mod tests {
             )
         })
         .unwrap()
+    }
+
+    #[test]
+    fn durable_record_reads_and_proven_writes_allow_fenced_replacement() {
+        let db = fixture();
+        save_worker(&db, "settled", Value::Null);
+        db.execute_batch("ALTER TABLE calls ADD COLUMN input TEXT; ALTER TABLE calls ADD COLUMN result TEXT;
+            CREATE TABLE batch_case_occurrences(occurrence TEXT,case_id TEXT);
+            CREATE TABLE case_record_revisions(case_id TEXT,section TEXT,revision INTEGER,content TEXT,writer TEXT,occurrence TEXT,source_pin TEXT,receipt TEXT);
+            INSERT INTO calls(id,state,job,tool) VALUES('read','succeeded','job','case.record.read.v1');
+            INSERT INTO assignment_calls VALUES('read','worker');").unwrap();
+        assert!(safe_checkpoint(&db, "worker").unwrap());
+        db.execute("UPDATE calls SET state='running' WHERE id='read'", [])
+            .unwrap();
+        assert!(!safe_checkpoint(&db, "worker").unwrap());
+        db.execute("UPDATE calls SET state='succeeded' WHERE id='read'", [])
+            .unwrap();
+        let section = "draft/tester.flow.v1/note";
+        let input = json!({"section":section,"expected_revision":0,"content":{"text":"retained"}});
+        db.execute("INSERT INTO calls(id,state,job,tool,input,result) VALUES('write','succeeded','job','case.record.update.v1',?,'{}')",[input.to_string()]).unwrap();
+        db.execute("INSERT INTO assignment_calls VALUES('write','worker')", [])
+            .unwrap();
+        assert!(!safe_checkpoint(&db, "worker").unwrap()); // A success label alone is insufficient.
+        let result = crate::case_records::put_validated(
+            &db,
+            "issue",
+            section,
+            0,
+            &input["content"],
+            "worker",
+            Some("worker"),
+            "pin",
+            "write",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE calls SET result=? WHERE id='write'",
+            [result.to_string()],
+        )
+        .unwrap();
+        assert!(safe_checkpoint(&db, "worker").unwrap());
+        let conflict = crate::case_records::put_validated(
+            &db,
+            "issue",
+            section,
+            0,
+            &json!({"text":"lost"}),
+            "worker",
+            Some("worker"),
+            "pin",
+            "conflict",
+        )
+        .unwrap();
+        db.execute("INSERT INTO calls(id,state,job,tool,input,result) VALUES('conflict','succeeded','job','case.record.update.v1',?,?)",params![input.to_string(),conflict.to_string()]).unwrap();
+        db.execute(
+            "INSERT INTO assignment_calls VALUES('conflict','worker')",
+            [],
+        )
+        .unwrap();
+        assert!(safe_checkpoint(&db, "worker").unwrap());
+        db.execute(
+            "UPDATE calls SET result=json_set(result,'$.current_revision',99) WHERE id='conflict'",
+            [],
+        )
+        .unwrap();
+        assert!(!safe_checkpoint(&db, "worker").unwrap());
+        db.execute(
+            "UPDATE calls SET result=? WHERE id='conflict'",
+            [conflict.to_string()],
+        )
+        .unwrap();
+        assert!(replace(&db, "worker", Stop::Missing).unwrap());
+        assert!(!active(&db, "worker", 1).unwrap());
+        let (_, worker) = state(&db);
+        let mut settings = json!({"worker":worker});
+        assert_eq!(begin(&db, "worker", &mut settings).unwrap(), 2);
+        db.execute("UPDATE calls SET state='running' WHERE id='worker'", [])
+            .unwrap();
+        assert!(!active(&db, "worker", 1).unwrap());
+        assert!(active(&db, "worker", 2).unwrap());
+        assert_eq!(
+            crate::case_records::read(&db, "issue", section, Some(1))
+                .unwrap()
+                .unwrap()["content"],
+            input["content"]
+        );
+        assert_eq!(
+            checkpoint(&db, "worker").unwrap().as_array().unwrap().len(),
+            3
+        );
     }
 
     #[test]
