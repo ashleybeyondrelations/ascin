@@ -242,21 +242,28 @@ fn validate_test_coverage(proof: &Value, plan: &Value, profile: &Value) -> Resul
     if harnesses.len() != targets.len() {
         return Err("release check and reviewed policy require the same harnesses".into());
     }
-    let fallback = proof.get("vm_fallback");
-    if let Some(receipt) = fallback {
-        let valid_reason = matches!(
-            receipt["reason"].as_str(),
-            Some("image-not-enrolled" | "engine-unavailable" | "image-unavailable"
-                | "container-unavailable" | "nested-userns-unavailable")
-        );
-        if receipt.as_object().map(|fields| fields.len()) != Some(2)
-            || receipt["from"] != "container-userns" || !valid_reason
-        {
-            return Err("VM fallback requires a Podman preflight unavailability receipt".into());
+    let mut fallbacks = [
+        ("container-userns-or-vm", "vm", proof.get("vm_fallback"), false),
+        ("container-userns-or-shared-disposable", "shared-disposable", proof.get("shared_disposable_fallback"), false),
+    ];
+    for (_, _, receipt, _) in fallbacks.iter() {
+        if let Some(receipt) = receipt {
+            let valid_reason = matches!(
+                receipt["reason"].as_str(),
+                Some("image-not-enrolled" | "engine-unavailable" | "image-unavailable"
+                    | "container-unavailable" | "nested-userns-unavailable")
+            );
+            if receipt.as_object().map(|fields| fields.len()) != Some(2)
+                || receipt["from"] != "container-userns" || !valid_reason
+            {
+                return Err("release fallback requires a Podman preflight unavailability receipt".into());
+            }
         }
     }
-    let mut used_fallback = false;
-    let mut counts = std::collections::BTreeMap::from([("native", 0usize), ("docker", 0), ("container-userns", 0), ("vm", 0)]);
+    let mut counts = std::collections::BTreeMap::from([
+        ("native", 0usize), ("docker", 0), ("container-userns", 0), ("vm", 0),
+    ]);
+    let mut shared_count = 0;
     for (name, harness) in harnesses {
         let rule = targets.get(name).ok_or("unexpected release test harness")?;
         let file = harness["executable"].as_str().ok_or("release check lacks its compiled harness path")?;
@@ -269,25 +276,51 @@ fn validate_test_coverage(proof: &Value, plan: &Value, profile: &Value) -> Resul
         }
         for (test, lane) in tests {
             let required = rule["tests"].get(test).unwrap_or(&rule["default"]);
-            let expected = if required == "container-userns-or-vm" {
-                if fallback.is_some() {
-                    used_fallback = true;
-                    Some("vm")
-                } else {
-                    Some("container-userns")
+            let mut expected = required.as_str();
+            for (policy, runtime, fallback, used) in &mut fallbacks {
+                if required.as_str() == Some(*policy) {
+                    expected = if fallback.is_some() {
+                        *used = true;
+                        Some(*runtime)
+                    } else {
+                        Some("container-userns")
+                    };
+                    break;
                 }
-            } else {
-                required.as_str()
-            };
+            }
             if lane.as_str() != expected {
                 return Err("release test ran in a different runtime than its reviewed policy".into());
             }
-            let count = lane.as_str().and_then(|name| counts.get_mut(name)).ok_or("unknown release test runtime")?;
-            *count += 1;
+            if lane == "shared-disposable" {
+                shared_count += 1;
+            } else {
+                let count = lane.as_str().and_then(|name| counts.get_mut(name)).ok_or("unknown release test runtime")?;
+                *count += 1;
+            }
         }
     }
-    if fallback.is_some() && (!used_fallback || counts["container-userns"] > 0) {
-        return Err("VM fallback must match the Podman-first tests that used it".into());
+    if fallbacks.iter().any(|(_, _, receipt, used)| receipt.is_some() && (!used || counts["container-userns"] > 0)) {
+        return Err("release fallback must match the Podman-first tests that used it".into());
+    }
+    if shared_count > 0 {
+        let receipt = &proof["shared_disposable"];
+        let enrolled = &profile["shared_disposable"];
+        if receipt.as_object().map(|fields| fields.len()) != Some(6)
+            || !["host_id", "hub_id"].iter().all(|key| {
+                receipt[key].as_str().is_some_and(|id| crate::validate_id(id).is_ok())
+                    && receipt[key] == enrolled[key]
+            })
+            || !receipt["release"].as_str().is_some_and(|id| crate::validate_id(id).is_ok())
+            || receipt["generation"].as_u64().unwrap_or(0) == 0
+            || receipt["waited_ms"].as_u64().is_none()
+            || !receipt["launcher"].as_str().is_some_and(|sha| sha.len() == 64
+                && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err("release tests require the enrolled shared disposable reservation receipt".into());
+        }
+        counts.insert("shared-disposable", shared_count);
+    } else if !proof["shared_disposable"].is_null() {
+        return Err("release proof claims an unused shared disposable reservation".into());
     }
     if counts.values().sum::<usize>() == 0 || proof["completed"] != json!(counts) {
         return Err("release check did not complete its required test inventory".into());
@@ -797,6 +830,34 @@ mod release_runtime_tests {
         let mut strict = plan.clone();
         strict["targets"]["test:service"]["tests"]["nested_b"] = json!("container-userns");
         assert!(validate_test_coverage(&mixed, &strict, &profile).is_err());
+    }
+
+    #[test]
+    fn shared_fallback_requires_the_reviewed_policy_and_enrolled_reservation() {
+        let (mut proof, mut plan, mut profile) = preferred_fixture("vm");
+        profile["shared_disposable"] = json!({"host":"/disposable","host_id":"shared","hub_id":"hub"});
+        for test in ["nested_a", "nested_b"] {
+            plan["targets"]["test:service"]["tests"][test] = json!("container-userns-or-shared-disposable");
+            proof["harnesses"]["test:service"]["tests"][test] = json!("shared-disposable");
+        }
+        proof["completed"]["vm"] = json!(0);
+        proof["completed"]["shared-disposable"] = json!(2);
+        proof["shared_disposable_fallback"] = proof.as_object_mut().unwrap().remove("vm_fallback").unwrap();
+        proof["vm_image_sha256"] = Value::Null;
+        proof["shared_disposable"] = json!({"host_id":"shared","hub_id":"hub","release":"baseline",
+            "generation":4,"launcher":"a".repeat(64),"waited_ms":120});
+        assert!(validate_test_coverage(&proof, &plan, &profile).is_ok());
+        let mut changed = proof.clone();
+        changed["shared_disposable"]["host_id"] = json!("wrong");
+        assert!(validate_test_coverage(&changed, &plan, &profile).is_err());
+        let mut changed = proof.clone();
+        changed.as_object_mut().unwrap().remove("shared_disposable_fallback");
+        assert!(validate_test_coverage(&changed, &plan, &profile).is_err());
+        for test in ["nested_a", "nested_b"] {
+            plan["targets"]["test:service"]["tests"][test] = json!("shared-disposable");
+        }
+        assert!(validate_test_coverage(&changed, &plan, &profile).is_ok());
+        assert!(validate_test_coverage(&proof, &plan, &profile).is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 """Build a pinned test inventory natively and run every check in its reviewed runtime."""
+import fcntl
 import hashlib
 import json
 import os
@@ -9,14 +10,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 WORK = "/var/lib/ascin/release-test"
 SOURCE = WORK + "/source"
 TARGET = WORK + "/target"
 POLICY = "tests/release-runtimes.json"
 LANES = ("native", "docker", "container-userns", "vm")
+SHARED = "shared-disposable"
 PODMAN_FIRST = "container-userns-or-vm"
-POLICY_LANES = (*LANES, PODMAN_FIRST)
+PODMAN_SHARED = "container-userns-or-shared-disposable"
+POLICY_LANES = (*LANES, SHARED, PODMAN_FIRST, PODMAN_SHARED)
 
 
 def file_digest(path):
@@ -190,26 +194,95 @@ def vm_tests(profile, slot, archive, bindings, groups, timeout):
         guest.destroy()
 
 
+def shared_baseline(host, enrollment):
+    config = json.loads((host / "host.json").read_text())
+    journal = json.loads((host / "journal.json").read_text())
+    launcher = json.loads((host / "launcher-selection.json").read_text())
+    identity = {key: config[key] for key in ("host_id", "hub_id")}
+    if identity != {key: enrollment[key] for key in identity} or journal["hub_id"] != identity["hub_id"]:
+        raise ValueError("shared disposable host does not match its enrollment")
+    selected = journal["selected"]
+    if journal["pending"] or launcher["pending"] or not selected:
+        raise TimeoutError("shared disposable needs a confirmed Core and launcher baseline")
+    if (selected["host_id"] != identity["host_id"] or type(selected["generation"]) is not int
+            or selected["generation"] < 1
+            or not re.fullmatch(r"[0-9a-f]{64}", launcher["default"] or "")):
+        raise ValueError("shared disposable baseline has an invalid selection")
+    return {**identity, "release": selected["release_id"], "generation": selected["generation"],
+            "launcher": launcher["default"]}
+
+
+def shared_tests(profile, source, target, bindings, groups, timeout):
+    enrollment = profile.get("shared_disposable")
+    if (not isinstance(enrollment, dict) or set(enrollment) != {"host", "host_id", "hub_id"}
+            or not all(isinstance(value, str) and value for value in enrollment.values())
+            or not Path(enrollment["host"]).is_absolute() or os.geteuid() == 0):
+        raise ValueError("shared disposable requires an enrolled host and unprivileged runner")
+    host = Path(enrollment["host"]).resolve(strict=True)
+    if host.stat().st_uid != os.geteuid() or host.stat().st_mode & 0o077:
+        raise ValueError("shared disposable enrollment requires a private host directory")
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    lock = os.open(host / "maintenance.lock", flags, 0o600)
+    started = time.monotonic()
+    deadline = started + timeout
+    try:
+        announced = False
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not announced:
+                    print("Waiting for the shared disposable reservation", flush=True)
+                    announced = True
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("shared disposable reservation is occupied") from None
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+        waited_ms = int((time.monotonic() - started) * 1000)
+        baseline = shared_baseline(host, enrollment)
+        print(f"Reserved shared disposable {baseline['host_id']} after {waited_ms} ms", flush=True)
+        # Use the same offline namespace as native checks. Keep host state,
+        # signing keys, the selected dataset and service sockets outside it.
+        sandbox = cargo_namespace(source, target, source_path=SOURCE, target_path=TARGET, writable_target=False)
+
+        def run(argv, **kwargs):
+            limit = min(kwargs.pop("timeout", timeout), deadline - time.monotonic())
+            if limit <= 0:
+                raise TimeoutError("shared disposable check exceeded its deadline")
+            return subprocess.run([*sandbox, "--setenv", "CARGO_MANIFEST_DIR", SOURCE, "--setenv",
+                                   "CARGO_TARGET_DIR", "/tmp/release-fixture-target", "--", *argv],
+                                  timeout=limit, **kwargs)
+
+        verify_runtime(run, bindings, timeout)
+        run_groups(run, groups, timeout)
+        if shared_baseline(host, enrollment) != baseline:
+            raise ValueError("shared disposable baseline changed during the release check")
+        return {**baseline, "waited_ms": waited_ms}
+    finally:
+        os.close(lock)
+
+
 def run_nested_checks(profile, groups, slot, archive, bindings, timeout):
-    preferred = groups[PODMAN_FIRST]
     required = groups["container-userns"]
-    podman_image = None
-    fallback = None
+    preferred = groups[PODMAN_FIRST] + groups[PODMAN_SHARED]
+    receipt = {}
     if required or preferred:
         try:
-            podman_image = nested_container_tests(profile, archive, bindings, required + preferred, timeout)
+            receipt["podman_image"] = nested_container_tests(profile, archive, bindings, required + preferred, timeout)
         except PodmanUnavailable as error:
             if required:
                 raise
-            fallback = {"from": "container-userns", "reason": error.reason}
-            print(f"Podman preflight unavailable ({error.reason}); running the reviewed checks in the VM",
-                  flush=True)
-            groups["vm"].extend(preferred)
+            for policy, runtime, key in (
+                    (PODMAN_FIRST, "vm", "vm_fallback"), (PODMAN_SHARED, SHARED, "shared_disposable_fallback")):
+                if groups[policy]:
+                    receipt[key] = {"from":"container-userns", "reason":error.reason}
+                    print(f"Podman preflight unavailable ({error.reason}); waiting for {runtime} checks", flush=True)
+                    groups[runtime].extend(groups[policy])
         else:
             groups["container-userns"].extend(preferred)
     if groups["vm"]:
         vm_tests(profile, slot, archive, bindings, groups["vm"], timeout)
-    return podman_image, fallback
+    return receipt
 
 
 def check_release(profile, operation, commit, cargo_args):
@@ -260,7 +333,7 @@ def check_release(profile, operation, commit, cargo_args):
         if not any(groups.values()):
             raise ValueError("release checked no tests")
         archive = folder / "inputs.tar"
-        if any(groups[lane] for lane in POLICY_LANES if lane != "native"):
+        if any(groups[lane] for lane in POLICY_LANES if lane not in ("native", SHARED)):
             with tarfile.open(archive, "w") as pack:
                 pack.add(source, arcname="source")
                 for file,path in sorted(artifacts.items()):
@@ -273,20 +346,27 @@ def check_release(profile, operation, commit, cargo_args):
             docker_image = docker_tests(profile, archive, bindings, groups["docker"], timeout)
         identity = json.dumps([str(original), operation, commit]).encode()
         slot = "case-" + hashlib.sha256(identity).hexdigest()[:36]
-        podman_image, fallback = run_nested_checks(profile, groups, slot, archive, bindings, timeout)
-        actual_runtime = "vm" if fallback else "container-userns"
+        receipt = run_nested_checks(profile, groups, slot, archive, bindings, timeout)
+        if groups[SHARED]:
+            receipt["shared_disposable"] = shared_tests(profile, source, target, bindings, groups[SHARED], timeout)
+        preferred = {
+            PODMAN_FIRST: "vm" if "vm_fallback" in receipt else "container-userns",
+            PODMAN_SHARED: SHARED if "shared_disposable_fallback" in receipt else "container-userns",
+        }
         for harness in decisions.values():
             for test, lane in harness["tests"].items():
-                if lane == PODMAN_FIRST:
-                    harness["tests"][test] = actual_runtime
+                if lane in preferred:
+                    harness["tests"][test] = preferred[lane]
+        completed = {lane:sum(len(names) for _, names in groups[lane]) for lane in LANES}
+        if groups[SHARED]:
+            completed[SHARED] = sum(len(names) for _, names in groups[SHARED])
         tree = subprocess.check_output(["git", "rev-parse", commit + "^{tree}"], text=True).strip()
         return {"version":1, "commit":commit, "fixture_tree":tree, "compiler_runtime":"native-sandbox",
                 "compiler":compiler, "cargo_lock_sha256":hashlib.sha256(
                     subprocess.check_output(["git", "show", commit + ":Cargo.lock"])).hexdigest(),
-                "completed":{lane:sum(len(names) for _,names in groups[lane]) for lane in LANES},
+                "completed":completed,
                 "policy_sha256":hashlib.sha256(policy_bytes).hexdigest(), "binaries":bindings["files"],
-                "harnesses":decisions, "docker_image":docker_image, "podman_image":podman_image,
-                **({"vm_fallback":fallback} if fallback else {}),
+                "harnesses":decisions, "docker_image":docker_image, "podman_image":None, **receipt,
                 "container_userns_engine":"rootless-podman" if groups["container-userns"] else None,
                 "vm_image_sha256":profile["image_sha256"] if groups["vm"] else None}
 

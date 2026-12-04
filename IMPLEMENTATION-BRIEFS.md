@@ -525,6 +525,16 @@ The active [batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md) extend the singl
 
 **Stop point.** On a disposable fixture, queue two different digests. Verify the second cannot install while the first is being accepted and can proceed after release. Restart during that interval. Replay the first delivery and verify one installation. Exercise cancellation or an uncertain result and confirm that the installed digest is reconciled before the reservation transfers.
 
+#### Reserve shared disposable for host-level checks
+
+Use rootless Podman for ordinary case and batch tests. When reviewed checks require a persistent installation, an upgrade across launcher or dataset versions, or host services that the Podman slot cannot provide, queue that work for the enrolled shared disposable. Start with one shared slot for cases and batches. Queue competing requests and track their wait times before adding capacity. Reuse the exclusive reservation and bind it to the reviewed checks, exact candidate, target and starting release. Keep compatible work moving in separate Podman slots while a shared reservation is held.
+
+Qualify shared disposable as a release-check runtime before routing a Podman preflight limitation there. Record the actual runtime in the release receipt. A failing assertion remains a test failure. Keep QEMU available for checks that explicitly need a guest kernel or boot behavior unavailable on the shared host.
+
+Rehearse one ordinary Podman case alongside two host-level requests. Prove that the second host-level request waits, a restart retains the first reservation, and the released host is verified against its expected baseline before reuse. Retain the candidate, starting release, checks and cleanup receipts with the case.
+
+**Release-check qualification.** A pinned smoke harness ran against the enrolled shared host reservation with its serving selection intact. The current four nested Bubblewrap harnesses require Podman on this host. A reviewed host-compatible harness can select the shared lane directly or on Podman preflight unavailability. The existing installed upgrade and acceptance path still checks the shared service through the signed receiver.
+
 #### P3-07D.1 Assign an isolated disposable to each case
 
 > Once the first batch rollout works, let two cases deploy and test their changes at the same time. Give each case its own disposable environment automatically, keep it through Test Acceptor, and reset it for the next case once the result is settled.

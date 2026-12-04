@@ -1,10 +1,13 @@
 """Exercise a fresh release compile, exact binary references and complete classification."""
 from contextlib import chdir
+import fcntl
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -17,15 +20,22 @@ release.cargo_namespace = cargo_namespace
 
 
 class ReleaseRuntimeTests(unittest.TestCase):
-    def test_native_candidate_binds_its_binary_and_leaves_no_unused_vm_dependency(self):
+    def candidate(self, shared):
         with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder) / "candidate"
+            base = Path(folder)
+            source = base / "candidate"
+            runtime = release.PODMAN_SHARED if shared else "native"
+            profile = {}
+            if shared:
+                host = base / "shared-host"
+                self.shared_host(host)
+                profile["shared_disposable"] = {"host":str(host), "host_id":"shared-host", "hub_id":"shared-hub"}
             (source / "src").mkdir(parents=True)
             (source / "tests").mkdir()
             (source / "Cargo.toml").write_text('[package]\nname="fixture"\nversion="1.0.0"\nedition="2021"\n')
             (source / "src/main.rs").write_text('fn main() { println!("candidate") }\n#[test] fn unit() {}\n')
             policy = {"version":1, "targets":{"bin:fixture":{"default":"native"},
-                                              "test:behavior":{"tests":{"actual_binary":"native"}}}}
+                                              "test:behavior":{"tests":{"actual_binary":runtime}}}}
             (source / release.POLICY).write_text(json.dumps(policy))
             (source / "tests/behavior.rs").write_text("""
                 #[test] fn actual_binary() {
@@ -41,14 +51,35 @@ class ReleaseRuntimeTests(unittest.TestCase):
                 subprocess.run(["git","-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
                                 "-c","commit.gpgsign=false","commit","-qm","native release fixture"], check=True)
                 commit = subprocess.check_output(["git","rev-parse","HEAD"], text=True).strip()
-                from unittest.mock import patch
-                with patch.dict("os.environ", {"ASCIN_TOKEN":"controller-only"}):
-                    proof = release.check_release({}, "fixture", commit, ["test","--locked"])
+                with patch.dict("os.environ", {"ASCIN_TOKEN":"controller-only"}), \
+                     patch.object(release, "PodmanUnavailable", podman.PodmanUnavailable, create=True), \
+                     patch.object(release, "nested_container_tests", podman.nested_container_tests, create=True):
+                    proof = release.check_release(profile, "fixture", commit, ["test","--locked"])
             self.assertEqual(proof["commit"], commit)
-            self.assertEqual(proof["completed"], {"native":2,"docker":0,"container-userns":0,"vm":0})
+            expected = {"native":2,"docker":0,"container-userns":0,"vm":0}
+            if shared:
+                expected.update({"native":1, "shared-disposable":1})
+                self.assertEqual(proof["shared_disposable"]["release"], "baseline")
+                self.assertEqual(proof["shared_disposable_fallback"]["reason"], "image-not-enrolled")
+            self.assertEqual(proof["completed"], expected)
             self.assertEqual(len(proof["binaries"]["target/debug/fixture"]), 64)
             self.assertIsNone(proof["vm_image_sha256"])
             self.assertIsNone(proof["docker_image"])
+
+    def test_native_candidate_binds_its_binary_and_leaves_no_unused_vm_dependency(self):
+        self.candidate(shared=False)
+
+    def test_same_pinned_harness_runs_on_shared_disposable_without_podman(self):
+        self.candidate(shared=True)
+
+    @staticmethod
+    def shared_host(host):
+        host.mkdir(mode=0o700, exist_ok=True)
+        config = {"host_id":"shared-host", "hub_id":"shared-hub"}
+        (host/"host.json").write_text(json.dumps(config))
+        (host/"journal.json").write_text(json.dumps({"hub_id":"shared-hub", "pending":None,
+            "selected":{"host_id":"shared-host", "release_id":"baseline", "generation":7}}))
+        (host/"launcher-selection.json").write_text(json.dumps({"pending":None, "default":"a"*64}))
 
     def nested_checks(self, groups, error=None):
         with patch.object(release, "PodmanUnavailable", podman.PodmanUnavailable, create=True), \
@@ -72,9 +103,8 @@ class ReleaseRuntimeTests(unittest.TestCase):
     def test_preferred_nested_checks_use_podman_first(self):
         groups = self.groups()
         preferred = list(groups[release.PODMAN_FIRST])
-        (image, fallback), container, vm = self.nested_checks(groups)
-        self.assertEqual(image, "sha256:image")
-        self.assertIsNone(fallback)
+        receipt, container, vm = self.nested_checks(groups)
+        self.assertEqual(receipt, {"podman_image":"sha256:image"})
         self.assertEqual(container.call_args.args[3], preferred)
         self.assertEqual(groups["container-userns"], preferred)
         self.assertEqual(groups["vm"], [])
@@ -83,10 +113,9 @@ class ReleaseRuntimeTests(unittest.TestCase):
     def test_only_typed_preflight_unavailability_selects_vm(self):
         groups = self.groups(vm=True)
         expected = groups["vm"] + groups[release.PODMAN_FIRST]
-        (image, fallback), container, vm = self.nested_checks(
+        receipt, container, vm = self.nested_checks(
             groups, podman.PodmanUnavailable("nested-userns-unavailable"))
-        self.assertIsNone(image)
-        self.assertEqual(fallback, {"from":"container-userns", "reason":"nested-userns-unavailable"})
+        self.assertEqual(receipt, {"vm_fallback":{"from":"container-userns", "reason":"nested-userns-unavailable"}})
         self.assertEqual(groups["container-userns"], [])
         self.assertEqual(vm.call_args.args[4], expected)
 
@@ -111,7 +140,7 @@ class ReleaseRuntimeTests(unittest.TestCase):
     def test_existing_vm_lane_does_not_require_podman(self):
         groups = self.groups(preferred=False, vm=True)
         result, container, vm = self.nested_checks(groups)
-        self.assertEqual(result, (None, None))
+        self.assertEqual(result, {})
         container.assert_not_called()
         vm.assert_called_once()
 
@@ -119,6 +148,41 @@ class ReleaseRuntimeTests(unittest.TestCase):
         self.assertEqual(release.classify("test:fixture", ["nested", "strict"], {
             "default":release.PODMAN_FIRST, "tests":{"strict":"container-userns"}}),
             {"nested":release.PODMAN_FIRST, "strict":"container-userns"})
+
+    def test_shared_preference_never_starts_a_vm(self):
+        groups = self.groups(preferred=False)
+        groups[release.PODMAN_SHARED] = [("target/fixture", ["check"])]
+        result, _, vm = self.nested_checks(groups, podman.PodmanUnavailable("engine-unavailable"))
+        self.assertEqual(groups[release.SHARED], groups[release.PODMAN_SHARED])
+        self.assertEqual(result, {"shared_disposable_fallback":{
+            "from":"container-userns", "reason":"engine-unavailable"}})
+        vm.assert_not_called()
+
+    def test_actual_shared_check_waits_for_the_single_host_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            host = Path(folder)
+            self.shared_host(host)
+            profile = {"shared_disposable":{"host":str(host), "host_id":"shared-host", "hub_id":"shared-hub"}}
+            with (host/"maintenance.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                started = time.monotonic()
+
+                def release_first():
+                    time.sleep(.2)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+                thread = threading.Thread(target=release_first)
+                thread.start()
+                with patch.object(release, "verify_runtime") as verify, patch.object(release, "run_groups") as run, \
+                     patch.object(release, "cargo_namespace", return_value=["sandbox"]):
+                    receipt = release.shared_tests(profile, host, host, {}, [("fixture", ["check"])], 4)
+                thread.join()
+                self.assertGreaterEqual(time.monotonic() - started, .2)
+                self.assertGreaterEqual(receipt["waited_ms"], 150)
+                self.assertEqual(receipt["release"], "baseline")
+                verify.assert_called_once()
+                run.assert_called_once()
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_discovery_and_policy_must_agree(self):
         with self.assertRaisesRegex(ValueError, "unclassified"):
