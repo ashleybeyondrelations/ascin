@@ -418,7 +418,9 @@ def enroll_thread_relay(url, keys, put, register, participant, enrollment_schema
     put(f"/connectors/{thread.RECEIVER}/operations/{thread.TOOL}", {
         "description":"Post the opted-in owner scope question in the originating app thread",
         "input_schema":thread_notice_schema(enrollment_schema, desktop=True),
-        "output_schema":object_schema({key:{"type":"string"} for key in ("thread", "notice", "follow_up")})})
+        "output_schema":object_schema({
+            **{key:{"type":"string"} for key in ("thread", "notice", "follow_up", "queue_id", "delivery", "diagnostic")},
+            "processing":{"type":"string"}}, ["thread", "notice"])})
     role = "thread-delivery.v1"
     register({"kind":"scoped-role", "id":role, "definition":{
         "name":"Thread delivery", "purpose":"Deliver Flow owner scope notices.",

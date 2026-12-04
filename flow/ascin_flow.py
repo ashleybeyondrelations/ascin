@@ -17,9 +17,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import handoff_rehearsal as rehearsal
 import installed_checks as installed
+import regression_selection as regression
 import migration_package as migrations
 import originating_thread as thread
 import route_overrides as routes
+import notice_delivery
 
 
 SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
@@ -181,7 +183,7 @@ def recovery_for(history, mediator):
 
 
 SCOPE_CHANGE_ACTION = "scope_change"
-SCOPE_FIELDS = ("revised_criteria", "outstanding_checks")
+SCOPE_FIELDS = ("revised_criteria", "outstanding_checks", "regression_replacement")
 SCOPE_CHOICES = ("approve", "request_revision", "cancel")
 ROUTING_FIELDS = {
     "next_stage": {"type": "string"},
@@ -193,7 +195,8 @@ ROUTING_FIELDS = {
 ROUTING_OPTIONS = {
     "work_kind": {"enum": ["correction", "verify_unchanged", "coverage_only"]},
     **{field: {"type": "array", "items": "non-blank strings up to 256 UTF-8 bytes",
-               "min_items": 1, "max_items": 4} for field in SCOPE_FIELDS},
+               "min_items": 1, "max_items": 4} for field in SCOPE_FIELDS if field != "regression_replacement"},
+    "regression_replacement": {"type":"object", "required":["previous","regression","baseline","reason"]},
 }
 
 
@@ -214,6 +217,8 @@ def routing_dispatch(spec, history, issue):
         "optional": ROUTING_OPTIONS,
         "case_state": {field: issue[field] for field in ("id", "digest", "stage", "position", "state", "parent")},
         "origin_stage": origin,
+        "active_regression": regression.selected(history),
+        "regression_replacement_candidates": regression.candidates(history),
         "allowed_destinations": destinations,
         "prerequisites": {
             "return_stage": "A direct return requires the retained candidate.",
@@ -273,7 +278,7 @@ def mediation_route(spec, history, result):
         limit = ROUTING_FIELDS[field]["max_bytes"]
         if field in proposal and not routing_text(proposal[field], limit):
             errors.append(f"{field}: enter non-blank text up to {limit} UTF-8 bytes")
-    for field in SCOPE_FIELDS:
+    for field in ("revised_criteria", "outstanding_checks"):
         values = proposal.get(field)
         if field in proposal and (not isinstance(values, list) or not 1 <= len(values) <= 4
                                   or not all(routing_text(value, 256) for value in values)):
@@ -305,6 +310,11 @@ def mediation_route(spec, history, result):
                     errors.append(f"evidence[{index}]: duplicate receipt")
                 else:
                     seen.add(ref)
+    if "regression_replacement" in proposal:
+        try:
+            regression.validate(proposal["regression_replacement"], regression.candidates(history), regression.selected(history))
+        except ValueError as error:
+            errors.append(str(error))
     if errors:
         raise ValueError("; ".join(errors[:24]))
     return {**proposal, "evidence": [{"id":ref, "tool":available[ref]} for ref in refs]}
@@ -455,6 +465,7 @@ class Flow:
             status["production_batches"] = batches
             if batches and batches[-1]["stage"] == "accepted":
                 status.update(stage="AcceptProduction", state="accepted")
+        status["owner_notice_deliveries"] = notice_delivery.describe(self.db, issue["id"])
         return status
 
     def start_issue(self, work):
@@ -686,11 +697,14 @@ class Flow:
         return False
 
     def publish_owner_notice(self):
+        notice_delivery.initialize(self.db)
         routes = {thread.TOPIC:(self.thread_job, self.thread_delivery),
                   thread.ALLOWANCE_TOPIC:(self.thread_job, self.thread_delivery),
                   thread.ACCEPTANCE_TOPIC:(self.acceptance_job, self.acceptance_delivery)}
         pending = self.db.execute(
             "SELECT * FROM originating_thread_outbox WHERE sent=0 "
+            "AND NOT EXISTS (SELECT 1 FROM owner_delivery_status d "
+            "WHERE d.packet=originating_thread_outbox.packet AND d.state='resolved-before-delivery') "
             "AND ((topic IN (?,?) AND job=?) OR (topic=? AND job=?)) ORDER BY attempts,rowid LIMIT 1",
             (thread.TOPIC, thread.ALLOWANCE_TOPIC, self.thread_job if self.thread_delivery else None,
              thread.ACCEPTANCE_TOPIC, self.acceptance_job if self.acceptance_delivery else None)).fetchone()
@@ -1078,6 +1092,7 @@ class Flow:
 
     def tick(self):
         if self.thread_delivery or self.acceptance_delivery:
+            notice_delivery.tick(self)
             self.publish_owner_notice()
         owns_disposable=self.definition.get("batch_placement") and self.disposable_owner()
         if not owns_disposable and not self.definition.get("handoff_rehearsal") and (self.definition.get("batch_placement")
@@ -1168,6 +1183,7 @@ class Flow:
         stage=issue["stage"]
         node=spec["steps"][stage]
         checks_enabled = spec.get("installed_checks") is True
+        batch_plans = checks_enabled and spec.get("batch_acceptance_plans") and spec.get("batch_placement")
         managed_migration = checks_enabled and spec.get("migration_packages") and not spec.get("rehearsal_case")
         scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE and not checks_enabled
         mediator = spec.get("mediate")
@@ -1184,6 +1200,14 @@ class Flow:
         ident="occ-"+digest([issue["id"],issue["position"]])[:36]
         current = self.db.execute("SELECT result FROM steps WHERE issue=? AND position=?",
                                   (issue["id"], issue["position"])).fetchone()
+        if issue["state"] == "waiting":
+            # Waiting owner gates have a settled receipt and no dispatch to observe cancellation.
+            waiting_id = json.loads(current["result"])["id"] if current and current["result"] else issue["parent"]
+            if waiting_id and self.core.call("GET", "/occurrences/" + waiting_id).get("case_cancelled"):
+                with self.db:
+                    self.db.execute("UPDATE issues SET state='cancelled',detail=? WHERE id=?",
+                                    ("Case cancelled by the owner", issue["id"]))
+                return
         if current and current["result"]:
             pending = json.loads(current["result"])
             if pending.get("scope_change_gate"):
@@ -1193,6 +1217,10 @@ class Flow:
             "SELECT result FROM steps WHERE issue=? AND position<? AND result IS NOT NULL ORDER BY position",
             (issue["id"], issue["position"]))]
         previous = history[-1] if history else {}
+        waiting = next((entry for entry in reversed(history) if entry["stage"] != mediator), {})
+        batch_gap = (batch_plans and stage == mediator and waiting.get("stage") == "Tester"
+                     and waiting["report"]["outcome"] == "mediate"
+                     and any(entry.get("installed_baseline") for entry in history))
         revision = None
         if stage == mediator:
             last_proposal = next((entry for entry in reversed(history) if not entry.get("mediation_route_error")), {})
@@ -1331,7 +1359,10 @@ class Flow:
                         " To change the route, call case.route.v1 before case.report.v1 using routing_contract."
                         " Propose only remaining steps against its current revision. Completed and admitted steps"
                         " are immutable. Keep routing fields out of report prose. Scope changes require Mediator"
-                        " and the owner decision. Each receiving role gets its own work and receipt references.")
+                        " and the owner decision. Each receiving role gets its own work and receipt references. "
+                        "For a corrected regression, use regression_replacement with exact previous and replacement artifact "
+                        "references, baseline receipt and reason from regression_replacement_candidates. The replacement "
+                        "must fail on the same pinned base in one Tester assignment; owner approval binds the exact proposal.")
             routing = history[-1].get("mediation_route") if history else None
             if routing and not routing.get("route_override") and routing["next_stage"] == stage:
                 context["mediation_route"] = routing
@@ -1386,16 +1417,31 @@ class Flow:
                         failed = latest.get(migration_stage)
                         if failed and failed["report"]["outcome"] == "failed":
                             evidence[failed["id"]] = {"id":failed["id"],"tool":f"maintenance.{tool}-migration.v1"}
-                if (stage == mediator and spec.get("batch_acceptance_plans") and spec.get("batch_placement")
-                        and history and history[-1]["stage"] == "Tester"
-                        and any(entry.get("installed_baseline") for entry in history)):
+                tester_plan = batch_plans and stage == "Tester" and "batch_acceptance" not in context
+                if tester_plan:
                     context["instruction"] += (
-                        ' When source regression work can proceed but installed proof belongs on the combined build, '
-                        'report passed with JSON {"batch_acceptance":{"criterion":"required behavior",'
-                        '"reason":"why the combined disposable build is required","assertions":["assertion-id"]}}. '
-                        'Criterion and reason each allow 768 UTF-8 bytes. Use one to eight distinct lowercase assertion '
-                        'IDs. Keep every required assertion open until Batch Test Acceptor. '
-                        'Use this only within the existing case scope and authority.')
+                        " When the failing baseline is saved, source work can proceed and installed proof belongs"
+                        " on the combined build, author the complete plan in your first report. Flow carries the"
+                        " plan and the saved failing baseline and active approved regression by reference directly to Coder."
+                        " For this plan, report mediate only if you cannot determine a specific criterion or assertion"
+                        " from the issue and available evidence. Describe that gap and preserve the baseline and"
+                        " regression.")
+                if batch_gap:
+                    context["instruction"] += (
+                        " Resolve the specific criterion or assertion Tester could not determine. Keep the"
+                        " supported assertions in order. Flow carries the saved failing baseline and active approved"
+                        " regression by reference. Flow follows the pinned return to Tester.")
+                if tester_plan or batch_gap:
+                    context["instruction"] += (
+                        " For the complete plan, call case.report.v1 with outcome set to passed. Set detail to a"
+                        " JSON string encoding an object whose sole top-level key is batch_acceptance. Include"
+                        " exactly criterion, reason, and assertions inside it. Criterion and reason must be non-blank"
+                        " text of at most 768 UTF-8 bytes each. Include one to eight distinct assertion IDs matching"
+                        " [a-z][a-z0-9-]{0,39}. In evidence, cite only successful receipts from the current assignment."
+                        " To cite earlier evidence, open the saved receipt with receipt.inspect.v1 and cite the"
+                        " inspection receipt. Submit exceptional routing proposals separately using case.route.v1"
+                        " when the assignment provides routing_contract. Keep all required assertions open until"
+                        " Batch Test Acceptor.")
                 if spec.get("rehearsal_case") and stage == "Tester":
                     context["required_fixture_recipe"] = rehearsal.RECIPE
                     context["instruction"] += " Use required_fixture_recipe for this disposable rehearsal."
@@ -1645,7 +1691,8 @@ class Flow:
         if checks_enabled and (tester_mediates or (
                 outcome == "passed" and stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor"))):
             try:
-                self.settle_installed_stage(stage, history, result, issue=issue["id"])
+                self.settle_installed_stage(stage, history, result, issue=issue["id"],
+                                            tester_batch_plan=batch_plans and node.get("passed") == "Coder")
             except installed.HandoffError as error:
                 handoff_role = self.installed_handoff_recovery(stage, history, result, error, mediator)
                 result["handoff_failure"] = str(error)
@@ -1684,6 +1731,8 @@ class Flow:
                 tester = result.get("installed_tester") or {}
                 if tester.get("batch_acceptance") or tester.get("recipe"):
                     required.discard("artifact.put.v1")  # A saved regression and recipe or plan can be reused.
+            if checks_enabled and stage in ("Coder", "Repair") and result.get("installed_patch") in regression.retained_patches(history, result):
+                required.discard("artifact.put.v1")  # Exact scoped read reuses the retained patch receipt.
             if missing := sorted(required - present):
                 reason = "required evidence missing from " + stage + ": " + ", ".join(missing)
                 if spec.get("mediate_halts") and mediator and stage != mediator:
@@ -1767,9 +1816,8 @@ class Flow:
                     raise ValueError("proposal: submit the revised routing request or ask for clarification")
                 batch_plan = installed.batch_plan(result["report"]["detail"]) if spec.get("batch_acceptance_plans") else None
                 if batch_plan is not None:
-                    if (not spec.get("batch_placement") or successor != "Tester" or plan or registered_route
-                            or not any(entry.get("installed_baseline") for entry in history)):
-                        raise ValueError("A batch acceptance plan needs a batched route and Tester's saved baseline.")
+                    if not batch_gap or successor != "Tester" or plan or registered_route:
+                        raise ValueError("A Mediator batch acceptance plan needs Tester's unresolved gap and saved baseline.")
                     result["batch_acceptance"] = {"mediator":installed.receipt(result),"plan":batch_plan}
             except ValueError as error:
                 result["mediation_route_error"] = str(error)
@@ -1796,6 +1844,8 @@ class Flow:
                 instructions = json.loads(body["instructions"]) if "instructions" in body else {}
                 contract = body.get("handoff_overflow", instructions).get("routing_contract")
                 ordered_plan = routes.proposal(self.db, issue, result, contract)
+                if ordered_plan and "regression_replacement" in ordered_plan:
+                    regression.validate(ordered_plan["regression_replacement"], regression.candidates(history), regression.selected(history))
             except ValueError as error:
                 result["mediation_route_error"] = str(error)
                 result["handoff_failure"] = str(error)
@@ -1916,7 +1966,7 @@ class Flow:
         batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
         if batch:
             context["batch_acceptance"] = batch
-            report = batch["mediator"]["report"]
+            report = installed.batch_plan_author(batch)["report"]
             evidence[report] = {"id":report,"tool":"case.report.v1"}
         if stage == "Tester" and batch:
             context["instruction"] += (
@@ -1964,12 +2014,15 @@ class Flow:
                 " Keep the recipe within 8192 UTF-8 bytes. When replacing a recipe, retain the original regression and baseline"
                 " and export only the replacement recipe."
                 " For an originating-thread callback, assert delivery to the enrolled inbox, an authenticated answer"
-                " that resumes the same case, and any Test Acceptor notice required by the brief. If live evidence belongs"
-                " at Batch Test Acceptor, export the failing source regression and send Mediator the proposed assertions"
-                " in order. Use the reusable fixture actions. Keep credentials and destination IDs out of the recipe.")
-        original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
+                " that resumes the same case, and any Test Acceptor notice required by the brief."
+                " Use the reusable fixture actions. Keep credentials and destination IDs out of the recipe.")
+        original = regression.selected(history)
         if original:
             context["installed_baseline"] = original
+            evidence[original["regression"]["invocation"]] = {"id":original["regression"]["invocation"],"tool":"artifact.put.v1"}
+            evidence[original["baseline"]] = {"id":original["baseline"],"tool":"case.check.v1"}
+            for approval in original.get("approval_chain", []):
+                evidence[approval["report"]] = {"id":approval["report"],"tool":"case.report.v1"}
             report = original["tester"]["report"]
             evidence[report] = {"id":report,"tool":"case.report.v1"}
         if stage == "Tester":
@@ -1979,22 +2032,27 @@ class Flow:
                                    "retained_references_are_exports":False},
             }
             context["instruction"] += (
-                " Reuse the original baseline and regression in installed_baseline when present. "
+                " Reuse the active approved baseline and regression in installed_baseline when present. "
                 "Flow carries them forward automatically. In case.report.v1 evidence, list only "
                 "succeeded current-job receipts, including new artifacts or authorized reads of retained evidence.")
         if original and stage in ("Coder", "Repair"):
+            retained = next((r.get("installed_patch") or next(iter(r.get("installed_handoff_rejection", {}).get("retained_patches", [])), None)
+                             for r in reversed(history) if r.get("installed_patch") or r.get("installed_handoff_rejection", {}).get("retained_patches")), None)
+            if retained:
+                context["retained_candidate_patch"] = retained
+                evidence[retained["invocation"]] = {"id":retained["invocation"],"tool":"artifact.put.v1"}
             context["instruction"] += (
                 " Run case.check.v1 with regression set to the exact full installed_baseline.regression reference "
                 "and patch set to your exported patch; export the passing check and that patch. "
-                "A byte-identical re-export or supplemental regression does not replace the original receipt. "
-                "Reuse the retained patch when correcting a rejected handoff.")
+                "A byte-identical re-export or supplemental regression does not replace the active approved receipt. "
+                "Reuse the retained patch when correcting a rejected handoff; export a current artifact.read.v1 for its exact reference.")
         routing = context.get("mediation_route", {})
         correction = stage == "Tester" and routing.get("return_stage") == "Reviewer"
         if stage == "Reviewer" or correction:
             author = next(r for r in reversed(history) if r.get("installed_patch"))
             patch = author["installed_patch"]
             context["candidate_patch"] = patch
-            evidence[patch["invocation"]] = next(e for e in author["exports"] if e["id"] == patch["invocation"])
+            evidence[patch["invocation"]] = {"id":patch["invocation"],"tool":"artifact.put.v1"}
         if correction:
             context["instruction"] += (
                 " If this correction adds a supplemental regression, export it and its settled check on candidate_patch. "
@@ -2002,13 +2060,13 @@ class Flow:
         if stage == "Reviewer":
             context["installed_check_contract"] = installed.SCHEMA
             tester = next(r for r in reversed(history) if r.get("installed_tester"))
-            context["installed_tester"] = tester["installed_tester"]
+            context["installed_tester"] = {**tester["installed_tester"], "original": original}
             if len(history) >= 2 and history[-1]["stage"] == "Tester":
                 route = history[-2].get("mediation_route", {})
                 if route.get("next_stage") == "Tester" and route.get("return_stage") == stage:
                     context["instruction"] += (
                         " If Tester supplied a supplemental regression for this correction, rerun it against candidate_patch "
-                        "and export its check alongside the required original regression check.")
+                        "and export its check alongside the required active approved regression check.")
             if coverage := supplemental_coverage(history):
                 context["supplemental_coverage"] = coverage
                 context["instruction"] += " Rerun each exact regression in supplemental_coverage."
@@ -2022,14 +2080,14 @@ class Flow:
                 if context["installed_tester"]["batch_acceptance"].get("program_requirements") is not None:
                     context["instruction"] += " Review the declared operations and include program_requirements_sha256, the canonical JSON SHA256 of program_requirements, in approval."
                 context["instruction"] += (
-                    " Review the saved batch acceptance plan and the exact patch with the original regression. "
-                    "On pass, report JSON with batch_plan (the Mediator report ID), patch (the full artifact reference), "
+                    " Review the saved batch acceptance plan and the exact patch with the active approved regression. "
+                    "On pass, report JSON with batch_plan (the plan author's report ID), patch (the full artifact reference), "
                     "check (the passing check invocation) and reason. The installed behavioral check is still required "
                     "at Batch Test Acceptor before publication.")
             else:
                 context["instruction"] += (
                     " Read the installed recipe artifact from Tester and assess its scope and enrolled operations."
-                    " Use the original regression in installed_baseline and the exact candidate_patch."
+                    " Use the active approved regression in installed_baseline and the exact candidate_patch."
                     ' On pass, set detail to a JSON object with keys recipe_sha256, patch, check and reason.'
                     " Use the full patch artifact reference, the exported passing check invocation ID and a scope rationale."
                     " Preserve supplemental check receipts.")
@@ -2085,16 +2143,16 @@ class Flow:
                 "export the read. Compare the case, review, build, delivery and verification references and serving identity.")
             if observed["installed_checks"].get("batch_acceptance"):
                 context["instruction"] += (
-                    " The supplied plan requires live behavior evidence at Batch Test Acceptor. Judge the original "
+                    " The supplied plan requires live behavior evidence at Batch Test Acceptor. Judge the active approved "
                     "regression and serving-build verification for individual acceptance. Keep the batch obligation open.")
             else:
                 context["instruction"] += " Read the Tester recipe too, export its read and verify all observations."
 
     @staticmethod
-    def settle_installed_stage(stage, history, result, *, issue=None):
+    def settle_installed_stage(stage, history, result, *, issue=None, tester_batch_plan=False):
         if stage == "Tester":
             passed = result["report"]["outcome"] == "passed"
-            original = next((r["installed_baseline"] for r in history if r.get("installed_baseline")), None)
+            original = regression.selected(history)
             if original is None:
                 original = installed.baseline(result, required=passed)
                 if original is not None:
@@ -2116,24 +2174,34 @@ class Flow:
                     result["supplemental_coverage"] = coverage
                 previous = next((r["installed_tester"] for r in reversed(history) if r.get("installed_tester")), {})
                 batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
+                if tester_batch_plan:
+                    plan = installed.batch_plan(result["report"]["detail"], role="Tester")
+                    if plan is not None:
+                        if batch:
+                            raise installed.HandoffError("Tester", "Retain the existing batch acceptance plan.")
+                        if any(entry["tool"] == routes.TOOL for entry in result.get("exports", [])):
+                            raise installed.HandoffError("Tester", "Submit exceptional route proposals separately.")
+                        batch = {"tester":installed.receipt(result),"plan":plan}
+                        result["batch_acceptance"] = batch
                 if batch:
                     regressions = installed.regression_digests(original, [*history, result])
-                    prior_batch = previous.get("batch_acceptance") or {}
-                    saved = prior_batch.get("program") if prior_batch.get("mediator") == batch["mediator"] else None
+                    prior_batch = previous.get("batch_acceptance")
+                    if not prior_batch or installed.batch_plan_author(prior_batch) != installed.batch_plan_author(batch):
+                        prior_batch = {}
+                    saved = prior_batch.get("program")
                     program = installed.program_reference(result, regressions, saved)
                     if program:
                         batch = {**batch, "program":program}
-                    requirements = installed.tester_program_requirements(result,
-                        prior_batch.get("program_requirements") if prior_batch.get("mediator") == batch["mediator"] else None)
+                    requirements = installed.tester_program_requirements(result, prior_batch.get("program_requirements"))
                     if requirements is not None:
                         batch = {**batch, "program_requirements":requirements}
-                    if prior_batch.get("mediator") == batch["mediator"] and prior_batch.get("utility_requests"):
+                    if prior_batch.get("utility_requests"):
                         batch = {**batch, "utility_requests":prior_batch["utility_requests"]}
                     try:
                         detail = json.loads(result["report"]["detail"])
                     except (ValueError, TypeError):
                         detail = {}
-                    if prior_batch.get("mediator") == batch["mediator"] and prior_batch.get("disposable_registry"):
+                    if prior_batch.get("disposable_registry"):
                         batch = {**batch, "disposable_registry":prior_batch["disposable_registry"]}
                     if isinstance(detail, dict) and "disposable_registry" in detail:
                         batch = {**batch, "disposable_registry":installed.registry_checks(detail["disposable_registry"])}
@@ -2146,15 +2214,18 @@ class Flow:
                     **({"batch_acceptance":batch} if batch else {}),
                 }
         if stage in ("Coder", "Repair"):
-            original = next(r["installed_baseline"] for r in history if r.get("installed_baseline"))
+            original = regression.selected(history)
             patches = [e["result"] for e in installed.exported(result, "artifact.put.v1",
                        lambda e: installed.reference(e["result"]))]
+            patches += regression.retained_patches(history, result)
+            patches = list({p["invocation"]: p for p in patches}.values())
             checks = [{"check":entry["id"], **{field:(entry.get("result") or {}).get(field)
-                                               for field in ("passed","regression","patch")}}
+                                               for field in ("passed","regression","patch","base")}}
                       for entry in installed.exported(result, "case.check.v1", lambda _: True)]
             passed = [check for check in checks if check["passed"] is True and check["patch"] in patches]
             candidates = [patch for patch in patches if any(
-                check["patch"] == patch and check["regression"] == original["regression"] for check in passed)]
+                check["patch"] == patch and check["regression"] == original["regression"]
+                and check["base"] == original["base"] for check in passed)]
             if len(candidates) != 1:
                 if passed and not candidates:
                     kind = "wrong-regression-reference"
@@ -2176,7 +2247,7 @@ class Flow:
             result["installed_patch"] = candidates[0]
         if stage == "Reviewer":
             tester = next(r for r in reversed(history) if r.get("installed_tester"))
-            spec = tester["installed_tester"]
+            spec = {**tester["installed_tester"], "original": regression.selected(history)}
             recipe = spec["recipe"]
             if recipe:
                 tester = next(r for r in reversed(history) if any(

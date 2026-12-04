@@ -22,6 +22,8 @@ The callback walkthrough also exposed [failed deployment evidence custody](IMPLE
 
 ### Cases for the next batch
 
+**Current release and retry.** The owner cancelled `p3-08-8-2-mediator-batch-plan-schema` after its Tester-first patch, both approved regressions and historical evidence were retained. Integrate that patch with structured owner-approved regression replacement and [P3-08.3.2 queued owner callbacks](IMPLEMENTATION-BRIEFS.md#p3-0832-recover-owner-notices-after-a-desktop-writer-conflict) in one rollout. The corrected-regression fixture reaches individual acceptance, and the copied production and disposable registries pass schema 43 to 44 continuity checks. After rollout, retry the managed flow with this thread's signed callback opt-in. P3-08.6 repeated-blocker escalation remains a source-complete live checkpoint.
+
 1. [P3-08.3.1 token and time pause callbacks](IMPLEMENTATION-BRIEFS.md#p3-0831-deliver-callbacks-for-token-and-time-pauses). Flow admitted `p3-08-3-1-allowance-pause-callbacks` with the originating thread's signed opt-in. Use any real owner gate during the case to verify desktop callback delivery.
 2. [P3-08.6 repeated-blocker escalation](IMPLEMENTATION-BRIEFS.md#p3-086-escalate-repeated-blockers). Source correction is complete. The installed owner gate and once-only continuation are evidence checkpoints.
 
@@ -90,9 +92,10 @@ Batcher originally placed managed hints in a separate draft after flagging a pot
 
 ## Operational follow-ups
 
-- [ ] Update Mediator instructions for the batch acceptance plan, supporting receipts and separate route proposals. [P3-08.8.2](IMPLEMENTATION-BRIEFS.md#p3-0882-keep-mediator-batch-plans-within-the-report-schema)
+- [ ] Have Tester author the batch acceptance plan in its first report, using Mediator only when criteria remain unclear; apply the same schema validation to both paths. [P3-08.8.2](IMPLEMENTATION-BRIEFS.md#p3-0882-have-tester-author-batch-plans-with-mediator-fallback)
 
 - [ ] Deliver token and time pause notices to the registered owner interface and prove Continue and Cancel on both paths. [P3-08.3.1](IMPLEMENTATION-BRIEFS.md#p3-0831-deliver-callbacks-for-token-and-time-pauses)
+- [ ] Recover owner notices after a desktop writer conflict, including pending retries, uncertain sends and retained failed deliveries. [P3-08.3.2](IMPLEMENTATION-BRIEFS.md#p3-0832-recover-owner-notices-after-a-desktop-writer-conflict)
 - [ ] Add the Phase 4 utility to preview and delete retired Ascin sidebar and archived lanes, then reset role numbering for the cleaned project. [P4-09](DEPLOYMENT-PLAN.md#p4-09-clean-up-retired-ascin-lanes-and-restart-role-numbering)
 - [ ] Prove Provisioning can recover a locked desktop writer on an approved continuation. The readable-evidence retry waited on idle Coder_9 after a time extension. After a scoped archive and restore, the same assignment resumed and recorded new tool receipts. [P3-05A.2a](IMPLEMENTATION-BRIEFS.md#p3-05a2a-recover-a-locked-desktop-lane-on-continuation)
 - [ ] Rehearse one fresh worker resuming a settled assignment when the desktop writer remains locked and the relay cannot release it. Preserve the patch, check receipts and approved continuation. [P3-05A.2b](IMPLEMENTATION-BRIEFS.md#p3-05a2b-replace-a-locked-worker-after-a-settled-turn)

@@ -391,6 +391,89 @@ def _upgrade_allowance_notice(old: dict) -> dict:
     return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
 
 
+def _upgrade_regression_replacement(old: dict) -> dict:
+    definition = json.loads(old["definition"])
+    prior = {'type': 'object',
+     'properties': {'revision': {'type': 'integer', 'minimum': 0},
+                    'steps': {'type': 'array',
+                              'minItems': 1,
+                              'maxItems': 8,
+                              'items': {'type': 'object',
+                                        'properties': {'stage': {'type': 'string'},
+                                                       'work': {'type': 'string',
+                                                                'maxLength': 1024},
+                                                       'reason': {'type': 'string',
+                                                                  'maxLength': 512},
+                                                       'evidence': {'type': 'array',
+                                                                    'minItems': 1,
+                                                                    'maxItems': 16,
+                                                                    'items': {'type': 'string'}}},
+                                        'required': ['stage', 'work', 'reason', 'evidence'],
+                                        'additionalProperties': False}},
+                    'resume_stage': {'type': ['string', 'null']},
+                    'revised_criteria': {'type': 'array',
+                                         'minItems': 1,
+                                         'maxItems': 4,
+                                         'items': {'type': 'string', 'maxLength': 256}},
+                    'outstanding_checks': {'type': 'array',
+                                           'minItems': 1,
+                                           'maxItems': 4,
+                                           'items': {'type': 'string', 'maxLength': 256}}},
+     'required': ['revision', 'steps', 'resume_stage'],
+     'additionalProperties': False}
+    if definition.get("protocol") != "tool-revision.v1" or definition.get("input_schema") != prior:
+        return old
+    definition["input_schema"] = {'type': 'object',
+     'properties': {'revision': {'type': 'integer', 'minimum': 0},
+                    'steps': {'type': 'array',
+                              'minItems': 1,
+                              'maxItems': 8,
+                              'items': {'type': 'object',
+                                        'properties': {'stage': {'type': 'string'},
+                                                       'work': {'type': 'string',
+                                                                'maxLength': 1024},
+                                                       'reason': {'type': 'string',
+                                                                  'maxLength': 512},
+                                                       'evidence': {'type': 'array',
+                                                                    'minItems': 1,
+                                                                    'maxItems': 16,
+                                                                    'items': {'type': 'string'}}},
+                                        'required': ['stage', 'work', 'reason', 'evidence'],
+                                        'additionalProperties': False}},
+                    'resume_stage': {'type': ['string', 'null']},
+                    'revised_criteria': {'type': 'array',
+                                         'minItems': 1,
+                                         'maxItems': 4,
+                                         'items': {'type': 'string', 'maxLength': 256}},
+                    'outstanding_checks': {'type': 'array',
+                                           'minItems': 1,
+                                           'maxItems': 4,
+                                           'items': {'type': 'string', 'maxLength': 256}},
+                    'regression_replacement': {'type': 'object',
+                                               'properties': {'previous': {'type': 'object'},
+                                                              'regression': {'type': 'object'},
+                                                              'baseline': {'type': 'string'},
+                                                              'reason': {'type': 'string',
+                                                                         'maxLength': 768}},
+                                               'required': ['previous',
+                                                            'regression',
+                                                            'baseline',
+                                                            'reason'],
+                                               'additionalProperties': False}},
+     'required': ['revision', 'steps', 'resume_stage'],
+     'additionalProperties': False}
+    definition["input_schema"] = json.loads(json.dumps(definition["input_schema"], sort_keys=True))
+    return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
+
+
+def _upgrade_callback_queue_ack(old: dict) -> dict:
+    definition = json.loads(old["definition"])
+    if definition.get("protocol") != "receiver-json.v1" or definition.get("output_schema") != {'type': 'object', 'properties': {'follow_up': {'type': 'string'}, 'notice': {'type': 'string'}, 'thread': {'type': 'string'}}, 'required': ['thread', 'notice', 'follow_up'], 'additionalProperties': False}:
+        return old
+    definition["output_schema"] = {'type': 'object', 'properties': {'delivery': {'type': 'string'}, 'diagnostic': {'type': 'string'}, 'follow_up': {'type': 'string'}, 'notice': {'type': 'string'}, 'processing': {'type': 'string'}, 'queue_id': {'type': 'string'}, 'thread': {'type': 'string'}}, 'required': ['thread', 'notice'], 'additionalProperties': False}
+    return {**old, "definition":json.dumps(definition, ensure_ascii=False, separators=(",", ":"))}
+
+
 def _upgrade_managed_job_open(old: dict) -> dict:
     definition = json.loads(old["definition"])
     prior = {
@@ -498,6 +581,13 @@ def verify_continuity(before: dict, after: dict, patch: dict | None = None) -> N
                     and any(row["receiver"] == _OWNER_SCOPE_RECEIVERS[key[0]] and row["tool"] == key[0]
                             for row in before["records"]["receiver_operations"])):
                 old = _upgrade_allowance_notice(old)
+            if not patched_tool and category == "tools" and start < 44 <= end:
+                if key == ("case.route.v1",):
+                    old = _upgrade_regression_replacement(old)
+                elif key == ("flow.owner-scope-notice.v1",) and any(
+                        row["receiver"] == "flow-thread-relay" and row["tool"] == key[0]
+                        for row in before["records"]["receiver_operations"]):
+                    old = _upgrade_callback_queue_ack(old)
             if key not in new_rows:
                 raise ValueError(f"missing historical record in {category}: {key!r}")
             new = new_rows[key]

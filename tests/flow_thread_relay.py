@@ -98,6 +98,12 @@ def exercise(temp):
     subprocess.run(["openssl", "pkey", "-in", str(private), "-pubout", "-out", str(public)], check=True)
     server = AppServer()
     app = CodexApp(server.connect, server.email, server.thread)
+    # Queue fixture confirms the notice in history immediately.
+    def queue(text):
+        item = app.post(text)
+        return {"follow_up": "queue-" + item, "delivery": "queued"}
+    app.queue = queue
+    app.queued_post = lambda text: None
     post_db = temp / "relay.sqlite"
 
     def setup_relay():
@@ -160,7 +166,11 @@ def exercise(temp):
         relay.posts.close()
         relay = setup_relay()
         relay.receive(relay_rx)
-        assert relay_rx.report == {"notice":notice["notice"], "thread":server.thread, "follow_up":"item-1"}
+        assert relay_rx.report["notice"] == notice["notice"]
+        assert relay_rx.report["thread"] == server.thread
+        assert relay_rx.report["follow_up"] == "item-1"
+        assert relay_rx.report["queue_id"] == "queue-item-1"
+        assert relay_rx.report["delivery"] == "confirmed"
         [turn] = server.turns
         [item] = turn["items"]
         text = item["content"][0]["text"]

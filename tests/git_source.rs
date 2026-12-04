@@ -165,6 +165,10 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/route_override_handoffs.py",
         "tests/route_overrides.py",
         "tests/validated_scope_routing.py",
+        "tests/regression_replacement.py",
+        "tests/regression_replacement_migration.py",
+        "tests/owner_queue_recovery.py",
+        "tests/notice_delivery.py",
     ] {
         let status = Command::new("python3")
             .args(["-B", script])

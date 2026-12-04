@@ -47,7 +47,11 @@ def receipt(entry):
     return {"occurrence": entry["id"], "report": entry["report_id"]}
 
 
-def batch_plan(detail):
+def batch_plan_author(batch):
+    return batch["tester"] if "tester" in batch else batch["mediator"]
+
+
+def batch_plan(detail, *, role="Mediator"):
     """An installed test obligation, independent of provisioning its runner."""
     try:
         outer = json.loads(detail)
@@ -63,7 +67,7 @@ def batch_plan(detail):
             or not isinstance(plan["assertions"], list) or not 1 <= len(plan["assertions"]) <= 8
             or not all(isinstance(name, str) and re.fullmatch(STEP_ID, name) for name in plan["assertions"])
             or len(set(plan["assertions"])) != len(plan["assertions"])):
-        raise HandoffError("Mediator", "Record a criterion, reason and distinct batch assertion IDs.")
+        raise HandoffError(role, "Record a criterion, reason and distinct batch assertion IDs.")
     return plan
 
 
@@ -225,7 +229,8 @@ def reviewed(reviewer, original, tester, recipe, patch, batch=None):
         approval = json.loads(reviewer["report"]["detail"])
     except (TypeError, ValueError):
         approval = None
-    field, required = ("batch_plan", batch["mediator"]["report"]) if batch else ("recipe_sha256", recipe["sha256"])
+    field, required = (("batch_plan", batch_plan_author(batch)["report"]) if batch
+                       else ("recipe_sha256", recipe["sha256"]))
     program = batch.get("program") if batch else None
     requirements = batch.get("program_requirements") if batch else None
     requirements_digest = (hashlib.sha256(json.dumps(requirements, sort_keys=True, separators=(",", ":"),

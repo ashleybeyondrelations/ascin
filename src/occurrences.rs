@@ -181,7 +181,7 @@ fn scope_change_binding(occurrence: &Value) -> Option<Value> {
     let proposal: Value = registered.clone().or_else(|| serde_json::from_str(detail).ok())?;
     let fields = proposal.as_object()?;
     if (registered.is_none() && proposal["action"] != "scope_change")
-        || !(fields.contains_key("revised_criteria") || fields.contains_key("outstanding_checks"))
+        || !(fields.contains_key("revised_criteria") || fields.contains_key("outstanding_checks") || fields.contains_key("regression_replacement"))
     {
         return None;
     }
@@ -227,7 +227,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         return Ok(None);
     };
     let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
-    if !value["report_only_halt"].is_null() && db.query_row(
+    if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?1)",
         [value["origin_job"].as_str()], |row| row.get::<_, bool>(0),
     )? {
@@ -798,6 +798,7 @@ struct RouteProposal {
     resume_stage: Option<String>,
     revised_criteria: Option<Vec<String>>,
     outstanding_checks: Option<Vec<String>>,
+    regression_replacement: Option<Value>,
 }
 
 fn validate_route(proposal: &Value, contract: &Value, stage: &str) -> store::Result<()> {
@@ -849,6 +850,20 @@ fn validate_route(proposal: &Value, contract: &Value, stage: &str) -> store::Res
                 || body.resume_stage.as_deref()==Some(*target)) {
                 return Err(format!("steps[{index}].stage: preserve its independent review return").into());
             }
+        }
+    }
+    if let Some(replacement) = &body.regression_replacement {
+        if stage != contract["mediator_stage"].as_str().unwrap_or("") {
+            return Err("regression_replacement: Mediator must seek the owner decision".into());
+        }
+        let fields = replacement.as_object().ok_or("regression_replacement: expected object")?;
+        if fields.len()!=4 || !["previous","regression","baseline","reason"].iter().all(|k| fields.contains_key(*k))
+            || replacement["previous"] != contract["active_regression"]["regression"]
+            || replacement["previous"] == replacement["regression"]
+            || !replacement["reason"].as_str().is_some_and(|s| !s.trim().is_empty() && s.len()<=768)
+            || !contract["regression_replacement_candidates"].as_array().is_some_and(|choices| choices.iter().any(|c|
+                c["regression"]==replacement["regression"] && c["baseline"]==replacement["baseline"])) {
+            return Err("regression_replacement: select exact active test and Tester failing baseline from this case".into());
         }
     }
     for (field, values) in [("revised_criteria", &body.revised_criteria), ("outstanding_checks", &body.outstanding_checks)] {
@@ -981,6 +996,26 @@ mod route_action_tests {
         assert!(validate_route(&p,&contract(),"Tester").unwrap_err().to_string().contains("owner decision"));
     }
     #[test]
+    fn regression_replacement_requires_exact_current_contract_and_owner_gate() {
+        let mut c=contract();
+        c["active_regression"]=json!({"regression":{"invocation":"old"}});
+        c["regression_replacement_candidates"]=json!([{"regression":{"invocation":"new"},"baseline":"failed-check"}]);
+        let mut p=plan();
+        p["regression_replacement"]=json!({"previous":{"invocation":"old"},"regression":{"invocation":"new"},
+            "baseline":"failed-check","reason":"Correct invalid assertion."});
+        assert!(validate_route(&p,&c,"Mediator").is_ok());
+        assert!(validate_route(&p,&c,"Tester").is_err());
+        let occurrence=json!({"role":MEDIATOR_ROLE,"id":"assignment","issue":"case","definition":"pin",
+            "report_id":"report","report":{"outcome":"passed","detail":"Completed work."},
+            "exports":[{"tool":"case.route.v1","result":{"proposal":p}}]});
+        assert!(scope_change_binding(&occurrence).is_some());
+        p["regression_replacement"]["previous"]=json!({"invocation":"stale"});
+        assert!(validate_route(&p,&c,"Mediator").is_err());
+        p["regression_replacement"]["previous"]=json!({"invocation":"old"});
+        p["regression_replacement"]["baseline"]=json!("foreign-check");
+        assert!(validate_route(&p,&c,"Mediator").is_err());
+    }
+    #[test]
     fn registered_scope_binding_hashes_exact_unicode_proposal_not_report_prose() {
         let mut p=plan(); p["revised_criteria"]=json!(["Confirm café λ."]);
         let occurrence=json!({"role":MEDIATOR_ROLE,"id":"assignment","issue":"case","definition":"pin",
@@ -1026,6 +1061,7 @@ mod repeated_blocker_tests {
 
     fn settled(db: &Connection, case: &str, id: &str, role: &str, result: Value, recovery: Option<&str>) {
         let report = format!("{id}-report");
+        db.execute("INSERT OR IGNORE INTO calls(id,job,state) VALUES(?1,?2,'succeeded')", params![case, format!("job-{case}")]).unwrap();
         db.execute("INSERT INTO calls(id,job,state) VALUES(?1,'work','succeeded')", [id]).unwrap();
         db.execute("INSERT INTO calls(id,job,state,result) VALUES(?1,'work','succeeded',?2)",
                    params![report, result.to_string()]).unwrap();
@@ -1100,7 +1136,8 @@ mod repeated_blocker_tests {
                 definition TEXT,report TEXT,request TEXT,parent TEXT);
              CREATE TABLE continuations(parent TEXT,answer TEXT);
              CREATE TABLE assignments(invocation TEXT PRIMARY KEY,settings TEXT);
-             CREATE TABLE allowance_pauses(id TEXT PRIMARY KEY,assignment TEXT,snapshot TEXT);",
+             CREATE TABLE allowance_pauses(id TEXT PRIMARY KEY,assignment TEXT,snapshot TEXT);
+             CREATE TABLE cancelled_jobs(job TEXT PRIMARY KEY);",
         ).unwrap();
         for (case, prerequisite, correction, repair, gate) in [
             ("repeat", "stale-base", "refresh-pin", Some("passed"), true),
@@ -1122,6 +1159,12 @@ mod repeated_blocker_tests {
             let recorded = status(&db,&second).unwrap().unwrap();
             assert_eq!(recorded["awaiting_owner"],gate);
             assert_eq!(status(&db,&second).unwrap().unwrap(),recorded);
+            db.execute("INSERT INTO cancelled_jobs VALUES (?)", [format!("job-{case}")]).unwrap();
+            // A normal settled occurrence also exposes cancellation of its original job.
+            let cancelled = status(&db,&second).unwrap().unwrap();
+            assert_eq!(cancelled["case_cancelled"], true);
+            assert_eq!(cancelled["awaiting_owner"], false);
+            db.execute("DELETE FROM cancelled_jobs", []).unwrap();
             if gate {
                 assert_eq!(recorded["repeated_blocker"]["previous_report"],earlier);
                 assert!(recorded["scope_gate"].is_object());

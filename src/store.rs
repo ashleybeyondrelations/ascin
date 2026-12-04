@@ -45,7 +45,7 @@ pub struct Receipt {
     pub deployment_failure: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 43] = [
+const MIGRATIONS: [(&str, &str); 44] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -110,6 +110,7 @@ const MIGRATIONS: [(&str, &str); 43] = [
     ("owner-callback-notices.v41", include_str!("owner_callback_notices.sql")),
     ("occurrence-handoffs.v42", include_str!("occurrence_handoffs.sql")),
     ("allowance-pauses.v43", include_str!("allowance_pauses.sql")),
+    ("regression-replacements.v44", include_str!("regression_replacements.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -659,6 +660,26 @@ mod tests {
         assert_eq!(receipt(&db, "call")?.unwrap().state, "interrupted");
         assert!(claim(&mut db, false)?.is_none());
         assert!(initialize(&mut db, "another source").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn schema43_regression_contract_upgrade_passes_immutable_seed_check_and_keeps_calls() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        prepare(&mut db, "schema44-upgrade", false)?;
+        let stored: String = db.query_row("SELECT definition FROM tools WHERE id='case.route.v1'", [], |r| r.get(0))?;
+        let mut prior: serde_json::Value = serde_json::from_str(&stored)?;
+        prior["input_schema"]["properties"].as_object_mut().unwrap().remove("regression_replacement");
+        // Serialize as the historical Tool to preserve the immutable seed's exact representation.
+        let prior_tool: Tool = serde_json::from_value(prior)?;
+        db.execute("UPDATE tools SET definition=? WHERE id='case.route.v1'", [serde_json::to_string(&prior_tool)?])?;
+        db.execute("INSERT INTO calls(id,tool,state,input,result) VALUES('saved-route','case.route.v1','succeeded','{\"revision\":3}','{\"retained\":true}')", [])?;
+        db.pragma_update(None, "user_version", 43)?;
+        prepare(&mut db, "schema44-upgrade", false)?;
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))?, 44);
+        assert_eq!(db.query_row("SELECT definition FROM tools WHERE id='case.route.v1'", [], |r| r.get::<_,String>(0))?, stored);
+        assert_eq!(db.query_row("SELECT result FROM calls WHERE id='saved-route'", [], |r| r.get::<_,String>(0))?, "{\"retained\":true}");
+        prepare(&mut db, "schema44-upgrade", false)?;
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 """Case-owned ordered routes; Coordination remains the admission authority."""
 import json
+import regression_selection as regression
 
 TOOL = 'case.route.v1'
 
@@ -38,7 +39,8 @@ def contract(db, issue, spec, history, destinations, scope):
     return {'schema':'ascin.route-override.v1', 'tool':TOOL, 'revision':state['revision'],
             'case_state':{key:issue[key] for key in ('id','digest','stage','position','parent')},
             'allowed_stages':list(destinations), 'allowed_resume':resume,
-            'allowed_destinations':destinations, 'approved_scope':scope, 'mediator_stage':spec.get('mediate'),
+            'allowed_destinations':destinations, 'approved_scope':scope, 'active_regression':regression.selected(history),
+            'regression_replacement_candidates':regression.candidates(history), 'mediator_stage':spec.get('mediate'),
             'receipts':sorted({r['id'] for h in history for r in h.get('exports', [])} |
                               {h['report_id'] for h in history if h.get('report_id')}),
             'pending':[] if not active else [
@@ -72,8 +74,10 @@ def proposal(db, issue, result, contract):
     refs = set(contract['receipts'])
     if any(ref not in refs for s in plan['steps'] for ref in s['evidence']):
         raise ValueError('steps.evidence: receipt outside current case contract')
-    if any(field in plan for field in ('revised_criteria','outstanding_checks')) and issue['stage'] != contract.get('mediator_stage'):
+    if any(field in plan for field in ('revised_criteria','outstanding_checks','regression_replacement')) and issue['stage'] != contract.get('mediator_stage'):
         raise ValueError('scope: Mediator must obtain the owner decision')
+    if "regression_replacement" in plan:
+        regression.validate(plan["regression_replacement"], contract.get("regression_replacement_candidates", []), contract.get("active_regression"))
     # A direct return and every queued correction preserve the same pinned return gates.
     for index, step in enumerate(plan['steps']):
         required = [target for target in contract['allowed_destinations'][step['stage']] if target]

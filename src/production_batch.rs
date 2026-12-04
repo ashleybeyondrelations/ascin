@@ -2222,7 +2222,8 @@ pub(crate) fn decision_context(
         for reference in [ &member["publication"], &member["acceptance"], &member["verification"],
             &member["regression"]["invocation"], &member["recipe"]["invocation"],
             &member["probe_result"]["invocation"], &member["review_check"],
-            &member["batch_acceptance"]["mediator"]["report"], &member["batch_acceptance"]["program"]["invocation"] ] {
+            &member["batch_acceptance"]["tester"]["report"], &member["batch_acceptance"]["mediator"]["report"],
+            &member["batch_acceptance"]["program"]["invocation"] ] {
             if let Some(id) = reference.as_str() {
                 references.push(id.to_owned());
             }

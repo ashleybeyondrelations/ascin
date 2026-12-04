@@ -19,6 +19,7 @@ from zipfile import ZipFile
 from fresh_disposable import CapacityUnavailable, Pool, ResetPending
 import handoff_rehearsal as rehearsal
 import installed_checks as installed
+import regression_selection as regression
 import migration_package as migrations
 from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
 from native_release import ReleaseCheckFailed, invoke, prepare, reviewed_candidate, reviewed_schema, snapshot_input
@@ -1147,13 +1148,15 @@ class NativeTargets:
                 packet = instructions["installed_tester"]
                 if recipe is not None or packet["batch_acceptance"] != batch:
                     raise ValueError("review context differs from the requested batch acceptance plan")
-                mediator = self.occurrence(self.record(batch["mediator"]["report"], "case.report.v1"))
-                if (mediator.get("role") != "mediator.flow.v1" or mediator["issue"] != origin["issue"]
-                        or mediator["definition"] != origin["definition"]
-                        or mediator["state"] != "succeeded" or mediator["report"]["outcome"] != "passed"
-                        or installed.receipt(mediator) != batch["mediator"]
-                        or installed.batch_plan(mediator["report"]["detail"]) != batch["plan"]):
-                    raise ValueError("the batch acceptance plan must be authorized by this case's Mediator")
+                author_ref = installed.batch_plan_author(batch)
+                author_role = "tester.flow.v1" if "tester" in batch else "mediator.flow.v1"
+                author = self.occurrence(self.record(author_ref["report"], "case.report.v1"))
+                if (author.get("role") != author_role or author["issue"] != origin["issue"]
+                        or author["definition"] != origin["definition"]
+                        or author["state"] != "succeeded" or author["report"]["outcome"] != "passed"
+                        or installed.receipt(author) != author_ref
+                        or installed.batch_plan(author["report"]["detail"]) != batch["plan"]):
+                    raise ValueError("the batch acceptance plan must come from this case's settled plan author")
                 recipe_tester = self.occurrence(self.record(binding["tester"]["report"], "case.report.v1"))
             else:
                 recipe_tester = self.occurrence(self.record(recipe["invocation"], "artifact.put.v1"))
@@ -1161,12 +1164,21 @@ class NativeTargets:
         except (ValueError, KeyError, TypeError) as error:
             raise installed.HandoffError("Reviewer", "The test references need settled same-case evidence.") from error
         for tester, outcomes in ((recipe_tester, ("passed",)),
-                                 (original_tester, ("passed", "mediate", "blocked") if batch else ("passed",))):
+                                 (original_tester, ("passed", "mediate", "blocked") if batch or binding.get("original", {}).get("approval_chain") else ("passed",))):
             if (tester.get("role") != "tester.flow.v1" or tester["issue"] != origin["issue"]
                     or tester["definition"] != origin["definition"]
                     or tester["state"] != "succeeded" or (tester.get("report") or {}).get("outcome") not in outcomes):
                 raise installed.HandoffError("Tester", "Recipe and baseline must come from this case's settled Tester reports.")
         original = installed.baseline(original_tester)
+        saved_original = binding.get("original", original)
+        if saved_original.get("approval_chain"):
+            try:
+                original = regression.verify_selection(saved_original,
+                    lambda ident: self.core.call("GET", "/occurrences/" + identifier(ident)),
+                    lambda ident: self.occurrence(self.record(ident, "artifact.put.v1")),
+                    origin["issue"], origin["definition"])
+            except (ValueError, KeyError, TypeError) as error:
+                raise installed.HandoffError("Reviewer", "Regression replacement lacks its exact authenticated owner approval chain.") from error
         if not batch and installed.recipe_reference(recipe_tester, original) != recipe:
             raise installed.HandoffError("Reviewer", "The supplied recipe differs from this Tester's exported artifact.")
         reviewed, candidate = installed.reviewed(origin, original, recipe_tester, recipe, publication["patch"], batch)

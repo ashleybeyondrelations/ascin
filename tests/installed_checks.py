@@ -376,7 +376,10 @@ class InstalledChecks(unittest.TestCase):
     def test_tester_program_and_utility_request_survive_individual_acceptance(self):
         self.exercise_deferred_program(authored=True)
 
-    def exercise_deferred_program(self, *, authored):
+    def test_tester_first_plan_reaches_receiver_and_individual_acceptance(self):
+        self.exercise_deferred_program(authored=False, direct=True)
+
+    def exercise_deferred_program(self, *, authored, direct=False):
         original = self.occurrence
         plan = {"criterion":"The originating thread receives a confirmed notice.",
                 "reason":"The reviewed Flow runtime is installed during batch delivery.",
@@ -406,7 +409,11 @@ class InstalledChecks(unittest.TestCase):
                 if first_tester:
                     first_tester = False
                     result["exports"] = [e for e in result["exports"] if e["id"] != self.recipe["invocation"]]
-                    result["report"].update(outcome="mediate", detail="The installed operation is unavailable.")
+                    if direct:
+                        result["report"].update(outcome="passed", detail=encode({"batch_acceptance":plan}))
+                        mediator_report = result["report_id"]
+                    else:
+                        result["report"].update(outcome="mediate", detail="The installed operation is unavailable.")
                 else:
                     self.assertEqual(context["batch_acceptance"]["plan"], plan)
                     self.assertEqual(context["installed_baseline"]["regression"], self.regression)

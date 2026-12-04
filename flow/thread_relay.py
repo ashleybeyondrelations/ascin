@@ -65,7 +65,7 @@ class CodexRPC:
                 raise AppError("Codex app-server disconnected")
             if reply.get("id") == self.number and "method" not in reply:
                 if "error" in reply:
-                    raise AppError(f"Codex rejected {method}")
+                    raise AppError(f"Codex rejected {method}: {reply["error"]}")
                 return reply["result"]
             if "id" in reply and "method" in reply:
                 self.send({"id": reply["id"], "error": {"code": -32601, "message": "Relay only"}})
@@ -226,6 +226,25 @@ class CodexQueue(CodexApp):
         self.binary = binary
         self.socket = socket
 
+    def queued_post(self, text):
+        with self.connect() as rpc:
+            self.check_account(rpc)
+            cursor = None
+            while True:
+                result = rpc.call("thread/queue/list", threadId=self.thread_id, cursor=cursor)
+                for item in result["data"]:
+                    if len(item["input"]) == 1 and item["input"][0].get("type") == "text" and item["input"][0].get("text") == text:
+                        return item["id"]
+                cursor = result.get("nextCursor")
+                if not cursor:
+                    return None
+
+    def resume_queued(self, queue_id):
+        with self.connect() as rpc:
+            self.check_account(rpc)
+            return rpc.call("thread/queue/start", threadId=self.thread_id,
+                            queuedSubmissionId=queue_id)["turn"]["id"]
+
     def queue(self, text):
         command = [self.binary, "queue", "--thread", self.thread_id, "--resume", "--message", text]
         if self.socket:
@@ -239,9 +258,9 @@ class CodexQueue(CodexApp):
         queued = re.search(r"^Queued message ([\w-]+) for thread ([\w-]+)\.$", result.stdout,
                            re.MULTILINE)
         if result.returncode or queued is None or queued[2] != self.thread_id:
-            raise AppError("Codex did not confirm queueing to the enrolled Provisioner")
+            raise AppError(f"Codex queue outcome uncertain: exit={result.returncode}; stdout={result.stdout.strip()}; stderr={result.stderr.strip()}")
         delivery = "queued-resume-unconfirmed" if result.stderr.strip() else "queued"
-        return {"follow_up": queued[1], "delivery": delivery}
+        return {"follow_up": queued[1], "delivery": delivery, "diagnostic": result.stderr.strip()}
 
 
 def follow_up_text(notice, core_url):
@@ -300,6 +319,10 @@ def open_posts(path):
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE IF NOT EXISTS follow_ups("
                "notice TEXT PRIMARY KEY, content TEXT NOT NULL, item TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS owner_deliveries("
+               "notice TEXT PRIMARY KEY, content TEXT NOT NULL, message TEXT NOT NULL, "
+               "phase TEXT NOT NULL, queue_id TEXT, item TEXT, processing TEXT, diagnostic TEXT)")
+    db.commit()
     return db
 
 
@@ -334,8 +357,7 @@ class ThreadRelay:
         if "allowance" in fields:
             allowance = thread.allowance_notice(notice)
             message = allowance_text(notice, allowance, self.core_url)
-            item = self.post_allowance(notice_id, encode([binding, message]), message)
-            return {"notice": notice_id, "thread": binding["thread"], "follow_up": item}
+            return self.owner_post(notice_id, encode([binding, message]), message)
         if "report" in fields:
             report = notice["report"]
             if (fields != set(thread.ACCEPTANCE_FIELDS) or notice["outcome"] != "passed"
@@ -346,34 +368,77 @@ class ThreadRelay:
         else:
             thread.scope_notice_reference(notice)
             message = follow_up_text(notice, self.core_url)
-        item = self.post_once(notice_id, encode([binding, message]), lambda: self.app.post(message))
-        return {"notice": notice_id, "thread": binding["thread"], "follow_up": item}
+        return self.owner_post(notice_id, encode([binding, message]), message)
 
-    def post_allowance(self, notice, content, message):
-        prior = self.posts.execute("SELECT content,item FROM follow_ups WHERE notice=?", (notice,)).fetchone()
-        if prior:
-            if prior[0] != content:
-                raise ValueError("notice content differs from the recorded follow-up")
-            if prior[1] is not None:
-                return prior[1]
-            item = self.app.recorded_post(message)
-            if item is None:
-                raise AppError("allowance follow-up is not yet confirmed in thread history")
-        else:
-            def reserve():
-                with self.posts:
-                    inserted = self.posts.execute(
-                        "INSERT INTO follow_ups VALUES(?,?,NULL) ON CONFLICT(notice) DO NOTHING",
-                        (notice, content)).rowcount
-                    if not inserted:
-                        raise AppError("another relay reserved the allowance follow-up")
-
-            # Reserve immediately before turn/start. On replay an unconfirmed
-            # reservation can be reconciled by the exact notice in app history.
-            item = self.app.post(message, before_send=reserve)
+    def owner_post(self, notice, content, message):
         with self.posts:
-            self.posts.execute("UPDATE follow_ups SET item=? WHERE notice=?", (item, notice))
-        return item
+            legacy = self.posts.execute("SELECT content,item FROM follow_ups WHERE notice=?", (notice,)).fetchone()
+            if legacy and legacy[0] != content:
+                raise ValueError("notice content differs from the recorded follow-up")
+            self.posts.execute("INSERT INTO owner_deliveries(notice,content,message,phase,item) VALUES(?,?,?,?,?) ON CONFLICT(notice) DO NOTHING",
+                               (notice, content, message, "confirmed" if legacy and legacy[1] else "uncertain" if legacy else "pending", legacy[1] if legacy else None))
+            if self.posts.execute("SELECT content FROM owner_deliveries WHERE notice=?", (notice,)).fetchone()[0] != content:
+                raise ValueError("notice content differs from the recorded follow-up")
+        return self.reconcile_owner(notice)
+
+    def reconcile_owner(self, notice):
+        message, phase, queue_id, item, processing, diagnostic = self.posts.execute(
+            "SELECT message,phase,queue_id,item,processing,diagnostic FROM owner_deliveries WHERE notice=?", (notice,)).fetchone()
+        if phase == "pending":
+            # Only preflight rejections are safe to retry. Commit send intent
+            # before touching the queue; a lost acknowledgment never requeues.
+            try:
+                self.app.check()
+            except (AppError, OSError) as error:
+                with self.posts:
+                    self.posts.execute("UPDATE owner_deliveries SET diagnostic=? WHERE notice=? AND phase='pending'", (str(error), notice))
+                raise
+            with self.posts:
+                claimed = self.posts.execute("UPDATE owner_deliveries SET phase='sending' WHERE notice=? AND phase='pending'", (notice,)).rowcount
+            if claimed:
+                try:
+                    result = self.app.queue(message)
+                except (AppError, OSError, subprocess.TimeoutExpired) as error:
+                    with self.posts:
+                        self.posts.execute("UPDATE owner_deliveries SET phase='uncertain',diagnostic=? WHERE notice=? AND queue_id IS NULL AND item IS NULL", (str(error), notice))
+                else:
+                    with self.posts:
+                        self.posts.execute("UPDATE owner_deliveries SET phase=?,queue_id=?,diagnostic=? WHERE notice=? AND item IS NULL", (result["delivery"], result["follow_up"], result.get("diagnostic", ""), notice))
+            return self.reconcile_owner(notice)
+        if not item:
+            try:
+                item = self.app.recorded_post(message)
+                if item:
+                    phase = "confirmed"
+                else:
+                    found = self.app.queued_post(message)
+                    if found:
+                        queue_id = found
+                        phase = "queued-resume-unconfirmed"
+                        if not processing:
+                            try:
+                                processing = self.app.resume_queued(queue_id)
+                            except AppError as error:
+                                diagnostic = "\n".join(dict.fromkeys(filter(None, (diagnostic, str(error)))))
+            except (AppError, OSError) as error:
+                diagnostic = "\n".join(dict.fromkeys(filter(None, (diagnostic, str(error)))))
+            if phase == "sending" and not queue_id and not item:
+                phase = "uncertain"
+            with self.posts:
+                self.posts.execute("UPDATE owner_deliveries SET phase=?,queue_id=COALESCE(queue_id,?),item=COALESCE(item,?),processing=COALESCE(processing,?),diagnostic=? WHERE notice=? AND item IS NULL", (phase, queue_id, item, processing, diagnostic, notice))
+        outcome = {"notice": notice, "thread": self.app.thread_id, "delivery": phase,
+                   "diagnostic": diagnostic or ""}
+        if processing:
+            outcome["processing"] = processing
+        if queue_id:
+            outcome["queue_id"] = queue_id
+        if item:
+            outcome["follow_up"] = item
+        return outcome
+
+    def reconcile_pending(self):
+        for (notice,) in self.posts.execute("SELECT notice FROM owner_deliveries WHERE item IS NULL").fetchall():
+            self.reconcile_owner(notice)
 
     def wake(self, request):
         lanes = provisioner.target_lanes({key:request[key] for key in ("request_id", "threads")},
@@ -386,7 +451,8 @@ class ThreadRelay:
 
         content = encode([self.provisioner.thread_id, self.provisioner_project, lanes])
         item = self.post_once("provisioner:" + request_id, content, deliver)
-        return {"request_id": request_id, "thread": self.provisioner.thread_id, **json.loads(item)}
+        return {"request_id": request_id, "thread": self.provisioner.thread_id,
+                **{key:value for key,value in json.loads(item).items() if key != "diagnostic"}}
 
     def post_once(self, notice_id, content, deliver):
         with self.posts:
@@ -418,11 +484,11 @@ class ThreadRelay:
                 outcome = self.wake(work["input"])
             else:
                 outcome = {"error": "operation outside the desktop relay contract"}
-        except (AppError, OSError, subprocess.TimeoutExpired):
+        except (AppError, OSError, subprocess.TimeoutExpired) as error:
             if (work["tool"], work["job"]) == (thread.TOOL, thread.JOB) and "allowance" in work["input"]:
                 # Keep the Core delivery attempt open for confirmation on replay.
                 return
-            outcome = {"error": "the desktop follow-up was not confirmed"}
+            outcome = {"error": str(error)}
         except (ValueError, KeyError, TypeError):
             outcome = {"error": "the desktop follow-up was not confirmed"}
         return receiver.call("PUT", "/outcomes/" + work["id"], {"attempt": work["attempt"], "outcome": outcome})
@@ -469,7 +535,7 @@ def main():
     def connect():
         return codex_proxy(args.codex, args.socket)
 
-    app = CodexApp(connect, args.account, args.allowed_thread) if owner_enabled else None
+    app = CodexQueue(args.codex, args.account, args.allowed_thread, args.socket) if owner_enabled else None
     if args.mode == "start":
         owner = Client(args.core, os.environ["ASCIN_THREAD_OWNER_TOKEN"])
         request = sys.stdin.read(4097)
@@ -496,6 +562,7 @@ def main():
                 if time.monotonic() >= health_at:
                     relay.health(receiver)
                     health_at = time.monotonic() + 25
+                relay.reconcile_pending()
                 relay.receive(receiver)
             except (AppError, OSError) as error:
                 print(f"Thread relay communication: {error}", file=sys.stderr, flush=True)

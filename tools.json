@@ -1228,7 +1228,8 @@
         },
         "resume_stage": {"type": ["string", "null"]},
         "revised_criteria": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "maxLength": 256}},
-        "outstanding_checks": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "maxLength": 256}}
+        "outstanding_checks": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "maxLength": 256}},
+        "regression_replacement": {"type":"object", "properties":{"previous":{"type":"object"},"regression":{"type":"object"},"baseline":{"type":"string"},"reason":{"type":"string","maxLength":768}}, "required":["previous","regression","baseline","reason"],"additionalProperties":false}
       },
       "required": ["revision", "steps", "resume_stage"],
       "additionalProperties": false
