@@ -48,13 +48,20 @@ class Guest:
 
     def ensure(self):
         with self.lock():
+            state = self.systemd()
+            start = state.get("LoadState") == "not-found" or state["ActiveState"] in ("inactive","failed")
+            if start:
+                with self.image.open("rb") as stream:
+                    if hashlib.file_digest(stream,"sha256").hexdigest() != self.config["image_sha256"]:
+                        raise ValueError("disposable VM base image digest differs")
             if not self.folder.exists():
+                if not start:
+                    raise ValueError("running disposable VM lost its reservation directory")
                 self.initialize()
             lease = json.loads((self.folder / "vm.json").read_text())
             if lease["image_sha256"] != self.config["image_sha256"]:
                 raise ValueError("VM image differs from the retained reservation")
-            state = self.systemd()
-            if state.get("LoadState") == "not-found" or state["ActiveState"] in ("inactive","failed"):
+            if start:
                 self.start(lease)
             else:
                 self.save_port(lease)
@@ -77,9 +84,6 @@ class Guest:
         # QEMU selects an available forwarding port at bind time. Read it from
         # the guest's private QMP socket so concurrent guests cannot collide.
         cfg = self.config
-        with self.image.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != cfg["image_sha256"]:
-                raise ValueError("disposable VM base image digest differs")
         accel = cfg.get("accel", "kvm")
         if accel not in ("kvm", "tcg"):
             raise ValueError("unsupported QEMU accelerator")
