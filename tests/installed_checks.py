@@ -511,10 +511,10 @@ class InstalledChecks(unittest.TestCase):
         with patch.object(self.targets, "vm", return_value=guest):
             self.assertEqual(native.NativeTargets.inspect(self.targets, None, deployed), (guest, {"serving":True}))
             for receipt in ({"fresh_target":"slot"}, {**deployed,"disposable_vm":foreign}):
-                with self.assertRaisesRegex(ValueError, "different VM instance"):
+                with self.assertRaisesRegex(ValueError, "different disposable instance"):
                     native.NativeTargets.inspect(self.targets, None, receipt)
         with patch.object(self.targets, "vm", return_value=None):
-            with self.assertRaisesRegex(ValueError, "original VM reservation"):
+            with self.assertRaisesRegex(ValueError, "original disposable reservation"):
                 native.NativeTargets.inspect(self.targets, None, deployed)
 
     def enable_manifest_history_fixture(self):
