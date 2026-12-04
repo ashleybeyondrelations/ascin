@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import release_podman_check as runner
+import cargo_namespace as cargo
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "flow"))
 from container_isolation import podman_namespace_options
 
@@ -26,6 +27,17 @@ class NestedContainerTests(unittest.TestCase):
                 runner.nested_container_tests({"podman_image":"sha256:" + "a"*64}, None, {}, [], 30)
         self.assertTrue(all("--remote=false" in args for args in calls))
         self.assertFalse(any("run" in args for args in calls))
+
+    def test_only_enrolled_cargo_workers_omit_proc(self):
+        with patch.object(cargo.subprocess, "check_output", return_value="/opt/rust"), \
+             patch.object(cargo.shutil, "which", return_value="/usr/bin/cc"), \
+             patch.dict(cargo.os.environ, {"CARGO_HOME":"/tmp/test-cargo"}, clear=True):
+            self.assertIn("--proc", cargo.cargo_namespace(Path("/source"), Path("/target")))
+            with patch.dict(cargo.os.environ, {"ASCIN_CARGO_PROCLESS":"1"}):
+                args = cargo.cargo_namespace(Path("/source"), Path("/target"))
+                self.assertNotIn("--proc", args)
+                self.assertIn("/native-bin/rustc", args)
+                self.assertIn("/native-bin/rustdoc", args)
 
     def test_only_required_sysctls_visible(self):
         options = podman_namespace_options()

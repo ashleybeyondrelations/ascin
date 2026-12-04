@@ -63,7 +63,7 @@ def nested_container_tests(profile, archive, bindings, groups, timeout):
             def run(argv, **kwargs):
                 return control(["exec", "--workdir", SOURCE, container, "/usr/bin/env", "-i",
                                 "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LC_ALL=C",
-                                "CARGO_HOME=/tmp/release-cargo", "CARGO_MANIFEST_DIR=" + SOURCE,
+                                "ASCIN_CARGO_PROCLESS=1", "CARGO_HOME=/tmp/release-cargo", "CARGO_MANIFEST_DIR=" + SOURCE,
                                 "CARGO_TARGET_DIR=/tmp/release-fixture-target", "CARGO_NET_OFFLINE=true",
                                 *argv], **kwargs)
 
