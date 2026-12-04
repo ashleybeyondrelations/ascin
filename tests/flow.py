@@ -629,11 +629,11 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             if response["state"]=="succeeded":break
             time.sleep(.05);response=owner.call("GET","/invocations/final-status")
         assert response["result"]["state"]=="eligible"
-        assert response["result"]["role_briefs"]["Reviewer"]=="reviewer.flow.v2"
+        assert response["result"]["role_briefs"]["Reviewer"]=="reviewer.flow.v3"
         for step in (step for step in history if step["stage"] == "Reviewer"):
             settings=admin.call("GET","/assignments/"+step["id"])["settings"]
-            assert settings["id"]=="reviewer.flow.v1" and settings["brief_revision"]=="reviewer.flow.v2"
-            assert "Include the verified data intent" in settings["handoff"]
+            assert settings["id"]=="reviewer.flow.v1" and settings["brief_revision"]=="reviewer.flow.v3"
+            assert "exactly the keys in review_approval.fields" in settings["handoff"]
         assert response["result"]["production_batches"]==[]
         if batching:
             placement=response["result"]["production_waiting"]["placement"]

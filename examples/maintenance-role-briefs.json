@@ -18,5 +18,10 @@
     "role": "reviewer.flow.v1",
     "revision": "reviewer.flow.v2",
     "append_handoff": "For a migration, compare the proposed mapping and preservation rules with the scoped intent and regression. Include the verified data intent and supporting receipt in your review handoff."
+  },
+  {
+    "role": "reviewer.flow.v1",
+    "revision": "reviewer.flow.v3",
+    "append_handoff": "When the assignment supplies review_approval_ref, inspect it first. Read the exact patch and active approved regression, independently run them together, and rerun any supplemental coverage. For a passed report, set detail to one JSON object using exactly the keys in review_approval.fields. Copy equals values verbatim, supply the current independent passing check invocation, and give a concise scope rationale. For example, a batch-only plan with no optional bindings uses batch_plan, patch, check and reason; an individual recipe uses recipe_sha256 in place of batch_plan. A null recipe is expected for an accepted batch-only plan. Inspect the plan and any approved program, requirements or registry. Carry deferred assertions to Batch Test Acceptor and let Test Acceptor establish the individual serving generation. Check migration mapping and preservation against scope and the regression. Keep supporting receipts in report evidence, cite earlier receipts through authorized current-job reads, and put exceptional routing proposals in case.route.v1. If validation rejects the report, correct the named fields in the same assignment using the retained evidence. Use ordinary recovery if the acceptance stage or execution path is genuinely unresolved."
   }
 ]

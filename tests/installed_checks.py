@@ -268,7 +268,13 @@ class InstalledChecks(unittest.TestCase):
             exports = [entry(self.candidate_patch["invocation"], "artifact.put.v1", self.candidate_patch),
                        self.save(job, "coder-check", "case.check.v1", self.checked)]
         if stage == "Reviewer":
-            self.assertEqual(context["candidate_patch"], self.candidate_patch)
+            contract = body["review_approval"]
+            self.assertEqual(context["review_approval_ref"], ident)
+            self.assertEqual(contract["fields"]["patch"]["equals"], self.candidate_patch)
+            self.assertEqual(contract["fields"]["check"]["passing_check"]["regression"], self.regression)
+            self.assertTrue(set(contract["receipts"]).issubset(body["evidence"]))
+            self.assertNotIn("installed_tester", context)
+            self.assertNotIn("detail", context["history"]["Coder"])
             detail = encode({"recipe_sha256": self.recipe["sha256"], "patch": self.candidate_patch,
                              "check": "review-check", "reason": "Checks the fresh disposable job's source pin."})
             exports = [self.save(job, "review-check", "case.check.v1", self.checked),
@@ -437,7 +443,7 @@ class InstalledChecks(unittest.TestCase):
                 report.pop("recipe_sha256")
                 report["batch_plan"] = mediator_report
                 if authored:
-                    obligation = context["installed_tester"]["batch_acceptance"]
+                    obligation = body["review_approval"]["batch_acceptance"]
                     self.assertEqual(obligation["program"],program)
                     self.assertEqual(obligation["program_requirements"],requirements)
                     result["exports"].append(entry("read-tester-program","artifact.read.v1",
@@ -453,6 +459,15 @@ class InstalledChecks(unittest.TestCase):
             return result
 
         with patch.object(self, "occurrence", side_effect=route):
+            self.advance_to("Reviewer")
+            self.flow.advance(self.current())
+            self.assertEqual(self.current()["stage"], "Compile")
+            review = self.assignments[self.current()["parent"]]["review_approval"]
+            self.assertIsNone(review["recipe"])
+            self.assertEqual(review["fields"]["batch_plan"], {"equals": mediator_report})
+            if direct:
+                self.assertNotIn("Mediator", [r["stage"] for r in self.flow.describe(self.current())["steps"]])
+                self.assertEqual(set(review["fields"]), {"batch_plan", "patch", "check", "reason"})
             self.advance_to("Deploy")
             self.flow.advance(self.current())
             self.flow.advance(self.current())
@@ -467,6 +482,36 @@ class InstalledChecks(unittest.TestCase):
             obligation = proof["installed_checks"]["batch_acceptance"]
             self.assertEqual((obligation["program"],obligation["program_requirements"],obligation["utility_requests"]),
                              (program,requirements,[utility]))
+
+    def test_reviewer_assignment_keeps_old_brief_and_contract_after_restart(self):
+        definition = json.loads(self.current()["definition"])
+        definition["steps"]["Reviewer"]["brief_revision"] = "reviewer.flow.v2"
+        with self.db:
+            self.db.execute("UPDATE issues SET definition=? WHERE id=?", (encode(definition), self.issue))
+        original = self.occurrence
+        admitted = []
+
+        def route(ident, body):
+            self.assertEqual(body["brief_revision"], "reviewer.flow.v2")
+            admitted.append((ident, deepcopy(body)))
+            if len(admitted) == 1:
+                return {"state": "running"}
+            return original(ident, body)
+
+        self.advance_to("Reviewer")
+        pending = self.current()
+        with patch.object(self, "occurrence", side_effect=route):
+            self.flow.advance(pending)
+            updated = deepcopy(definition)
+            updated["steps"]["Reviewer"]["brief_revision"] = "reviewer.flow.v3"
+            with closing(open_store(self.root / "flow.sqlite")) as reopened:
+                restarted = Flow(reopened, self, None, updated, self, self)
+                restarted.advance(self.current())
+                status = restarted.describe(self.current())
+        self.assertEqual(admitted[0], admitted[1])
+        self.assertEqual(status["role_briefs"]["Reviewer"], "reviewer.flow.v2")
+        self.assertEqual(status["case_sources"]["review_approvals"], [admitted[0][0]])
+        self.assertEqual(self.current()["stage"], "Compile")
 
     def test_fresh_handoff_and_interrupted_effects(self):
         self.advance_to("Deploy")
@@ -669,7 +714,7 @@ class InstalledChecks(unittest.TestCase):
         self.advance_to("Reviewer")
         self.flow.advance(self.current())
         self.assertEqual(self.current()["stage"], "Reviewer")
-        self.assertIn("passing check for this exact patch", self.current()["detail"])
+        self.assertIn("current independent passing check", self.current()["detail"])
         self.assertEqual(self.installs, 0)
 
     def test_behavior_failure_keeps_probe_evidence_and_returns_to_coder(self):

@@ -14,7 +14,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Mutex;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 const OWNER_ANSWER_MAX_BYTES: usize = 4096;
 
@@ -88,6 +91,7 @@ struct Start {
     brief_revision: Option<String>,
     instructions: String,
     handoff_overflow: Option<Value>,
+    review_approval: Option<ReviewApproval>,
     deployment_failure: Option<String>,
     halted_occurrence: Option<String>,
     #[serde(default)]
@@ -440,6 +444,14 @@ pub async fn start(
         })
     {
         return Err(conflict("invalid definition digest or evidence list"));
+    }
+    if let Some(approval) = &req.review_approval {
+        if dispatcher != "flow-route" || req.role != "reviewer.flow.v1" {
+            return Err(forbidden());
+        }
+        if !approval.valid(&req.evidence) {
+            return Err(conflict("invalid Reviewer approval contract or receipt references"));
+        }
     }
     let mut db = h.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
@@ -916,6 +928,130 @@ pub fn route(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     Ok(())
 }
 
+/// Flow derives the keys and bindings from its validated plan and active source evidence.
+#[derive(Deserialize)]
+struct ReviewApproval {
+    schema: String,
+    fields: BTreeMap<String, ReviewField>,
+    receipts: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewField {
+    Equals(Value),
+    PassingCheck(serde_json::Map<String, Value>),
+    NonBlank,
+}
+
+impl ReviewApproval {
+    fn valid(&self, evidence: &[String]) -> bool {
+        let (Some(ReviewField::PassingCheck(check)), Some(ReviewField::Equals(patch))) =
+            (self.fields.get("check"), self.fields.get("patch"))
+        else {
+            return false;
+        };
+        self.schema == "ascin.reviewer-approval.v1"
+            && matches!(self.fields.get("reason"), Some(ReviewField::NonBlank))
+            && check.get("passed") == Some(&Value::Bool(true))
+            && check.get("base").and_then(Value::as_str).is_some()
+            && check.get("patch") == Some(patch)
+            && ["patch", "regression"].iter().all(|key| {
+                check.get(*key).and_then(|reference| reference["invocation"].as_str())
+                    .is_some_and(|id| self.receipts.contains_key(id))
+            })
+            && self.receipts.keys().all(|id| evidence.contains(id))
+    }
+
+    fn validate(
+        &self,
+        db: &Connection,
+        assignment: &str,
+        job: &str,
+        detail: &str,
+        evidence: &[String],
+    ) -> store::Result<()> {
+        let ReviewDetail { fields, duplicates } = serde_json::from_str(detail).unwrap_or_default();
+        let allowed = self.fields.keys().cloned().collect::<Vec<_>>().join(", ");
+        let missing = self.fields.keys().filter(|key| !fields.contains_key(*key))
+            .cloned().collect::<Vec<_>>();
+        let unexpected = fields.keys().filter(|key| !self.fields.contains_key(*key))
+            .cloned().collect::<Vec<_>>();
+        if !missing.is_empty() || !unexpected.is_empty() || !duplicates.is_empty() {
+            return Err(format!("Approval detail must be a JSON object. Missing keys: [{}]. \
+                Unexpected keys: [{}]. Duplicate keys: [{}]. Allowed keys: {allowed}. \
+                Correct detail and retry case.report.v1 in this assignment.",
+                missing.join(", "), unexpected.join(", "),
+                duplicates.into_iter().collect::<Vec<_>>().join(", ")).into());
+        }
+        for (key, rule) in &self.fields {
+            let value = &fields[key];
+            let valid = match rule {
+                ReviewField::Equals(expected) => value == expected,
+                ReviewField::NonBlank => value.as_str().is_some_and(|text| !text.trim().is_empty()),
+                ReviewField::PassingCheck(expected) => {
+                    let result: Option<String> = if let Some(id) = value.as_str() {
+                        db.query_row(
+                            "SELECT c.result FROM assignment_calls link JOIN calls c ON c.id=link.invocation
+                             WHERE link.assignment=?1 AND c.id=?2 AND c.job=?3
+                               AND c.tool='case.check.v1' AND c.state='succeeded'",
+                            params![assignment, id, job], |row| row.get::<_, Option<String>>(0),
+                        ).optional()?.flatten().filter(|_| evidence.iter().any(|entry| entry == id))
+                    } else {
+                        None
+                    };
+                    let check: Value = result.as_deref().map(serde_json::from_str)
+                        .transpose()?.unwrap_or(Value::Null);
+                    if !check["commit"].as_str().is_some_and(|commit| !commit.is_empty())
+                        || !expected.iter().all(|(key, value)| check.get(key) == Some(value))
+                    {
+                        return Err(format!("Incorrect {key}. Include the current independent passing check \
+                            for the exact patch and active approved regression in report evidence. \
+                            Allowed keys: {allowed}. Correct detail or evidence and retry case.report.v1.").into());
+                    }
+                    true
+                }
+            };
+            if !valid {
+                return Err(format!("Incorrect {key}. Follow the assignment binding or supply a non-blank \
+                    scope rationale for reason. Allowed keys: {allowed}. \
+                    Correct detail and retry case.report.v1.").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ReviewDetail {
+    fields: BTreeMap<String, Value>,
+    duplicates: BTreeSet<String>,
+}
+
+impl<'de> Deserialize<'de> for ReviewDetail {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct DetailVisitor;
+        impl<'de> serde::de::Visitor<'de> for DetailVisitor {
+            type Value = ReviewDetail;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an approval detail object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<ReviewDetail, M::Error> {
+                let mut detail = ReviewDetail::default();
+                while let Some((key, value)) = map.next_entry::<String, Value>()? {
+                    if detail.fields.insert(key.clone(), value).is_some() {
+                        detail.duplicates.insert(key);
+                    }
+                }
+                Ok(detail)
+            }
+        }
+        de.deserialize_map(DetailVisitor)
+    }
+}
+
 pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -936,7 +1072,12 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     }
     let mut db = db.lock().unwrap();
     let tx = db.transaction()?;
-    let (assignment,job):(String,String)=tx.query_row("SELECT a.assignment,c.job FROM assignment_calls a JOIN calls c ON c.id=a.invocation JOIN occurrences o ON o.id=a.assignment WHERE a.invocation=?",[&work.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let (assignment, job, review_approval): (String, String, Option<String>) = tx.query_row(
+        "SELECT a.assignment,c.job,json_extract(o.request,'$.review_approval')
+         FROM assignment_calls a JOIN calls c ON c.id=a.invocation
+         JOIN occurrences o ON o.id=a.assignment WHERE a.invocation=?",
+        [&work.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
     if !matches!(body.outcome.as_str(), "blocked" | "clarification")
         && report_only_halt(&tx, &assignment)?
     {
@@ -949,6 +1090,10 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
          ORDER BY c.rowid DESC LIMIT 1", [&assignment], |r| r.get(0)).optional()?;
     if let Some(route) = route {
         if !body.evidence.contains(&route) { body.evidence.push(route); }
+    }
+    if let Some(saved) = review_approval.filter(|_| body.outcome == "passed") {
+        let contract: ReviewApproval = serde_json::from_str(&saved)?;
+        contract.validate(&tx, &assignment, &job, &body.detail, &body.evidence)?;
     }
     validate_report_evidence(&tx, &job, &body.evidence)?;
     if tx.execute(
@@ -1029,6 +1174,51 @@ mod route_action_tests {
 #[cfg(test)]
 mod report_evidence_tests {
     use super::*;
+
+    #[test]
+    fn reviewer_can_correct_an_unsettled_report_with_the_same_check() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY,job TEXT,tool TEXT,state TEXT,result TEXT);
+            CREATE TABLE assignment_calls(assignment TEXT,invocation TEXT);
+            INSERT INTO assignment_calls VALUES('reviewer','independent-check'),('coder','earlier-check');").unwrap();
+        let patch = json!({"invocation":"patch","sha256":"a".repeat(64),"size":9});
+        let regression = json!({"invocation":"regression","sha256":"b".repeat(64),"size":6});
+        let matching = json!({"passed":true,"base":"base","patch":patch,"regression":regression});
+        let contract: ReviewApproval = serde_json::from_value(json!({
+            "schema":"ascin.reviewer-approval.v1",
+            "fields":{"batch_plan":{"equals":"plan-report"},"patch":{"equals":patch},
+                      "check":{"passing_check":matching},"reason":"non_blank"},
+            "receipts":{"patch":"artifact.put.v1","regression":"artifact.put.v1"}
+        })).unwrap();
+        assert!(!contract.valid(&["patch".into()]));
+        assert!(contract.valid(&["patch".into(), "regression".into()]));
+        let mut result = matching;
+        result["commit"] = json!("candidate-commit");
+        for id in ["independent-check", "earlier-check"] {
+            db.execute("INSERT INTO calls VALUES(?1,'review-job','case.check.v1','succeeded',?2)",
+                       params![id, result.to_string()]).unwrap();
+        }
+        let evidence = ["independent-check".into(), "earlier-check".into()];
+        let mut detail = json!({"batch_plan":"plan-report","patch":patch,
+                               "check":"independent-check","reason":"Review the source scope."});
+        let validate = |detail: &Value| {
+            contract.validate(&db, "reviewer", "review-job", &detail.to_string(), &evidence)
+        };
+        let reason = detail.as_object_mut().unwrap().remove("reason").unwrap();
+        detail["check_export"] = json!("independent-check");
+        let error = validate(&detail).unwrap_err().to_string();
+        for diagnostic in ["Missing keys: [reason]", "Unexpected keys: [check_export]",
+                           "Allowed keys: batch_plan, check, patch, reason", "retry case.report.v1"] {
+            assert!(error.contains(diagnostic), "{error}");
+        }
+        detail.as_object_mut().unwrap().remove("check_export");
+        detail["reason"] = reason;
+        detail["check"] = json!("earlier-check");
+        assert!(validate(&detail).unwrap_err().to_string().contains("Incorrect check"));
+        detail["check"] = json!("independent-check");
+        assert!(contract.validate(&db, "reviewer", "review-job", &detail.to_string(), &[]).is_err());
+        validate(&detail).unwrap();
+    }
 
     #[test]
     fn prior_receipts_remain_references_and_current_inspections_can_be_exported() {

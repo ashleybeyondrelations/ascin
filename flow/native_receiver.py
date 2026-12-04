@@ -1114,6 +1114,7 @@ class NativeTargets:
         if role not in ("reviewer.flow.v1", "implementer.flow.v1") or origin.get("state") != "succeeded" or (
                 origin.get("report") or {}).get("outcome") != "passed":
             raise installed.HandoffError("Reviewer", "Missing the settled review or publication occurrence.")
+        approval = None
         if role == "reviewer.flow.v1":
             assignment = self.core.call("GET", "/assignments/" + identifier(origin["id"]))
             try:
@@ -1127,6 +1128,12 @@ class NativeTargets:
             requires_recipe = "installed_check_contract" in instructions
             if requires_recipe and instructions["installed_check_contract"] != installed.SCHEMA:
                 raise installed.HandoffError("Reviewer", "Review assignment names an unsupported installed-check contract.")
+            if "review_approval_ref" in instructions or assignment.get("review_approval") is not None:
+                approval = assignment.get("review_approval")
+                if (not requires_recipe or instructions.get("review_approval_ref") != origin["id"]
+                        or not isinstance(approval, dict) or approval.get("schema") != installed.REVIEW_APPROVAL
+                        or not isinstance(approval.get("fields"), dict)):
+                    raise installed.HandoffError("Reviewer", "Missing the pinned assignment approval contract.")
         else:
             requires_recipe = False
         if not requires_recipe:
@@ -1144,10 +1151,14 @@ class NativeTargets:
         if not batch and not installed.reference(recipe, installed.MAX_BYTES):
             raise installed.HandoffError("Reviewer", "Missing or malformed approved recipe reference.")
         try:
+            if approval is not None:
+                if approval["recipe"] != recipe or approval["batch_acceptance"] != batch:
+                    raise ValueError("delivery differs from the pinned acceptance plan")
+            elif batch and instructions["installed_tester"]["batch_acceptance"] != batch:
+                raise ValueError("review context differs from the requested batch acceptance plan")
             if batch:
-                packet = instructions["installed_tester"]
-                if recipe is not None or packet["batch_acceptance"] != batch:
-                    raise ValueError("review context differs from the requested batch acceptance plan")
+                if recipe is not None:
+                    raise ValueError("a batch-only plan requires a null individual recipe")
                 author_ref = installed.batch_plan_author(batch)
                 author_role = "tester.flow.v1" if "tester" in batch else "mediator.flow.v1"
                 author = self.occurrence(self.record(author_ref["report"], "case.report.v1"))
@@ -1181,7 +1192,9 @@ class NativeTargets:
                 raise installed.HandoffError("Reviewer", "Regression replacement lacks its exact authenticated owner approval chain.") from error
         if not batch and installed.recipe_reference(recipe_tester, original) != recipe:
             raise installed.HandoffError("Reviewer", "The supplied recipe differs from this Tester's exported artifact.")
-        reviewed, candidate = installed.reviewed(origin, original, recipe_tester, recipe, publication["patch"], batch)
+        reviewed, candidate = installed.reviewed(
+            origin, original, recipe_tester, recipe, publication["patch"], batch,
+            assigned_fields=approval["fields"] if approval is not None else None)
         if "source_regressions" not in binding:
             reviewed.pop("source_regressions", None)
         expected = {**reviewed, "issue": origin["issue"], "definition": origin["definition"],

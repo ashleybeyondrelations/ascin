@@ -39,7 +39,7 @@
       "role": "reviewer.flow.v1",
       "brief_revision": "latest",
       "worker": "flow-reviewer",
-      "instruction": "Use case.check to test the latest patch artifact from Coder or Repair, whichever came last, with the original Tester regression. Review any repair in the context of the original Coder patch. Inspect the proposed diff. Export the independent check receipt. Follow the brief and recorded case addenda. Use mediate when a check needs to be defined or assigned to an authorized stage. Use clarification when the owner must clarify the requested behavior. Return failed with evidence for rework if required. Finish by calling case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put narrative in detail. Set evidence to an array of settled tool invocation IDs from your own job.",
+      "instruction": "Review the candidate independently against the approved scope and source evidence.",
       "requires": [
         "case.check.v1"
       ],

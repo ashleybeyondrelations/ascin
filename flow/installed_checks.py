@@ -224,41 +224,78 @@ def utility_requests(value, issue, assertions):
     return value
 
 
-def reviewed(reviewer, original, tester, recipe, patch, batch=None):
+REVIEW_APPROVAL = "ascin.reviewer-approval.v1"
+
+
+def approval_fields(original, recipe, patch, batch):
+    """Describe the exact report detail accepted for the validated review inputs."""
+    if bool(recipe) == bool(batch):
+        raise HandoffError("Reviewer", "Resolve the missing or conflicting installed acceptance plan.")
+    plan_field, binding = (("batch_plan", batch_plan_author(batch)["report"]) if batch
+                           else ("recipe_sha256", recipe["sha256"]))
+    fields = {
+        plan_field: {"equals": binding},
+        "patch": {"equals": patch},
+        "check": {"passing_check": {"passed": True, "base": original["base"],
+                                    "patch": patch, "regression": original["regression"]}},
+        "reason": "non_blank",
+    }
+    if batch and (program := batch.get("program")):
+        fields["program_sha256"] = {"equals": program["sha256"]}
+    if batch:
+        for name, value in (("program_requirements", batch.get("program_requirements")),
+                            ("disposable_registry", batch.get("disposable_registry"))):
+            if value is not None:
+                if name == "disposable_registry":
+                    value = registry_checks(value)
+                data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                fields[f"{name}_sha256"] = {"equals": hashlib.sha256(data.encode()).hexdigest()}
+    return fields
+
+
+def reviewed(reviewer, original, tester, recipe, patch, batch=None, *, assigned_fields=None):
+    fields = approval_fields(original, recipe, patch, batch)
+    if assigned_fields is not None and assigned_fields != fields:
+        raise HandoffError("Reviewer", "The assignment approval contract differs from the current validated inputs.")
+    duplicates = set()
+
+    def collect(pairs):
+        nonlocal duplicates
+        duplicates = set()
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                duplicates.add(key)
+            obj[key] = value
+        return obj
+
     try:
-        approval = json.loads(reviewer["report"]["detail"])
-    except (TypeError, ValueError):
+        approval = json.loads(reviewer["report"]["detail"], object_pairs_hook=collect)
+    except (TypeError, ValueError, RecursionError):
         approval = None
-    field, required = (("batch_plan", batch_plan_author(batch)["report"]) if batch
-                       else ("recipe_sha256", recipe["sha256"]))
-    program = batch.get("program") if batch else None
-    requirements = batch.get("program_requirements") if batch else None
-    requirements_digest = (hashlib.sha256(json.dumps(requirements, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False).encode()).hexdigest() if requirements is not None else None)
-    registry = batch.get("disposable_registry") if batch else None
-    registry_digest = (hashlib.sha256(json.dumps(registry_checks(registry), sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False).encode()).hexdigest() if registry is not None else None)
-    expected_fields = {field, "patch", "check", "reason"}
-    if registry_digest is not None:
-        expected_fields.add("disposable_registry_sha256")
-    if requirements is not None:
-        expected_fields.add("program_requirements_sha256")
-    if program:
-        expected_fields.add("program_sha256")
-    if not isinstance(approval, dict) or set(approval) != expected_fields:
-        raise HandoffError("Reviewer", "Record the approved test reference, exact patch, passing check and scope reason.")
-    if (approval[field] != required or approval["patch"] != patch
-            or (program and approval["program_sha256"] != program["sha256"])
-            or (requirements is not None and approval["program_requirements_sha256"] != requirements_digest)
-            or (registry_digest is not None and approval["disposable_registry_sha256"] != registry_digest)
-            or not isinstance(approval["reason"], str) or not approval["reason"].strip()):
-        raise HandoffError("Reviewer", "Approval must name Tester's recipe digest and the exact candidate patch.")
+    keys = set(approval) if isinstance(approval, dict) else set()
+    allowed = ", ".join(sorted(fields))
+    if keys != fields.keys() or duplicates:
+        missing = ", ".join(sorted(fields.keys() - keys)) or "none"
+        unexpected = ", ".join(sorted(keys - fields.keys())) or "none"
+        repeated = ", ".join(sorted(duplicates)) or "none"
+        raise HandoffError("Reviewer", f"Approval detail must be a JSON object. Missing keys: {missing}. "
+                           f"Unexpected keys: {unexpected}. Duplicate keys: {repeated}. Allowed keys: {allowed}.")
+    wrong = [key for key, rule in fields.items()
+             if isinstance(rule, dict) and "equals" in rule and approval[key] != rule["equals"]]
+    if not isinstance(approval["reason"], str) or not approval["reason"].strip():
+        wrong.append("reason")
+    if wrong:
+        raise HandoffError("Reviewer", f"Incorrect values for {', '.join(sorted(wrong))}. "
+                           f"Use the assignment bindings and a non-blank scope rationale. Allowed keys: {allowed}.")
     checks = exported(reviewer, "case.check.v1", lambda e: e["id"] == approval["check"])
     checked = checks[0]["result"] if len(checks) == 1 else {}
-    if (not checked or checked.get("passed") is not True or not checked.get("commit")
-            or checked.get("base") != original["base"] or checked.get("patch") != patch
-            or checked.get("regression") != original["regression"]):
-        raise HandoffError("Reviewer", "Export the passing check for this exact patch on Tester's original failing regression.")
+    expected = fields["check"]["passing_check"]
+    if (not checked or checked.get("passed") is not True
+            or not isinstance(checked.get("commit"), str) or not checked["commit"]
+            or any(checked.get(key) != value for key, value in expected.items())):
+        raise HandoffError("Reviewer", "Incorrect check. Export the current independent passing check for "
+                           f"the exact patch on the active approved regression. Allowed keys: {allowed}.")
     ledger = []
     for entry in exported(reviewer, "case.check.v1", lambda e: e.get("result")):
         result = entry["result"]

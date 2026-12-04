@@ -409,13 +409,19 @@ class Flow:
                         for step in steps if step["receipt"]
                         for entry in step["receipt"].get("exports",[])],
         }
-        overflow = []
-        for row in self.db.execute("SELECT position,input FROM steps WHERE issue=? AND input IS NOT NULL",
+        overflow, approvals = [], []
+        for row in self.db.execute("SELECT position,input FROM steps WHERE issue=? AND input IS NOT NULL ORDER BY position",
                                    (issue["id"],)):
-            if json.loads(row["input"]).get("handoff_overflow"):
-                overflow.append("occ-"+digest([issue["id"],row["position"]])[:36])
+            body = json.loads(row["input"])
+            occurrence = "occ-"+digest([issue["id"],row["position"]])[:36]
+            if body.get("handoff_overflow"):
+                overflow.append(occurrence)
+            if body.get("review_approval"):
+                approvals.append(occurrence)
         if overflow:
             case_sources["handoff_overflow"] = overflow
+        if approvals:
+            case_sources["review_approvals"] = approvals
         definition = json.loads(issue["definition"])
         addenda = mediator_addenda(definition,
                                   [step["receipt"] for step in steps if step["receipt"]])
@@ -1399,8 +1405,18 @@ class Flow:
                     for reference in revision["proposal"]["evidence"]:
                         evidence.setdefault(reference["id"], reference)
                     context["instruction"] += " The owner requested revision of scope_change_revision. Submit a fresh proposal."
+            review_approval = None
             if checks_enabled:
-                self.installed_context(stage, history, latest, context, evidence)
+                review_approval = self.installed_context(stage, history, latest, context, evidence)
+                if review_approval:
+                    context["review_approval_ref"] = ident
+                    context["instruction"] += (
+                        " Read the pinned role brief and inspect review_approval_ref with receipt.inspect.v1."
+                        " Its review_approval gives the exact approval fields and authorized inputs for this assignment."
+                        " Put supporting receipts in report evidence.")
+                    for prior in context["history"].values():
+                        if "receipt" in prior:
+                            prior.pop("detail", None)
                 if managed_migration and stage == "Reviewer":
                     context["managed_migration_contract"] = migrations.VERSION
                 if managed_migration and stage in ("Migrator", "Deployer", mediator):
@@ -1466,12 +1482,13 @@ class Flow:
                 context["scratch_verification"] = latest["Verify"]["id"]
             addenda = mediator_addenda(spec, history)
             if addenda:
-                context["case_addenda"] = addenda
+                context["case_addenda"] = ([{"occurrence": item["occurrence"], "receipt": item["receipt"]}
+                                            for item in addenda] if review_approval else addenda)
                 for entry in addenda:
                     report = entry["receipt"]
                     evidence[report] = {"id":report,"tool":"case.report.v1"}
                 mediation = context["history"][spec["mediate"]]
-                if mediation["outcome"] == "passed":
+                if mediation["outcome"] == "passed" and not review_approval:
                     mediation["detail"] = "See the recorded case addenda."
             if stage in ("Repair", "Implementer") and "Compile" in latest:
                 context["compile_receipt"] = latest["Compile"]["id"]
@@ -1514,7 +1531,8 @@ class Flow:
                         route_contract["example"]["steps"][0]["evidence"] = references[:1]
                     else:
                         route_contract.pop("example", None)
-                context["evidence"] = [item.copy() for item in evidence.values()]
+                context["evidence"] = ([{"id": item["id"], "tool": item["tool"]} for item in evidence.values()]
+                                       if review_approval else [item.copy() for item in evidence.values()])
                 for item in context["evidence"]:
                     if item["tool"] == "case.check.v1" and isinstance(item.get("result"), dict):
                         item["result"] = {key:value for key,value in item["result"].items() if key != "output"}
@@ -1555,6 +1573,8 @@ class Flow:
                     body["handoff_overflow"] = overflow
                 if "brief_revision" in node:
                     body["brief_revision"] = node["brief_revision"]
+                if review_approval:
+                    body["review_approval"] = review_approval
                 if mediate_blocked:
                     body["mediate_blocked"] = True
             with self.db:
@@ -1692,7 +1712,8 @@ class Flow:
                 outcome == "passed" and stage in ("Tester", "Coder", "Repair", "Reviewer", "Acceptor"))):
             try:
                 self.settle_installed_stage(stage, history, result, issue=issue["id"],
-                                            tester_batch_plan=batch_plans and node.get("passed") == "Coder")
+                                            tester_batch_plan=batch_plans and node.get("passed") == "Coder",
+                                            review_approval=body.get("review_approval"))
             except installed.HandoffError as error:
                 handoff_role = self.installed_handoff_recovery(stage, history, result, error, mediator)
                 result["handoff_failure"] = str(error)
@@ -1965,7 +1986,8 @@ class Flow:
     def installed_context(stage, history, latest, context, evidence):
         batch = next((r["batch_acceptance"] for r in reversed(history) if r.get("batch_acceptance")), None)
         if batch:
-            context["batch_acceptance"] = batch
+            if stage != "Reviewer":
+                context["batch_acceptance"] = batch
             report = installed.batch_plan_author(batch)["report"]
             evidence[report] = {"id":report,"tool":"case.report.v1"}
         if stage == "Tester" and batch:
@@ -2018,7 +2040,8 @@ class Flow:
                 " Use the reusable fixture actions. Keep credentials and destination IDs out of the recipe.")
         original = regression.selected(history)
         if original:
-            context["installed_baseline"] = original
+            if stage != "Reviewer":
+                context["installed_baseline"] = original
             evidence[original["regression"]["invocation"]] = {"id":original["regression"]["invocation"],"tool":"artifact.put.v1"}
             evidence[original["baseline"]] = {"id":original["baseline"],"tool":"case.check.v1"}
             for approval in original.get("approval_chain", []):
@@ -2049,48 +2072,39 @@ class Flow:
         routing = context.get("mediation_route", {})
         correction = stage == "Tester" and routing.get("return_stage") == "Reviewer"
         if stage == "Reviewer" or correction:
-            author = next(r for r in reversed(history) if r.get("installed_patch"))
+            author = next((r for r in reversed(history) if r.get("installed_patch")), None)
+            if not author:
+                raise installed.HandoffError("Coder", "Supply the independently testable candidate patch.")
             patch = author["installed_patch"]
-            context["candidate_patch"] = patch
             evidence[patch["invocation"]] = {"id":patch["invocation"],"tool":"artifact.put.v1"}
         if correction:
+            context["candidate_patch"] = patch
             context["instruction"] += (
                 " If this correction adds a supplemental regression, export it and its settled check on candidate_patch. "
                 "Independent Reviewer will rerun that regression on this patch.")
         if stage == "Reviewer":
+            tester = next((r for r in reversed(history) if r.get("installed_tester")), None)
+            if not tester or not original:
+                raise installed.HandoffError("Tester", "Supply the validated test plan and active approved regression.")
+            plan = tester["installed_tester"]
+            recipe, batch = plan["recipe"], plan.get("batch_acceptance")
+            fields = installed.approval_fields(original, recipe, patch, batch)
             context["installed_check_contract"] = installed.SCHEMA
-            tester = next(r for r in reversed(history) if r.get("installed_tester"))
-            context["installed_tester"] = {**tester["installed_tester"], "original": original}
-            if len(history) >= 2 and history[-1]["stage"] == "Tester":
-                route = history[-2].get("mediation_route", {})
-                if route.get("next_stage") == "Tester" and route.get("return_stage") == stage:
-                    context["instruction"] += (
-                        " If Tester supplied a supplemental regression for this correction, rerun it against candidate_patch "
-                        "and export its check alongside the required active approved regression check.")
-            if coverage := supplemental_coverage(history):
-                context["supplemental_coverage"] = coverage
-                context["instruction"] += " Rerun each exact regression in supplemental_coverage."
-                for ref in coverage:
-                    evidence[ref["invocation"]] = {"id":ref["invocation"], "tool":"artifact.put.v1"}
-            if context["installed_tester"].get("batch_acceptance"):
-                if context["installed_tester"]["batch_acceptance"].get("program"):
-                    context["instruction"] += " Independently read the Tester program and include program_sha256 in your approval."
-                if context["installed_tester"]["batch_acceptance"].get("disposable_registry") is not None:
-                    context["instruction"] += " Review disposable_registry and include its canonical JSON SHA256 as disposable_registry_sha256."
-                if context["installed_tester"]["batch_acceptance"].get("program_requirements") is not None:
-                    context["instruction"] += " Review the declared operations and include program_requirements_sha256, the canonical JSON SHA256 of program_requirements, in approval."
-                context["instruction"] += (
-                    " Review the saved batch acceptance plan and the exact patch with the active approved regression. "
-                    "On pass, report JSON with batch_plan (the plan author's report ID), patch (the full artifact reference), "
-                    "check (the passing check invocation) and reason. The installed behavioral check is still required "
-                    "at Batch Test Acceptor before publication.")
-            else:
-                context["instruction"] += (
-                    " Read the installed recipe artifact from Tester and assess its scope and enrolled operations."
-                    " Use the active approved regression in installed_baseline and the exact candidate_patch."
-                    ' On pass, set detail to a JSON object with keys recipe_sha256, patch, check and reason.'
-                    " Use the full patch artifact reference, the exported passing check invocation ID and a scope rationale."
-                    " Preserve supplemental check receipts.")
+            coverage = supplemental_coverage(history)
+            receipts = {key: evidence[key]["tool"] for key in (
+                patch["invocation"], original["regression"]["invocation"], original["baseline"],
+                original["tester"]["report"], *(approval["report"] for approval in original.get("approval_chain", [])))}
+            reports = [author["report_id"], tester["report_id"]]
+            if batch:
+                reports.append(installed.batch_plan_author(batch)["report"])
+            receipts.update(dict.fromkeys(reports, "case.report.v1"))
+            for ref in (recipe, (batch or {}).get("program"), *coverage):
+                if ref:
+                    receipts[ref["invocation"]] = "artifact.put.v1"
+            for ident, tool in receipts.items():
+                evidence.setdefault(ident, {"id":ident, "tool":tool})
+            return {"schema":installed.REVIEW_APPROVAL, "fields":fields, "receipts":receipts,
+                    "recipe":recipe, "batch_acceptance":batch, "supplemental_coverage":coverage}
         if stage == "Acceptor":
             verify = latest["Verify"]
             deploy = latest["Deploy"]
@@ -2149,7 +2163,8 @@ class Flow:
                 context["instruction"] += " Read the Tester recipe too, export its read and verify all observations."
 
     @staticmethod
-    def settle_installed_stage(stage, history, result, *, issue=None, tester_batch_plan=False):
+    def settle_installed_stage(stage, history, result, *, issue=None, tester_batch_plan=False,
+                               review_approval=None):
         if stage == "Tester":
             passed = result["report"]["outcome"] == "passed"
             original = regression.selected(history)
@@ -2254,7 +2269,8 @@ class Flow:
                     e["tool"] == "artifact.put.v1" and e.get("result") == recipe for e in r.get("exports", [])))
             patch = next(r["installed_patch"] for r in reversed(history) if r.get("installed_patch"))
             checks, candidate = installed.reviewed(
-                result, spec["original"], tester, recipe, patch, spec.get("batch_acceptance"))
+                result, spec["original"], tester, recipe, patch, spec.get("batch_acceptance"),
+                assigned_fields=review_approval["fields"] if review_approval else None)
             checked = [entry["regression"] for entry in checks["source_regressions"]]
             if any(ref not in checked for ref in supplemental_coverage(history)):
                 raise installed.HandoffError("Reviewer", "Independently rerun and export the exact supplemental coverage checks.")

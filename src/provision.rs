@@ -90,23 +90,28 @@ pub(crate) fn attach_routing_action(db: &Connection, id: &str) -> Result<()> {
 }
 
 pub fn lookup(db: &Connection, id: &str, settings: &RuntimeSettings) -> Result<Option<Value>> {
-    let raw: Option<String> = db
+    let raw: Option<(String, Option<String>)> = db
         .query_row(
             "SELECT json_object('id',c.id,'job',c.job,'state',c.state,
         'instructions',json_extract(c.input,'$.instructions'),'settings',json(json_remove(a.settings,'$.worker')),
         'worker_session',json(json_extract(a.settings,'$.worker')),
         'session',a.session,'reported_model',a.reported_model,'reported_effort',a.reported_effort,
         'result',json(c.result),'detail',c.detail,'calls',json((SELECT json_group_array(invocation)
-        FROM (SELECT invocation FROM assignment_calls WHERE assignment=c.id ORDER BY rowid))))
-        FROM assignments a JOIN calls c ON c.id=a.invocation WHERE c.id=?",
+        FROM (SELECT invocation FROM assignment_calls WHERE assignment=c.id ORDER BY rowid)))),
+        json_extract(o.request,'$.review_approval')
+        FROM assignments a JOIN calls c ON c.id=a.invocation
+        LEFT JOIN occurrences o ON o.id=a.invocation WHERE c.id=?",
             [id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(raw) = raw else {
+    let Some((raw, review_approval)) = raw else {
         return Ok(None);
     };
     let mut assignment: Value = serde_json::from_str(&raw)?;
+    if let Some(approval) = review_approval {
+        assignment["review_approval"] = serde_json::from_str(&approval)?;
+    }
     assignment["allowance"] = crate::allowances::Budget::read(db, id, settings)?.remaining();
     Ok(Some(assignment))
 }

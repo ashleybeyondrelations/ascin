@@ -105,11 +105,12 @@ class Replacement(unittest.TestCase):
         original = fixture.occurrence
         counts = {}
         historical = None
+        proposed = None
         retained_patch = None
         owner_id = None
 
         def route(ident, body):
-            nonlocal historical, retained_patch, owner_id
+            nonlocal historical, proposed, retained_patch, owner_id
             context = json.loads(body['instructions'])
             stage = context['stage']
             counts[stage] = counts.get(stage, 0) + 1
@@ -121,21 +122,31 @@ class Replacement(unittest.TestCase):
             if stage=='Tester' and count==1:
                 historical = fixture.regression
             elif stage=='Tester' and count==2:
-                fixture.regression = fixture.put_artifact('work-'+ident,'corrected-regression','corrected assertion')
-                failure = {'passed':False,'base':fixture_module.BASE,'patch':None,'regression':fixture.regression}
-                result['exports'] = [fixture_module.entry('corrected-regression','artifact.put.v1',fixture.regression),
+                proposed = fixture.put_artifact('work-'+ident,'corrected-regression','corrected assertion')
+                failure = {'passed':False,'base':fixture_module.BASE,'patch':None,'regression':proposed}
+                result['exports'] = [fixture_module.entry('corrected-regression','artifact.put.v1',proposed),
                     fixture.save('work-'+ident,'corrected-baseline','case.check.v1',failure)]
             elif stage=='Coder' and count==1:
                 retained_patch = fixture.candidate_patch
             elif stage=='Coder' and count==2:
-                self.assertEqual(context['installed_baseline']['regression'],fixture.regression)
+                self.assertEqual(context['installed_baseline']['regression'], proposed)
+                self.assertEqual(context['installed_baseline']['historical']['regression'], historical)
                 self.assertEqual(context['retained_candidate_patch'],retained_patch)
-                fixture.checked = {**fixture.checked,'regression':fixture.regression}
+                fixture.regression = proposed
+                fixture.checked = {**fixture.checked,'regression':proposed}
                 result['exports'] = [fixture.save('work-'+ident,'read-retained','artifact.read.v1',
                     {'reference':retained_patch,'content':fixture.contents[retained_patch['invocation']]}),
                     fixture.save('work-'+ident,'corrected-coder-check','case.check.v1',fixture.checked)]
-            elif stage=='Reviewer' and count in (1,2):
-                result['report'].update(outcome='mediate', detail='Correct the invalid regression assertion.' if count==1 else 'Seek exact owner approval for corrected test.')
+            elif stage=='Reviewer':
+                contract = body['review_approval']
+                expected = historical if count in (1,2) else proposed
+                self.assertEqual(contract['fields']['check']['passing_check']['regression'], expected)
+                self.assertEqual(contract['fields']['patch']['equals'], retained_patch)
+                if count in (1,2):
+                    result['report'].update(outcome='mediate', detail='Correct the invalid regression assertion.' if count==1 else 'Seek exact owner approval for corrected test.')
+                else:
+                    self.assertIn('corrected-baseline', contract['receipts'])
+                    self.assertIn('report-' + owner_id, contract['receipts'])
             elif stage=='Mediator' and count==1:
                 result['report']['detail'] = json.dumps({'next_stage':'Tester','return_stage':'Reviewer',
                     'reason':'Correct the invalid assertion.','work':'Author the corrected failing regression.',
@@ -145,7 +156,7 @@ class Replacement(unittest.TestCase):
                 result['report']['detail'] = json.dumps({'action':'scope_change','next_stage':'Coder','return_stage':None,
                     'reason':'Use the corrected assertion on the retained patch.','work':'Rerun the retained patch with the approved corrected regression.',
                     'evidence':['corrected-baseline'], 'regression_replacement':{'previous':historical,
-                    'regression':fixture.regression,'baseline':'corrected-baseline','reason':'The original assertion tested invalid behavior.'}})
+                    'regression':proposed,'baseline':'corrected-baseline','reason':'The original assertion tested invalid behavior.'}})
             return result
 
         with mock_patch.object(fixture,'occurrence',side_effect=route):
@@ -159,12 +170,15 @@ class Replacement(unittest.TestCase):
                 if fixture.current()['stage']=='Acceptor':
                     break
             self.assertEqual(fixture.current()['stage'],'Acceptor',fixture.current()['detail'])
+            # Keep the fixture's WAL within the regression worker's file limit.
+            fixture.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
             fixture.flow.advance(fixture.current())
         self.assertEqual(fixture.current()['state'],'eligible',fixture.current()['detail'])
         self.assertEqual(fixture.candidate_patch,retained_patch)
         history=[json.loads(row[0]) for row in fixture.db.execute('SELECT result FROM steps WHERE issue=? ORDER BY position',(fixture.issue,))]
         review=next(item['installed_review'] for item in reversed(history) if item.get('installed_review'))
-        self.assertEqual(review['candidate']['regression'],fixture.regression)
+        self.assertEqual(counts['Reviewer'], 3)
+        self.assertEqual(review['candidate']['regression'], proposed)
         self.assertEqual(review['checks']['original']['historical']['regression'],historical)
         self.assertEqual(fixture.installs,1)
 
