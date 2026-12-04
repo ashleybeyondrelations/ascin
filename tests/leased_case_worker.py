@@ -86,7 +86,7 @@ def perform(context, inputs):
         assert proof["verification"] == installed["verification"] and proof["observations"]
         assert proof["installed_checks"]["batch_acceptance"]["plan"] == PLAN
         assert verified["fresh_target"] and verified["flow_runtime"]
-        for field in ("fresh_target","commit","artifact_sha256","generation","target_hub","flow_runtime"):
+        for field in ("fresh_target","commit","artifact_sha256","generation","target_hub","flow_runtime","disposable_vm"):
             assert proof[field] == verified[field] == installed["deployed"][field], field
         evidence = [read]
         for receipt in (context.get("reviewed_build_receipt"), (context.get("reviewed_release_suite") or {}).get("check")):
