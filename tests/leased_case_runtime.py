@@ -18,7 +18,7 @@ def systemctl(*args, check=True):
                           capture_output=True,timeout=45)
 
 
-def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal, nested):
+def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal):
     selected = core.call("GET","/hub")
     runtime = host/"flow"/"runtime"
     runtime.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -36,12 +36,10 @@ def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal, nested)
         # before the enrolled Flow starts observing cases on this disposable hub.
         keys = runtime/"credentials"
         config = {"host":str(host),"hub":selected["hub"],"answer":"Continue the isolated fixture.",
-                  "nested_flow":str(nested),
                   "verification":{"brief":VERIFY_FLOW_REQUEST, "expected":[["Scoper","clarification"]],
                                   "runtime":{"root":str(runtime),"unit":identity["unit"]}}}
         atomic_record(runtime/"enrollment.json",{"core":core.url,"token_file":str(host/"service.token"),
-                      "credentials":str(keys),"profile":{"disposable_callback":config, "automatic_disposable":True,
-                      "native_receiver":json.loads(nested.read_text())["native_receiver"]},
+                      "credentials":str(keys),"profile":{"disposable_callback":config},
                       "definition":"patch-maintenance.json"},private=True)
         folder = host/"flow"/thread.DISPOSABLE_SETUP
         inbox_unit = "ascin-disposable-inbox-"+digest(str(folder))[:16]+".service"
@@ -61,7 +59,7 @@ def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal, nested)
         # exec. Unit definitions and command lines contain no token values.
         for participant in ("flow-route","flow-receiver"):
             credential(keys,participant)
-        command.extend([host/"flow"/"scheduler.sqlite",selected_route,"--automatic-disposable"])
+        command.extend([host/"flow"/"scheduler.sqlite",selected_route])
         command = [sys.executable,"-B",Path(__file__).resolve(),keys,*command]
     unit = identity["unit"]
     unit_file = runtime/unit
@@ -83,7 +81,6 @@ def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal, nested)
 if __name__=="__main__":
     keys, executable, *args = sys.argv[1:]
     env = os.environ.copy()
-    from nested_fixture import TOKENS
-    for name,participant in TOKENS.items():
+    for name,participant in (("ASCIN_FLOW_TOKEN","flow-route"),("ASCIN_RECEIVER_TOKEN","flow-receiver")):
         env[name] = (Path(keys)/participant).read_text().strip()
     os.execve(executable,[executable,*args],env)

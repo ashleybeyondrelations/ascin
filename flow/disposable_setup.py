@@ -70,8 +70,14 @@ def signing_keys(folder):
     return private, public
 
 
-def start_inbox(folder):
+def start_inbox(folder, *, in_container=False):
     """Start the same disposable receiver on subsequent installer runs."""
+    if in_container:
+        from container_service import ContainerService
+        service = ContainerService(folder/"service", "ascin-disposable-inbox",
+                                  ["/usr/bin/python3","-B",HERE/"callback_inbox.py",folder/"inbox.json"])
+        service.start()
+        return
     unit = "ascin-disposable-inbox-" + digest(str(folder))[:16] + ".service"
     def unit_arg(path):
         return json.dumps(str(path).replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
@@ -124,7 +130,9 @@ def install(url, keys, config, *, credential, admin, enrollment):
         tool = "flow."+verb+".v1"
         admin.call("PUT", "/grants/disposable-callback-"+verb, {"recipient":OWNER, "job":JOB, "tool":tool})
 
-    start_inbox(folder)
+    if config.get("container", False) and not Path("/run/.containerenv").is_file():
+        raise ValueError("container callback setup requires the isolated Podman runtime")
+    start_inbox(folder,in_container=config.get("container", False))
     receiver = Client(url.rstrip("/")+"/receivers/"+inbox.RECEIVER, inbox_token)
     deadline = time.monotonic()+30
     while True:

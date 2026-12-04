@@ -346,9 +346,10 @@ def managed_hints(api, config, deployed, issue):
 
 
 class DisposablePreparation:
-    def __init__(self, policy, host, production, clients):
+    def __init__(self, policy, host, production, clients, *, scripted_worker=None):
         self.policy, self.host, self.clients = policy, host, clients
         self.production = production
+        self.scripted_worker = scripted_worker
         self.staging = Path(policy["staging_root"]).resolve()
         self.key = Path(policy["approval_key"]).resolve()
         self.installed_reads = policy.get("installed_reads", {})
@@ -395,7 +396,9 @@ class DisposablePreparation:
         guest = self.pool.vm(host)
         if guest:
             database_sha = guest.initialize(self.pool.repository, receipt["commit"], stage["artifact_sha256"],
-                                            launcher["launcher_sha256"], schema)
+                                            launcher["launcher_sha256"], schema,
+                                            **({"scripted_worker":self.scripted_worker}
+                                               if getattr(self,"scripted_worker",None) else {}))
         else:
             database_sha = self.pool.initialize(host,stage["artifact_sha256"],schema)
         stage["fresh_target"] = host.name
@@ -1442,6 +1445,8 @@ class NativeTargets:
             return
         pool = self.disposable.pool
         for slot in pool.reservations():
+            if slot.get("purpose", "case") != "case":
+                continue
             issue = identifier(slot["issue"])
             try:
                 origin = self.core.call("GET","/invocations/"+issue)
@@ -1714,15 +1719,19 @@ def main():
                           ("ASCIN_NATIVE_BUILDER_TOKEN", "ASCIN_NATIVE_TESTER_TOKEN", "ASCIN_NATIVE_DEPLOYER_TOKEN")
                           ] if disposable_policy else []
     receiver = Client(args.core+"/receivers/"+args.receiver,receiver_token)
+    scripted_worker = rehearsal_setup.scripted_worker if rehearsal_setup else None
     preparation = None
     if disposable_policy:
         clients = [core] + [Client(args.core, token) for token in release_tokens]
-        preparation = DisposablePreparation(disposable_policy, hosts["disposable"], hosts["production"], clients)
+        preparation = DisposablePreparation(disposable_policy, hosts["disposable"], hosts["production"], clients,
+                                           scripted_worker=scripted_worker)
     targets = NativeTargets(core, hosts, args.approvals, preparation, receiver=args.receiver)
     if args.batch_side:
         from native_batch import BatchTargets
         targets.batch = BatchTargets(targets,args.batch_side,batch_policy,args.batch_ledger.resolve(),
-                                     rehearsal_status=bool(rehearsal_setup))
+                                     rehearsal_status=bool(rehearsal_setup),
+                                     scripted_worker=scripted_worker,
+                                     sibling_rehearsal=bool(rehearsal_setup and rehearsal_setup.sibling_rehearsal))
     with open(str(args.state)+".lock","a") as lock, closing(sqlite3.connect(args.state)) as db:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL)")
@@ -1743,6 +1752,8 @@ def main():
                         targets.reclaim_cancelled()
                         if targets.batch and targets.batch.side == "production":
                             targets.batch.observations.reclaim(core)
+                        elif targets.batch:
+                            targets.batch.reclaim_guests()
                         reclaim_at = time.monotonic() + 20
                     after = cycle(db, receiver, targets, after)
                 except (URLError, ConnectionError, FileNotFoundError, TimeoutError, subprocess.TimeoutExpired):

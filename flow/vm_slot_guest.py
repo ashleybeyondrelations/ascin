@@ -11,8 +11,18 @@ from urllib.error import HTTPError
 
 from ascin_flow import Client
 from fresh_disposable import Pool
-from runtime_install import atomic_record, read
+from runtime_install import atomic_record, digest, encode, read
 from slot_runtime import SlotRuntime
+import originating_thread as thread
+from vm_slot import SCRIPTED_WORKER_FILES
+
+
+def scripted_environment(host):
+    worker = host/"scripted-worker"
+    if not worker.is_dir():
+        return {}
+    return {"ASCIN_CODEX_BIN":str(worker/"flow_provider.py"),"ASCIN_CODEX_HEADLESS_WORKERS":"1",
+            "ASCIN_TEST_LEASED_CASE":str(worker)}
 
 
 def container_service(host, component):
@@ -20,6 +30,8 @@ def container_service(host, component):
 
     if component == "core":
         command = [sys.executable, "-B", host/"bootstrap/launcher_bootstrap.py", host, "exec", "serve"]
+        if scripted := scripted_environment(host):
+            command = ["/usr/bin/env", *(name+"="+value for name,value in scripted.items()), *command]
     else:
         root = host/"flow/runtime"
         command = [sys.executable, "-IB", root/"launch.py", "serve-disposable", root]
@@ -47,6 +59,15 @@ def dispatch(host, operation, args):
     api=Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
     if operation == "initialize":
         revision,schema=args
+        scripted = scripted_environment(host)
+        if scripted:
+            worker = host/"scripted-worker"
+            fingerprint = digest(encode({name:digest((worker/name).read_bytes()) for name in SCRIPTED_WORKER_FILES}))
+            if fingerprint != revision.get("scripted_worker"):
+                raise ValueError("scripted worker bytes differ from the protected rehearsal")
+            (worker/"flow_provider.py").chmod(0o500)
+        elif "scripted_worker" in revision:
+            raise ValueError("the guest lost its scripted rehearsal worker")
         copy=base/"repository"
         repo=Path(config["repository"])
         if copy.is_dir():
@@ -81,7 +102,8 @@ def dispatch(host, operation, args):
             # Unit contents are supplied with the controller, outside the candidate source tree.
             (units/"ascin-hub@.service").write_text("[Unit]\nDescription=Ascin disposable (%f)\n[Service]\n"
                 'Type=exec\nExecStart=/usr/bin/python3 -B "%f/bootstrap/launcher_bootstrap.py" "%f" exec serve\n'
-                "KillMode=control-group\nTimeoutStartSec=15s\nTimeoutStopSec=15s\nUMask=0077\n")
+                "KillMode=control-group\nTimeoutStartSec=15s\nTimeoutStopSec=15s\nUMask=0077\n"
+                + "".join("Environment="+json.dumps(name+"="+value)+"\n" for name,value in scripted.items()))
             subprocess.run(["systemctl","--user","daemon-reload"],check=True)
         checksum=Pool.initialize_dataset(host,repo,revision["artifact"],schema,in_container=container)
         atomic_record(marker,{"revision":revision,"schema":schema,"database_sha256":checksum})
@@ -104,6 +126,12 @@ def dispatch(host, operation, args):
         from native_receiver import NativeTargets
         _,state=NativeTargets(None,{},None).inspect(host,args[0])
         return state
+    if operation == "batch-selection":
+        from native_batch import installed_selection
+        from native_receiver import NativeTargets
+        activation, = args
+        _, selection = installed_selection(NativeTargets(None,{},None),host,activation)
+        return {**selection,"target_hub":api.call("GET","/hub")["hub"]}
     if operation in ("fixture_api","enroll_managed_fixture"):
         key=hmac.digest(api.token.encode(),b"ascin.managed-hints-fixture.v1","sha256").hex()
         if operation == "enroll_managed_fixture":
@@ -125,9 +153,74 @@ def dispatch(host, operation, args):
         return prepare_registry(host,api,*args)
     if operation == "stage":
         return SlotRuntime(host,host.name).stage(Path(config["repository"]),args[0])
+    if operation == "batch-stage":
+        from native_batch import write_once
+        commit, callback = args
+        write_once(host/"batch-callback.json",{"callback":callback})
+        return SlotRuntime(host,host.name).stage(Path(config["repository"]),commit)
+    if operation in ("batch-program-ready","batch-program-step"):
+        from acceptance_program import FixtureBroker, RetryableRead, UncertainWrite, check_fixture_readiness
+        from native_batch import write_once
+        from native_receiver import identifier
+        binding, requirements, approved_routes, *step = args
+        if binding["hub"] != api.call("GET","/hub")["hub"] or binding["target"]["fresh_target"] != host.name:
+            raise ValueError("batch program has a different guest binding")
+        root = host/"flow"/thread.DISPOSABLE_SETUP
+        program_policy = root/"programs.json"
+        policy = read(program_policy) if program_policy.is_file() else {"hub":host.name, "identities":{}}
+        for identity, routes in approved_routes.items():
+            enrolled = policy["identities"].get(identity)
+            if not enrolled or not all(route in enrolled["routes"] for route in routes):
+                raise ValueError("a reviewed request route is unavailable inside the batch guest")
+        policy["identities"] = {identity:{**policy["identities"][identity],"routes":routes}
+                                for identity,routes in approved_routes.items()}
+        if operation == "batch-program-ready":
+            check_fixture_readiness(policy,requirements)
+            return True
+        directory, ident, request = step
+        ledger = host/"batch-programs"/identifier(directory)
+        restart = request["operation"] == "restart"
+        restart_unit = SlotRuntime(host,host.name).service.unit if restart and not container else None
+        service = container_service(host,"flow") if restart and container else None
+        broker = FixtureBroker(api,policy,binding,ledger,write_once,
+                               restart_unit=restart_unit,restart_service=service,requirements=requirements)
+        try:
+            return {"result":broker.execute(identifier(ident),request)}
+        except RetryableRead as error:
+            return {"retry_read":str(error)}
+        except UncertainWrite as error:
+            return {"uncertain_write":str(error)}
+        except TimeoutError as error:
+            return {"pending":str(error)}
+    if operation == "batch-runtime-proof":
+        from runtime_probe import probe
+        binding, = args
+        policy = read(host/"flow"/thread.DISPOSABLE_SETUP/"verification.json")
+        actor = Client(api.url,Path(policy["credential_file"]).read_text().strip())
+        try:
+            return {"result":probe(actor,policy,binding)}
+        except TimeoutError as error:
+            return {"pending":str(error)}
     if operation in ("install","observe"):
         service = container_service(host, "flow") if container else None
         runtime=SlotRuntime(host,api.call("GET","/hub")["hub"],service)
+        profile = host/"batch-callback.json"
+        if operation == "install" and profile.is_file() and (callback := read(profile)["callback"]):
+            from enroll import reconcile_profile
+            component = args[1]
+            if read(runtime.root/"candidate.json") != component:
+                raise ValueError("batch callback enrollment requires the staged Flow component")
+            definition = read(runtime.root/"versions"/component["sha256"]/"patch-maintenance.json")
+            reconcile_profile(api,runtime.root/"credentials",definition,{"disposable_callback":{
+                **callback,"hub":runtime.hub,"host":str(host)}})
+            # The guest's scheduler keeps its database under the runtime root.
+            # Point it at the neighboring fixture enrollment without moving
+            # the database or changing the reviewed Flow package.
+            names = runtime.root/thread.DISPOSABLE_SETUP
+            if not names.is_symlink():
+                names.symlink_to(Path("..")/thread.DISPOSABLE_SETUP,target_is_directory=True)
+            if names.resolve() != runtime.root.parent/thread.DISPOSABLE_SETUP:
+                raise ValueError("batch callback inbox escaped the current guest")
         return getattr(runtime,operation)(*args)
     raise ValueError("unknown disposable VM operation")
 

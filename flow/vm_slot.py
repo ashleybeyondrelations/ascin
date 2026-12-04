@@ -11,7 +11,10 @@ from urllib.error import HTTPError
 from io import BytesIO
 
 from disposable_vm import Guest
-from runtime_install import atomic_record, read
+from runtime_install import atomic_record, digest, encode, read
+
+
+SCRIPTED_WORKER_FILES = ("flow_provider.py", "leased_case_worker.py")
 
 
 class Target:
@@ -32,7 +35,7 @@ class Target:
             raise ValueError("reserved disposable instance identity has changed")
         return identity
 
-    def operation_failure(self, operation, detail, exit_code=None):
+    def operation_failure(self, operation, detail, exit_code=None, *, retryable=False):
         identity=self.host/"vm-instance.json"
         failure={"operation":operation,"slot":self.host.name,"exit_code":exit_code,
                  "instance":read(identity) if identity.exists() else None,"detail":detail[-1100:]}
@@ -40,7 +43,8 @@ class Target:
         evidence=self.host.parent/"vm-failures"/self.host.name
         evidence.mkdir(parents=True,mode=0o700,exist_ok=True)
         atomic_record(evidence/(sha+".json"),failure,private=True)
-        return ValueError(f"disposable guest {operation} failed ({sha}): {detail.splitlines()[-1][:350]}")
+        error = TimeoutError if retryable else ValueError
+        return error(f"disposable guest {operation} failed ({sha}): {detail.splitlines()[-1][:350]}")
 
     def rpc(self, operation, *args):
         self.verify_instance()
@@ -52,12 +56,14 @@ class Target:
                                     self.remote,operation],input=json.dumps(args),text=True,
                                     capture_output=True,timeout=timeout,check=False)
         except subprocess.TimeoutExpired as error:
-            raise self.operation_failure(operation,f"guest operation timed out after {timeout}s") from error
+            raise self.operation_failure(operation,f"guest operation timed out after {timeout}s",
+                                         retryable=operation.startswith("batch-")) from error
         if result.returncode:
-            raise self.operation_failure(operation,result.stderr.strip() or "guest disconnected",result.returncode)
+            raise self.operation_failure(operation,result.stderr.strip() or "guest disconnected",result.returncode,
+                                         retryable=operation.startswith("batch-") and result.returncode == 255)
         return json.loads(result.stdout)
 
-    def initialize(self, repository, commit, artifact, launcher, schema):
+    def initialize(self, repository, commit, artifact, launcher, schema, *, scripted_worker=None):
         binding = self.host/"vm-instance.json"
         identity = self.guest.folder/"vm.json"
         if binding.exists() and not identity.is_file():
@@ -71,6 +77,9 @@ class Target:
         if not binding.exists():
             atomic_record(binding, self.verify_instance())
         revision = {"commit":commit,"artifact":artifact,"launcher":launcher}
+        if scripted_worker is not None:
+            revision["scripted_worker"] = digest(encode({
+                name:digest((scripted_worker/name).read_bytes()) for name in SCRIPTED_WORKER_FILES}))
         if self.guest.run(["test","-f",self.base/"prepared.json"],check=False).returncode:
             with tempfile.TemporaryDirectory() as temporary:
                 temp=Path(temporary)
@@ -85,6 +94,9 @@ class Target:
                     for name in ("approval.pub","service.token","host.json","reservation.json","launcher-selection.json",
                                  "bootstrap","launchers/"+launcher,"artifacts/"+artifact,"releases"):
                         bundle.add(self.host/name,self.host.name+"/"+name)
+                    if scripted_worker is not None:
+                        for name in SCRIPTED_WORKER_FILES:
+                            bundle.add(scripted_worker/name,self.host.name+"/scripted-worker/"+name)
                 self.guest.push(archive,self.base/"bootstrap.tar")
                 self.guest.run(["tar","-xf",self.base/"bootstrap.tar","-C",self.base],timeout=180)
         return self.rpc("initialize",revision,schema)

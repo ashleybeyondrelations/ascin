@@ -104,12 +104,20 @@ class Pool:
         if retained != self.backend():
             raise ValueError("disposable backend differs from the retained reservation")
 
-    def reserve(self, issue, publication, *, expected_slot=None):
+    def reserve(self, issue, publication, *, expected_slot=None, purpose="case", parent=None):
+        if purpose not in ("case", "batch", "rehearsal-peer") or (purpose == "rehearsal-peer") != (parent is not None):
+            raise ValueError("unknown disposable reservation purpose")
         slot = self.slot(issue, publication)
         if expected_slot is not None and expected_slot != slot:
             raise ValueError("case reservation differs from the prepared target")
         host = self.root/slot
         with self.locked():
+            allocations = None
+            if parent is not None:
+                allocations = self.allocations()
+                if (not isinstance(parent,str) or allocations.get(parent, {}).get("purpose") != "batch"
+                        or "released" in allocations[parent]):
+                    raise ValueError("rehearsal peer requires an active batch reservation")
             record = self.release_record(slot)
             if record.exists():
                 if read(record)["released"]:
@@ -118,12 +126,13 @@ class Pool:
             if host.exists():
                 prior = read(host/"reservation.json")
                 self.verify_backend(prior)
-                if (prior["issue"], prior["publication"], prior["slot"]) != (issue, publication, slot):
+                if (prior["issue"], prior["publication"], prior["slot"], prior.get("purpose","case"),
+                        prior.get("parent")) != (issue, publication, slot, purpose, parent):
                     raise ValueError("disposable reservation belongs to a different case or build")
                 return host
             if expected_slot is not None:
                 raise ValueError("the exact disposable reservation is missing")
-            allocated = self.allocations().values()
+            allocated = (self.allocations() if allocations is None else allocations).values()
             if any(entry["issue"] == issue for entry in allocated):
                 raise CapacityUnavailable("this case still holds a reservation for another publication")
             used = {entry["port"] for entry in allocated}
@@ -146,7 +155,12 @@ class Pool:
                     credential.write(secrets.token_hex(32))
                 atomic_record(work/"host.json",{"host_id":slot,"hub_id":slot,"repository":str(self.repository),
                                                 "port":port,"unit":unit})
-                atomic_record(work/"reservation.json",{"issue":issue,"publication":publication,"slot":slot,**self.backend()})
+                reservation = {"issue":issue,"publication":publication,"slot":slot,**self.backend()}
+                if purpose != "case":
+                    reservation["purpose"] = purpose
+                if parent is not None:
+                    reservation["parent"] = parent
+                atomic_record(work/"reservation.json",reservation)
                 work.rename(host)
                 fd = os.open(self.root, os.O_DIRECTORY)
                 try:
@@ -209,7 +223,7 @@ class Pool:
         with database.open("rb") as stream:
             return hashlib.file_digest(stream,"sha256").hexdigest()
 
-    def release(self, issue, publication, *, reconciled=None):
+    def release(self, issue, publication, *, reconciled=None, parent=None):
         slot = self.slot(issue, publication)
         host = self.root/slot
         path = self.release_record(slot)
@@ -217,7 +231,8 @@ class Pool:
             if path.exists():
                 reset = read(path)
                 self.verify_backend(reset)
-                if (reset["issue"], reset["publication"], reset["slot"]) != (issue, publication, slot):
+                if (reset["issue"], reset["publication"], reset["slot"], reset.get("parent")) != (
+                        issue, publication, slot, parent):
                     raise ValueError("reset journal belongs to a different reservation")
                 if reset["released"]:
                     if host.exists() or host.is_symlink():
@@ -227,9 +242,12 @@ class Pool:
                 prior = read(host/"reservation.json")
                 config = read(host/"host.json")
                 self.verify_backend(prior)
-                if ((prior["issue"], prior["publication"], prior["slot"], config["host_id"])
-                        != (issue, publication, slot, slot) or config["port"] not in self.ports):
+                if ((prior["issue"], prior["publication"], prior["slot"], config["host_id"], prior.get("parent"))
+                        != (issue, publication, slot, slot, parent) or config["port"] not in self.ports):
                     raise ValueError("release requires the exact disposable reservation")
+                if prior.get("purpose") == "batch" and any(
+                        entry.get("parent") == slot for entry in self.allocations().values()):
+                    raise ResetPending("the batch still has active scripted peer reservations")
                 if reconciled is not None:
                     reconciled(host)
                 reset = {**prior, "port": config["port"], "unit": config["unit"], "released": False}

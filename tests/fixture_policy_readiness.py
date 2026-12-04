@@ -155,10 +155,10 @@ class FixturePolicy(unittest.TestCase):
                 targets = object.__new__(BatchTargets)
                 targets.plan_path = Mock(return_value=root/"plan.json")
                 targets.program_policy = Mock(return_value=policy)
-                targets.host = root
+                targets.host = targets.ledger = root
                 targets.current = Mock(side_effect=RuntimeError("exact old policy verified"))
-                batch = {"proof":{"verify":{"id":"verified","result":{"deferred_programs":{"member":{}}}},
-                                  "prepare":{"id":"prepared"}}}
+                batch = {"id":"batch","proof":{"verify":{"id":"verified","result":{"deferred_programs":{"member":{}}}},
+                                  "prepare":{"id":"prepared","result":{"selected":{}}}}}
                 inputs = {"member":"member","recipe":{},"verification":"verified"}
                 with self.assertRaisesRegex(RuntimeError,"exact old policy verified"):
                     targets.test_program("test",inputs,batch)

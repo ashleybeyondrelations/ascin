@@ -246,10 +246,12 @@ def require_operation(requirements, request, policy=None):
 
 
 class FixtureBroker:
-    def __init__(self, api, policy, binding, directory, retain, *, restart_unit=None, actions=None, requirements=None):
+    def __init__(self, api, policy, binding, directory, retain, *, restart_unit=None, restart_service=None,
+                 actions=None, requirements=None):
         self.api, self.policy, self.directory = api, policy, directory
         self.binding = binding
         self.retain, self.restart_unit = retain, restart_unit
+        self.restart_service = restart_service
         self.actions = actions or {}
         self.requirements = requirements
 
@@ -258,7 +260,8 @@ class FixtureBroker:
         operation = request.get("operation")
         if operation == "request":
             return self.request(request)
-        if operation == "restart" and set(request) == {"id", "operation"} and self.restart_unit:
+        if (operation == "restart" and set(request) == {"id", "operation"}
+                and (self.restart_unit or self.restart_service)):
             return self.restart(ident)
         if operation == "fixture" and set(request) == {"id","operation","action","arguments"}:
             return self.fixture(ident, request)
@@ -339,6 +342,13 @@ class FixtureBroker:
 
     def restart(self, ident):
         def instance():
+            if self.restart_service is not None:
+                pid = self.restart_service.pid()
+                if pid:
+                    process = self.restart_service.process(pid)
+                    if process:
+                        return str(pid)+"-"+str(process["started"])
+                return None
             return subprocess.check_output(["systemctl","--user","show","--property=InvocationID","--value",
                                             self.restart_unit],text=True,timeout=10).strip()
 
@@ -352,7 +362,10 @@ class FixtureBroker:
             before = current
             self.retain(path,{"before":before})
         if current == before:
-            subprocess.run(["systemctl","--user","restart",self.restart_unit],check=True,timeout=25)
+            if self.restart_service is not None:
+                self.restart_service.restart()
+            else:
+                subprocess.run(["systemctl","--user","restart",self.restart_unit],check=True,timeout=25)
         current = instance()
         if not current or current == before:
             raise TimeoutError("waiting for disposable Flow to restart")

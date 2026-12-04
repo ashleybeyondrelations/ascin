@@ -21,9 +21,24 @@ class Rehearsal:
             raise ValueError("rehearsal setup requires a private profile and directory")
         profile = read(config)
         if (not {"disposable", "production", "canonical_remote"} <= set(profile)
-                or set(profile) - {"disposable", "production", "canonical_remote", "production_observation_reads"}):
+                or set(profile) - {"disposable", "production", "canonical_remote", "production_observation_reads",
+                                   "scripted_worker", "sibling_rehearsal"}):
             raise ValueError("rehearsal profile requires two local targets and a local Git remote")
         self.production_observation_reads = profile.get("production_observation_reads")
+        self.scripted_worker = None
+        if "scripted_worker" in profile:
+            from vm_slot import SCRIPTED_WORKER_FILES
+            folder = self.local(profile["scripted_worker"],exists=True)
+            for name in SCRIPTED_WORKER_FILES:
+                script = folder/name
+                if (not script.is_file() or script.resolve(strict=True).parent != folder
+                        or script.stat().st_size > 131072):
+                    raise ValueError("the rehearsal needs bounded worker scripts inside its private directory")
+            self.scripted_worker = folder
+        self.sibling_rehearsal = profile.get("sibling_rehearsal", False)
+        if (type(self.sibling_rehearsal) is not bool
+                or (self.sibling_rehearsal and self.scripted_worker is None)):
+            raise ValueError("sibling rehearsal requires the private scripted worker")
         self.hosts = {side:self.local(profile[side]["host"], exists=True) for side in RECEIVERS}
         if any(a.is_relative_to(b) for a in self.hosts.values() for b in self.hosts.values() if a != b) or (
                 len(set(self.hosts.values())) != 2):

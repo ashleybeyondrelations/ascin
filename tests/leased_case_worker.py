@@ -23,6 +23,55 @@ PLAN = {
     "assertions": ASSERTIONS,
 }
 
+PEER_ACTIONS = ("peer-start", "peer-observe", "peer-enroll", "peer-reset")
+PEER_PROGRAM = '''import json
+
+context = json.loads(input())
+target = context["binding"]["target"]
+
+def invoke(step, operation, **inputs):
+    print(json.dumps({"id":step,"operation":operation,**inputs}),flush=True)
+    return json.loads(input())
+
+def peer(step, action, label, **arguments):
+    return invoke(step,"fixture",action=action,arguments={"peer":label,**arguments})
+
+first = peer("open-first","peer-start","first")["proof"]
+second = peer("open-second","peer-start","second")["proof"]
+for result in (first,second):
+    assert result["commit"] == target["commit"] and result["artifact_sha256"] == target["artifact_sha256"]
+    assert result["runtime"]["hub"] == result["hub"] and result["runtime"]["source"] == result["commit"]
+assert len({first["slot"],second["slot"],target["fresh_target"]}) == 3
+assert first["instance"] != second["instance"] and first["hub"] != second["hub"]
+left = peer("read-first","peer-observe","first",absent="second")
+right = peer("read-second","peer-observe","second",absent="first")
+assert left["proof"] == first and left["absent"] == second["issue"]
+assert right["proof"] == second and right["absent"] == first["issue"]
+assert peer("queue-third","peer-start","queued")["queued"] is True
+restart = invoke("restart-flow","restart")
+assert restart["before"] != restart["after"]
+assert peer("retry-first","peer-start","first")["proof"] == first
+assert left["signer"] is None and right["signer"] is None
+registry = peer("enroll-first","peer-enroll","first")
+assert registry["proof"] == first and registry["registry"]["grants"]
+assert registry["registry"]["hub"] == first["hub"] and registry["registry"]["signer_sha256"]
+reset = peer("reset-first","peer-reset","first")["reset"]
+assert reset["released"] and reset["baseline"] == "empty" and reset["instance"] == first["instance"]
+assert peer("peer-still-serving","peer-observe","second")["proof"] == second
+third = peer("admit-third","peer-start","queued")["proof"]
+assert third["instance"] not in (first["instance"],second["instance"])
+assert peer("read-new-slot","peer-observe","queued",absent="first")["absent"] == first["issue"]
+assert peer("reset-second","peer-reset","second")["reset"]["released"]
+assert peer("reset-third","peer-reset","queued")["reset"]["released"]
+proofs = [
+    ["open-first","open-second"], ["read-first","read-second"],
+    ["queue-third"], ["restart-flow","retry-first"], ["read-first","read-second","enroll-first"],
+    ["reset-first","peer-still-serving","admit-third","read-new-slot","reset-second","reset-third"],
+]
+print(json.dumps({"assertions":[{"id":criterion,"passed":True,"evidence":links}
+                              for criterion,links in zip(context["assertions"],proofs)]}),flush=True)
+'''
+
 
 def report(outcome, detail, evidence=()):
     if isinstance(detail, dict):
@@ -113,46 +162,37 @@ def perform(context, inputs):
         members = context["batch_evidence"]["members"]
         assert len(members) == 1 and members[0]["batch_acceptance"]["plan"] == PLAN
         issue = members[0]["issue"]
-        # The plan deliberately left the program for Batch Test Acceptor. Use the
-        # supported late-authored path, including the scoped evidence inbox.
-        declared = [{"operation":"fixture","action":"start-flow"},
-                    {"operation":"fixture","action":"flow-stage","stage":"Acceptor"},
-                    {"operation":"request","identity":"acceptance","method":"GET","route":"acceptance-inbox-latest"},
-                    {"operation":"restart"}]
+        declared = [{"operation":"fixture","action":name} for name in PEER_ACTIONS]
+        declared.append({"operation":"restart"})
         prior = yield "receipt_inspect_v1", {"invocation":context["prior"]["id"]}
         recipe = {"schema":"ascin.installed-check-recipe.v1",
                   "steps":[{"id":"serving","operation":"hub.field.v1","field":"draining","equals":False}],
                   "programs":[issue], "program_requirements":{issue:declared}}
         written = yield export(json.dumps(recipe))
         yield report("passed", "Carry the six lifecycle assertions to combined acceptance. "
-                     "Request the enrolled nested Flow and evidence inbox operations.", [prior,written])
+                     "Use the private rehearsal's real sibling lease operations.", [prior,written])
     elif stage == "accept_combined":
         prior = yield "receipt_inspect_v1", {"invocation":context["prior"]["id"]}
         batch = context["batch_evidence"]
         issue = batch["members"][0]["issue"]
         if result := (batch.get("program_results") or {}).get(issue):
-            yield report("failed", "The installed test could not establish the independent peer "
-                         "reservations required by this batch.", [prior])
+            executed = yield "receipt_inspect_v1", {"invocation":result["id"]}
+            if result["state"] != "succeeded":
+                yield report("failed", "The scripted peer lifecycle failed. Inspect the retained receiver result.",
+                             [prior,executed])
+                return
+            observations = executed["result"]["result"]
+            assert observations["passed"] and [step["id"] for step in
+                                               observations["batch_acceptance"]["steps"]] == ASSERTIONS
+            receipts = [prior,executed]
+            for member in prior["result"]["result"]["member_results"].values():
+                for ident in dict.fromkeys([member["regression"], *(
+                        entry["rerun"] for entry in member.get("source_regressions", []))]):
+                    receipts.append((yield "receipt_inspect_v1", {"invocation":ident}))
+            yield report("passed", "Observed real sibling leases, queueing, retry, scoped enrollment and reset.",receipts)
             return
         assert issue in batch["programs"] and batch["programs"][issue]["program"] is None
-        # Try the first decisive precondition through the real, approved broker.
-        # All six assertions remain outstanding when the two peer starts resolve
-        # to one fixture. Never translate a separate infrastructure run into a pass.
-        program = """import json
-import sys
-
-context = json.loads(input())
-def start(ident):
-    print(json.dumps({"id":ident,"operation":"fixture","action":"start-flow",
-                      "arguments":{"brief":"Exercise the isolated disposable reservation."}}),flush=True)
-    return json.loads(input())["fields"]["issue"]
-
-first, second = start("reserve-peer-a"), start("reserve-peer-b")
-if first == second:
-    raise RuntimeError("Two independent peer starts resolved to the same fixture: " + first)
-raise RuntimeError("The enrolled fixture did not expose a receipt binding both distinct leases to the reviewed candidates")
-"""
-        written = yield export(program)
+        written = yield export(PEER_PROGRAM)
         yield report("blocked", {"test_member":issue,"recipe":written["result"]}, [prior,written])
     elif stage == "Batcher":
         assert context["accepted_member"]["disposable_acceptance"] and not context.get("open_batches")

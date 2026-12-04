@@ -16,6 +16,7 @@ import batch_scenario
 import acceptance_program
 from ascin_flow import Client, digest, encode
 from native_release import invoke, snapshot_input
+from fresh_disposable import Pool, ResetPending
 from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read, reconcile_selected_baseline
 
 
@@ -180,8 +181,53 @@ class CanonicalGit:
             raise ValueError("canonical main did not confirm the tested commit")
 
 
+def installed_selection(native, host, deployment):
+    journal = read(host/"journal.json")
+    if journal["pending"]:
+        raise TimeoutError("target activation is still pending")
+    selected = journal["selected"]
+    record = read(host/"releases"/(selected["release_evidence_sha256"]+".json"))
+    evidence = {"release":selected["release_id"],"commit":record["manifest"]["source"]["commit"],
+                "artifact_sha256":selected["artifact_sha256"],"deployment":deployment,
+                "schema_version":selected["schema_version"],"dataset_id":selected["dataset_id"]}
+    if record["manifest_sha256"] != selected["manifest_sha256"]:
+        raise ValueError("serving manifest differs from the journal")
+    api, state = native.inspect(host,evidence)
+    if state["draining"] or state["schema_version"] != evidence["schema_version"]:
+        raise TimeoutError("target is not ready")
+    return api, {**evidence,"generation":state["generation"],"manifest_sha256":selected["manifest_sha256"]}
+
+
+def activate_staged_guest(pool, host, coordinator, stage, source, launcher, transaction, *, scripted_worker=None):
+    guest = pool.vm(host)
+    pool.stage_launcher(host,launcher)
+    for folder, name, sha in (
+        ("artifacts",stage["artifact_sha256"],stage["artifact_sha256"]),
+        ("releases",stage["release_evidence_sha256"]+".json",stage["release_evidence_sha256"]),
+    ):
+        install_staged_file(coordinator/folder/name,host/folder/name,sha)
+    database = guest.initialize(pool.repository,source,stage["artifact_sha256"],launcher,stage["schema_version"],
+                                **({"scripted_worker":scripted_worker} if scripted_worker else {}))
+    request = host/"approvals"/(transaction+".json")
+    signature = request.with_suffix(".sig")
+    write_once(request,{"version":1, "action":"activate", "transaction_id":transaction,
+               "host_id":host.name, "hub_id":host.name, "expected_generation":0, "dataset_id":"fresh",
+               "release_id":stage["publication"], "manifest_sha256":stage["manifest_sha256"],
+               "release_evidence_sha256":stage["release_evidence_sha256"], "dataset_sha256":database,
+               "required_launcher_sha256":launcher})
+    if not signature.exists():
+        with tempfile.TemporaryDirectory(dir=request.parent) as directory:
+            temporary = Path(directory)/"approval.sig"
+            subprocess.run(["openssl","pkeyutl","-sign","-rawin","-inkey",pool.key,
+                            "-in",request,"-out",temporary],check=True,timeout=5)
+            os.replace(temporary,signature)
+    guest.activate(request,signature)
+    return guest
+
+
 class BatchTargets:
-    def __init__(self, native, side, policy, directory, *, rehearsal_status=False):
+    def __init__(self, native, side, policy, directory, *, rehearsal_status=False,
+                 scripted_worker=None, sibling_rehearsal=False):
         self.native = native
         self.core = native.core
         self.side = side
@@ -190,6 +236,14 @@ class BatchTargets:
         self.config = read(self.host/"host.json")
         self.policy = policy
         self.rehearsal_status = rehearsal_status
+        self.scripted_worker = scripted_worker if rehearsal_status and side == "disposable" else None
+        self.peer_rehearsal = None
+        if self.scripted_worker and sibling_rehearsal:
+            from peer_rehearsal import PeerRehearsal
+            pool = self.guest_pool()
+            if pool is None:
+                raise ValueError("scripted peer acceptance requires an enrolled private guest pool")
+            self.peer_rehearsal = PeerRehearsal(pool,self.coordinator)
         self.ledger = directory
         self.git = CanonicalGit(self.config["repository"], policy["canonical_remote"])
         self.key = Path(policy["signing_key"]).resolve(strict=True)
@@ -242,20 +296,170 @@ class BatchTargets:
         return {"batch":batch["id"], **result}
 
     def current(self, host, deployment):
-        journal = read(host/"journal.json")
-        if journal["pending"]:
-            raise TimeoutError("target activation is still pending")
-        selected = journal["selected"]
-        record = read(host/"releases"/(selected["release_evidence_sha256"]+".json"))
-        evidence = {"release":selected["release_id"],"commit":record["manifest"]["source"]["commit"],
-                    "artifact_sha256":selected["artifact_sha256"],"deployment":deployment,
-                    "schema_version":selected["schema_version"],"dataset_id":selected["dataset_id"]}
-        if record["manifest_sha256"] != selected["manifest_sha256"]:
-            raise ValueError("serving manifest differs from the journal")
-        api, state = self.native.inspect(host,evidence)
-        if state["draining"] or state["schema_version"] != evidence["schema_version"]:
-            raise TimeoutError("target is not ready")
-        return api, {**evidence,"generation":state["generation"],"manifest_sha256":selected["manifest_sha256"]}
+        return installed_selection(self.native,host,deployment)
+
+    def guest_pool(self):
+        pool = getattr(self.native.disposable, "pool", None)
+        return pool if isinstance(pool,Pool) and (pool.vm_config or pool.container_config) else None
+
+    @staticmethod
+    def guest_backend(pool):
+        if pool.vm_config is not None:
+            return {"kind":"vm","image":pool.vm_config["image_sha256"]}
+        return {"kind":"container","image":pool.container_config["podman_image"]}
+
+    def lease_record(self, batch):
+        return self.ledger/identifier(batch["id"])/"disposable-lease.json"
+
+    def guest_callback(self, pool, component):
+        policy = self.program_policy()
+        fixture = (policy or {}).get("fixture")
+        if not fixture:
+            if component:
+                raise ValueError("Program readiness: enroll a guest-local Flow behavior verifier")
+            return None
+        # Guest bootstrap creates its own identities and keys. The shared
+        # fixture's credentials, state and nested profile never cross over.
+        callback = {"answer":read(Path(fixture["configuration"]))["answer"]}
+        if pool.container_config is not None:
+            callback["container"] = True
+        if component:
+            config = self.runtime_policy()
+            supported = Path(__file__).with_name("runtime_probe.py")
+            program = Path(config["verification_program"])
+            if program.read_bytes() != supported.read_bytes() or not config.get("verification_config"):
+                raise ValueError("Program readiness: this Flow verifier is not portable to the batch guest")
+            verification = read(Path(config["verification_config"]))
+            callback["verification"] = {key:verification[key] for key in ("brief","expected")}
+        return callback
+
+    def require_guest_programs(self, recipes):
+        pool = self.guest_pool()
+        if pool is None:
+            return
+        from peer_rehearsal import ACTIONS
+        for member in (recipes or {}).get("members", {}).values():
+            if "scenario" in member:
+                raise ValueError("Program readiness: use a Tester-authored program for leased batch scenarios")
+            if "program" not in member:
+                continue
+            requirements = member.get("program_requirements")
+            if requirements is None:
+                raise ValueError("Program readiness: declare the guest test program operations")
+            for item in requirements:
+                if item["operation"] == "action":
+                    raise ValueError("Program readiness: the declared host action needs a guest implementation")
+                if (item["operation"] == "fixture" and item["action"] in ACTIONS
+                        and not getattr(self,"peer_rehearsal",None)):
+                    raise ValueError("Program readiness: scripted peers require the private rehearsal enrollment")
+                if item["operation"] == "fixture" and (item["action"] == "batch-status"
+                        or item.get("stage") in {"Compile","InspectMigration","RehearseMigration",
+                                                "Deploy","Verify","Acceptor","Batcher"}):
+                    raise ValueError("Program readiness: enroll nested case delivery inside the batch guest")
+
+    def install_guest(self, ident, batch, plan, pool):
+        target = plan["targets"]["disposable"]
+        stage = target["stage"]
+        composition = identifier(batch["proof"]["compose"]["id"])
+        lease_path = self.lease_record(batch)
+        binding = {"batch":batch["id"], "composition":composition, "source":plan["source"],
+                   "membership_sha256":plan["membership_sha256"], "artifact_sha256":plan["artifact_sha256"],
+                   "schema_version":stage["schema_version"], "component":plan.get("flow_runtime")}
+        if lease_path.exists():
+            lease = read(lease_path)
+            if lease["binding"] != binding:
+                raise ValueError("the batch lease already holds a different reviewed candidate")
+        else:
+            confirmed = read(self.host/"launcher-selection.json")
+            if confirmed["pending"]:
+                raise TimeoutError("waiting for confirmed disposable launcher selection")
+            launcher = plan.get("launchers", {}).get("disposable") or confirmed["default"]
+            package = self.host/"launchers"/launcher
+            if ((package/"archive.sha256").read_text().strip() != launcher
+                    or stage["schema_version"] not in read(package/"launcher.json")["coordinator_schemas"]):
+                raise ValueError("the confirmed disposable launcher cannot serve the batch schema")
+            lease = {"binding":binding, "stage":stage, "launcher":launcher,
+                     "callback":self.guest_callback(pool,binding["component"]),
+                     "activation":plan.get("activation",ident)}
+            write_once(lease_path,lease)
+        host = pool.reserve(batch["id"],composition,purpose="batch")
+        stage, launcher = lease["stage"], lease["launcher"]
+        transaction = self.transaction(lease["activation"])
+        guest = activate_staged_guest(pool,host,self.coordinator,stage,plan["source"],launcher,transaction,
+                                     scripted_worker=getattr(self,"scripted_worker",None))
+        selected = self.guest_selection(guest,host,lease)
+        component = guest.rpc("batch-stage",plan["source"],lease["callback"])
+        if binding["component"] is not None and component != binding["component"]:
+            raise ValueError("guest Flow package differs from the reviewed batch component")
+        if binding["component"] is None:
+            guest.install(transaction,component,selected["generation"])
+        recipes = plan.get("recipes") or {}
+        if any(step["operation"] == installed.MANAGED_HINTS
+               for recipe in [recipes.get("combined", {}), *recipes.get("members", {}).values()]
+               for step in recipe.get("steps", [])):
+            guest.rpc("enroll_managed_fixture")
+        return selected
+
+    @staticmethod
+    def guest_selection(guest, host, lease):
+        selected = guest.rpc("batch-selection",lease["activation"])
+        binding, stage = lease["binding"], lease["stage"]
+        if any(selected.get(key) != value for key, value in {
+            "release":stage["publication"], "commit":binding["source"],
+            "artifact_sha256":binding["artifact_sha256"], "generation":1, "dataset_id":"fresh",
+            "manifest_sha256":stage["manifest_sha256"], "schema_version":binding["schema_version"],
+        }.items()):
+            raise ValueError("batch guest is not serving the reviewed release")
+        if not selected.get("target_hub"):
+            raise ValueError("batch guest did not report a serving dataset identity")
+        return {**selected, "fresh_target":host.name,
+                "disposable_vm":guest.verify_instance(), "composition":binding["composition"],
+                "membership_sha256":binding["membership_sha256"]}
+
+    def installed_target(self, batch, selected, activation):
+        if "fresh_target" not in selected:
+            if self.lease_record(batch).exists():
+                raise ValueError("the batch installed receipt lost its guest binding")
+            return self.current(self.host,activation)
+        pool = self.guest_pool()
+        if pool is None:
+            raise ValueError("the original batch disposable pool is no longer enrolled")
+        lease = read(self.lease_record(batch))
+        binding = lease["binding"]
+        if (binding["batch"] != batch["id"] or binding["composition"] != batch["proof"]["compose"]["id"]
+                or selected["deployment"] != lease["activation"]):
+            raise ValueError("batch verification requires the original composition and activation")
+        host = pool.reserve(batch["id"],binding["composition"],expected_slot=selected["fresh_target"],purpose="batch")
+        guest = pool.vm(host)
+        observed = self.guest_selection(guest,host,lease)
+        if observed != selected:
+            raise ValueError("batch evidence belongs to a different disposable guest")
+        return guest, observed
+
+    def reclaim_guests(self):
+        pool = self.guest_pool()
+        if pool is None:
+            return
+        for slot in pool.reservations():
+            if slot.get("purpose") != "batch":
+                continue
+            try:
+                batch = self.core.call("GET","/production-batches/"+identifier(slot["issue"]))
+            except HTTPError as error:
+                if error.code in (403,404):
+                    continue
+                raise
+            proof = batch.get("proof", {})
+            acceptance = proof.get("accept_combined") or {}
+            combined_passed = (acceptance.get("outcome", {}).get("outcome") == "passed"
+                               and batch["stage"] != "combined-accepting")
+            if combined_passed or batch["stage"] in ("accepted","rejected","recovered","cancelled"):
+                try:
+                    if peers := getattr(self,"peer_rehearsal",None):
+                        peers.reclaim(slot["slot"])
+                    pool.release(slot["issue"],slot["publication"])
+                except ResetPending:
+                    continue
 
     def generation(self, ident, input, batch):
         if input["phase"] == "observe":
@@ -667,7 +871,11 @@ class BatchTargets:
         release = self.core.call("GET","/releases/"+identifier(selection["release"]))
         if release["manifest"].get("components",{}).get("flow") != component:
             raise ValueError("serving release did not authorize this Flow component")
-        activated = self.install_runtime(request,component,selection)
+        if self.side == "disposable" and "fresh_target" in selection:
+            guest, _ = self.installed_target(batch,selection,plan.get("activation",request))
+            activated = guest.install(request,component,selection["generation"])
+        else:
+            activated = self.install_runtime(request,component,selection)
         return {"selection":selection,"component":component,"activation":activated}
 
     def install_runtime(self, request, component, selected):
@@ -822,9 +1030,10 @@ class BatchTargets:
                     binding["program_requirements"] = acceptance_program.validate_requirements(
                         requirements, policy, recipes.get("program_actions", {}),
                         recipes.get("program_utilities", {}))
-                    acceptance_program.check_fixture_readiness(policy, requirements)
-                    if unit := self.program_restart_unit(policy, requirements):
-                        binding["restart_unit"] = unit
+                    if not self.guest_pool():
+                        acceptance_program.check_fixture_readiness(policy, requirements)
+                        if unit := self.program_restart_unit(policy, requirements):
+                            binding["restart_unit"] = unit
                 else:
                     binding["scenario"] = batch_scenario.prepare(scenarios[issue], obligation["plan"]["assertions"],
                                                               self.policy.get("batch_scenario_actions", {}), utilities)
@@ -836,7 +1045,11 @@ class BatchTargets:
         component, runtime_baselines = None, {}
         if batch["request"].get("workflow_version") == 4:
             component, runtime_baselines = self.runtime_readiness(input["source"], disposable, batch)
+        if pool := self.guest_pool():
+            self.require_guest_programs(recipes)
+            self.guest_callback(pool,component)
         return {"commit":input["source"],"membership_sha256":input["membership_sha256"],"launchers":launchers,
+                **({"disposable_backend":self.guest_backend(pool)} if pool else {}),
                 **({"runtime_baselines":runtime_baselines} if runtime_baselines else {}),
                 "flow_runtime":component,
                 "combined_recipe":combined,"recipes":recipes,"disposable":disposable,
@@ -965,6 +1178,8 @@ class BatchTargets:
                     plan["production_observations"] = approved["production_observations"]
                 plan["launchers"]=approved["launchers"]
                 plan["runner_policy_sha256"]=approved["runner_policy_sha256"]
+                if "disposable_backend" in approved:
+                    plan["disposable_backend"] = approved["disposable_backend"]
                 if "runtime_baselines" in approved:
                     plan["runtime_baselines"] = approved["runtime_baselines"]
                 if "program_policy_sha256" in approved:
@@ -976,11 +1191,21 @@ class BatchTargets:
         if "launchers" in plan and self.launcher_for(self.host, target["baseline"]["schema_version"],
                                                      target["stage"]["schema_version"]) != plan["launchers"]["disposable"]:
             raise ValueError("disposable launcher changed after Reviewer approval")
+        pool = self.guest_pool()
+        if ("disposable_backend" in plan
+                and (pool is None or self.guest_backend(pool) != plan["disposable_backend"])):
+            raise ValueError("the reviewed batch disposable backend is no longer enrolled")
         transaction = self.transaction(plan.get("activation", ident))
-        if (batch.get("request", {}).get("workflow_version") == 4
-                and transaction not in read(self.host/"journal.json")["transactions"]):
-            self.require_runtime_baseline(plan, target["baseline"])
-        selected=self.install(plan.get("activation",ident),target["stage"],target["baseline"])
+        if pool and (self.lease_record(batch).exists()
+                     or transaction not in read(self.host/"journal.json")["transactions"]):
+            selected = self.install_guest(ident,batch,plan,pool)
+        else:
+            if self.lease_record(batch).exists():
+                raise ValueError("the original batch disposable pool is no longer enrolled")
+            if (batch.get("request", {}).get("workflow_version") == 4
+                    and transaction not in read(self.host/"journal.json")["transactions"]):
+                self.require_runtime_baseline(plan, target["baseline"])
+            selected=self.install(plan.get("activation",ident),target["stage"],target["baseline"])
         result = {"commit":plan["source"],"artifact_sha256":plan["artifact_sha256"],
                   "membership_sha256":plan["membership_sha256"],"selected":selected}
         if package := plan.get("migration_package"):
@@ -1106,14 +1331,16 @@ class BatchTargets:
                 or plan["artifact_sha256"]!=input["artifact_sha256"]):
             raise ValueError("batch verification must reuse the prepared artifact")
         selection_id = plan.get("activation",prepared["id"])
-        api, selected=self.current(self.host,selection_id)
+        api, selected=self.installed_target(batch,prepared["result"]["selected"],selection_id)
         if selected!=prepared["result"]["selected"]:
             raise ValueError("disposable selected a different batch candidate")
+        if "fresh_target" in selected:
+            self.require_guest_programs(plan.get("recipes"))
         values = self.serving_values(selected)
         recipes = plan.get("recipes")
         if recipes and plan["runner_policy_sha256"] != digest(self.native.disposable.installed_reads):
             raise ValueError("disposable runner policy changed after Reviewer approval")
-        if component := plan.get("flow_runtime"):
+        if (component := plan.get("flow_runtime")) and "fresh_target" not in selected:
             policy = self.runtime_policy()
             installer = runtime.Installer(policy["root"],policy["unit"],policy["hub"])
             if installer.observe(component["sha256"], selected["generation"]) is None:
@@ -1122,7 +1349,7 @@ class BatchTargets:
         def run_recipe(issue, binding):
             if "legacy_probes" in binding:
                 return self.acceptance(api, binding["legacy_probes"], values)
-            deployed = {**selected, "publication_receipt":plan["targets"]["disposable"]["stage"]["publication"]}
+            deployed = {**selected, "publication_receipt":selected["release"]}
             state = api.call("GET","/hub")
             checks = {"issue":issue,"recipe":binding["recipe"]}
             observations = [self.native.run_check(api, state, deployed, checks, step, 1)
@@ -1165,7 +1392,7 @@ class BatchTargets:
                             "observations":observations}
         for issue, ledger in plan.get("source_regressions", {}).items():
             results[issue]["source_regressions"] = ledger
-        if self.current(self.host,selection_id)[1]!=selected:
+        if self.installed_target(batch,selected,selection_id)[1]!=selected:
             raise ValueError("disposable changed during batch acceptance")
         stage=plan["targets"]["production"]["stage"]
         release={"release_id":stage["publication"],"manifest_sha256":stage["manifest_sha256"]}
@@ -1177,8 +1404,26 @@ class BatchTargets:
         verified={"commit":input["source"],"artifact_sha256":plan["artifact_sha256"],
                   "membership_sha256":input["membership_sha256"],"verified":True,"deployment":input["deployment"],
                   "release":release,"install_proof":install_proof,"member_results":results}
-        if "flow_runtime" in plan:
-            verified["flow_runtime"] = self.verify_runtime(api,plan["flow_runtime"],selected,batch)
+        if component:
+            if "fresh_target" in selected:
+                api.observe(component,selected["generation"])
+                binding = {"batch":batch["id"], "component":component["sha256"],"source":component["source"],
+                           "hub":selected["target_hub"],"generation":selected["generation"],
+                           "release":selected["release"],"members":[member["issue"] for member in batch["members"]]}
+                result = api.rpc("batch-runtime-proof",binding)
+                if "pending" in result:
+                    raise TimeoutError(result["pending"])
+                behavior = result["result"]
+                if (any(behavior.get(key) != value for key,value in binding.items()) or behavior.get("passed") is not True
+                        or not behavior.get("receipts")):
+                    raise ValueError("Flow behavior evidence does not match the serving batch guest")
+                for reference in behavior["receipts"]:
+                    receipt = api.call("GET","/invocations/"+identifier(reference))
+                    if receipt["state"] != "succeeded" or receipt["tool"] != "case.report.v1":
+                        raise ValueError("Flow behavior evidence requires a settled guest case report")
+                verified["flow_runtime"] = behavior
+            else:
+                verified["flow_runtime"] = self.verify_runtime(api,component,selected,batch)
         if deferred:
             verified["deferred_programs"] = deferred
             for capability in ("program_actions", "program_utilities"):
@@ -1194,7 +1439,13 @@ class BatchTargets:
         policy = explicit or (read(path) if path.is_file() else None)
         if policy and getattr(self,"rehearsal_status",False) and "start-flow" in policy.get("fixture",{}).get("actions",[]):
             fixture = policy["fixture"]
-            return {**policy,"fixture":{**fixture,"actions":[*fixture["actions"],"batch-status"]}}
+            policy = {**policy,"fixture":{**fixture,"actions":[*fixture["actions"],"batch-status"]}}
+        if policy and getattr(self,"peer_rehearsal",None):
+            from peer_rehearsal import ACTIONS
+            fixture = policy.get("fixture")
+            if not fixture:
+                raise ValueError("scripted peers require the private disposable fixture policy")
+            policy = {**policy,"fixture":{**fixture,"actions":[*fixture["actions"],*ACTIONS]}}
         return policy
 
     def test_program(self, ident, input, batch):
@@ -1229,13 +1480,19 @@ class BatchTargets:
         policy = reviewed_policy
         member_recipe = plan["recipes"].get("members", {}).get(issue, {})
         requirements = member_recipe.get("program_requirements")
-        restart_unit = self.program_restart_unit(policy, requirements)
-        if "restart_unit" in member_recipe and restart_unit != member_recipe["restart_unit"]:
-            raise ValueError("The disposable Flow restart unit changed after program readiness")
-        selection_id = plan.get("activation",batch["proof"]["prepare"]["id"])
-        api, selection = self.current(self.host,selection_id)
+        prepared = batch["proof"].get("prepare", {})
+        expected = prepared.get("result", {}).get("selected", {})
+        isolated = "fresh_target" in expected
+        restart_unit = None
+        if not isolated:
+            restart_unit = self.program_restart_unit(policy, requirements)
+            if "restart_unit" in member_recipe and restart_unit != member_recipe["restart_unit"]:
+                raise ValueError("The disposable Flow restart unit changed after program readiness")
+        selection_id = plan.get("activation",prepared["id"])
+        api, selection = self.installed_target(batch,prepared["result"]["selected"],selection_id)
         observed = api.call("GET","/hub")
-        if selection != batch["proof"]["prepare"]["result"]["selected"] or observed["hub"] != policy["hub"]:
+        if (selection != expected
+                or observed["hub"] != (selection["target_hub"] if isolated else policy["hub"])):
             raise ValueError("test program requires the exact verified disposable target and hub")
         job = "batch-program-"+digest(ident)[:26]
         self.open(job,"ascin.case.v1")
@@ -1245,22 +1502,57 @@ class BatchTargets:
         if requirements is not None:
             acceptance_program.validate_requirements(requirements, policy,
                 plan["recipes"].get("program_actions", {}), plan["recipes"].get("program_utilities", {}))
-            acceptance_program.check_fixture_readiness(policy, requirements)
+            if not isolated:
+                acceptance_program.check_fixture_readiness(policy, requirements)
         original = batch["proof"].get("program_retries", {}).get(issue)
         ledger_id = identifier(original["id"]) if original and (
             original["verification"] == verified["id"] and original["recipe"] == ref) else ident
         ledger = self.plan_path(batch).parent/"programs"/ledger_id
-        broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
-                                      restart_unit=restart_unit,
-                                      actions=plan["recipes"].get("program_actions"), requirements=requirements)
+        if isolated:
+            self.require_guest_programs(plan["recipes"])
+            routes = {}
+            peers = getattr(self,"peer_rehearsal",None)
+            peer_actions = ()
+            if peers:
+                from peer_rehearsal import ACTIONS
+                peer_actions = ACTIONS
+            guest_requirements = [item for item in requirements
+                                  if item["operation"] != "fixture" or item["action"] not in peer_actions]
+            for item in guest_requirements:
+                if item["operation"] == "request":
+                    routes.setdefault(item["identity"],[]).extend(acceptance_program.enrolled_routes(policy,item))
+            api.rpc("batch-program-ready",binding,guest_requirements,routes)
+
+            def execute(ident, request):
+                if request.get("operation") == "fixture" and request.get("action") in peer_actions:
+                    acceptance_program.require_operation(requirements,request,policy)
+                    if set(request) != {"id","operation","action","arguments"}:
+                        raise ValueError("invalid scripted peer request")
+                    return peers.execute(binding,read(self.lease_record(batch)),request)
+                try:
+                    result = api.rpc("batch-program-step",binding,guest_requirements,routes,ledger_id,ident,request)
+                except TimeoutError as error:
+                    if request["operation"] == "request" and request["method"] == "GET":
+                        raise acceptance_program.RetryableRead("The batch guest did not answer the read.") from error
+                    raise
+                for key, error in (("retry_read",acceptance_program.RetryableRead),
+                                   ("uncertain_write",acceptance_program.UncertainWrite), ("pending",TimeoutError)):
+                    if key in result:
+                        raise error(result[key])
+                return result["result"]
+        else:
+            broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
+                                          restart_unit=restart_unit,
+                                          actions=plan["recipes"].get("program_actions"), requirements=requirements)
+            execute = broker.execute
         utilities = plan["recipes"].get("program_utilities", {})
         def utility(ident, request, completed):
             acceptance_program.require_operation(requirements, request)
             return acceptance_program.use_utility(self.core, utilities, binding, ident, request, completed)
         steps = acceptance_program.run(source,binding,member["batch_acceptance"]["plan"]["assertions"],
-                                       execute=broker.execute,retain=write_once,directory=ledger,
+                                       execute=execute,retain=write_once,directory=ledger,
                                        **({"utility":utility} if utilities else {}))
-        if self.current(self.host,selection_id)[1] != selection:
+        if self.installed_target(batch,selection,selection_id)[1] != selection:
             raise ValueError("disposable changed while the test program ran")
         return {"member":issue,"verification":verified["id"],"passed":True,
                 "batch_acceptance":{"binding":member["batch_acceptance"],"target":selection,"recipe":ref,"steps":steps}}

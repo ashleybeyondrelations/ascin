@@ -33,10 +33,10 @@ from disposable_vm import Guest
 import launcher_bundle
 from leased_case_worker import ASSERTIONS, REQUEST
 from leased_case_runtime import enroll_runtime
-from enroll import credential, reconcile_profile
 from native_release import invoke
 from rehearsal_setup import RECEIVERS
 from runtime_install import atomic_record
+from vm_slot import SCRIPTED_WORKER_FILES
 
 
 def wait(probe, timeout):
@@ -221,57 +221,6 @@ def run_combined(root, core, issue, timeout):
     return wait(terminal,timeout)
 
 
-def nested_receiver(stack, root, env, hub, hosts, repo, base, binary, vm_profile, backend):
-    """Enroll real delivery targets and scoped credentials for the disposable child Flow."""
-    keys = hosts["disposable"]/"flow"/"runtime"/"credentials"
-    keys.mkdir(parents=True,mode=0o700)
-    receiver = "rehearsal-nested-disposable"
-    targets = {side:root/("child-"+side) for side in ("disposable","baseline")}
-    for side,host in targets.items():
-        service(env,stack,host,"child-"+side,base,binary,repo,vm_profile)
-    route = repo/"flow"/"patch-maintenance.json"
-    nested = root/"nested.json"
-    atomic_record(nested,{"core":hub.url,"hub":hub.call("GET","/hub")["hub"],"host":str(hosts["disposable"]),
-                          "credentials":str(keys),"state":str(hosts["disposable"]/"flow"/"scheduler.sqlite"),
-                          "definition":str(route),"native_receiver":receiver,
-                          "targets":{side:str(host) for side,host in targets.items()}},private=True)
-    hub.call("PUT","/connectors/"+receiver+"/1",{"endpoint":"https://"+receiver+".invalid",
-             "credential_ref":"nested_delivery","expected_site":receiver})
-    token = credential(keys,receiver)
-    hub.call("PUT","/receivers/"+receiver+"/credential",{"token_sha256":hashlib.sha256(token.encode()).hexdigest()})
-    reconcile_profile(hub,keys,json.loads(route.read_text()),
-                      {"native_receiver":receiver,"automatic_disposable":True})
-    host = targets["disposable"]
-    config = json.loads((host/"host.json").read_text())
-    policy = root/"nested-disposable.json"
-    child_slots = root/"nested-slots"
-    child_slots.mkdir(mode=0o700)
-    with closing(socket.socket()) as a, closing(socket.socket()) as b:
-        for sock in (a,b):
-            sock.bind(("127.0.0.1",0))
-        ports = [sock.getsockname()[1] for sock in (a,b)]
-    atomic_record(policy,{"host_id":config["host_id"],"hub_id":config["hub_id"],
-                  "staging_root":str(root/"nested-staging"),"approval_key":str(host/"signer.pem"),
-                  "fresh_pool":{"root":str(child_slots),"ports":ports,"approval_key":str(host/"signer.pem"),
-                                backend:json.loads(vm_profile.read_text())}},private=True)
-    scoped_env = {k:v for k,v in env.items() if not k.startswith("ASCIN_")}
-    scoped_env.update(ASCIN_RECEIVER_TOKEN=token,ASCIN_NATIVE_CONTROL_TOKEN=hub.token)
-    for role in ("builder","tester","deployer"):
-        scoped_env["ASCIN_NATIVE_"+role.upper()+"_TOKEN"] = credential(keys,"flow-native-"+role)
-    child = process(stack,root,"nested-delivery",[sys.executable,"-B",repo/"flow"/"native_receiver.py",
-                    hub.url,receiver,root/"nested-delivery.sqlite",root/"nested-approvals",host,targets["baseline"],
-                    "--disposable-policy",policy],scoped_env)
-    client = Client(hub.url+"/receivers/"+receiver,token)
-    def ready():
-        if child.poll() is not None:
-            raise RuntimeError("nested receiver exited during enrollment")
-        return any(binding["healthy"] and binding["reported_site"]==receiver
-                   for binding in client.call("GET","/connectors"))
-    wait(ready,60)
-    hub.call("PUT","/connectors/"+receiver+"/1/select",{"expected_serving":None})
-    return nested
-
-
 def run(args):
     os.umask(0o077)
     root = args.directory.resolve()
@@ -308,16 +257,19 @@ def run(args):
         identities = {side:client.call("GET","/hub")["hub"] for side,client in clients.items()}
         core = clients["production"]
         rehearsal = root/"profile.json"
+        worker = root/"scripted-worker"
+        worker.mkdir(mode=0o700)
+        for name in SCRIPTED_WORKER_FILES:
+            shutil.copy2(PROJECT/"tests"/name,worker/name)
         atomic_record(rehearsal,{"canonical_remote":str(remote),**{
-            side:{"host":str(host),"hub":identities[side]} for side,host in hosts.items()}})
+            side:{"host":str(host),"hub":identities[side]} for side,host in hosts.items()},
+            "scripted_worker":str(worker),"sibling_rehearsal":args.through_batch})
         env["ASCIN_BATCH_REHEARSAL_PROFILE"] = str(rehearsal)
         flow = PROJECT/"flow"
         service_list = []
         runtimes = {}
         if args.through_batch:
-            nested = nested_receiver(stack,root,env,clients["disposable"],hosts,repo,base,
-                                     args.binary.resolve(strict=True),vm_profile,backend)
-            runtimes = {side:enroll_runtime(stack,root,host,side,clients[side],repo,base,rehearsal,nested)
+            runtimes = {side:enroll_runtime(stack,root,host,side,clients[side],repo,base,rehearsal)
                         for side,host in hosts.items()}
         else:
             service_list.append(process(stack, root, "flow", [sys.executable,flow/"ascin_flow.py",core.url,
@@ -338,10 +290,12 @@ def run(args):
                         root/"approvals",hosts["disposable"],hosts["production"],"--batch-side",side,
                         "--batch-policy",policy,"--batch-ledger",root/"ledger"]
             if side == "disposable":
-                with closing(socket.socket()) as a, closing(socket.socket()) as b:
-                    for sock in (a,b):
+                with ExitStack() as reservations:
+                    ports = []
+                    for _ in range(3 if args.through_batch else 2):
+                        sock = reservations.enter_context(socket.socket())
                         sock.bind(("127.0.0.1",0))
-                    ports = [sock.getsockname()[1] for sock in (a,b)]
+                        ports.append(sock.getsockname()[1])
                 native = root/"disposable.json"
                 atomic_record(native,{"host_id":identity["host_id"],"hub_id":identity["hub_id"],
                     "staging_root":str(root/"staging"),"approval_key":str(host/"signer.pem"),

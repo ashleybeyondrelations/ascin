@@ -20,6 +20,85 @@ def git(repo, *args):
 
 
 class BatchNative(unittest.TestCase):
+    def test_batch_guest_reuses_one_lease_and_rejects_a_replaced_instance(self):
+        from fresh_disposable import Pool
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            runtime = object.__new__(BatchTargets)
+            runtime.ledger, runtime.host, runtime.coordinator = folder/"ledger", folder/"shared", folder/"source"
+            runtime.native = Mock()
+            runtime.current = Mock(side_effect=AssertionError("used the shared target"))
+            runtime.program_policy = Mock(return_value=None)
+            pool = Mock(spec=Pool)
+            pool.vm_config, pool.container_config, pool.repository = {}, None, runtime.coordinator
+            pool.vm_config["image_sha256"] = "a"*64
+            pool.key = folder/"disposable.key"
+            subprocess.run(["openssl","genpkey","-algorithm","Ed25519","-out",pool.key], check=True)
+            runtime.native.disposable.pool = pool
+            guest = pool.vm.return_value
+            host = folder/"case-batch"
+            pool.reserve.return_value = host
+            source, launcher, membership = "b"*40, "c"*64, "d"*64
+            package = runtime.host/"launchers"/launcher
+            write_once(runtime.host/"launcher-selection.json", {"pending":None,"default":launcher})
+            write_once(package/"launcher.json", {"coordinator_schemas":[42]})
+            (package/"archive.sha256").write_text(launcher)
+            stage = {"publication":"batch-release","artifact_sha256":hashlib.sha256(b"binary").hexdigest(),
+                     "release_evidence_sha256":hashlib.sha256(b"release").hexdigest(),
+                     "schema_version":42,"manifest_sha256":"e"*64}
+            for directory, name, data in (
+                ("artifacts",stage["artifact_sha256"],b"binary"),
+                ("releases",stage["release_evidence_sha256"]+".json",b"release"),
+            ):
+                (runtime.coordinator/directory).mkdir(parents=True)
+                (runtime.coordinator/directory/name).write_bytes(data)
+            batch = {"id":"test-batch","proof":{"compose":{"id":"compose"}}}
+            plan = {"source":source,"artifact_sha256":stage["artifact_sha256"],"membership_sha256":membership,
+                    "targets":{"disposable":{"stage":stage}}}
+            identity = {"image_sha256":"a"*64,"instance":"original"}
+            guest.verify_instance.return_value = identity
+            guest.initialize.return_value = "f"*64
+            guest.rpc.side_effect = lambda operation, *_: (
+                {"sha256":"a"*64,"source":source} if operation=="batch-stage" else
+                {"release":stage["publication"], "commit":source, "artifact_sha256":stage["artifact_sha256"],
+                 "deployment":"prepare","generation":1,"dataset_id":"fresh","schema_version":42,
+                 "manifest_sha256":stage["manifest_sha256"],"target_hub":"scoped-dataset"})
+            selected = runtime.install_guest("prepare",batch,plan,pool)
+            self.assertEqual(selected["disposable_vm"],identity)
+            self.assertEqual(selected["target_hub"],"scoped-dataset")
+            self.assertEqual(selected["composition"],"compose")
+            self.assertEqual(selected["membership_sha256"],membership)
+            self.assertEqual(runtime.installed_target(batch,selected,"prepare"),(guest,selected))
+            pool.reserve.assert_called_with("test-batch","compose",expected_slot=host.name,purpose="batch")
+
+            next_stage = {**stage,"publication":"utility-return-release"}
+            replan = {**plan,"targets":{"disposable":{"stage":next_stage}}}
+            self.assertEqual(runtime.install_guest("utility-return",batch,replan,pool),selected)
+            self.assertEqual(guest.activate.call_args_list[0],guest.activate.call_args_list[1])
+            guest.verify_instance.return_value = {**identity,"instance":"replacement"}
+            with self.assertRaisesRegex(ValueError,"different disposable guest"):
+                runtime.installed_target(batch,selected,"prepare")
+            runtime.native.disposable.pool = None
+            with self.assertRaisesRegex(ValueError,"original batch disposable pool"):
+                runtime.installed_target(batch,selected,"prepare")
+
+            runtime.native.disposable.pool = pool
+            pool.reservations.return_value = [{"purpose":"batch","issue":batch["id"],"publication":"compose"},
+                                               {"issue":"other","publication":"case-build"}]
+            runtime.core = Mock()
+            runtime.core.call.return_value = {"stage":"acceptance-testing"}
+            runtime.reclaim_guests()
+            pool.release.assert_not_called()
+            runtime.core.call.return_value = {"stage":"rejected"}
+            runtime.reclaim_guests()
+            pool.release.assert_called_once_with("test-batch","compose")
+            pool.release.reset_mock()
+            runtime.core.call.return_value = {"stage":"publication-readiness","proof":{
+                "accept_combined":{"outcome":{"outcome":"passed"}}}}
+            runtime.reclaim_guests()
+            pool.release.assert_called_once_with("test-batch","compose")
+
     def test_batch_status_observation_uses_only_the_started_fixture(self):
         from scenario_flow import Fixture
         with tempfile.TemporaryDirectory() as folder:

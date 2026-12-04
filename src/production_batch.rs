@@ -903,6 +903,21 @@ fn selected(value: &Value) -> bool {
         && value["deployment"].as_str().is_some_and(|s| !s.is_empty())
 }
 
+fn batch_disposable_target(prepared: &Value, verified: &Value, composition: &Value, membership: &str) -> bool {
+    if prepared.get("fresh_target").is_none() && prepared.get("disposable_vm").is_none() {
+        return verified.get("fresh_target").is_none() && verified.get("disposable_vm").is_none();
+    }
+    selected(prepared)
+        && prepared["fresh_target"].as_str().is_some_and(|slot| !slot.is_empty())
+        && prepared["target_hub"].as_str().is_some_and(|hub| !hub.is_empty())
+        && prepared["disposable_vm"]["instance"].as_str().is_some_and(|id| !id.is_empty())
+        && hex(&prepared["disposable_vm"]["image_sha256"], &[64])
+        && composition.is_string() && &prepared["composition"] == composition
+        && prepared["membership_sha256"] == membership
+        && prepared.as_object().is_some_and(|selection|
+            selection.iter().all(|(key, expected)| verified.get(key) == Some(expected)))
+}
+
 fn set(db: &Connection, batch: &Value, stage: &str, detail: &str) -> Result<(), HttpError> {
     db.execute("UPDATE production_batches SET stage=?,proof=?,detail=? WHERE id=?",
         params![stage, batch["proof"].to_string(), detail, batch["id"].as_str()])
@@ -1896,6 +1911,8 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             && result["membership_sha256"] == manifest
             && result["artifact_sha256"] == prepared["result"]["artifact_sha256"]
             && result["deployment"] == prepared["id"]
+            && batch_disposable_target(&prepared["result"]["selected"], &result["install_proof"],
+                                       &batch["proof"]["compose"]["id"], &manifest)
             && result["install_proof"]["migration"] == prepared["result"]["migration"] =>
         {
             if tracked {
@@ -2316,6 +2333,25 @@ pub(crate) fn acceptance_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_verification_requires_the_original_guest_identity() {
+        let composition = json!("composed");
+        let membership = "a".repeat(64);
+        let prepared = json!({"fresh_target":"case-lease","target_hub":"scoped-dataset",
+            "disposable_vm":{"image_sha256":"b".repeat(64),"instance":"original"},
+            "composition":composition,"membership_sha256":membership,"deployment":"prepare",
+            "commit":"c".repeat(40),"artifact_sha256":"d".repeat(64),"generation":1});
+        let mut verified = prepared.clone();
+        verified["combined_observations"] = json!([]);
+        assert!(batch_disposable_target(&prepared,&verified,&composition,&membership));
+        verified["disposable_vm"]["instance"] = json!("replacement");
+        assert!(!batch_disposable_target(&prepared,&verified,&composition,&membership));
+        assert!(!batch_disposable_target(&prepared,&json!({}),&composition,&membership));
+        assert!(!batch_disposable_target(&prepared,&prepared,&json!("other"),&membership));
+        assert!(!batch_disposable_target(&prepared,&prepared,&composition,"changed"));
+        assert!(batch_disposable_target(&json!({}),&json!({}),&composition,&membership));
+    }
 
     #[test]
     fn source_regression_gate_rejects_missing_or_mismatched_modern_proof() {

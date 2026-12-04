@@ -95,6 +95,25 @@ class Lifecycle(unittest.TestCase):
         config = {"root":self.pool_root, "approval_key":self.key, "ports":self.ports}
         return disposable.Pool(config, self.template, self.prod, self.root)
 
+    def test_rehearsal_peer_requires_and_protects_its_parent_lease(self):
+        pool = self.pool()
+        batch = pool.reserve("batch","composed",purpose="batch")
+        with self.assertRaisesRegex(ValueError,"active batch reservation"):
+            pool.reserve("peer","reviewed-release",purpose="rehearsal-peer",parent="missing")
+        peer = pool.reserve("peer","reviewed-release",purpose="rehearsal-peer",parent=batch.name)
+        self.assertEqual(pool.reserve("peer","reviewed-release",purpose="rehearsal-peer",
+                                      parent=batch.name,expected_slot=peer.name),peer)
+        with self.assertRaises(disposable.CapacityUnavailable):
+            pool.reserve("next","reviewed-release",purpose="rehearsal-peer",parent=batch.name)
+        with self.assertRaises(disposable.ResetPending):
+            pool.release("batch","composed")
+        with self.assertRaisesRegex(ValueError,"exact disposable reservation"):
+            pool.release("peer","reviewed-release")
+        reset = pool.release("peer","reviewed-release",parent=batch.name)
+        self.assertTrue(reset["released"])
+        self.assertEqual(pool.release("peer","reviewed-release",parent=batch.name),reset)
+        self.assertTrue(pool.release("batch","composed")["released"])
+
     def test_vm_reset_rejects_changed_identity_and_recovers_after_directory_removal(self):
         from disposable_vm import Guest
         from runtime_install import atomic_record
