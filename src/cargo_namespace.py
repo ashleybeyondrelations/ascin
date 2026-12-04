@@ -39,8 +39,11 @@ def cargo_namespace(source, target, *, source_path="/source", target_path="/targ
             "--chdir", source_path, "--setenv", "HOME", "/home/build", "--setenv", "CARGO_HOME", "/cargo",
             "--setenv", "CARGO_TARGET_DIR", target_path, "--setenv", "CARGO_NET_OFFLINE", "true",
             "--setenv", "RUST_BACKTRACE", "0", "--setenv", "TMPDIR", "/tmp"]
-    path = "/rust/bin:/usr/bin"
-    if not compiler.is_relative_to("/usr"):
+    path = "/native-bin:/rust/bin:/usr/bin"
+    if compiler.is_relative_to("/usr"):
+        # The worker mounts /usr without /etc/alternatives.
+        args.extend(["--dir", "/native-bin", "--symlink", str(compiler), "/native-bin/cc"])
+    else:
         tools = compiler.parents[1]
         args.extend(["--ro-bind", str(tools), "/compiler", "--dir", "/native-bin", "--symlink",
                      "/compiler/bin/" + compiler.name, "/native-bin/cc", "--symlink",
@@ -48,12 +51,7 @@ def cargo_namespace(source, target, *, source_path="/source", target_path="/targ
                      "/compiler/bin/x86_64-linux-gnu-as", "/native-bin/as", "--symlink",
                      "/compiler/bin/x86_64-linux-gnu-ld.bfd", "/native-bin/ld",
                      "--setenv", "LD_LIBRARY_PATH", "/compiler/lib/x86_64-linux-gnu"])
-        path = "/native-bin:" + path
     if proc_free:
-        if compiler.is_relative_to("/usr"):
-            # /etc/alternatives is outside the sandbox; use the resolved linker.
-            args.extend(["--dir", "/native-bin", "--symlink", str(compiler), "/native-bin/cc"])
-            path = "/native-bin:" + path
         folder = Path(proc_free_rust_tools().name)
         for tool in ("rustc", "rustdoc"):
             launcher = "/native-bin/" + tool
