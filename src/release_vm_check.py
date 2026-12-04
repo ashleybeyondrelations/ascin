@@ -42,7 +42,7 @@ def check_in_guest(profile, operation, commit, cargo_args):
                                "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
                                "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
                                "--dev", "/dev", "--tmpfs", "/tmp", "--", "/usr/bin/true"],
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, check=False, timeout=30)
             if probe.returncode:
                 raise RuntimeError("release VM image lacks usable unprivileged bubblewrap: "
                                    + probe.stderr.strip()[-1024:])

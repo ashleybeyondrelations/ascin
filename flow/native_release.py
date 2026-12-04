@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import time
+from urllib.error import HTTPError
 
 from ascin_flow import Client, digest
 
@@ -99,6 +100,21 @@ def reviewed_schema(core, publication, candidate):
             ("commit", "artifact_sha256", "build", "schema_version", "migration_catalog")}}
 
 
+def release_check_id(operator, run, attempt):
+    if not attempt:
+        return run + "-check"
+    # A later retry may inherit a published manifest. Its check ID is immutable.
+    try:
+        release = operator.call("GET", "/releases/" + run)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        # Before publication, reuse exactly one check per delivery. A new
+        # authorized delivery after image repair must be able to run the suite.
+        return run + "-check-" + digest(attempt)[:16]
+    return release["manifest"]["check"]
+
+
 def prepare(operator, builder, tester, deployer, publication, schema, previous, *,
             attempt=None, migrations=None, snapshot=None):
     _, candidate = reviewed_candidate(operator, publication, allow_preflight=True)
@@ -115,7 +131,7 @@ def prepare(operator, builder, tester, deployer, publication, schema, previous, 
             raise ValueError("Release job selected a different source pin")
     deployer.call("PUT", "/jobs/" + deploy_job, {"receiver": "ascin.coordination",
         "job_type": "ascin.deployment.v1"})
-    checked = invoke(builder, run + "-check", build_job, "coordination.check.v1")
+    checked = invoke(builder, release_check_id(operator, run, attempt), build_job, "coordination.check.v1")
     build = candidate.get("build")
     if build is None:
         build = invoke(builder, run + "-build", build_job, "coordination.build.v1")["id"]

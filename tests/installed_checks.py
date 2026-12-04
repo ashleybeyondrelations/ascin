@@ -715,6 +715,23 @@ class InstalledChecks(unittest.TestCase):
         self.assertEqual(evidence["after"]["serving"]["generation"], 9)
         self.assertEqual(evidence["after"]["transaction"]["phase"], "confirmed")
 
+    def test_release_check_replay_and_authorized_retry(self):
+        from native_release import release_check_id
+        published = {}
+        def lookup(method, path):
+            self.assertEqual((method, path), ("GET", "/releases/release-candidate"))
+            if not published:
+                raise HTTPError(path, 404, "unknown release", None, None)
+            return published
+
+        operator = SimpleNamespace(call=lookup)
+        first = release_check_id(operator, "release-candidate", "deploy-one")
+        self.assertEqual(first, release_check_id(operator, "release-candidate", "deploy-one"))
+        second = release_check_id(operator, "release-candidate", "deploy-two")
+        self.assertNotEqual(first, second)
+        published["manifest"] = {"check":second}
+        self.assertEqual(second, release_check_id(operator, "release-candidate", "deploy-three"))
+
     def test_prepare_failure_retains_the_exact_release_check_across_receiver_replay(self):
         self.advance_to("Deploy")
         self.flow.advance(self.current())
