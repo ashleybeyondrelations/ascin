@@ -149,6 +149,8 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/nested_fixture_launch.py",
         "tests/queued_route_flow.py",
         "tests/route_handoff_custody.py",
+        "tests/case_facts.py",
+        "tests/composition_repair.py",
     ] {
         let status = Command::new("python3")
             .args(["-B", script, binary])
@@ -169,6 +171,7 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/regression_replacement_migration.py",
         "tests/owner_queue_recovery.py",
         "tests/notice_delivery.py",
+        "tests/compact_context.py",
     ] {
         let status = Command::new("python3")
             .args(["-B", script])
@@ -193,7 +196,13 @@ fn enrolled_linux_host_flow_rehearses_a_feature() {
         .success());
     assert!(Command::new("python3")
         .args(["-B", "tests/flow.py", env!("CARGO_BIN_EXE_ascin")])
+        .env("ASCIN_TEST_CASE_RECORDS", "1")
         .status()
         .expect("Flow rehearsal runtime")
+        .success());
+    assert!(Command::new("python3")
+        .args(["-B", "tests/flow.py", env!("CARGO_BIN_EXE_ascin"), "--repair-transport"])
+        .status()
+        .expect("managed composition repair transport")
         .success());
 }

@@ -30,10 +30,14 @@ def exercise_managed_followups(admin, flow, owner, state, first_batch):
         if new_origin:
             db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES(?,'flow.start.v1','succeeded','feature','{}','{}')",(issue,))
         receipt = issue+"-accepted"
-        db.execute("INSERT INTO occurrences VALUES(?,?,NULL,?,'flow-route','flow-acceptor','{}',NULL)",
-                   (receipt,issue,"a"*64))
+        report = receipt+"-report"
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES(?,'agent.provision.v1','succeeded','feature','{}','{}')",(receipt,))
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES(?,'case.report.v1','succeeded','feature','{}',?)",
+                   (report,json.dumps({"outcome":"passed","detail":"Pre-settled follow-up fixture acceptance.","evidence":[]})))
+        db.execute("INSERT INTO occurrences VALUES(?,?,NULL,?,'flow-route','flow-acceptor','{}',?)",
+                   (receipt,issue,"a"*64,report))
         db.execute("INSERT INTO production_eligibility VALUES(?,?)",
-                   (issue,json.dumps({"issue":issue,"disposable_occurrence":receipt})))
+                   (issue,json.dumps({"issue":issue,"disposable_occurrence":receipt,"disposable_acceptance":report})))
     from contextlib import closing
     plan = {"units":[{"key":"interface","scope":"Keep interface behavior."},
                      {"key":"storage","scope":"Keep storage behavior.","dependencies":["interface"]}],
