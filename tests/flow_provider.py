@@ -296,7 +296,7 @@ for line in sys.stdin:
         emit(id=msg["id"],result={"turn":{"id":"turn"}})
         assert title is None
         lease_case = os.environ.get("ASCIN_TEST_LEASED_CASE")
-        if lease_case and context["stage"] not in ("implementer","migrator","review","test_deployer","accept_combined"):
+        if lease_case and context["stage"] not in ("implementer","migrator","review","test_deployer"):
             from leased_case_worker import perform as leased_case
             program = leased_case(context, Path(lease_case))
         else:

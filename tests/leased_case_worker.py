@@ -110,6 +110,34 @@ def perform(context, inputs):
         written = yield export(json.dumps(recipe))
         yield report("passed", "Carry the six lifecycle assertions to combined acceptance. "
                      "Request the enrolled nested Flow and evidence inbox operations.", [prior,written])
+    elif stage == "accept_combined":
+        prior = yield "receipt_inspect_v1", {"invocation":context["prior"]["id"]}
+        batch = context["batch_evidence"]
+        issue = batch["members"][0]["issue"]
+        if result := (batch.get("program_results") or {}).get(issue):
+            yield report("failed", "The installed test could not establish the independent peer "
+                         "reservations required by this batch.", [prior])
+            return
+        assert issue in batch["programs"] and batch["programs"][issue]["program"] is None
+        # Try the first decisive precondition through the real, approved broker.
+        # All six assertions remain outstanding when the two peer starts resolve
+        # to one fixture. Never translate a separate infrastructure run into a pass.
+        program = """import json
+import sys
+
+context = json.loads(input())
+def start(ident):
+    print(json.dumps({"id":ident,"operation":"fixture","action":"start-flow",
+                      "arguments":{"brief":"Exercise the isolated disposable reservation."}}),flush=True)
+    return json.loads(input())["fields"]["issue"]
+
+first, second = start("reserve-peer-a"), start("reserve-peer-b")
+if first == second:
+    raise RuntimeError("Two independent peer starts resolved to the same fixture: " + first)
+raise RuntimeError("The enrolled fixture did not expose a receipt binding both distinct leases to the reviewed candidates")
+"""
+        written = yield export(program)
+        yield report("blocked", {"test_member":issue,"recipe":written["result"]}, [prior,written])
     elif stage == "Batcher":
         assert context["accepted_member"]["disposable_acceptance"] and not context.get("open_batches")
         yield report("passed", {"batch":None, "reason":"Place the accepted case in a new isolated rehearsal draft."})
