@@ -5,6 +5,7 @@ mod bridges;
 mod case_check;
 mod case_manifest;
 mod case_records;
+mod case_facts;
 mod chains;
 mod compositions;
 mod connectors;
@@ -639,6 +640,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             put(occurrences::start).get(occurrences::get),
         )
         .route("/occurrences/{id}/continue", put(occurrences::resume))
+        .route("/occurrences/{id}/case-fact", put(case_facts::attest))
         .route("/jobs/{job}/messages/{id}", put(events::send))
         .route("/jobs/{job}/messages", get(events::history))
         .route("/jobs/{job}/latest/{topic}", get(events::latest))

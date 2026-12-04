@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run an enrolled Flow receiver against the public Coordination API."""
+import case_facts
 import argparse
 from contextlib import closing
 import hashlib
@@ -110,6 +111,9 @@ def open_store(path):
             state TEXT NOT NULL,detail TEXT NOT NULL,parent TEXT,touched INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS steps(issue TEXT,position INTEGER,stage TEXT,input TEXT,result TEXT,
             PRIMARY KEY(issue,position));
+        CREATE TABLE IF NOT EXISTS case_fact_inputs(
+            issue TEXT NOT NULL, position INTEGER NOT NULL, pins TEXT NOT NULL,
+            manifest TEXT, PRIMARY KEY(issue,position));
         CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS published_eligibility(
             issue TEXT PRIMARY KEY REFERENCES issues(id));
@@ -1267,6 +1271,9 @@ class Flow:
             # A stage still blocked after mediation needs an owner decision.
             mediate_blocked = False
         saved=self.db.execute("SELECT input FROM steps WHERE issue=? AND position=?",(issue["id"],issue["position"])).fetchone()
+        if node.get("compile") and node.get("case_facts"):
+            self.block(issue, "case facts require a role or registered operation stage")
+            return
         if node.get("compile"):
             self.compile_candidate(issue, node, ident, history)
             return
@@ -1274,6 +1281,11 @@ class Flow:
             body=json.loads(saved[0])
             mediate_blocked = body.get("mediate_blocked", False)
         else:
+            try:
+                fact_pins = case_facts.pin(self.core, issue, spec, node, history)
+            except ValueError as error:
+                self.block(issue, str(error))
+                return
             # Keep only the most recent report for each stage in the prompt. Full history stays in SQLite.
             latest = {r["stage"]: r for r in history}
             latest = {r["stage"]: r for r in history if latest[r["stage"]] is r}
@@ -1554,6 +1566,9 @@ class Flow:
                         item["result"] = {key:value for key,value in item["result"].items() if key != "output"}
                     elif item["tool"] in ("source.read.v1","artifact.read.v1") or len(encode(item.get("result")))>1200:
                         item.pop("result",None)
+                if fact_pins:
+                    context["case_fact_inputs"] = [{"section":fact["section"],"revision":fact["revision"]}
+                                                    for fact in fact_pins]
                 overflow = compact_handoff(context, history, evidence, occurrence=ident)
             if "operation" in node:
                 # Inputs are resolved only from exported receipts of this issue.
@@ -1595,6 +1610,8 @@ class Flow:
                     body["mediate_blocked"] = True
             with self.db:
                 self.db.execute("INSERT INTO steps VALUES(?,?,?,?,NULL)",(issue["id"],issue["position"],stage,encode(body)))
+                self.db.execute("INSERT INTO case_fact_inputs VALUES(?,?,?,NULL)",
+                                (issue["id"],issue["position"],encode(fact_pins)))
         if not saved or issue["state"] == "waiting":
             self.authorize_disposable(issue, spec, stage, ident, body)
         if "operation" in node:
@@ -1652,6 +1669,10 @@ class Flow:
             parent=issue["parent"]
         else:
             receipt=self.core.call("PUT","/occurrences/"+ident,body)
+            if receipt.get("case_handoff"):
+                with self.db:
+                    self.db.execute("UPDATE case_fact_inputs SET manifest=coalesce(manifest,?) WHERE issue=? AND position=?",
+                                    (encode(receipt["case_handoff"]),issue["id"],issue["position"]))
             if spec.get("route_overrides"):
                 with self.db:
                     routes.admitted(self.db, issue, ident, receipt)
@@ -1976,6 +1997,11 @@ class Flow:
             self.settle_step(issue, result, "Acceptor", "running", "Disposable registry enrollment verified.", parent)
 
     def settle_step(self, issue, result, successor, state, detail, parent):
+        fact_input = self.db.execute("SELECT pins,manifest FROM case_fact_inputs WHERE issue=? AND position=?",
+                                     (issue["id"], issue["position"])).fetchone()
+        if fact_input and json.loads(fact_input["pins"]):
+            result = {**result, "case_fact_inputs":json.loads(fact_input["pins"]),
+                      "case_manifest_input":json.loads(fact_input["manifest"]) if fact_input["manifest"] else None}
         updated = self.db.execute(
             "UPDATE issues SET stage=?,position=position+1,state=?,detail=?,parent=? "
             "WHERE id=? AND position=? AND state=? AND parent IS ? AND digest=?",
