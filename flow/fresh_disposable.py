@@ -29,6 +29,12 @@ class Pool:
         self.root = Path(config["root"]).resolve(strict=True)
         self.key = Path(config["approval_key"]).resolve(strict=True)
         self.ports = config["ports"]
+        self.vm_config = config.get("vm")
+        if self.vm_config is not None:
+            vm_root = Path(self.vm_config["root"]).resolve(strict=True)
+            if any(vm_root == path or vm_root.is_relative_to(path) or path.is_relative_to(vm_root)
+                   for path in (production, template, self.root)):
+                raise ValueError("VM disk storage must be separate from target state")
         legacy_enrollment = config.get("utility_enrollment", False)
         self.template, self.repository = template, repository
         if (any(self.root == host or self.root.is_relative_to(host) or host.is_relative_to(self.root)
@@ -80,6 +86,16 @@ class Pool:
         with self.locked():
             return list(self.allocations().values())
 
+    def backend(self):
+        if self.vm_config is None:
+            return {}
+        return {"vm":{"image":self.vm_config["image_sha256"],
+                      "storage":str(Path(self.vm_config["root"]).resolve())}}
+
+    def verify_backend(self, reservation):
+        if reservation.get("vm") != self.backend().get("vm"):
+            raise ValueError("disposable backend differs from the retained reservation")
+
     def reserve(self, issue, publication, *, expected_slot=None):
         slot = self.slot(issue, publication)
         if expected_slot is not None and expected_slot != slot:
@@ -93,6 +109,7 @@ class Pool:
                 raise ResetPending("the exact disposable reservation is being reset")
             if host.exists():
                 prior = read(host/"reservation.json")
+                self.verify_backend(prior)
                 if (prior["issue"], prior["publication"], prior["slot"]) != (issue, publication, slot):
                     raise ValueError("disposable reservation belongs to a different case or build")
                 return host
@@ -119,7 +136,7 @@ class Pool:
                 (work/"service.token").write_text(secrets.token_hex(32))
                 atomic_record(work/"host.json",{"host_id":slot,"hub_id":slot,"repository":str(self.repository),
                                                 "port":port,"unit":unit})
-                atomic_record(work/"reservation.json",{"issue":issue,"publication":publication,"slot":slot})
+                atomic_record(work/"reservation.json",{"issue":issue,"publication":publication,"slot":slot,**self.backend()})
                 work.rename(host)
                 fd = os.open(self.root, os.O_DIRECTORY)
                 try:
@@ -144,16 +161,26 @@ class Pool:
                 copied.rename(target)
         atomic_record(selection,{"version":1,"default":launcher,"generation":0,"pending":None,"trials":{}})
 
+    def vm(self, host):
+        if self.vm_config is None or host.parent != self.root:
+            return None
+        from vm_slot import Target
+        return Target(self.vm_config, host)
+
     def initialize(self, host, artifact, schema):
+        return self.initialize_dataset(host, self.repository, artifact, schema)
+
+    @staticmethod
+    def initialize_dataset(host, repository, artifact, schema):
         dataset = host/"datasets"/"fresh"
         if not dataset.exists():
             with tempfile.TemporaryDirectory(dir=dataset.parent) as temporary:
                 staged = Path(temporary)
                 subprocess.run(["/usr/bin/bwrap","--unshare-all","--die-with-parent","--new-session",
                     "--ro-bind","/usr","/usr","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
-                    "--proc","/proc","--dev","/dev","--ro-bind",self.repository,self.repository,
+                    "--proc","/proc","--dev","/dev","--ro-bind",repository,repository,
                     "--bind",staged,"/dataset","--ro-bind",host/"artifacts"/artifact,"/candidate",
-                    "--chdir","/dataset","/candidate","initialize-disposable",self.repository,"/dataset"],
+                    "--chdir","/dataset","/candidate","initialize-disposable",repository,"/dataset"],
                     check=True,capture_output=True,timeout=35,env={"PATH":"/usr/bin:/bin"})
                 atomic_record(staged/"dataset.json",{"hub_id":host.name,"dataset_id":"fresh"})
                 staged.rename(dataset)
@@ -171,6 +198,7 @@ class Pool:
         with self.locked():
             if path.exists():
                 reset = read(path)
+                self.verify_backend(reset)
                 if (reset["issue"], reset["publication"], reset["slot"]) != (issue, publication, slot):
                     raise ValueError("reset journal belongs to a different reservation")
                 if reset["released"]:
@@ -180,6 +208,7 @@ class Pool:
             else:
                 prior = read(host/"reservation.json")
                 config = read(host/"host.json")
+                self.verify_backend(prior)
                 if ((prior["issue"], prior["publication"], prior["slot"], config["host_id"])
                         != (issue, publication, slot, slot) or config["port"] not in self.ports):
                     raise ValueError("release requires the exact disposable reservation")
@@ -190,6 +219,18 @@ class Pool:
                     reset["flow_service"] = True
                 atomic_record(path, reset)
             try:
+                if reset.get("vm"):
+                    from disposable_vm import Guest
+                    guest=Guest(self.vm_config,slot)
+                    binding=host/"vm-instance.json"
+                    if guest.folder.exists() and binding.exists():
+                        self.vm(host).verify_instance()
+                    guest.destroy()
+                    if host.exists():
+                        shutil.rmtree(host)
+                    reset = {**reset, "released":True, "baseline":"empty"}
+                    atomic_record(path, reset)
+                    return reset
                 flow = None
                 if reset.get("flow_service"):
                     from slot_runtime import SlotService

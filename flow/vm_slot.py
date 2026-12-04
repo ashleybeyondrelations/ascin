@@ -1,0 +1,95 @@
+"""Transport a reviewed disposable installation to its leased VM."""
+import json
+from functools import partial
+from types import SimpleNamespace
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+from urllib.error import HTTPError
+from io import BytesIO
+
+from disposable_vm import Guest
+from runtime_install import atomic_record, read
+
+
+class Target:
+    def __init__(self, config, host):
+        self.host = host
+        self.guest = Guest({**config,"guest_repository":read(host/"host.json")["repository"],
+                            "controller_directory":str(Path(__file__).resolve().parent)}, host.name)
+        self.base = Path("/var/lib/ascin")
+        self.remote = self.base / host.name
+
+    def verify_instance(self):
+        lease=read(self.guest.folder/"vm.json")
+        identity={key:lease[key] for key in ("image_sha256","instance")}
+        binding=self.host/"vm-instance.json"
+        if binding.exists() and read(binding)!=identity:
+            raise ValueError("reserved VM identity has changed")
+        return identity
+
+    def rpc(self, operation, *args):
+        self.verify_instance()
+        result = self.guest.run(["/usr/bin/python3","-BEs","/opt/ascin-vm-controller/vm_slot_guest.py",
+                                 self.remote,operation],input=json.dumps(args),text=True,
+                                capture_output=True,timeout=150,check=False)
+        if result.returncode:
+            lines = result.stderr.strip().splitlines()
+            raise ValueError("disposable VM "+operation+" failed: "+(lines[-1][:350] if lines else "guest disconnected"))
+        return json.loads(result.stdout)
+
+    def initialize(self, repository, commit, artifact, launcher, schema):
+        binding = self.host/"vm-instance.json"
+        identity = self.guest.folder/"vm.json"
+        if binding.exists() and not identity.is_file():
+            raise ValueError("reserved VM identity is missing or has changed")
+        if binding.exists():
+            self.verify_instance()
+        self.guest.ensure()
+        if not binding.exists():
+            atomic_record(binding, self.verify_instance())
+        revision = {"commit":commit,"artifact":artifact,"launcher":launcher}
+        if self.guest.run(["test","-f",self.base/"prepared.json"],check=False).returncode:
+            with tempfile.TemporaryDirectory() as temporary:
+                temp=Path(temporary)
+                repo=temp/"repository"
+                subprocess.run(["git","init","-q","-b","main",repo], check=True)
+                subprocess.run(["git","-C",repo,"fetch","-q","--no-tags","--depth=1",repository,commit], check=True)
+                subprocess.run(["git","-C",repo,"reset","--hard","-q",commit],check=True)
+                archive=temp/"bootstrap.tar"
+                with tarfile.open(archive,"w") as bundle:
+                    bundle.add(repo,"repository")
+                    for name in ("approval.pub","service.token","host.json","reservation.json","launcher-selection.json",
+                                 "bootstrap","launchers/"+launcher,"artifacts/"+artifact,"releases"):
+                        bundle.add(self.host/name,self.host.name+"/"+name)
+                self.guest.push(archive,self.base/"bootstrap.tar")
+                self.guest.run(["tar","-xf",self.base/"bootstrap.tar","-C",self.base],timeout=180)
+        return self.rpc("initialize",revision,schema)
+
+    def activate(self, request, signature):
+        self.guest.push(request,self.base/"request.json")
+        self.guest.push(signature,self.base/"request.sig")
+        return self.rpc("activate")
+
+    def stage(self, repository, commit):
+        return self.rpc("stage",commit)
+
+    def install(self, request, component, generation):
+        return self.rpc("install",request,component,generation)
+
+    def observe(self, component, generation):
+        return self.rpc("observe",component,generation)
+
+    def call(self, method, path, body=None):
+        return self.call_as("api", method, path, body)
+
+    def call_as(self, operation, method, path, body=None):
+        status, data=self.rpc(operation,method,path,body)
+        if status >= 400:
+            raise HTTPError(path,status,"disposable guest API",{},BytesIO(str(data).encode()))
+        return data
+
+
+    def managed_fixture(self):
+        return SimpleNamespace(call=partial(self.call_as, "fixture_api"))

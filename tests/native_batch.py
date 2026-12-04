@@ -528,9 +528,11 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             self.assertTrue((dataset/"coordination.sqlite").is_file())
             self.assertFalse((dataset/"coordination.sqlite-wal").exists())
             with patch("fresh_disposable.subprocess.run") as stop:
-                pool.release("alpha","reviewed-alpha")
-                pool.release("alpha","reviewed-alpha")
-                stop.assert_called_once()
+                stop.return_value.stdout = "ActiveState=inactive\nMainPID=0\nControlPID=0\n"
+                reset = pool.release("alpha","reviewed-alpha")
+                self.assertTrue(reset["released"])
+                self.assertEqual(pool.release("alpha","reviewed-alpha"), reset)
+                self.assertEqual(sum("stop" in call.args[0] for call in stop.call_args_list), 1)
             self.assertTrue(second.is_dir())
             self.assertTrue(production.is_dir())
 

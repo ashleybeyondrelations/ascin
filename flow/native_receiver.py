@@ -310,7 +310,9 @@ def managed_hints_policy(config):
 
 def managed_hints(api, config, deployed, issue):
     config = managed_hints_policy(config)
-    fixture = Client(api.url, Path(config["credential_file"]).read_text().strip())
+    from vm_slot import Target
+    fixture = (api.managed_fixture() if isinstance(api, Target) else
+               Client(api.url,Path(config["credential_file"]).read_text().strip()))
     prefix = "managed-hints-" + digest([issue,deployed["release"],deployed["generation"],
                                         deployed["artifact_sha256"]])[:28]
     kind = "ascin.development.v1"
@@ -380,16 +382,21 @@ class DisposablePreparation:
     def fresh_host(self, issue, publication, slot=None):
         return self.pool.reserve(issue, publication, expected_slot=slot)
 
-    def fresh_package(self, issue, publication, receipt, schema, previous):
+    def fresh_package(self, issue, publication, receipt, schema, previous, attempt):
         host = self.fresh_host(issue,publication)
-        stage = prepare(*self.clients,publication,schema,None)
+        stage = prepare(*self.clients,publication,schema,None,attempt=attempt)
         if stage["artifact_sha256"] != receipt["artifact_sha256"] or stage["commit"] != receipt["commit"]:
             raise ValueError("fresh release differs from the independently reviewed build")
         launcher = prepare_disposable_launcher(self.clients[0],self.host,self.staging,self.key,
                     publication,receipt["commit"],previous["schema_version"],schema,controller=self.production)
         self.pool.stage_launcher(host,launcher["launcher_sha256"])
         self.transfer_staged(stage,host)
-        database_sha = self.pool.initialize(host,stage["artifact_sha256"],schema)
+        guest = self.pool.vm(host)
+        if guest:
+            database_sha = guest.initialize(self.pool.repository, receipt["commit"], stage["artifact_sha256"],
+                                            launcher["launcher_sha256"], schema)
+        else:
+            database_sha = self.pool.initialize(host,stage["artifact_sha256"],schema)
         stage["fresh_target"] = host.name
         stage["launcher"] = launcher
         return stage,database_sha,host
@@ -525,7 +532,7 @@ class DisposablePreparation:
         host, database_sha = self.host,None
         try:
             if fresh:
-                stage,database_sha,host = self.fresh_package(issue,publication,receipt,schema,previous)
+                stage,database_sha,host = self.fresh_package(issue,publication,receipt,schema,previous,attempt)
             elif migration:
                 stage = migration["stage"].copy()
             else:
@@ -615,7 +622,22 @@ class NativeTargets:
         with (host/"artifacts"/artifact).open("rb") as binary:
             return hashlib.file_digest(binary,"sha256").hexdigest()
 
+    def vm(self, host):
+        pool = getattr(getattr(self, "disposable", None), "pool", None)
+        return pool.vm(host) if pool is not None and hasattr(pool, "vm") else None
+
+    def runtime(self, host, hub):
+        return self.vm(host) or SlotRuntime(host, hub)
+
+    def registry(self, host, control, state, checks):
+        if guest := self.vm(host):
+            return guest.rpc("registry", state, checks)
+        from utility_enrollment import prepare_registry
+        return prepare_registry(host, control, state, checks)
+
     def inspect(self, host, expected):
+        if guest := self.vm(host):
+            return guest, guest.rpc("inspect", expected)
         config = read(host/"host.json")
         api = Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
         state = api.call("GET","/hub")
@@ -642,8 +664,18 @@ class NativeTargets:
         if receipt["state"]!="succeeded":
             raise ValueError("native activation "+receipt["state"]+": "+str(receipt.get("detail")))
 
+    def deployment_snapshot(self, host, transaction=None):
+        if guest := self.vm(host):
+            if guest.guest.folder.exists():
+                try:
+                    return guest.rpc("snapshot", transaction)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            return {"host":host.name, "serving":None, "selected":None}
+        return self.local_snapshot(host, transaction)
+
     @staticmethod
-    def deployment_snapshot(host, transaction=None):
+    def local_snapshot(host, transaction=None):
         def selection(value):
             return {key: value[key] for key in ("release_id", "schema_version", "generation", "artifact_sha256")
                     if key in value} if isinstance(value, dict) else None
@@ -798,7 +830,7 @@ class NativeTargets:
         if stage.get("fresh_target"):
             repository = self.disposable.pool.repository
             if runtime.changed(repository, publication["base"], publication["commit"]):
-                flow_component = SlotRuntime(host, host.name).stage(repository, publication["commit"])
+                flow_component = self.runtime(host, host.name).stage(repository, publication["commit"])
                 if recovery is not None:
                     recovery["reservation"]["flow_component"] = flow_component
         if target == "disposable" and self.disposable:
@@ -836,6 +868,8 @@ class NativeTargets:
                 port=read(host/"host.json")["port"]
                 api=Client("http://127.0.0.1:"+str(port),(host/"service.token").read_text().strip())
             self.activate_managed(api,signed)
+        elif guest := self.vm(host):
+            guest.activate(request, signature)
         elif not checks or not self.confirmed_activation(host, request, signed):
             if checks and self.rehearsal:
                 self.rehearsal.submitting(checks, "install")
@@ -876,13 +910,14 @@ class NativeTargets:
                 if flow_component is not None:
                     if recovery is not None:
                         recovery["phase"] = "flow-activation"
-                    result["flow_runtime"] = SlotRuntime(host, state["hub"]).install(
+                    result["flow_runtime"] = self.runtime(host, state["hub"]).install(
                         signed["transaction_id"], flow_component, state["generation"])
                 if registry := recipe.get("disposable_registry"):
-                    from utility_enrollment import prepare_registry
-                    result["utility_enrollment"] = prepare_registry(host, control, state, registry)
+                    result["utility_enrollment"] = self.registry(host, control, state, registry)
                 enrollment = self.disposable.installed_reads.get(installed.MANAGED_HINTS)
-                if enrollment:
+                if enrollment and (guest := self.vm(host)):
+                    guest.rpc("enroll_managed_fixture")
+                elif enrollment:
                     key = Path(enrollment["credential_file"]).read_text().strip()
                     control.call("PUT","/participants/managed-hints-fixture",{"role":"managed-hints-fixture.v1",
                         "receiver":"ascin.coordination","token_sha256":hashlib.sha256(key.encode()).hexdigest()})
@@ -1261,10 +1296,9 @@ class NativeTargets:
             result["fixture_receipts"] = managed_evidence["receipts"]
         return result
 
-    @staticmethod
-    def verify_flow_runtime(host, deployed):
+    def verify_flow_runtime(self, host, deployed):
         if (evidence := deployed.get("flow_runtime")) is not None:
-            runtime = SlotRuntime(host, deployed["target_hub"])
+            runtime = self.runtime(host, deployed["target_hub"])
             if runtime.observe(evidence["reviewed"], deployed["generation"]) != evidence:
                 raise installed.HandoffError("Deployer", "Serving Flow identity differs from the deployment receipt.")
 
@@ -1448,7 +1482,6 @@ class NativeTargets:
         return deployment, acceptance, issue, publication
 
     def prepare_fresh_utility(self, work):
-        from utility_enrollment import prepare_registry
         deployment, acceptance, issue, publication = self.accepted_reservation(work, "mediate")
         registry = installed.late_registry_checks(acceptance["result"]["detail"])
         if not registry:
@@ -1458,7 +1491,7 @@ class NativeTargets:
         if (state["hub"], state["generation"]) != (deployment["target_hub"], deployment["generation"]):
             raise ValueError("late utility readiness requires the original serving selection")
         self.verify_flow_runtime(host, deployment)
-        return {**prepare_registry(host, admin, state, registry), "issue":issue, "publication":publication,
+        return {**self.registry(host, admin, state, registry), "issue":issue, "publication":publication,
                 "slot":host.name, "artifact_sha256":deployment["artifact_sha256"],
                 "deployment":work["input"]["deployment"], "acceptance":acceptance["id"]}
 
@@ -1513,8 +1546,15 @@ class NativeTargets:
         _, reviewed = reviewed_candidate(self.core, publication, allow_preflight=True)
         if reviewed["artifact_sha256"] != binding["artifact_sha256"]:
             raise ValueError("the failed reservation differs from its reviewed executable")
-        reset = pool.release(issue, publication,
-                             reconciled=lambda host: self.confirm_failed_target_reconciled(host, failure))
+        def reconcile(host):
+            guest = self.vm(host)
+            if guest:
+                if guest.guest.folder.exists() and failure.get("phase") != "preparation":
+                    if not guest.rpc("reconcile", failure):
+                        raise ResetPending("guest activation is not reconciled")
+            else:
+                self.confirm_failed_target_reconciled(host, failure)
+        reset = pool.release(issue, publication, reconciled=reconcile)
         return {**binding, "failure":failed["id"], "reconciliation":report["id"], "port":reset["port"],
                 "released":reset["released"], "baseline":reset["baseline"]}
 
