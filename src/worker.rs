@@ -43,20 +43,22 @@ fn execute(
     let preflight = is_preflight(&tool.id);
     let log = File::create(state.join("logs").join(format!("call-{id}.log")))?;
     let vm_check = tool.program == "@vm-cargo";
-    let mut vm_image = None;
+    let proof_path = source.join(".git").join("release-test-result.json");
     let mut command = if vm_check {
         let mut cmd = Command::new("/usr/bin/python3");
         let commit = crate::git::run(source, &["rev-parse", "--verify", "HEAD"])?;
         let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing release VM config")?;
         let profile: Value = serde_json::from_reader(File::open(config)?)?;
-        let image = profile["image_sha256"].as_str().ok_or("release VM needs a pinned image")?;
-        vm_image = Some(image.to_owned());
+        let image = profile["image_sha256"].as_str().unwrap_or("");
+        cmd.env("ASCIN_RELEASE_PROOF", &proof_path);
         cmd.args(["-IB", "-c", concat!(include_str!("../flow/disposable_vm.py"),
+                                      "\n", include_str!("cargo_namespace.py"),
+                                      "\n", include_str!("release_docker_check.py"),
                                       "\n", include_str!("release_vm_check.py")), id, &commit, image]);
         cmd
     } else if tool.program == "@isolated-cargo" {
         let mut cmd = Command::new("/usr/bin/python3");
-        cmd.args(["-IB", "-c", include_str!("cargo_worker.py")]);
+        cmd.args(["-IB", "-c", concat!(include_str!("cargo_namespace.py"), "\n", include_str!("cargo_worker.py"))]);
         cmd
     } else {
         Command::new(tool.program)
@@ -118,9 +120,10 @@ fn execute(
             return Err(format!("process returned {status}; see logs/call-{id}.log").into());
         }
         let mut proof = serde_json::json!({"passed":true,"tests":tests});
-        if let Some(image) = vm_image {
-            proof["suite"] = "disposable-vm".into();
-            proof["image_sha256"] = image.into();
+        if vm_check {
+            let partition: Value = serde_json::from_reader(File::open(&proof_path)?)?;
+            proof["suite"] = "partitioned-release".into();
+            proof["partition"] = partition;
         }
         Some(proof)
     } else {

@@ -1,79 +1,264 @@
-"""Transfer a managed, pinned Git checkout into a single-use release-check guest."""
+"""Build a pinned test inventory natively and run every check in its reviewed runtime."""
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 
+WORK = "/var/lib/ascin/release-test"
+SOURCE = WORK + "/source"
+TARGET = WORK + "/target"
+POLICY = "tests/release-runtimes.json"
+LANES = ("native", "docker", "vm")
 
-def check_in_guest(profile, operation, commit, cargo_args):
-    if cargo_args != ["test", "--locked"]:
-        raise ValueError("release VM requires the registered full cargo test --locked suite")
-    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
-        raise ValueError("release VM needs a full Git commit")
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def copy_checkout(original, destination, commit):
+    # The worker's shallow Git fetch contains just the pinned object closure.
+    # Create fresh config and index; never stage host hooks, remotes or tokens.
+    git_env = {"PATH":"/usr/bin:/bin", "HOME":str(destination.parent),
+               "GIT_CONFIG_NOSYSTEM":"1", "GIT_TERMINAL_PROMPT":"0"}
+    fmt = "sha1" if len(commit) == 40 else "sha256"
+    subprocess.run(["git", "init", "-q", "--template=", "--object-format=" + fmt, destination],
+                   check=True, env=git_env)
+    objects = original / ".git/objects"
+    if (objects / "info/alternates").exists():
+        raise ValueError("release checkout must have its own pinned Git objects")
+    shutil.copytree(objects, destination / ".git/objects", dirs_exist_ok=True)
+    shallow = original / ".git/shallow"
+    if shallow.is_file():
+        shutil.copyfile(shallow, destination / ".git/shallow")
+    subprocess.run(["git", "-C", destination, "-c", "core.hooksPath=/dev/null", "checkout",
+                    "-q", "--detach", commit], check=True, env=git_env)
+
+
+def classify(target, names, rule):
+    if not isinstance(rule, dict) or set(rule) - {"tests", "default"}:
+        raise ValueError(f"invalid release runtime policy for {target}")
+    specific = rule.get("tests", {})
+    default = rule.get("default")
+    if not isinstance(specific, dict) or (default is not None and default not in LANES):
+        raise ValueError(f"invalid runtime assignment for {target}")
+    if set(specific) - set(names):
+        raise ValueError(f"reviewed tests missing from {target}: {sorted(set(specific) - set(names))}")
+    if any(value not in LANES for value in specific.values()):
+        raise ValueError(f"unrecognized runtime for {target}")
+    unclassified = sorted(name for name in names if name not in specific and default is None)
+    if unclassified:
+        raise ValueError(f"unclassified release tests in {target}: {unclassified}")
+    return {name:specific.get(name, default) for name in sorted(names)}
+
+
+def test_inventory(source, target, timeout):
+    build_args = cargo_namespace(source, target, source_path=SOURCE, target_path=TARGET,
+                                 writable_source=False)
+    cargo = [*build_args, "--", "/rust/bin/cargo"]
+    metadata = json.loads(subprocess.check_output(
+        [*cargo, "metadata", "--format-version=1", "--no-deps", "--locked"], timeout=timeout))
+    expected = set()
+    for package in metadata["packages"]:
+        if package["id"] not in metadata["workspace_default_members"]:
+            continue
+        for item in package["targets"]:
+            if item.get("doctest") and "lib" in item["kind"]:
+                raise ValueError("release runner requires an explicit rustdoc test inventory for this package")
+            if not item["test"]:
+                continue
+            key = item["kind"][0] + ":" + item["name"]
+            if key in expected:
+                raise ValueError(f"ambiguous release test target {key}")
+            expected.add(key)
+
+    command = [*cargo, "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
+    print("Compiling the full release test inventory in the native sandbox", flush=True)
+    with tempfile.TemporaryFile() as messages:
+        subprocess.run(command, stdout=messages, check=True, timeout=timeout)
+        messages.seek(0)
+        artifacts, harnesses = {}, {}
+        for line in messages:
+            row = json.loads(line)
+            if row.get("reason") != "compiler-artifact" or not row.get("executable"):
+                continue
+            path = Path(row["executable"]).relative_to(TARGET)
+            host = (target / path).resolve(strict=True)
+            if (host != target / path or not host.is_relative_to(target) or not host.is_file()
+                    or not os.access(host, os.X_OK)):
+                raise ValueError("Cargo returned an invalid release-test executable")
+            file = "target/" + str(path)
+            artifacts[file] = host
+            if row["profile"]["test"]:
+                item = row["target"]
+                key = item["kind"][0] + ":" + item["name"]
+                if key in harnesses:
+                    raise ValueError(f"duplicate test harness {key}")
+                harnesses[key] = file
+    if not expected or expected != set(harnesses):
+        raise ValueError(f"compiled test harnesses differ from Cargo metadata: {expected ^ set(harnesses)}")
+    compiler = subprocess.check_output([*build_args, "--", "/rust/bin/rustc", "-vV"],
+                                       text=True, timeout=timeout).strip()
+    return artifacts, harnesses, compiler
+
+
+def installed_inventory(run, harness, timeout):
+    result = run([WORK + "/" + harness, "--list", "--format=terse"], check=True,
+                 capture_output=True, text=True, timeout=timeout)
+    names = []
+    for line in result.stdout.splitlines():
+        if not line.endswith(": test"):
+            raise ValueError(f"unsupported release test enumeration in {harness}: {line[:160]}")
+        name = line[:-len(": test")]
+        if not name or name.startswith("-") or len(name.encode()) > 240 or name in names:
+            raise ValueError(f"invalid or duplicate release test in {harness}")
+        names.append(name)
+    return names
+
+
+def verify_runtime(run, bindings, timeout):
+    script = """import hashlib,json,pathlib,subprocess,sys
+root = pathlib.Path(sys.argv[1]); proof=json.loads(sys.argv[2]); src=root/'source'
+if subprocess.check_output(['git','-C',src,'rev-parse','HEAD'],text=True).strip()!=proof['commit']:
+    raise SystemExit('release check source pin changed')
+subprocess.run(['git','-C',src,'diff','--quiet','HEAD','--'],check=True)
+for rel, expected in proof['files'].items():
+    with (root/rel).open('rb') as f:
+        if hashlib.file_digest(f,'sha256').hexdigest()!=expected: raise SystemExit('release check binary differs: '+rel)
+"""
+    run(["python3", "-IB", "-c", script, WORK, json.dumps(bindings)], check=True, timeout=timeout)
+
+
+def run_groups(run, groups, timeout):
+    for harness, names in groups:
+        print(f"Running {len(names)} registered checks in {harness}", flush=True)
+        argv = [WORK + "/" + harness, "--exact", "--test-threads=1", "--format=terse", *names]
+        with tempfile.TemporaryFile() as output:
+            proc = run(argv, stdout=output, stderr=subprocess.STDOUT, check=False, timeout=timeout)
+            size = output.seek(0, os.SEEK_END)
+            output.seek(max(0, size - 32768))
+            tail = output.read().decode(errors="replace").rstrip()
+        # libtest's final summary counts exactly the selected tests. A newly
+        # ignored test or unmatched filter cannot silently satisfy the gate.
+        summary = re.search(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;[^\n]*$",
+                            tail.splitlines()[-1] if tail else "")
+        if proc.returncode or not summary or int(summary[1]) != len(names):
+            raise RuntimeError(f"{harness} failed to prove {names}:\n{tail}")
+        for name in names:
+            print(f"test {name} ... ok", flush=True)
+
+
+def vm_tests(profile, slot, archive, bindings, groups, timeout):
+    guest = Guest(profile, slot)
+    if guest.folder.exists():
+        guest.destroy()
+    try:
+        guest.ensure()
+        probe = guest.run(["/usr/bin/bwrap", "--unshare-user", "--unshare-all", "--disable-userns",
+                           "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
+                           "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                           "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+                           "--dev", "/dev", "--tmpfs", "/tmp", "--", "/usr/bin/true"],
+                          capture_output=True, text=True, check=False, timeout=30)
+        if probe.returncode:
+            raise RuntimeError("release VM image lacks usable unprivileged bubblewrap: " + probe.stderr[-1024:])
+        guest.run(["mkdir", WORK], check=True)
+        guest.push(archive, WORK + "/inputs.tar")
+        guest.run(["tar", "-C", WORK, "-xf", WORK + "/inputs.tar"], check=True, timeout=timeout)
+
+        def run(argv, **kwargs):
+            return guest.run(
+                ["bash", "-lc", 'export CARGO_MANIFEST_DIR="$1" CARGO_TARGET_DIR=/tmp/release-fixture-target '
+                 'CARGO_NET_OFFLINE=true; cd "$1" && shift && exec "$@"', "release-check", SOURCE, *argv], **kwargs)
+        verify_runtime(run, bindings, timeout)
+        run_groups(run, groups, timeout)
+    finally:
+        guest.destroy()
+
+
+def check_release(profile, operation, commit, cargo_args):
+    if cargo_args != ["test", "--locked"] or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
+        raise ValueError("release check needs the registered full cargo test --locked suite and exact commit")
     if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != commit:
-        raise ValueError("release VM checkout differs from the pinned commit")
+        raise ValueError("release checkout differs from the reviewed commit")
     timeout = profile.get("release_check_timeout", 1200)
     if type(timeout) is not int or not 1 <= timeout <= 86400:
         raise ValueError("release_check_timeout must be between 1 and 86400 seconds")
-    binding = json.dumps([str(Path.cwd()), operation, commit]).encode()
-    slot = "case-" + hashlib.sha256(binding).hexdigest()[:36]
-    guest = Guest(profile, slot)
-    work = "/var/lib/ascin/release-check"
-    source = work + "/source"
+    mode = subprocess.check_output(["git", "ls-tree", commit, "--", POLICY], text=True)
+    if not mode.startswith(("100644 blob ", "100755 blob ")):
+        raise ValueError(f"reviewed candidate requires a regular {POLICY} runtime policy")
+    policy_bytes = subprocess.check_output(["git", "show", commit + ":" + POLICY])
+    policy = json.loads(policy_bytes)
+    if (not isinstance(policy, dict) or set(policy) != {"version", "targets"}
+            or policy["version"] != 1 or not isinstance(policy["targets"], dict)):
+        raise ValueError("unsupported release runtime policy")
+    original = Path.cwd()
     with tempfile.TemporaryDirectory() as temporary:
-        archive = Path(temporary) / "objects.tar"
-        # with_checkout fetched the pinned commit to a new shallow repo. Send its
-        # object database, without host Git configuration, hooks, or credentials.
-        with tarfile.open(archive, "w") as objects:
-            objects.add(".git/objects", arcname="objects")
-            if Path(".git/shallow").exists():
-                objects.add(".git/shallow", arcname="shallow")
-        try:
-            if guest.folder.exists():
-                guest.destroy()
-            guest.ensure()
-            probe = guest.run(["/usr/bin/bwrap", "--unshare-user", "--unshare-all", "--disable-userns",
-                               "--die-with-parent", "--new-session", "--clearenv", "--cap-drop", "ALL",
-                               "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
-                               "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
-                               "--dev", "/dev", "--tmpfs", "/tmp", "--", "/usr/bin/true"],
-                              capture_output=True, text=True, check=False, timeout=30)
-            if probe.returncode:
-                raise RuntimeError("release VM image lacks usable unprivileged bubblewrap: "
-                                   + probe.stderr.strip()[-1024:])
-            guest.run(["mkdir", "-p", work], check=True)
-            guest.push(archive, work + "/objects.tar")
-            guest.run(["git", "init", "-q", "--object-format=" + ("sha1" if len(commit) == 40 else "sha256"),
-                       source], check=True)
-            guest.run(["tar", "-C", source + "/.git", "-xf", work + "/objects.tar"], check=True)
-            guest.run(["git", "-C", source, "checkout", "-q", "--detach", commit], check=True)
-            actual = guest.run(["git", "-C", source, "rev-parse", "HEAD"], check=True,
-                               capture_output=True, text=True).stdout.strip()
-            if actual != commit:
-                raise RuntimeError("guest checkout differs from reviewed candidate")
-            # Guest profile supplies the independent Rust toolchain and registry.
-            # The case code only executes after the guest has verified its pin.
-            # Software emulation can starve bounded service probes when the
-            # Rust harness starts multiple full-stack tests at once. Keep every
-            # test and its existing timeout, and run one harness thread on TCG.
-            environment = ["env", "CARGO_NET_OFFLINE=true"]
-            if profile.get("accel", "kvm") == "tcg":
-                environment.append("RUST_TEST_THREADS=1")
-            guest.run(["bash", "-lc", 'cd "$1" && shift && exec "$@"',
-                       "release-check", source, *environment, "cargo", "test", "--locked"],
-                      check=True, timeout=timeout)
-        finally:
-            guest.destroy()
+        folder = Path(temporary).resolve()
+        source, target = folder / "source", folder / "target"
+        target.mkdir()
+        copy_checkout(original, source, commit)
+        artifacts, harnesses, compiler = test_inventory(source, target, timeout)
+        if set(policy["targets"]) != set(harnesses):
+            raise ValueError(f"unclassified or missing release harnesses: {set(policy['targets']) ^ set(harnesses)}")
+        bindings = {"commit":commit, "files":{file:file_digest(path) for file,path in sorted(artifacts.items())}}
+        sandbox = cargo_namespace(source, target, source_path=SOURCE, target_path=TARGET, writable_target=False)
+        def run(argv, **kwargs):
+            return subprocess.run([*sandbox, "--setenv", "CARGO_MANIFEST_DIR", SOURCE, "--setenv",
+                                   "CARGO_TARGET_DIR", "/tmp/release-fixture-target", "--", *argv], **kwargs)
+        # Discovery runs without write access to the checkout or the retained binaries.
+        discovery = cargo_namespace(source, target, source_path=SOURCE, target_path=TARGET,
+                                    writable_source=False, writable_target=False)
+        def listing(argv, **kwargs):
+            return subprocess.run([*discovery, "--", *argv], **kwargs)
+        groups = {lane:[] for lane in LANES}
+        decisions = {}
+        for key,file in sorted(harnesses.items()):
+            names = installed_inventory(listing, file, timeout)
+            lanes = classify(key, names, policy["targets"][key])
+            decisions[key] = {"executable":file, "tests":lanes}
+            for lane in LANES:
+                selected = [name for name, assignment in lanes.items() if assignment == lane]
+                if selected:
+                    groups[lane].append((file, selected))
+        if not any(groups.values()):
+            raise ValueError("release checked no tests")
+        archive = folder / "inputs.tar"
+        if groups["docker"] or groups["vm"]:
+            with tarfile.open(archive, "w") as pack:
+                pack.add(source, arcname="source")
+                for file,path in sorted(artifacts.items()):
+                    pack.add(path, arcname=file)
+        if groups["native"]:
+            verify_runtime(run, bindings, timeout)
+            run_groups(run, groups["native"], timeout)
+        docker_image = None
+        if groups["docker"]:
+            docker_image = docker_tests(profile, archive, bindings, groups["docker"], timeout)
+        if groups["vm"]:
+            identity = json.dumps([str(original), operation, commit]).encode()
+            slot = "case-" + hashlib.sha256(identity).hexdigest()[:36]
+            vm_tests(profile, slot, archive, bindings, groups["vm"], timeout)
+        tree = subprocess.check_output(["git", "rev-parse", commit + "^{tree}"], text=True).strip()
+        return {"version":1, "commit":commit, "fixture_tree":tree, "compiler_runtime":"native-sandbox",
+                "compiler":compiler, "cargo_lock_sha256":hashlib.sha256(
+                    subprocess.check_output(["git", "show", commit + ":Cargo.lock"])).hexdigest(),
+                "completed":{lane:sum(len(names) for _,names in jobs) for lane,jobs in groups.items()},
+                "policy_sha256":hashlib.sha256(policy_bytes).hexdigest(), "binaries":bindings["files"],
+                "harnesses":decisions, "docker_image":docker_image,
+                "vm_image_sha256":profile["image_sha256"] if groups["vm"] else None}
 
 
 if __name__ == "__main__":
     with open(os.environ["ASCIN_RELEASE_VM_CONFIG"], encoding="utf-8") as stream:
         config = json.load(stream)
-    if config["image_sha256"] != sys.argv[3]:
+    if (config.get("image_sha256") or "") != sys.argv[3]:
         raise ValueError("release VM enrollment changed before execution")
-    check_in_guest(config, sys.argv[1], sys.argv[2], sys.argv[4:])
+    outcome = check_release(config, sys.argv[1], sys.argv[2], sys.argv[4:])
+    Path(os.environ["ASCIN_RELEASE_PROOF"]).write_text(json.dumps(outcome), encoding="utf-8")

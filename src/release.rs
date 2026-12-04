@@ -209,6 +209,45 @@ pub(crate) fn requires_vm_check(db: &Connection, call: &str) -> rusqlite::Result
     )
 }
 
+fn validate_test_partition(result: &Value, profile: &Value, repository: &Path, commit: &str) -> Result<()> {
+    let proof = &result["partition"];
+    if result["passed"] != true || result["suite"] != "partitioned-release" || result["commit"] != commit
+        || proof["version"] != 1 || proof["compiler_runtime"] != "native-sandbox" || proof["commit"] != commit
+    {
+        return Err("release requires a native-built test inventory for the reviewed commit".into());
+    }
+    let policy = crate::git::text(repository, &["show", &format!("{commit}:tests/release-runtimes.json")])?;
+    let policy_sha256 = format!("{:x}", Sha256::digest(policy.as_bytes()));
+    let tree = crate::git::run(repository, &["rev-parse", &format!("{commit}^{{tree}}")])?;
+    if proof["fixture_tree"] != tree || proof["policy_sha256"] != policy_sha256 {
+        return Err("release test fixtures or runtime policy differ from the reviewed candidate".into());
+    }
+    let harnesses = proof["harnesses"].as_object().ok_or("release check lacks discovered harnesses")?;
+    let mut counts = std::collections::BTreeMap::from([("native", 0usize), ("docker", 0), ("vm", 0)]);
+    for harness in harnesses.values() {
+        let file = harness["executable"].as_str().ok_or("release check lacks its compiled harness path")?;
+        if !proof["binaries"][file].as_str().is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("release check lacks its compiled harness digest".into());
+        }
+        for lane in harness["tests"].as_object().ok_or("release check lacks its test inventory")?.values() {
+            let count = lane.as_str().and_then(|name| counts.get_mut(name)).ok_or("unknown release test runtime")?;
+            *count += 1;
+        }
+    }
+    if counts.values().sum::<usize>() == 0 || proof["completed"] != json!(counts) {
+        return Err("release check did not complete its required test inventory".into());
+    }
+    for (lane, receipt_key, profile_key) in [("docker","docker_image","docker_image"), ("vm","vm_image_sha256","image_sha256")] {
+        let receipt = &proof[receipt_key];
+        if counts[lane] == 0 && !receipt.is_null()
+            || counts[lane] > 0 && (receipt.as_str().is_none() || receipt != &profile[profile_key])
+        {
+            return Err(format!("release tests require the enrolled {lane} image receipt").into());
+        }
+    }
+    Ok(())
+}
+
 fn artifact(state: &Path, digest: &str) -> Result<PathBuf> {
     if digest.len() != 64
         || !digest
@@ -282,16 +321,8 @@ fn publish(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
             if requires_vm_check(&db, &work.id)? {
                 let config = std::env::var_os("ASCIN_RELEASE_VM_CONFIG").ok_or("missing VM enrollment")?;
                 let profile: Value = serde_json::from_reader(File::open(config)?)?;
-                let image = profile["image_sha256"].as_str().ok_or("VM enrollment needs an image digest")?;
-                let matches: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM calls WHERE id=? AND json_extract(result,'$.passed')=1
-                     AND json_extract(result,'$.suite')='disposable-vm' AND json_extract(result,'$.image_sha256')=?
-                     AND json_extract(result,'$.commit')=?)",
-                    params![request.check, image, commit], |row| row.get(0),
-                )?;
-                if !matches {
-                    return Err("release requires the full check on the enrolled VM image and reviewed commit".into());
-                }
+                let raw: String = db.query_row("SELECT result FROM calls WHERE id=?", [&request.check], |row| row.get(0))?;
+                validate_test_partition(&serde_json::from_str(&raw)?, &profile, &work.source, commit)?;
             }
             // An artifact-bearing case publication selects its build receipt. Legacy
             // publications and operator-built releases continue using the release builder.

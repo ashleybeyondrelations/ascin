@@ -265,8 +265,13 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
         state={}
         recovery = {}
         exercise_recovery = not batching and not relay
-        deadline=time.monotonic()+75
-        while time.monotonic()<deadline:
+        # A complete feature passes through many expensive stage assignments.
+        # Keep the stall deadline for one assignment and a separate upper bound
+        # for the rehearsal, including when the enrolled guest is CPU-emulated.
+        overall_deadline = time.monotonic() + 600
+        progress_deadline = time.monotonic() + 75
+        highest_position = -1
+        while time.monotonic() < min(overall_deadline, progress_deadline):
             assert flow.poll() is None,flow.returncode
             if not (root/"flow.sqlite").exists():
                 time.sleep(.05);continue
@@ -280,6 +285,9 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 time.sleep(.05);continue
             issue,stage,status,detail,position=rows[0]
             state=rows[0]
+            if position > highest_position:
+                highest_position = position
+                progress_deadline = time.monotonic() + 75
             if status=="blocked":raise AssertionError(state)
             if busy_writer:
                 mediation = [r for r in history if r["stage"] == "Mediator"]
