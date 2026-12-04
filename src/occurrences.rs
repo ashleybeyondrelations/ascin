@@ -1358,7 +1358,8 @@ mod repeated_blocker_tests {
              CREATE TABLE assignments(invocation TEXT PRIMARY KEY,settings TEXT);
              CREATE TABLE allowance_pauses(id TEXT PRIMARY KEY,assignment TEXT,snapshot TEXT);
              CREATE TABLE cancelled_jobs(job TEXT PRIMARY KEY);
-             CREATE TABLE case_record_revisions(case_id TEXT,section TEXT,revision INTEGER);",
+             CREATE TABLE case_record_revisions(case_id TEXT,section TEXT,revision INTEGER);
+             CREATE TABLE batch_case_occurrences(occurrence TEXT,case_id TEXT);",
         ).unwrap();
         for (case, prerequisite, correction, repair, gate) in [
             ("repeat", "stale-base", "refresh-pin", Some("passed"), true),

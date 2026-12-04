@@ -547,6 +547,9 @@ fn admit_in(db: &Connection, actor: &Actor, id: &str, input: Trigger) -> Result<
         if !member["batch_acceptance"].is_null() && request["workflow_version"] != 4 {
             return Err(conflict("use a batch definition that enforces deferred installed checks"));
         }
+        if let (Some(job),Some(revision)) = (&input.batch_job,input.revision) {
+            member["case_manifest"] = crate::batch_case_records::member(db,job,revision,issue).map_err(internal)?.ok_or_else(|| conflict("member manifest was not frozen at placement"))?;
+        }
         members.push(member);
     }
     db.execute(
@@ -1148,7 +1151,7 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
             "acceptance":member["disposable_acceptance"],"verification":observation,
             "regression":member["publication"]["regression"],"review_check":member["publication"]["check"],
             "recipe":verified["installed_checks"]["recipe"],"probe_result":verified["probe_result"],
-            "source_regressions":member["source_regressions"],
+            "source_regressions":member["source_regressions"],"case_manifest":member["case_manifest"],
         });
         if !member["batch_acceptance"].is_null() {
             evidence["batch_acceptance"] = member["batch_acceptance"].clone();
@@ -2255,6 +2258,7 @@ pub(crate) fn decision_context(
     if evidence_in_handoff["batch_evidence"] != evidence {
         return Err(forbidden());
     }
+    crate::batch_case_records::bind_validated(db,occurrence,&batch).map_err(internal)?;
     let mut references = required_inspections(&batch, key);
     for member in evidence["members"].as_array().ok_or_else(missing)? {
         for reference in [ &member["publication"], &member["acceptance"], &member["verification"],
@@ -2460,6 +2464,7 @@ mod tests {
              CREATE TABLE connector_bindings(receiver TEXT, revision INTEGER, confirmation TEXT, revoked INTEGER);
              CREATE TABLE receiver_credentials(receiver TEXT);
              CREATE TABLE batch_drafts(job TEXT PRIMARY KEY, revision INTEGER, attempt TEXT);
+             CREATE TABLE batch_member_manifests(job TEXT,placement_revision INTEGER,issue TEXT,manifest TEXT);
              CREATE TABLE batch_placements(issue TEXT,job TEXT,revision INTEGER,removed_revision INTEGER);
              CREATE TABLE batch_units(parent TEXT,issue TEXT,scope TEXT,dependencies TEXT);
              INSERT INTO jobs VALUES ('flow-deployment','disposable'),
@@ -3038,6 +3043,7 @@ mod tests {
         eligible_issue(&db,"beta","beta-review");
         db.execute_batch("INSERT INTO batch_drafts VALUES('draft',2,NULL);
             INSERT INTO batch_placements VALUES('alpha','draft',1,NULL),('beta','draft',2,NULL);
+            INSERT INTO batch_member_manifests VALUES('draft',1,'alpha','{\"revision\":1}'),('draft',2,'beta','{\"revision\":1}');
             INSERT INTO batch_units VALUES('parent','beta','second structural change','[\"alpha\"]');").unwrap();
         let request=|issues:&[&str], revision| Trigger { batch_job:Some("draft".into()),
             expected_main:Some("a".repeat(40)),definition:Some("b".repeat(64)),revision:Some(revision),..trigger(issues,7) };

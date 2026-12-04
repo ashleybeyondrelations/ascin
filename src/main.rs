@@ -6,6 +6,7 @@ mod case_check;
 mod case_manifest;
 mod case_records;
 mod case_facts;
+mod batch_case_records;
 mod chains;
 mod compositions;
 mod connectors;

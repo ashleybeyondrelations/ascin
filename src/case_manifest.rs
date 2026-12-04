@@ -16,7 +16,7 @@ pub fn project(db: &Connection, case: &str) -> Result<Value> {
         "SELECT c.id,c.tool,c.result,o.id,json_extract(o.request,'$.role'),c.job,c.artifact_sha256,json_extract(o.request,'$.review_approval')
          FROM occurrences o JOIN assignment_calls a ON a.assignment=o.id
          JOIN calls c ON c.id=a.invocation
-         WHERE o.issue=? AND c.state='succeeded'
+         WHERE COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue)=? AND c.state='succeeded'
          AND c.tool NOT IN ('case.record.read.v1','receipt.inspect.v1','artifact.read.v1','source.read.v1','scratch.read.v1','scratch.clear.v1') ORDER BY c.rowid")?;
     let rows = query.query_map([case], |r| {
         Ok((
@@ -287,7 +287,7 @@ pub fn refresh(db: &Connection, case: &str, receipt: &str) -> Result<Value> {
 pub fn readable_artifact(db: &Connection, job: &str, reference: &Value) -> Result<bool> {
     let allowed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM calls a JOIN occurrences o ON o.id=a.id
-        JOIN case_record_revisions r ON r.case_id=o.issue JOIN json_each(r.content,'$.entries') e
+        JOIN case_record_revisions r ON r.case_id=COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue) JOIN json_each(r.content,'$.entries') e
         WHERE a.job=?1 AND a.state='running' AND r.section GLOB 'reviewed/manifest-*/page-*'
         AND json_extract(e.value,'$.reference.invocation')=?2
         AND json_extract(e.value,'$.reference.sha256')=?3
@@ -306,7 +306,7 @@ pub fn readable_artifact(db: &Connection, job: &str, reference: &Value) -> Resul
 /// Receipt catalog access uses the same logical-case custody as retained artifacts.
 pub fn readable_receipt(db: &Connection, assignment: &str, receipt: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls a ON a.id=o.id
-        JOIN case_record_revisions r ON r.case_id=o.issue JOIN json_each(r.content,'$.entries') e
+        JOIN case_record_revisions r ON r.case_id=COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue) JOIN json_each(r.content,'$.entries') e
         JOIN calls c ON c.id=?2 AND c.state='succeeded'
         WHERE o.id=?1 AND a.state='running' AND r.section GLOB 'reviewed/manifest-*/page-*'
         AND (json_extract(e.value,'$.reference.invocation')=?2 OR json_extract(e.value,'$.provenance.receipt')=?2))",
@@ -316,7 +316,7 @@ pub fn readable_receipt(db: &Connection, assignment: &str, receipt: &str) -> Res
 /// Persist scope text and order before a provider starts. Assignment retries reuse this pin.
 pub fn bind_handoff(db: &Connection, assignment: &str, instructions: &str) -> Result<Value> {
     let (case, job): (String, String) = db.query_row(
-        "SELECT o.issue,c.job FROM occurrences o JOIN calls c ON c.id=o.id WHERE o.id=?",
+        "SELECT COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue),c.job FROM occurrences o JOIN calls c ON c.id=o.id WHERE o.id=?",
         [assignment],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -392,8 +392,8 @@ pub fn bind_handoff(db: &Connection, assignment: &str, instructions: &str) -> Re
 
 pub fn handoff_pin(db: &Connection, assignment: &str) -> rusqlite::Result<Option<Value>> {
     use rusqlite::OptionalExtension;
-    db.query_row("SELECT json_object('case',o.issue,'section',r.section,'revision',r.revision) FROM occurrences o
-        JOIN case_record_revisions r ON r.case_id=o.issue AND r.section='reviewed/handoff-'||o.id
+    db.query_row("SELECT json_object('case',COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue),'section',r.section,'revision',r.revision) FROM occurrences o
+        JOIN case_record_revisions r ON r.case_id=COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue) AND r.section='reviewed/handoff-'||o.id
         WHERE o.id=? AND r.revision=1",[assignment],|r|r.get::<_,String>(0)).optional()
         .map(|s|s.map(|v|serde_json::from_str(&v).expect("SQLite JSON")))
 }
@@ -471,13 +471,14 @@ mod tests {
             CREATE TABLE job_source_commits(job TEXT,role TEXT,commit_id TEXT);
             CREATE TABLE assignments(invocation TEXT,settings TEXT);
             CREATE TABLE assignment_calls(invocation TEXT,assignment TEXT);
-            CREATE TABLE occurrences(id TEXT,issue TEXT,request TEXT);
+            CREATE TABLE occurrences(id TEXT PRIMARY KEY,issue TEXT,request TEXT);
             CREATE TABLE occurrence_handoffs(assignment TEXT,invocation TEXT);
             CREATE TABLE handoffs(invocation TEXT,recipient TEXT);
             CREATE TABLE tools(id TEXT);CREATE TABLE job_actions(job_type TEXT,tool TEXT,role TEXT,operation TEXT);
             CREATE TABLE job_scratch(source_set TEXT,name TEXT,invocation TEXT,PRIMARY KEY(source_set,name));
             CREATE VIEW job_source_sets AS SELECT id AS job,'job:'||id AS source_set FROM jobs;").unwrap();
         db.execute_batch(include_str!("case_records.sql")).unwrap();
+        db.execute_batch(include_str!("batch_case_records.sql")).unwrap();
         db.execute_batch("INSERT INTO jobs VALUES('origin',NULL),('jt',NULL),('jr',NULL),('jo',NULL);
             INSERT INTO calls VALUES('case','intake','origin','succeeded','{\"request\":\"original brief\",\"criteria\":[\"keep pins\"]}',NULL,NULL);
             INSERT INTO calls VALUES('other-case','intake','origin','succeeded','{}',NULL,NULL);

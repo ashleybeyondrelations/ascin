@@ -186,7 +186,7 @@ pub fn scratch(db: &Mutex<Connection>, state: &std::path::Path, work: &Work) -> 
                 params![set, name, work.id],
             )?;
             {
-                let case:Option<(String,String)>=tx.query_row("SELECT o.issue,o.id FROM assignment_calls a
+                let case:Option<(String,String)>=tx.query_row("SELECT COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue),o.id FROM assignment_calls a
                     JOIN occurrences o ON o.id=a.assignment WHERE a.invocation=?",[&work.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
                 if let Some((case,occurrence))=case {
                     let reference=crate::artifacts::retain_text(state,&work.id,content)?;

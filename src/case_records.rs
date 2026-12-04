@@ -26,7 +26,7 @@ pub fn attach(db: &Connection, assignment: &str) -> Result<()> {
 }
 
 fn identity(db: &Connection, call: &str) -> Result<(String, String, String, String)> {
-    db.query_row("SELECT o.issue,o.id,json_extract(a.settings,'$.id'),a.invocation
+    db.query_row("SELECT COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue),o.id,json_extract(a.settings,'$.id'),a.invocation
         FROM assignment_calls ac JOIN assignments a ON a.invocation=ac.assignment
         JOIN occurrences o ON o.id=a.invocation JOIN calls c ON c.id=a.invocation
         JOIN calls child ON child.id=ac.invocation
@@ -202,7 +202,7 @@ pub fn read(
 pub fn artifact_readable(db: &Connection, call: &str, reference: &Value) -> Result<bool> {
     let case: Option<String> = db
         .query_row(
-            "SELECT o.issue FROM assignment_calls ac
+            "SELECT COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue) FROM assignment_calls ac
         JOIN occurrences o ON o.id=ac.assignment JOIN calls c ON c.id=o.id
         JOIN calls child ON child.id=ac.invocation
         WHERE ac.invocation=? AND c.state='running' AND child.state='running' AND child.job=c.job",
@@ -225,9 +225,10 @@ mod tests {
             CREATE TABLE job_source_commits(job TEXT,role TEXT,commit_id TEXT);
             CREATE TABLE tools(id TEXT);CREATE TABLE job_actions(job TEXT,tool TEXT,role TEXT,operation TEXT);
             CREATE TABLE assignments(invocation TEXT,settings TEXT);
-            CREATE TABLE occurrences(id TEXT,issue TEXT);
+            CREATE TABLE occurrences(id TEXT PRIMARY KEY,issue TEXT);
             CREATE TABLE assignment_calls(invocation TEXT,assignment TEXT);").unwrap();
         db.execute_batch(include_str!("case_records.sql")).unwrap();
+        db.execute_batch(include_str!("batch_case_records.sql")).unwrap();
         db.execute_batch("INSERT INTO calls VALUES('case','origin','{\"request\":\"original\"}','succeeded','intake',NULL);
             INSERT INTO job_source_commits VALUES('origin','source','pinned');
             INSERT INTO assignments VALUES('tester','{\"id\":\"tester.flow.v1\",\"tools\":[{\"id\":\"case.record.update.v1\"},{\"id\":\"case.record.read.v1\"}]}');
@@ -239,6 +240,19 @@ mod tests {
             INSERT INTO assignment_calls VALUES('twrite','tester'),('rread','reviewer'),('oread','other');").unwrap();
         ensure_case(db, "case").unwrap();
     }
+    #[test]
+    fn validated_batch_binding_keeps_tools_on_one_logical_case() {
+        let db=Connection::open_in_memory().unwrap(); fixture(&db);
+        db.execute("INSERT INTO batch_case_occurrences VALUES('reviewer','case')",[]).unwrap();
+        db.execute("UPDATE occurrences SET issue='later-verify-receipt' WHERE id='reviewer'",[]).unwrap();
+        assert_eq!(identity(&db,"rread").unwrap().0,"case");
+        assert_eq!(identity(&db,"oread").unwrap().0,"other-case");
+        let artifact=json!({"invocation":"retained-program","sha256":"d".repeat(64),"size":12});
+        put_validated(&db,"case","reviewed/frozen-member-0-artifact-0",0,&json!({"artifact":artifact}),"production-batch",None,"","case").unwrap();
+        assert!(artifact_readable(&db,"rread",&artifact).unwrap());
+        assert!(!artifact_readable(&db,"oread",&artifact).unwrap());
+    }
+
     fn work(id: &str, tool: &str, input: Value) -> Work {
         Work {
             participant: false,

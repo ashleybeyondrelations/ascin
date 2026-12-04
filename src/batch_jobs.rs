@@ -195,6 +195,7 @@ fn place_in(tx: &rusqlite::Transaction<'_>, actor: &Actor, issue: &str, input: P
         params![issue, batch, revision],
     )
     .map_err(internal)?;
+    crate::batch_case_records::freeze(tx,&batch,revision,issue).map_err(internal)?;
     Ok(
         json!({"issue":issue,"batch":batch,"revision":revision})
     )
