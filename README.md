@@ -269,7 +269,7 @@ Use the active documents below to track work and open assignments.
 | [To-do list](TODO.md) | Current batch tasks, links to the phase plans and operational follow-ups. |
 | [Implementation briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) | Phase 3 priorities, dependencies and the later multi-thread and self-maintenance gates. |
 | [Batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md) | The next assignments, from Git-tracked migration paths and Batcher placement through confirmed publication, production verification and recovery. |
-| [Deployment plan](DEPLOYMENT-PLAN.md) | The Linux self-maintenance gate, Phase 4 provenance and access, and Phase 5 transition from Agent Workflows. |
+| [Deployment plan](DEPLOYMENT-PLAN.md) | Linux self-maintenance, Phase 4 workflow integration with scoped access, and Phase 5 stability improvements. |
 | [Architecture](DESIGN.md#core-coordination-and-ascin-flow) | Ownership of Core, Flow, registered tools and Launcher, and the contracts that cross those boundaries. |
 | [Archived reviews and earlier briefs](docs/archive/README.md) | The original Q&A, external evaluations, role and boundary reviews, and historical release acceptance matrix. |
 

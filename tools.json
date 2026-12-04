@@ -1201,6 +1201,40 @@
     }
   },
   {
+    "id": "case.route.v1",
+    "description": "Propose a change to the remaining case route using the active assignment's routing contract. Return validation errors before reporting the assignment outcome.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "revision": {"type": "integer", "minimum": 0},
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "stage": {"type": "string"},
+              "work": {"type": "string", "maxLength": 1024},
+              "reason": {"type": "string", "maxLength": 512},
+              "evidence": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "string"}}
+            },
+            "required": ["stage", "work", "reason", "evidence"],
+            "additionalProperties": false
+          }
+        },
+        "resume_stage": {"type": ["string", "null"]},
+        "revised_criteria": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "maxLength": 256}},
+        "outstanding_checks": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "maxLength": 256}}
+      },
+      "required": ["revision", "steps", "resume_stage"],
+      "additionalProperties": false
+    }
+  },
+  {
     "id": "case.check.v1",
     "description": "Run the referenced baseline regression against a pinned source tree and optional case patch.",
     "program": "@ascin",

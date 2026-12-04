@@ -424,6 +424,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
             crate::contexts::scratch(db, work)
         }
         "case.report.v1" => crate::occurrences::report(db, work),
+        "case.route.v1" => crate::occurrences::route(db, work),
         "case.check.v1" | "case.publish.v1" => crate::case_check::run(db, state, work),
         "artifact.read.v1" => crate::artifacts::get(db, state, work),
         "artifact.put.v1" => crate::artifacts::put(db, state, work),

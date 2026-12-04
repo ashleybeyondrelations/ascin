@@ -13,6 +13,7 @@ from ascin_flow import Flow, digest, encode, open_store
 ISSUE = "scope-change"
 DEFINITION = json.loads((ROOT / "flow/patch-maintenance.json").read_text())
 DEFINITION["installed_checks"] = False
+DEFINITION["route_overrides"] = False
 REVIEW = {
     "id": "prior-review", "report_id": "prior-review-report", "stage": "Reviewer",
     "report": {"outcome": "mediate", "detail": "Resolve the scope within independent review."},

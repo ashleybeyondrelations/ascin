@@ -67,13 +67,13 @@ The standalone Core read and revocation checkpoint passed on a disposable Linux 
 
 **Lower-priority Phase 3 follow-up.** Automate retries of transient production cleanup failures after the first installed batch proof. [P3-07C](IMPLEMENTATION-BRIEFS.md#p3-07c-reclaim-scratch-after-production-acceptance)
 
-**Other Phase 3 gates.** P3-01–04 cover standalone Core, the separate Flow process and recoverable handoffs. P3-05, P3-05A and P3-06 track managed authorship of excerpts and their use for role-thread visibility and a scoped session-usage connector. P3-07 retains independent check ownership and signed rollback. Remote builds, archive recovery and two successive live installed self-maintenance changes remain P3-09–11. Evidence may satisfy several briefs when it exercises the same artifact, authority and checks.
+**Other Phase 3 gates.** P3-01–04 cover standalone Core, the separate Flow process and recoverable handoffs. P3-05, P3-05A and P3-06 track managed authorship of excerpts and their use for role-thread visibility and a scoped session-usage connector. P3-07 retains independent check ownership and signed rollback. P3-11 covers two successive live installed self-maintenance changes. P3-09 is deferred until build offloading is planned. Evidence may satisfy several briefs when it exercises the same artifact, authority and checks.
 
-**Phase gate.** Link the Core-only read, resumed Flow occurrence, live features’ failing and passing checks, both installed takeovers and the first batch’s Git, migration, production and per-member receipts. Include both cases’ target reservations and acceptance receipts from the overlapping two-worker pilot. Trace authorized source scope, actual reads, independent approval and observed serving revision. Exercise direct administration with the portal offline, launcher and migration continuity, sandbox coverage, pause/recovery and off-drive archive readback. Record fixture, live-provider and installed evidence separately. [Ordered briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) · [Four-document coverage](IMPLEMENTATION-BRIEFS.md#coverage-of-the-four-review-documents)
+**Phase gate.** Link the Core-only read, resumed Flow occurrence, live features’ failing and passing checks, both installed takeovers and the first batch’s Git, migration, production and per-member receipts. Include both cases’ target reservations and acceptance receipts from the overlapping two-worker pilot. Trace authorized source scope, actual reads, independent approval and observed serving revision. Exercise direct administration with the portal offline, launcher and migration continuity, sandbox coverage, and pause and recovery. Record fixture, live-provider and installed evidence separately. [Ordered briefs](IMPLEMENTATION-BRIEFS.md#delivery-order) · [Four-document coverage](IMPLEMENTATION-BRIEFS.md#coverage-of-the-four-review-documents)
 
-## Phase 4. Enforce security provenance and scoped access
+## Phase 4. Integrate workflow tools with scoped access
 
-Start after Phase 3 is stable. Coordination owns authorization, source provenance and execution records. Workers and connectors enforce the assigned scope at the point of use. Flow carries the registered references and receipts through the workflow. Keep direct administration and inspection available with Flow offline.
+Start after Phase 3 is stable. Bring the existing Workflow tools into Ascin Flow and qualify the specialist workflows in a scoped pilot. Coordination owns authorization, source provenance and execution records. Workers and connectors enforce the assigned scope at the point of use. Flow carries the registered references and receipts through the workflow. Keep direct administration and inspection available with Flow offline.
 
 | Brief | Deliverable | Depends on |
 | --- | --- | --- |
@@ -85,6 +85,7 @@ Start after Phase 3 is stable. Coordination owns authorization, source provenanc
 | [P4-06](#p4-06-enforce-optional-hard-excerpts) | Limit disclosure to authorized pinned ranges across all read paths | P4-03, P4-04 |
 | [P4-07](#p4-07-enforce-operating-limits) | Bound capacity and consumption while keeping short work and polls responsive | P4-01, P4-03 |
 | [P4-08](#p4-08-verify-overload-and-recovery) | Verify bounded writes, uncertain outcomes, cold boot and fenced takeover | P4-03, P4-07 |
+| [P4-10](#p4-10-bring-in-specialist-led-issue-workflows) | Integrate registered Workflow tools and pilot specialist-led routes | Stable Phase 3 and applicable Phase 4 scope gates |
 
 ### P4-01 Track inference and deterministic tool time
 
@@ -148,11 +149,9 @@ Move synchronous store writes off the HTTP executor into a bounded writer queue.
 
 **Acceptance.** Rehearse with idle sidebar lanes, archived lanes, reserved paused work and an unrelated project. Verify preview, approval, restart during a partial cleanup, safe replay and evidence recovery. With all eligible lanes removed, create a fresh lane for each test role and verify it starts at one. Run simultaneous lane claims to verify that numbering stays unique within its project and role. Reject a reset while any lane or reservation still occupies that scope.
 
-**Phase gate.** Collect passing evidence for the applicable briefs. After revocation, source replacement and restart, verify provenance reconstruction, scoped file and command denials, isolated scheduled callbacks and bounded operation under load. Record any deployment mode still awaiting its recovery rehearsal. Use the resulting contracts and evidence when starting Phase 5.
+### P4-10 Bring in specialist-led issue workflows
 
-## Phase 5. Bring in specialist-led issue workflows
-
-After the Phase 3 gate passes, carry its Ascin maintenance route, starting excerpts and independent acceptance into the pilot. At Phase 5 kickoff, review the then-current Agent Workflows implementation against its catalog and select the routing, handoff, evidence and limit mechanisms to reuse for the pilot. Use the Agent Workflows work catalog, durable request flow, scope issuance and guarded issue transitions as references for existing behavior. Keep office-specific steps in versioned chain definitions, role profiles and registered adapters. Start with the existing generic Maintainer and Tester where they fit. Define specialized roles with a purpose, permitted actions, SourceSets, model/effort, budget and completion receipt when a separate trust or evidence boundary requires one.
+After the Phase 3 gate passes, carry its Ascin maintenance route, starting excerpts and independent acceptance into the pilot. At the Phase 4 integration pilot kickoff, review the then-current Agent Workflows implementation against its catalog and select the routing, handoff, evidence and limit mechanisms to reuse for the pilot. Use the Agent Workflows work catalog, durable request flow, scope issuance and guarded issue transitions as references for existing behavior. Keep office-specific steps in versioned chain definitions, role profiles and registered adapters. Start with the existing generic Maintainer and Tester where they fit. Define specialized roles with a purpose, permitted actions, SourceSets, model/effort, budget and completion receipt when a separate trust or evidence boundary requires one.
 
 The starting chain gives specialists authority to decide the next step within the issue's approved scope. An intake specialist can route to investigation, ask a named question, or propose a plan. A reviewer or Tester can send a proposal back for rework, ask for evidence, or recommend moving forward. Flow records each recommendation with its evidence and reason against the issue's pinned definition. Core admits only an authorized transition with matching grants, budgets and current parent state. Scope expansion, publication and deployment follow their own approval paths. Cap repeated rework and surface a specific blocker when the same transition lacks new evidence.
 
@@ -166,5 +165,29 @@ The starting chain gives specialists authority to decide the next step within th
 Workflo maintenance gets its own JobType with approved Workflo database and Java client sources. Apply its configurable scope-approval rule when a proposed change touches more than six files or more than 100 changed lines. The reviewed counting method, including renames and binary files, awaits the Workflo owner’s decision. This is a change-review trigger. The Scoper's suggested reading ranges are independent of it. A shared Workflo build can serve several issues, each with its own acceptance result. The user decides production readiness.
 
 Record parity by workflow, with an owning hub, target service, evidence requirement and a rollback procedure. Keep Agent Workflows serving while Ascin runs fixtures and read-only shadow traffic. For a cutover, freeze new intake on the old route for that slice, account for pending jobs and replies, then transfer the route to one authoritative writer. Preserve historical IDs and receipts by reference. Rehearse restoring routing and reconciling outstanding work before retiring the old route. Start with the read-only Operations slice. Move other office workflows after their own gates pass.
+
+**Phase gate.** Collect passing evidence for the applicable briefs. After revocation, source replacement and restart, verify provenance reconstruction, scoped file and command denials, isolated scheduled callbacks and bounded operation under load. Record any deployment mode still awaiting its recovery rehearsal. Use the resulting contracts and evidence when starting Phase 5.
+
+## Phase 5. Stability and general improvements
+
+Track these three issues as lower-priority follow-ups after Workflow tool integration. Each can be delivered independently. Verify the existing rollback path during the current rollout’s preflight.
+
+### P5-01 Verify off-drive retention
+
+Registered archive and cleanup tools copy retained Git pins, candidate manifests, executables, recovery packages, test reports, and approval and failure receipts to the chosen off-drive destination. Verify repository identity, commit or content digest by readback and record the location. Release local evidence after the work is approved, retention is verified, and active holds are released. Sync staged bytes and the directory entry before acknowledging a durable artifact.
+
+**Acceptance.** Archive and read back one release evidence package. Interrupt archive publication and check that the destination contains either an intact package or no published package. Keep two repositories with the same commit distinguishable. Exercise missing and corrupt copies, active consumers, and retried cleanup. Verify local evidence stays available when readback fails or a hold is active.
+
+### P5-02 Rehearse upgrade drain
+
+Rehearse draining a live upgrade with a held session and again with a yielded slot. Extend P3-01's migration inventory to classify each new Phase 3 record as retained, rebuilt, or ephemeral and document the permitted transformations.
+
+**Acceptance.** Show which calls were held, yielded, or admitted before the drain and how their state carries across activation. Verify the migration rehearsal detects a missing authority row or source hint and records which prerequisite failed. [Migration snapshot](src/migration_snapshot.py) · [Native fixture](tests/native_rollout.py)
+
+### P5-03 Prove rollback and backup restore
+
+Rehearse compatible rollback and restore-based recovery from an incompatible upgrade as distinct exercises. Keep the timestamped failure, affected operation, last known outcome, and user-visible warning outside the replaceable dataset.
+
+**Acceptance.** Recover the attributed failure and last known outcome after each recovery mode. Apply a safe, preauthorized rollback when the operation contract supports it. When recovery requires a decision, keep the evidence available and pause for the owner. [Launcher journal](src/host_journal.py) · [Native fixture](tests/native_rollout.py)
 
 [Ascin design](DESIGN.md) · [Implementation and acceptance briefs](IMPLEMENTATION-BRIEFS.md) · [Agent Workflows work catalog](https://github.com/BeyondRelations/Agent-Workflows/blob/ffe492fe2b2f11d7c6c3da455d823997c565ebea/docs/WORK-CATALOG.md) · [Request flow](https://github.com/BeyondRelations/Agent-Workflows/blob/ffe492fe2b2f11d7c6c3da455d823997c565ebea/docs/REQUEST-FLOW.md) · [Read scope](https://github.com/BeyondRelations/Agent-Workflows/blob/ffe492fe2b2f11d7c6c3da455d823997c565ebea/docs/READ-SCOPE-ISSUANCE.md)

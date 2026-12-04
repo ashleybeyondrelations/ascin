@@ -19,6 +19,7 @@ import handoff_rehearsal as rehearsal
 import installed_checks as installed
 import migration_package as migrations
 import originating_thread as thread
+import route_overrides as routes
 
 
 SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
@@ -143,6 +144,7 @@ def open_store(path):
           )
           AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.issue=i.id AND s.position=i.position);
     """)
+    routes.install(db)
     return db
 
 
@@ -409,6 +411,8 @@ class Flow:
             case_sources["mediator_addenda"] = addenda
         status = {k:issue[k] for k in ("id","digest","stage","state","detail","position")} | {
             "steps":steps,"case_sources":case_sources}
+        if definition.get("route_overrides"):
+            status["route_override"] = routes.read(self.db, issue["id"])
         if halt := next((step["receipt"]["halt"] for step in reversed(steps)
                          if step["receipt"] and step["receipt"].get("halt")), None):
             status["last_halt"] = halt
@@ -606,6 +610,13 @@ class Flow:
         else:
             successor, state = None, "cancelled"
         with self.db:
+            current = self.db.execute("SELECT position,state,parent,digest FROM issues WHERE id=?", (issue["id"],)).fetchone()
+            if tuple(current) != (issue["position"],issue["state"],issue["parent"],issue["digest"]):
+                return
+            if choice == "approve" and gate["proposal"].get("route_override"):
+                routes.apply(self.db, issue, gate["proposal"]["route_override"])
+            if choice == "cancel":
+                routes.clear(self.db, issue["id"], "cancelled")
             if self.settle_step(issue, result, successor, state, "Owner scope decision: " + choice, binding["gate"]):
                 self.db.execute("INSERT INTO case_decisions VALUES(?,?,?,?)",
                                 (issue["id"], binding["gate"], issue["position"], answer))
@@ -1250,8 +1261,27 @@ class Flow:
                             ' For a reconciled failure that cannot be retried, report failed with JSON detail '
                             '{"disposition":"terminal","reason":"explain the reconciled outcome"}. '
                             "Flow will verify reset on the original reservation before rework.")
+            route_step = routes.pending(self.db, issue) if spec.get("route_overrides") else None
+            if route_step and route_step["entry"]["stage"] == stage:
+                context["route_work"] = route_step["entry"]
+                context["instruction"] += " Complete route_work using its authorized receipt references."
+                for reference in route_step["entry"]["evidence"]:
+                    evidence.setdefault(reference, {"id":reference,"tool":routing_receipts(history)[reference]})
+            route_contract = None
+            if (spec.get("route_overrides") and spec.get("mediation_routes")
+                    and not (halt and halt["kind"] == "provider")):
+                _, destinations = routing_destinations(spec, history)
+                route_contract = routes.contract(self.db, issue, spec, history, destinations, applied_scope(history))
+                if route_contract:
+                    context["routing_contract"] = route_contract
+                    context["instruction"] += (
+                        " On a normal outcome report the result; Flow follows the pinned route."
+                        " To change the route, call case.route.v1 before case.report.v1 using routing_contract."
+                        " Propose only remaining steps against its current revision. Completed and admitted steps"
+                        " are immutable. Keep routing fields out of report prose. Scope changes require Mediator"
+                        " and the owner decision. Each receiving role gets its own work and receipt references.")
             routing = history[-1].get("mediation_route") if history else None
-            if routing and routing["next_stage"] == stage:
+            if routing and not routing.get("route_override") and routing["next_stage"] == stage:
                 context["mediation_route"] = routing
                 for reference in routing["evidence"]:
                     evidence.setdefault(reference["id"], reference)
@@ -1271,10 +1301,13 @@ class Flow:
             if stage == mediator and spec.get("mediation_routes") and not (halt and halt["kind"] == "provider"):
                 context["scope_change_contract"] = routing_dispatch(spec, history, issue)
                 context["instruction"] += (
-                    " For a route proposal, report passed with one JSON object using action scope_change and"
+                    " For a legacy route proposal, report passed with one JSON object using action scope_change and"
                     " the fields and allowed destinations in scope_change_contract. Include return_stage even"
                     " when null. Flow presents revised_criteria or outstanding_checks to the owner before"
                     " applying them. Ordinary evidence addenda and clarification retain their existing format.")
+                if spec.get("route_overrides"):
+                    context.pop("scope_change_contract", None)
+                    context["instruction"] = context["instruction"].split(" For a legacy route proposal,")[0]
                 if previous.get("mediation_route_error"):
                     context["mediation_route_error"] = previous["mediation_route_error"]
                     context["instruction"] += " Correct each named field and submit the proposal again."
@@ -1376,6 +1409,13 @@ class Flow:
             if decisions:
                 context["case_owner_decisions"]=decisions
             if "operation" not in node:
+                if route_contract:
+                    references = [ref for ref in route_contract["receipts"] if ref in evidence]
+                    route_contract["receipts"] = references
+                    if references:
+                        route_contract["example"]["steps"][0]["evidence"] = references[:1]
+                    else:
+                        route_contract.pop("example", None)
                 context["evidence"] = [item.copy() for item in evidence.values()]
                 for item in context["evidence"]:
                     if item["tool"] == "case.check.v1" and isinstance(item.get("result"), dict):
@@ -1478,6 +1518,9 @@ class Flow:
             parent=issue["parent"]
         else:
             receipt=self.core.call("PUT","/occurrences/"+ident,body)
+            if spec.get("route_overrides"):
+                with self.db:
+                    routes.admitted(self.db, issue, ident, receipt)
             if receipt["state"] == "allowance-paused":
                 with self.db:
                     self.db.execute("UPDATE issues SET state='waiting', detail=? WHERE id=?",
@@ -1664,14 +1707,18 @@ class Flow:
                 r.get("mediation_resume", r["stage"]) for r in reversed(history)
                 if r["stage"] != mediator
                 and (r.get("mediation_resume") or r["report"]["outcome"] in mediation_outcomes)), None)
+        registered_route = spec.get("route_overrides") and any(
+            entry.get("tool") == routes.TOOL for entry in result.get("exports", []))
         if spec.get("mediation_routes") and stage == mediator and outcome == "passed":
             try:
-                plan = mediation_route(spec, history, result)
-                if not plan and revision:
+                plan = None if registered_route else mediation_route(spec, history, result)
+                if plan and spec.get("route_overrides") and routes.read(self.db, issue["id"])["active"]:
+                    raise ValueError("proposal: use the registered routing action to revise the active queue")
+                if not plan and revision and not registered_route:
                     raise ValueError("proposal: submit the revised routing request or ask for clarification")
                 batch_plan = installed.batch_plan(result["report"]["detail"]) if spec.get("batch_acceptance_plans") else None
                 if batch_plan is not None:
-                    if (not spec.get("batch_placement") or successor != "Tester" or plan
+                    if (not spec.get("batch_placement") or successor != "Tester" or plan or registered_route
                             or not any(entry.get("installed_baseline") for entry in history)):
                         raise ValueError("A batch acceptance plan needs a batched route and Tester's saved baseline.")
                     result["batch_acceptance"] = {"mediator":installed.receipt(result),"plan":batch_plan}
@@ -1694,6 +1741,31 @@ class Flow:
             plan = history[-1].get("mediation_route")
             if plan and plan["next_stage"] == stage and plan["return_stage"]:
                 successor = plan["return_stage"]
+        ordered_plan = None
+        if registered_route and outcome == "passed" and not result.get("handoff_failure"):
+            try:
+                instructions = json.loads(body["instructions"]) if "instructions" in body else {}
+                contract = body.get("handoff_overflow", instructions).get("routing_contract")
+                ordered_plan = routes.proposal(self.db, issue, result, contract)
+            except ValueError as error:
+                result["mediation_route_error"] = str(error)
+                result["handoff_failure"] = str(error)
+                successor = mediator
+            if ordered_plan and any(field in ordered_plan for field in SCOPE_FIELDS):
+                if stage != mediator:
+                    result["handoff_failure"] = "scope: Mediator must seek the owner decision before revising approved scope"
+                    successor, ordered_plan = mediator, None
+                else:
+                    available = routing_receipts(history)
+                    refs = list(dict.fromkeys(ref for step in ordered_plan["steps"] for ref in step["evidence"]))
+                    plan = {**ordered_plan, "next_stage":ordered_plan["steps"][0]["stage"],
+                            "return_stage":ordered_plan["resume_stage"], "route_override":ordered_plan,
+                            "evidence":[{"id":ref,"tool":available[ref]} for ref in refs]}
+                    gate = scope_change_gate(issue, spec, history, result, plan)
+                    # Core binds approval to the actual registered proposal rather than narrative.
+                    gate["binding"]["proposal_sha256"] = digest(next(e["result"]["proposal"] for e in reversed(result["exports"]) if e["tool"]==routes.TOOL))
+                    self.wait_for_scope_change(issue, result, gate)
+                    return
         if successor == "$production-eligible" or (
                 successor and spec["steps"][successor].get("operation") == "maintenance.promote.v1"):
             successor = None
@@ -1702,6 +1774,16 @@ class Flow:
             state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
         detail = result.get("handoff_failure", result["report"]["detail"])
         with self.db:
+            current = self.db.execute("SELECT position,state,parent,digest FROM issues WHERE id=?", (issue["id"],)).fetchone()
+            if tuple(current) != (issue["position"],issue["state"],issue["parent"],issue["digest"]):
+                return
+            if spec.get("route_overrides"):
+                if ordered_plan:
+                    routes.apply(self.db, issue, ordered_plan)
+                    successor = ordered_plan["steps"][0]["stage"]
+                successor = routes.settled(self.db, issue, result, successor)
+                if state not in ("eligible", "cancelled"):
+                    state = "accepted" if successor is None and outcome=="passed" else "running" if successor else "blocked"
             settled = self.settle_step(issue, result, successor, state, detail, parent)
             if settled and stage == "Acceptor" and outcome == "passed":
                 if successor:
@@ -2211,6 +2293,8 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
         latest.pop("decision",None)
         evidence[latest["receipt"]] = {"id":latest["receipt"],"tool":"case.report.v1"}
     if not fits() and overflow:
+        if contract := context.get("routing_contract"):
+            context["routing_contract"] = {key: contract[key] for key in ("schema", "tool", "revision")}
         if halt := context.get("unexpected_halt"):
             halt.pop("reason", None)
         for key in ("evidence", "history", "case_owner_decisions", "case_addenda", "handoff_failure",

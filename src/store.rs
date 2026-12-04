@@ -165,6 +165,10 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
     for (_, sql) in &MIGRATIONS[version..] {
         tx.execute_batch(sql)?;
     }
+    tx.execute(
+        "INSERT OR IGNORE INTO job_actions VALUES ('ascin.case.v1','case.route.v1','','')",
+        [],
+    )?;
     for (tool, definition) in definitions {
         let stored: String =
             tx.query_row("SELECT definition FROM tools WHERE id=?", [&tool.id], |r| {
@@ -270,6 +274,9 @@ pub fn admit_as(
     job: Option<&str>,
     input: &serde_json::Value,
 ) -> Result<Admission> {
+    if tool == "case.route.v1" && !actor.action(db, job.unwrap_or(""), tool, input)? {
+        return Ok(Admission::Forbidden);
+    }
     let prior = receipt(db, id)?;
     let mut grant = None;
     if !matches!(actor, crate::participants::Actor::Operator) {

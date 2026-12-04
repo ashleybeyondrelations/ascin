@@ -176,9 +176,11 @@ fn scope_change_binding(occurrence: &Value) -> Option<Value> {
         return None;
     }
     let detail = occurrence["report"]["detail"].as_str()?;
-    let proposal: Value = serde_json::from_str(detail).ok()?;
+    let registered = occurrence["exports"].as_array().and_then(|exports| exports.iter().rev()
+        .find(|entry| entry["tool"]=="case.route.v1")).map(|entry| entry["result"]["proposal"].clone());
+    let proposal: Value = registered.clone().or_else(|| serde_json::from_str(detail).ok())?;
     let fields = proposal.as_object()?;
-    if proposal["action"] != "scope_change"
+    if (registered.is_none() && proposal["action"] != "scope_change")
         || !(fields.contains_key("revised_criteria") || fields.contains_key("outstanding_checks"))
     {
         return None;
@@ -188,7 +190,7 @@ fn scope_change_binding(occurrence: &Value) -> Option<Value> {
         "gate": occurrence["id"],
         "definition": occurrence["definition"],
         "report": occurrence["report_id"],
-        "proposal_sha256": format!("{:x}", Sha256::digest(detail.as_bytes())),
+        "proposal_sha256": format!("{:x}", Sha256::digest(registered.as_ref().map(Value::to_string).as_deref().unwrap_or(detail).as_bytes())),
     }))
 }
 
@@ -711,6 +713,11 @@ pub async fn start(
         ],
     )
     .map_err(internal)?;
+    if dispatcher == "flow-route"
+        && serde_json::from_str::<Value>(&req.instructions).ok()
+            .is_some_and(|context| context["routing_contract"]["schema"]=="ascin.route-override.v1") {
+        crate::provision::attach_routing_action(&tx, &id).map_err(internal)?;
+    }
     let response = status(&tx, &id).map_err(internal)?.unwrap();
     tx.commit().map_err(internal)?;
     let _ = h.provision_wake.try_send(());
@@ -756,6 +763,125 @@ fn validate_report_evidence(db: &Connection, job: &str, evidence: &[String]) -> 
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteStep {
+    stage: String,
+    work: String,
+    reason: String,
+    evidence: Vec<String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteProposal {
+    revision: u64,
+    steps: Vec<RouteStep>,
+    resume_stage: Option<String>,
+    revised_criteria: Option<Vec<String>>,
+    outstanding_checks: Option<Vec<String>>,
+}
+
+fn validate_route(proposal: &Value, contract: &Value, stage: &str) -> store::Result<()> {
+    let body: RouteProposal = serde_json::from_value(proposal.clone())
+        .map_err(|error| format!("proposal: {error}"))?;
+    if !proposal.as_object().is_some_and(|p| p.contains_key("resume_stage")) {
+        return Err("resume_stage: required; use null for the approved end".into());
+    }
+    if contract["schema"] != "ascin.route-override.v1" {
+        return Err("routing_contract: assignment has no delegated routing authority".into());
+    }
+    if contract["revision"].as_u64() != Some(body.revision) {
+        return Err("revision: stale pending route revision".into());
+    }
+    if body.steps.is_empty() || body.steps.len() > 8 {
+        return Err("steps: enter one to eight ordered assignments".into());
+    }
+    if let Some(resume) = &body.resume_stage {
+        if !contract["allowed_resume"].as_array().is_some_and(|a| a.iter().any(|v| v==resume)) {
+            return Err("resume_stage: choose an approved pinned return point".into());
+        }
+    }
+    if body.steps[..body.steps.len()-1].iter().any(|step| matches!(step.stage.as_str(), "Coder" | "Repair" | "Implementer"))
+        && body.resume_stage.as_deref()!=Some("Reviewer") {
+        return Err("resume_stage: queued authoring must return to independent Reviewer".into());
+    }
+    for (index, step) in body.steps.iter().enumerate() {
+        if !contract["allowed_stages"].as_array().is_some_and(|a| a.iter().any(|v| v==&step.stage)) {
+            return Err(format!("steps[{index}].stage: outside pinned delegated destinations").into());
+        }
+        for (name, text, max) in [("work", &step.work, 1024), ("reason", &step.reason, 512)] {
+            if text.trim().is_empty() || text.len()>max {
+                return Err(format!("steps[{index}].{name}: enter non-blank text up to {max} UTF-8 bytes").into());
+            }
+        }
+        if step.evidence.is_empty() || step.evidence.len()>16 {
+            return Err(format!("steps[{index}].evidence: enter one to sixteen case receipt IDs").into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for receipt in &step.evidence {
+            if !seen.insert(receipt) || !contract["receipts"].as_array().is_some_and(|a| a.iter().any(|v| v==receipt)) {
+                return Err(format!("steps[{index}].evidence: duplicate or unavailable case receipt").into());
+            }
+        }
+        if let Some(returns) = contract["allowed_destinations"][&step.stage].as_array() {
+            let required: Vec<_> = returns.iter().filter_map(Value::as_str).collect();
+            if !required.is_empty() && !required.iter().any(|target|
+                body.steps[index+1..].iter().any(|later| later.stage==*target)
+                || body.resume_stage.as_deref()==Some(*target)) {
+                return Err(format!("steps[{index}].stage: preserve its independent review return").into());
+            }
+        }
+    }
+    for (field, values) in [("revised_criteria", &body.revised_criteria), ("outstanding_checks", &body.outstanding_checks)] {
+        if let Some(values) = values {
+            if stage != contract["mediator_stage"].as_str().unwrap_or("") {
+                return Err(format!("{field}: Mediator must seek the owner decision").into());
+            }
+            if values.is_empty() || values.len()>4 || values.iter().any(|s| s.trim().is_empty() || s.len()>256) {
+                return Err(format!("{field}: enter one to four non-blank strings up to 256 UTF-8 bytes").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Record a structured proposal under the worker's current immutable assignment.
+/// This grants no dispatch authority: Flow owns the revision and Core guards each successor.
+pub fn route(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
+    let mut db = db.lock().unwrap();
+    let tx = db.transaction()?;
+    let (assignment, issue, definition, request, role): (String,String,String,String,String) = tx.query_row(
+        "SELECT o.id,o.issue,o.definition,o.request,json_extract(o.request,'$.role')
+         FROM assignment_calls link JOIN occurrences o ON o.id=link.assignment
+         JOIN calls c ON c.id=link.invocation JOIN calls a ON a.id=o.id
+         WHERE c.id=? AND c.caller='assignment:'||o.id AND o.dispatcher='flow-route' AND c.job=a.job AND o.report IS NULL",
+        [&work.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    let request: Value = serde_json::from_str(&request)?;
+    let instructions: Value = serde_json::from_str(request["instructions"].as_str().ok_or("missing assignment instructions")?)?;
+    let context = request.get("handoff_overflow")
+        .filter(|_| instructions["handoff_overflow"] == assignment)
+        .unwrap_or(&instructions);
+    let contract = &context["routing_contract"];
+    validate_route(&work.input, contract, contract["case_state"]["stage"].as_str().unwrap_or(""))?;
+    if contract["case_state"]["id"] != issue || contract["case_state"]["digest"] != definition {
+        return Err("case_state: routing contract does not match assignment pins".into());
+    }
+    // Contract references alone confer no receipt access. Require the guarded admission's handoff.
+    for step in work.input["steps"].as_array().unwrap() {
+        for reference in step["evidence"].as_array().unwrap() {
+            let id = reference.as_str().unwrap();
+            let allowed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM occurrence_handoffs WHERE assignment=?1 AND invocation=?2)",
+                params![assignment,id], |r| r.get(0))?;
+            if !allowed { return Err(format!("steps.evidence: receipt {id} is outside assignment access").into()); }
+        }
+    }
+    crate::revisions::completed(&tx, &work.id, &json!({"assignment":assignment,"issue":issue,
+        "definition":definition,"role":role,"proposal":work.input}))?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -764,7 +890,7 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
         detail: String,
         evidence: Vec<String>,
     }
-    let body: Report = serde_json::from_value(work.input.clone())?;
+    let mut body: Report = serde_json::from_value(work.input.clone())?;
     if !matches!(
         body.outcome.as_str(),
         "passed" | "failed" | "blocked" | "clarification" | "mediate"
@@ -782,6 +908,14 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     {
         return Err("halt disposition requires a blocked or clarification report".into());
     }
+    // Carry the latest successful registered action even when narrative report evidence omits it.
+    let route: Option<String> = tx.query_row(
+        "SELECT c.id FROM assignment_calls a JOIN calls c ON c.id=a.invocation
+         WHERE a.assignment=? AND c.tool='case.route.v1' AND c.state='succeeded'
+         ORDER BY c.rowid DESC LIMIT 1", [&assignment], |r| r.get(0)).optional()?;
+    if let Some(route) = route {
+        if !body.evidence.contains(&route) { body.evidence.push(route); }
+    }
     validate_report_evidence(&tx, &job, &body.evidence)?;
     if tx.execute(
         "UPDATE occurrences SET report=? WHERE id=? AND report IS NULL",
@@ -796,9 +930,46 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
             params![id, assignment],
         )?;
     }
-    crate::revisions::completed(&tx, &work.id, &work.input)?;
+    crate::revisions::completed(&tx, &work.id, &json!({"outcome":body.outcome,"detail":body.detail,"evidence":body.evidence}))?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod route_action_tests {
+    use super::*;
+    fn contract() -> Value { json!({"schema":"ascin.route-override.v1","revision":3,
+        "allowed_stages":["Tester","Coder"],"allowed_resume":["Reviewer"],
+        "allowed_destinations":{"Tester":[null,"Reviewer"],"Coder":[null]},
+        "receipts":["case-check"],"mediator_stage":"Mediator"}) }
+    fn plan() -> Value { json!({"revision":3,"steps":[{"stage":"Tester","work":"Inspect the saved recipe.",
+        "reason":"Resolve the prerequisite.","evidence":["case-check"]}],"resume_stage":"Reviewer"}) }
+    #[test]
+    fn registered_route_returns_field_errors_without_weakening_gates() {
+        assert!(validate_route(&plan(), &contract(), "Mediator").is_ok());
+        for (field,value,expected) in [("revision",json!(2),"revision:"),
+            ("resume_stage",json!("Deploy"),"resume_stage:"),
+            ("unknown",json!(true),"proposal:")] {
+            let mut p=plan(); p[field]=value;
+            assert!(validate_route(&p,&contract(),"Mediator").unwrap_err().to_string().contains(expected));
+        }
+        let mut p=plan(); p["steps"][0]["evidence"]=json!(["foreign-case"]);
+        assert!(validate_route(&p,&contract(),"Mediator").unwrap_err().to_string().contains("evidence:"));
+        let mut p=plan(); p["resume_stage"]=Value::Null;
+        assert!(validate_route(&p,&contract(),"Mediator").unwrap_err().to_string().contains("independent review"));
+        let mut p=plan(); p["revised_criteria"]=json!(["Preserve review."]);
+        assert!(validate_route(&p,&contract(),"Mediator").is_ok());
+        assert!(validate_route(&p,&contract(),"Tester").unwrap_err().to_string().contains("owner decision"));
+    }
+    #[test]
+    fn registered_scope_binding_hashes_exact_unicode_proposal_not_report_prose() {
+        let mut p=plan(); p["revised_criteria"]=json!(["Confirm café λ."]);
+        let occurrence=json!({"role":MEDIATOR_ROLE,"id":"assignment","issue":"case","definition":"pin",
+            "report_id":"report","report":{"outcome":"passed","detail":"Completed work."},
+            "exports":[{"tool":"case.route.v1","result":{"proposal":p}}]});
+        let binding=scope_change_binding(&occurrence).unwrap();
+        assert_eq!(binding["proposal_sha256"],json!(format!("{:x}",Sha256::digest(p.to_string().as_bytes()))));
+    }
 }
 
 #[cfg(test)]

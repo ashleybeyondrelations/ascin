@@ -46,7 +46,7 @@ Before the next schema-changing feature deployment, prove [launcher compatibilit
 
 **Phase 3 Flow follow-up.** [P3-08.7](#p3-087-let-mediator-route-work-to-another-stage) lets an authorized Mediator return the same case to an earlier stage, such as Tester before independent review. [P3-08.8](#p3-088-keep-handoff-overflow-in-the-case-sourceset) keeps complete findings accessible when the next assignment has a short context.
 
-**Other Phase 3 evidence.** [P3-01](#p3-01-prove-standalone-coordination), [02](#p3-02-register-the-roles-and-worker-used-by-the-chain), [03](#p3-03-record-recoverable-handoffs-in-core) and [04](#p3-04-run-the-agent-chain-in-a-separate-flow-process) cover standalone Core, scoped roles, recoverable handoffs and the separate Flow process. Retain their receipts and the [P3-07 independent check and promotion contracts](#p3-07-pin-independent-checks-and-protect-promotion) as the route evolves. The [excerpt](#p3-05-have-the-flow-agents-build-start-here-excerpts), [visible role thread](#p3-05a-group-flow-role-threads-in-the-app) and [session-usage](#p3-06-use-excerpts-to-build-the-session-usage-connector) proofs keep their own acceptance criteria. [P3-09](#p3-09-build-on-a-leased-cargo-worker), [P3-10](#p3-10-verify-retention-drain-and-recovery) and [P3-11](#p3-11-prove-live-installed-self-maintenance) cover remote builds, recovery and two successive live installed changes.
+**Other Phase 3 evidence.** [P3-01](#p3-01-prove-standalone-coordination), [02](#p3-02-register-the-roles-and-worker-used-by-the-chain), [03](#p3-03-record-recoverable-handoffs-in-core) and [04](#p3-04-run-the-agent-chain-in-a-separate-flow-process) cover standalone Core, scoped roles, recoverable handoffs and the separate Flow process. Retain their receipts and the [P3-07 independent check and promotion contracts](#p3-07-pin-independent-checks-and-protect-promotion) as the route evolves. The [excerpt](#p3-05-have-the-flow-agents-build-start-here-excerpts), [visible role thread](#p3-05a-group-flow-role-threads-in-the-app) and [session-usage](#p3-06-use-excerpts-to-build-the-session-usage-connector) proofs keep their own acceptance criteria. [P3-11](#p3-11-prove-live-installed-self-maintenance) covers two successive live installed changes. The broader [retention and recovery work](#p3-10-verify-retention-drain-and-recovery) is scheduled in Phase 5.
 
 **Assignment rule.** Schedule one checkpoint at a time. The owner starts a case from the originating thread by submitting the agreed plain-English brief as written. Flow gives Scoper that text to plan the work. Coordination supplies the job identity, authorized source bindings and receipts separately. Give later roles the desired behavior, one acceptance target and the evidence they need. Save and hand off the first candidate that passes that checkpoint. The next checkpoint gets its own assignment and the accepted receipts. If a required tool or environment is unavailable, record the blocker and the work already saved. Keep the full brief as the acceptance contract for the sequence. Record time to first pass and handoff for live authoring checkpoints.
 
@@ -681,6 +681,8 @@ Keep a validated route override on the case as an ordered list of one or more ro
 
 **Stop point.** Show a routine handoff with an empty override, then route the same case through two queued assignments and resume at Reviewer. Add or revise a pending step from the first assignment and verify authority and revision checks. Lose a dispatch reply and restart mid-list. Verify one admission per step, scoped receipt access, and normal routing after the list clears. Verify a later assignment on a reused lane follows its own pinned route. Replay a stale proposal after cancellation or supersession and verify rejection, an unchanged assignment count, and readable case history.
 
+**Local rehearsal.** The registered action and guarded dispatch passed on an isolated Core and Flow with simulated role turns. Tester amended the pending Coder assignment, Reviewer reran the pinned regression, and the queue cleared. The same rehearsal recovered a lost dispatch reply across a Flow restart and verified owner approval and cancellation. Installed rollout and the remaining Phase 3 batch are separate checkpoints.
+
 #### P3-08.8 Keep handoff overflow in the case SourceSet
 
 > When the handoff takes more space than the next assignment allows, keep the action and evidence references in the handoff and store the full material where the next role can retrieve it.
@@ -698,6 +700,8 @@ Keep a validated route override on the case as an ordered list of one or more ro
 **Batch acceptance handoff.** Keep the approved criteria, outstanding checks and exact build and recipe references readable inline. Put the full test program, decisions, observations and Core suite receipts in the case SourceSet. Grant Batch Test Acceptor access before dispatch and verify that retries preserve the same evidence. Include an oversized handoff with both the original recipe and a later acceptance step.
 
 **Stop point.** Recreate the review handoff that cut off the actual blocking finding and an acceptance handoff that exceeded the context limit. Have Coder and Test Acceptor retrieve the complete authorized evidence while their inline handoffs fit. Restart before dispatch and verify the same references are carried once. Show a denied cross-case read and verify the overflow remains available after assignment scratch is reclaimed. [Current handoff assembly](flow/ascin_flow.py) · [Job SourceSet operations](src/contexts.rs)
+
+**Local rehearsal.** Nine handoffs including three Tester returns fit in 1,298 to 1,962 inline UTF-8 bytes. Each used one overflow read to recover the full fixture. The Core and Flow routing rehearsal also opened saved overflow under the receiving role. Inference latency, token counts and an installed Batch Test Acceptor overflow remain to be measured.
 
 ##### P3-08.8.1 Carry readable evidence through role handoffs
 
@@ -717,7 +721,11 @@ The local fixes make the retained baseline and current report scope explicit and
 
 **Source implementation.** Schema 42 retains occurrence-scoped handoff access for reports, artifacts and checks, including references saved in overflow. Tester can retain earlier source receipts and must explicitly name any separate installed program. The migration rehearsal checks the new custody table and preserves historical records. Installed acceptance on the integrated release remains due.
 
+**Local rehearsal.** Isolated Core granted Coder, independent Reviewer and returning Tester both regressions and their retained patch. Reviewer could rerun them after restart. Another case using the same role could access neither the evidence nor the checks. The integrated routing rehearsal also used the original regression after a lost dispatch reply. The combined installed path and Batcher placement remain due.
+
 ### P3-09 Build on a leased Cargo worker
+
+**Deferred.** Use the native Linux builder for Phase 3 delivery. Revisit this brief when offloading builds becomes a goal.
 
 **Assignment checkpoints.**
 
@@ -731,15 +739,7 @@ The local fixes make the retained baseline and current report scope explicit and
 
 ### P3-10 Verify retention, drain and recovery
 
-**Assignment checkpoints.**
-
-1. Archive one release evidence package and read it back by digest. Stop after detecting a bad copy without releasing local data.
-2. Exercise interrupted publication, two repositories and active holds against archive cleanup. Hand off the retention receipts.
-3. Rehearse migration inventory and drain across held and yielded sessions. Stop with an attributable rollback or restore-based recovery record, then exercise the other mode separately.
-
-**Owners.** Registered archive and cleanup tools copy retained Git pins, candidate manifests, executables, recovery packages, test reports and approval/failure evidence to the chosen off-drive destination. Read back the copy, verify repository and commit or content digest, then record its location. Release the corresponding local data only after implementation and approval, verified retention and release of active holds. Worker storage syncs staged bytes and the directory entry before acknowledging a durable artifact.
-
-**Acceptance.** Interrupt publication and verify absent or intact content. Keep two repos with the same commit distinguishable. Exercise missing and corrupt copies, active consumers and retried cleanup. Extend P3-01's migration inventory to every new Phase 3 record, with each retained/rebuilt/ephemeral category and permitted transformation explained. Verify a missing authority row or source hint fails rehearsal. Drain once with a held session and once with a yielded slot. Recover the attributed failure and last known outcome after compatible rollback and after restore-based recovery from an incompatible upgrade. Keep a timestamped failure, affected operation and user-visible warning outside the replaceable dataset. Apply a safe, preauthorized rollback when the operation contract supports it. Otherwise preserve evidence and pause for a decision. [Migration snapshot](src/migration_snapshot.py) · [Launcher journal](src/host_journal.py) · [Native fixture](tests/native_rollout.py)
+The broader retention, drain, and recovery work is tracked as three lower-priority issues in [Phase 5](DEPLOYMENT-PLAN.md#phase-5-stability-and-general-improvements). Confirm the existing rollback path during this rollout’s preflight.
 
 ### P3-11 Prove live installed self-maintenance
 
@@ -759,18 +759,18 @@ The Q&A distinguishes confirmed decisions, proposals, historical reports and mis
 
 | Q&A entries | Where the decision lands |
 | --- | --- |
-| 01–04 | The original flat-file record and canonical repository stay in the archive. The deployment plan uses Phase 3 for Ascin maintenance, Phase 4 for provenance and access, and Phase 5 for Workflo and broader specialist workflows. Earlier numbering is historical. |
+| 01–04 | The original flat-file record and canonical repository stay in the archive. The deployment plan uses Phase 3 for Ascin maintenance, Phase 4 for workflow integration, provenance and access, and Phase 5 for general stability. Earlier numbering is historical. |
 | 05–09 | P3-01 and P3-04 compare a read-only operation through Core and Flow. Session usage is the first new connector in P3-06. Report observed runtime values and unavailable counts. P3-05 supplies advisory lines, P3-08 enforces allowances, and Phase 4 owns explicit disclosure limits. |
 | 10–16 | P3-01–04 preserve standalone Core, registered execution, independent Launcher and optional Flow with per-issue SQLite state. The pinned definition, waiting party and detours survive restart. |
-| 17–29 | P3-03–05 use one logical issue across pinned jobs, role-specific work, clarification and mediation. Routine Ascin scope approval is exempt. Untestable harm needs user approval. The separate Workflo JobType and its configurable change-review threshold belong to Phase 5. |
+| 17–29 | P3-03–05 use one logical issue across pinned jobs, role-specific work, clarification and mediation. Routine Ascin scope approval is exempt. Untestable harm needs user approval. The separate Workflo JobType and its configurable change-review threshold belong to Phase 4. |
 | 30–37 | P3-02–05 pin each source, isolate workspaces, constrain per-operation grants by source and receiver, and preserve separate input/output versions and prior attempts. Scoped permission groups are supported. Mandatory multiple approvers remain deferred. |
 | 38–46 | P3-04, P3-07 and P3-08 separate integration, deployment and acceptance. Shared builds have issue-specific results, independent closure, manual production approval and owner escalation when the same failure returns after the same recovery instructions. |
-| 47–57 | P3-02, P3-03 and P3-07–10 govern disconnect, retry, checked rollback, surviving warnings, six concurrent logical issues and verified off-drive retention after implementation and approval. |
+| 47–57 | P3-02, P3-03 and P3-07–08 govern disconnect, retry, checked rollback and six concurrent logical issues. P5-01–03 cover verified off-drive retention, upgrade drain and recovery evidence, including warnings that survive restore. |
 | 58–64 | Keep the historical source review and claimed test runs attributed to their original environment. Track the nine unsettled parameters and owner choices below. P3-11 requires separate fixture, live-provider and installed-host evidence. |
 
 | Other source | Material incorporated |
 | --- | --- |
-| [Core Coordination and Flow boundary](docs/archive/phase-3-review/ascin-core-coordination-and-flow-boundary.md) | P3-01 maps the five reviewed modules to their owners. P3-02 extracts shared execution. P3-03 preserves failed chains and original pins through authorized rework. P3-07 and P3-10 test receiver-scoped checks, migration continuity, blocked-result drain and artifact durability. The last two concerns require runtime evidence. |
+| [Core Coordination and Flow boundary](docs/archive/phase-3-review/ascin-core-coordination-and-flow-boundary.md) | P3-01 maps the five reviewed modules to their owners. P3-02 extracts shared execution. P3-03 preserves failed chains and original pins through authorized rework. P3-07 and P5-01–03 test receiver-scoped checks, migration continuity, blocked-result drain and artifact durability. The last two concerns require runtime evidence. |
 | [Flow roles and handoffs](docs/archive/phase-3-review/ascin-flow-roles-and-handoffs.md) | P3-03 defines assignment and return fields. P3-04 makes the reusable pattern callable, assigns all seven normal roles plus Mediator, and preserves clarification and approval rules. P3-05 exercises those roles live. P3-08 covers superseded builds, cross-issue regressions and independent closure. |
 | [Latest Phase 3 briefs](docs/archive/phase-3-review/ascin-phase-3-briefs-751b1d6.md) | Each incoming brief is mapped below. Its sample schemas, storage layout, resource numbers and proposed routes remain available as implementation proposals. The named operations and evidence in the checkout govern claims about existing behavior. |
 
@@ -801,6 +801,6 @@ The Q&A distinguishes confirmed decisions, proposals, historical reports and mis
 | When enrolling the batch roles | Choose the new Batcher, Migrator and Installer model/effort profiles and register their briefs, source bindings and action limits. Reuse existing role profiles where they fit. Configure compatible grouping, capacity and permitted exclusions for the job type. |
 | Before the first live production batch | Enroll target receivers, signing authority, owner suite, target-specific acceptance and recovery policy. Use the explicit request for the selected batch revision and confirm the exact tested commit on canonical GitHub main. |
 | Before unattended promotion or local cleanup | Name the baseline-suite authority, verified off-drive archive destination, artifact classes and retention period. Keep required evidence after rollback. |
-| At the Phase 5 Workflo pilot | Bind the Workflo database and Java client SourceSet and record the deployed shared JAR. Approval is triggered by more than six files **or** more than 100 changed lines. The proposed changed-line, rename and binary counting rules await the Workflo owner’s decision. |
+| At the Phase 4 Workflo pilot | Bind the Workflo database and Java client SourceSet and record the deployed shared JAR. Approval is triggered by more than six files **or** more than 100 changed lines. The proposed changed-line, rename and binary counting rules await the Workflo owner’s decision. |
 
 The archived review gives the proposed timeout values, reporting and handoff schemas, and update procedure for the per-issue flow copy. The active briefs locate each decision at the point it needs to be made. [Q&A 62 parameters](docs/archive/phase-3-review/ascin-phase-3-briefs-751b1d6.md#item-62-the-nine-missing-parameters) · [Deployment plan](DEPLOYMENT-PLAN.md)

@@ -76,6 +76,17 @@ pub fn reserve(
     })
 }
 
+pub(crate) fn attach_routing_action(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE assignments SET settings=json_insert(settings,'$.tools[#]',
+         json((SELECT definition FROM tools WHERE id='case.route.v1')))
+         WHERE invocation=? AND NOT EXISTS(
+         SELECT 1 FROM json_each(settings,'$.tools') WHERE json_extract(value,'$.id')='case.route.v1')",
+        [id],
+    )?;
+    Ok(())
+}
+
 pub fn lookup(db: &Connection, id: &str) -> Result<Option<Value>> {
     let raw: Option<String> = db
         .query_row(

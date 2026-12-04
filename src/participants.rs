@@ -91,6 +91,23 @@ impl Actor {
         if !self.job(db, job)? {
             return Ok(false);
         }
+        if tool == "case.route.v1" {
+            let Self::Assignment(id) = self else {
+                return Ok(false);
+            };
+            return db.query_row(
+                "SELECT EXISTS(
+                 SELECT 1 FROM assignments a JOIN occurrences o ON o.id=a.invocation
+                 JOIN calls c ON c.id=a.invocation JOIN jobs j ON j.id=c.job
+                 JOIN participants p ON p.id=j.owner AND p.id=o.worker AND p.receiver=j.receiver
+                 JOIN agent_roles r ON r.id=p.role AND r.job_type=j.job_type AND r.source_set=j.source_set,
+                 json_each(a.settings,'$.tools') t
+                 WHERE a.invocation=?1 AND j.id=?2 AND o.dispatcher='flow-route'
+                   AND r.id=json_extract(a.settings,'$.id') AND json_extract(t.value,'$.id')='case.route.v1')",
+                params![id, job],
+                |r| r.get(0),
+            );
+        }
         if tool == "source.query.v1"
             && db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM job_shared_sources WHERE job=?)",

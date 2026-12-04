@@ -26,11 +26,83 @@ MEDIATOR_ADDENDUM = ("The current source grant covers the counter. Tester record
                       "Test Acceptor verifies the installed result on disposable.")
 
 
+def perform_queued_route(context, report):
+    inline = context
+    if "handoff_overflow" in context:
+        inspected = yield task("receipt.inspect.v1", {"invocation": context["handoff_overflow"]})
+        overflow = inspected["result"]["handoff_overflow"]
+        context = overflow["content"]
+    stage = context["stage"]
+    if stage == "Scoper":
+        yield report("passed", "Change the fixture count to two. " + "Scope. " * 1000)
+        return
+    if stage == "Tester" and "route_work" not in context:
+        artifact = yield packet("import runpy\nassert runpy.run_path('counter.py')['count']() == 2\n")
+        baseline = yield task("case.check.v1", {"regression": artifact["result"]})
+        assert baseline["result"]["passed"] is False, baseline
+        yield report("passed", "Recorded the failing baseline. " + "Baseline. " * 700, [artifact, baseline])
+        return
+    if stage == "Mediator":
+        contract = context["routing_contract"]
+        first = context["history"]["Reviewer"]["receipt"]
+        correction = {"stage": "Tester", "work": "Reuse the pinned regression.",
+                      "reason": "Confirm the original check.", "evidence": [first]}
+        followup = {**correction, "stage": "Coder", "work": "Prepare the reviewed fix."}
+        plan = {"revision": contract["revision"], "steps": [correction, followup], "resume_stage": None}
+        denied = yield task("case.route.v1", {**plan, "revision": 999})
+        assert denied["state"] == "failed" and "revision:" in denied["detail"], denied
+        changes = yield task("case.route.v1", {**plan, "steps": [{**correction, "evidence": ["another-case"]}]})
+        assert changes["state"] == "failed" and "evidence:" in changes["detail"], changes
+        if context["request"].endswith("owner approval."):
+            plan["revised_criteria"] = ["The fixture counter returns two after relaunch."]
+        proposal = yield task("case.route.v1", plan)
+        assert proposal["result"]["proposal"] == plan, proposal
+        yield report("passed", "Use the registered correction. " + "Finding. " * 750)
+        return
+    if stage == "Tester":
+        work = context["route_work"]
+        contract = context["routing_contract"]
+        evidence = yield task("receipt.inspect.v1", {"invocation": work["evidence"][0]})
+        assert evidence["result"]["id"] == work["evidence"][0], evidence
+        [pending] = contract["pending"]
+        amended = {**pending, "work": "Apply the correction from the reviewed baseline."}
+        proposal = yield task("case.route.v1", {"revision": contract["revision"], "steps": [amended], "resume_stage": None})
+        assert proposal["state"] == "succeeded", proposal
+        assert inline.get("handoff_overflow"), "case did not exercise on-demand overflow"
+        yield report("passed", "Original evidence retained.", [evidence])
+        return
+    if stage == "Coder":
+        if "route_work" in context:
+            assert context["route_work"]["work"] == "Apply the correction from the reviewed baseline."
+        patch = yield packet("--- a/counter.py\n+++ b/counter.py\n@@ -1,2 +1,2 @@\n def count():\n-    return 1\n+    return 2\n")
+        ref = next(e["result"]["regression"] for e in context["evidence"]
+                   if e["tool"] == "case.check.v1" and e["result"]["patch"] is None)
+        check = yield task("case.check.v1", {"regression": ref, "patch": patch["result"]})
+        assert check["result"]["passed"], check
+        yield report("passed", "Preserved the pinned baseline and produced a passing patch.", [patch, check])
+        return
+    assert stage == "Reviewer", context
+    if "Mediator" not in context["history"]:
+        yield report("mediate", "Coordinate the source handoff on the same case.")
+        return
+    assert "routing_contract" not in context, context
+    coder = yield task("receipt.inspect.v1", {"invocation": context["history"]["Coder"]["receipt"]})
+    refs = set(coder["result"]["result"]["evidence"])
+    bound = next(e["result"] for e in context["evidence"]
+                 if e["id"] in refs and e["tool"] == "case.check.v1")
+    check = yield task("case.check.v1", {"regression": bound["regression"], "patch": bound["patch"]})
+    assert check["result"]["passed"], check
+    yield report("passed", "Independent check passed after normal routing resumed.", [check])
+
+
 def perform(context):
     stage=context["stage"]
     evidence=context.get("evidence",[])
     def report(outcome,detail,receipts=()):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})
+    if context.get("request", "").startswith("Rehearse queued routing"):
+        yield from perform_queued_route(context, report)
+        return
     lost_start = context.get("request") == "Exercise a lost turn-start reply."
     scripted_halt = lost_start or context.get("request") == "Exercise a provider halt after saving evidence."
     halt = context.get("unexpected_halt", {})
@@ -302,6 +374,7 @@ for line in sys.stdin:
         else:
             program = perform(context)
         pause_after_artifact=(not lease_case and not resumed and context["stage"]=="Tester"
+                              and not context.get("request", "").startswith("Rehearse queued routing")
                               and context.get("request") != "Exercise a provider halt after saving evidence.")
         step=next(program)
         count=100
@@ -310,6 +383,8 @@ for line in sys.stdin:
     elif "result" in msg and msg.get("id",0)>=100:
         receipt=json.loads(msg["result"]["contentItems"][0]["text"])
         assert (receipt["state"]=="succeeded"
+                or (context.get("request", "").startswith("Rehearse queued routing")
+                    and step[0] == "case_route_v1" and receipt["state"] == "failed")
                 or (context["stage"] == "Deployer" and count == 100 and receipt["state"] == "failed")
                 or (context.get("unexpected_halt", {}).get("kind") == "provider"
                     and receipt["state"] == "failed")), receipt

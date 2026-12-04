@@ -125,6 +125,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
         if patch_only:
             # Exercise the pre-recipe patch route, as pinned by cases already in flight.
             definition.pop("installed_checks", None)
+            definition.pop("route_overrides", None)
             route=root/"legacy-patch-maintenance.json"
             route.write_text(json.dumps(definition))
         if batching:

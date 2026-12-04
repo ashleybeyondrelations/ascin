@@ -147,6 +147,8 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/utility_failure.py",
         "tests/provision_reexec.py",
         "tests/nested_fixture_launch.py",
+        "tests/queued_route_flow.py",
+        "tests/route_handoff_custody.py",
     ] {
         let status = Command::new("python3")
             .args(["-B", script, binary])
@@ -160,6 +162,9 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/utility_return.py",
         "tests/fixture_policy_readiness.py",
         "tests/production_observations.py",
+        "tests/route_override_handoffs.py",
+        "tests/route_overrides.py",
+        "tests/validated_scope_routing.py",
     ] {
         let status = Command::new("python3")
             .args(["-B", script])
