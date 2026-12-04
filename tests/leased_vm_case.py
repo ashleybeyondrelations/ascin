@@ -32,6 +32,7 @@ from batch_approval import CanonicalGit, approve
 from disposable_vm import Guest
 import launcher_bundle
 from leased_case_worker import ASSERTIONS, REQUEST
+from leased_case_runtime import enroll_runtime
 from native_release import invoke
 from rehearsal_setup import RECEIVERS
 from runtime_install import atomic_record
@@ -254,14 +255,22 @@ def run(args):
             side:{"host":str(host),"hub":identities[side]} for side,host in hosts.items()}})
         env["ASCIN_BATCH_REHEARSAL_PROFILE"] = str(rehearsal)
         flow = PROJECT/"flow"
-        service_list = [process(stack, root, "flow", [sys.executable,flow/"ascin_flow.py",core.url,"flow",
-                       root/"flow.sqlite",flow/"patch-maintenance.json","--automatic-disposable","--batch-delivery"],env)]
+        service_list = []
+        runtimes = {}
+        if args.through_batch:
+            runtimes = {side:enroll_runtime(stack,root,host,side,clients[side],repo,base,rehearsal)
+                        for side,host in hosts.items()}
+        else:
+            service_list.append(process(stack, root, "flow", [sys.executable,flow/"ascin_flow.py",core.url,
+                                "flow",root/"flow.sqlite",flow/"patch-maintenance.json",
+                                "--automatic-disposable","--batch-delivery"],env))
         for side,host in hosts.items():
             identity = json.loads((host/"host.json").read_text())
             policy = root/(side+"-batch.json")
             atomic_record(policy,{"host_id":identity["host_id"],"hub_id":identity["hub_id"],
                                   "canonical_remote":str(remote),"signing_key":str(host/"signer.pem"),
-                                  "allow_reviewed_migrations":True})
+                                  "allow_reviewed_migrations":True,
+                                  **({"flow_runtime":runtimes[side][0]} if runtimes else {})})
             receiver = [sys.executable,flow/"native_receiver.py",core.url,RECEIVERS[side],root/(side+".sqlite"),
                         root/"approvals",hosts["disposable"],hosts["production"],"--batch-side",side,
                         "--batch-policy",policy,"--batch-ledger",root/"ledger"]
@@ -276,6 +285,9 @@ def run(args):
                     "fresh_pool":{"root":str(slots),"ports":ports,"approval_key":str(host/"signer.pem"),"vm":profile}})
                 receiver.extend(["--disposable-policy",native])
             service_list.append(process(stack,root,side,receiver,env))
+        for side in ("production", "disposable"):
+            if runtimes:
+                runtimes[side][1]()
         def healthy():
             if any(child.poll() is not None for child in service_list):
                 raise RuntimeError("rehearsal service exited, see the retained logs")

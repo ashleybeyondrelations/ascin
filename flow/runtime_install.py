@@ -155,6 +155,9 @@ class Service:
     def restart(self):
         self.command("restart")
 
+    def stop(self):
+        self.command("stop")
+
     def pid(self):
         return int(self.command("show","--property=MainPID","--value"))
 
