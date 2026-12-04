@@ -1,5 +1,6 @@
 """Transport a reviewed disposable installation to its leased VM."""
 import json
+import hashlib
 from functools import partial
 from types import SimpleNamespace
 from pathlib import Path
@@ -35,8 +36,14 @@ class Target:
                                  self.remote,operation],input=json.dumps(args),text=True,
                                 capture_output=True,timeout=150,check=False)
         if result.returncode:
-            lines = result.stderr.strip().splitlines()
-            raise ValueError("disposable VM "+operation+" failed: "+(lines[-1][:350] if lines else "guest disconnected"))
+            detail=result.stderr.strip()[-1100:] or "guest disconnected"
+            failure={"operation":operation,"slot":self.host.name,"instance":self.verify_instance(),
+                     "exit_code":result.returncode,"detail":detail}
+            sha=hashlib.sha256(json.dumps(failure,sort_keys=True).encode()).hexdigest()
+            evidence=self.host.parent/"vm-failures"/self.host.name
+            evidence.mkdir(parents=True,mode=0o700,exist_ok=True)
+            atomic_record(evidence/(sha+".json"),failure,private=True)
+            raise ValueError(f"disposable VM {operation} failed ({sha}): {detail}")
         return json.loads(result.stdout)
 
     def initialize(self, repository, commit, artifact, launcher, schema):
@@ -57,6 +64,7 @@ class Target:
                 subprocess.run(["git","init","-q","-b","main",repo], check=True)
                 subprocess.run(["git","-C",repo,"fetch","-q","--no-tags","--depth=1",repository,commit], check=True)
                 subprocess.run(["git","-C",repo,"reset","--hard","-q",commit],check=True)
+                subprocess.run(["git","-C",repo,"update-ref","refs/ascin/pins/"+commit,commit],check=True)
                 archive=temp/"bootstrap.tar"
                 with tarfile.open(archive,"w") as bundle:
                     bundle.add(repo,"repository")

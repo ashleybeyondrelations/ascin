@@ -1,4 +1,9 @@
-"""Exercise the installed disposable VM path with two retained Core releases."""
+"""Exercise two actual signed installations in enrolled QEMU guests.
+
+Supply retained releases whose reviewed Flow package supports scoped enrollment
+with --profile. Core approval keys are minted only for the rehearsal. No live
+receiver policy or production service state is modified.
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -59,9 +64,12 @@ def exercise(config, template, work, releases):
         installed=guest.install(doc["transaction_id"],component,state["generation"])
         assert installed["serving"]["component"]==component["sha256"]
         guest.call("PUT","/jobs/"+issue+"-marker",{"receiver":"ascin.coordination","job_type":"ascin.case.v1"})
-        assert guest.call("GET","/jobs/"+issue+"-marker")["id"]==issue+"-marker"
+        marker=guest.call("GET","/jobs/"+issue+"-marker")
+        assert marker["id"]==issue+"-marker"
+        assert marker["source_commits"]["coordination-source"]==commit
         proof={"issue":issue,"publication":publication,"slot":host.name,"artifact":artifact,"commit":commit,
-               "hub":state["hub"],"generation":state["generation"],"component":installed}
+               "hub":state["hub"],"generation":state["generation"],"component":installed,
+               "disposable_vm":guest.verify_instance()}
         atomic_record(work/(issue+".json"),proof)
         return proof
     def target(proof):
@@ -94,6 +102,7 @@ def exercise(config, template, work, releases):
     registry=original.rpc("registry",original_state,[{"id":"utility.match-observation.v1","definition":{"input":{"value":1},"expected":{"value":1}}}])
     reset=pool().release(a["issue"],a["publication"])
     assert reset["released"] and not original.guest.folder.exists()
+    assert reset["instance"]==a["disposable_vm"]
     assert peer.call("GET","/hub")["generation"]==b["generation"]
     c=install(2)
     absent(target(c),a["issue"])

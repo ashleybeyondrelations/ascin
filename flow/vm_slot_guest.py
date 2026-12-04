@@ -32,6 +32,11 @@ def dispatch(host, operation, args):
         with (host/"artifacts"/revision["artifact"]).open("rb") as f:
             if hashlib.file_digest(f,"sha256").hexdigest()!=revision["artifact"]:
                 raise ValueError("guest executable digest mismatch")
+        pin="refs/ascin/pins/"+revision["commit"]
+        retained=subprocess.run(["git","-C",repo,"rev-parse","--verify",pin+"^{commit}"],
+                                text=True,capture_output=True)
+        if retained.returncode or retained.stdout.strip()!=revision["commit"]:
+            raise ValueError("guest repository lacks the reviewed serving pin "+pin)
         marker=base/"prepared.json"
         if marker.exists():
             prepared=read(marker)

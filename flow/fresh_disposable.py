@@ -215,6 +215,8 @@ class Pool:
                 if reconciled is not None:
                     reconciled(host)
                 reset = {**prior, "port": config["port"], "unit": config["unit"], "released": False}
+                if prior.get("vm") and (host/"vm-instance.json").is_file():
+                    reset["instance"] = read(host/"vm-instance.json")
                 if (host/"flow/runtime/enrollment.json").exists():
                     reset["flow_service"] = True
                 atomic_record(path, reset)

@@ -637,6 +637,8 @@ class NativeTargets:
 
     def inspect(self, host, expected):
         if guest := self.vm(host):
+            if expected.get("disposable_vm") and expected["disposable_vm"] != guest.verify_instance():
+                raise ValueError("installed evidence belongs to a different VM instance")
             return guest, guest.rpc("inspect", expected)
         config = read(host/"host.json")
         api = Client("http://127.0.0.1:"+str(config["port"]),(host/"service.token").read_text().strip())
@@ -1502,6 +1504,7 @@ class NativeTargets:
             "deployment": work["input"]["deployment"], "acceptance": acceptance["id"],
             "artifact_sha256": deployment["artifact_sha256"],
             **({"flow_runtime":deployment["flow_runtime"]} if deployment.get("flow_runtime") else {}),
+            **({"disposable_vm":reset["instance"]} if reset.get("instance") else {}),
         }
 
     @staticmethod
@@ -1549,8 +1552,8 @@ class NativeTargets:
         def reconcile(host):
             guest = self.vm(host)
             if guest:
-                if guest.guest.folder.exists() and failure.get("phase") != "preparation":
-                    if not guest.rpc("reconcile", failure):
+                if failure.get("phase") != "preparation":
+                    if not guest.guest.folder.exists() or not guest.rpc("reconcile", failure):
                         raise ResetPending("guest activation is not reconciled")
             else:
                 self.confirm_failed_target_reconciled(host, failure)
