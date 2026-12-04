@@ -17,10 +17,10 @@ def systemctl(*args, check=True):
                           capture_output=True,timeout=45)
 
 
-def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal):
+def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal, nested):
     selected = core.call("GET","/hub")
     runtime = host/"flow"/"runtime"
-    runtime.mkdir(mode=0o700,parents=True)
+    runtime.mkdir(mode=0o700,parents=True,exist_ok=True)
     identity = {"hub":selected["hub"], "root":str(runtime),
                 "unit":"ascin-vm-case-flow-"+digest(str(runtime))[:20]+".service"}
     package_ref = package(repo,base,runtime/"versions")
@@ -34,9 +34,11 @@ def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal):
         # The ordinary installer provisions the result inbox and the scoped identities
         # before the enrolled Flow starts observing cases on this disposable hub.
         keys = runtime/"credentials"
-        config = {"host":str(host),"hub":selected["hub"],"answer":"Continue the isolated fixture."}
+        config = {"host":str(host),"hub":selected["hub"],"answer":"Continue the isolated fixture.",
+                  "nested_flow":str(nested)}
         atomic_record(runtime/"enrollment.json",{"core":core.url,"token_file":str(host/"service.token"),
-                      "credentials":str(keys),"profile":{"disposable_callback":config},
+                      "credentials":str(keys),"profile":{"disposable_callback":config, "automatic_disposable":True,
+                      "native_receiver":json.loads(nested.read_text())["native_receiver"]},
                       "definition":"patch-maintenance.json"},private=True)
         folder = host/"flow"/thread.DISPOSABLE_SETUP
         inbox_unit = "ascin-disposable-inbox-"+digest(str(folder))[:16]+".service"
@@ -51,12 +53,12 @@ def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal):
                 (manager/inbox_unit).unlink()
                 systemctl("daemon-reload")
         stack.callback(cleanup_inbox)
-        keys.mkdir(mode=0o700)
+        keys.mkdir(mode=0o700,exist_ok=True)
         # The driver reads scoped credentials into its own environment just before
         # exec. Unit definitions and command lines contain no token values.
         for participant in ("flow-route","flow-receiver"):
             credential(keys,participant)
-        command.extend([host/"flow"/"scheduler.sqlite",selected_route])
+        command.extend([host/"flow"/"scheduler.sqlite",selected_route,"--automatic-disposable"])
         command = [sys.executable,"-B",Path(__file__).resolve(),keys,*command]
     unit = identity["unit"]
     unit_file = runtime/unit
@@ -78,6 +80,7 @@ def enroll_runtime(stack, root, host, side, core, repo, base, rehearsal):
 if __name__=="__main__":
     keys, executable, *args = sys.argv[1:]
     env = os.environ.copy()
-    for name,participant in (("ASCIN_FLOW_TOKEN","flow-route"), ("ASCIN_RECEIVER_TOKEN","flow-receiver")):
+    from nested_fixture import TOKENS
+    for name,participant in TOKENS.items():
         env[name] = (Path(keys)/participant).read_text().strip()
     os.execve(executable,[executable,*args],env)

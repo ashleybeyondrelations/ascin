@@ -235,12 +235,12 @@ def nested_receiver(stack, root, env, hub, hosts, repo, base, binary, vm_profile
                           "credentials":str(keys),"state":str(hosts["disposable"]/"flow"/"scheduler.sqlite"),
                           "definition":str(route),"native_receiver":receiver,
                           "targets":{side:str(host) for side,host in targets.items()}},private=True)
-    reconcile_profile(hub,keys,json.loads(route.read_text()),
-                      {"native_receiver":receiver,"automatic_disposable":True})
     hub.call("PUT","/connectors/"+receiver+"/1",{"endpoint":"https://"+receiver+".invalid",
              "credential_ref":"nested_delivery","expected_site":receiver})
     token = credential(keys,receiver)
     hub.call("PUT","/receivers/"+receiver+"/credential",{"token_sha256":hashlib.sha256(token.encode()).hexdigest()})
+    reconcile_profile(hub,keys,json.loads(route.read_text()),
+                      {"native_receiver":receiver,"automatic_disposable":True})
     host = targets["disposable"]
     config = json.loads((host/"host.json").read_text())
     policy = root/"nested-disposable.json"
