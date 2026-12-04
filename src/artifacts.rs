@@ -44,6 +44,25 @@ pub fn get(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     )
 }
 
+/// Retain text produced by a registered action under that action's real invocation.
+/// The caller records artifact_sha256 before settling its receipt in the same transaction.
+pub fn retain_text(state:&Path,invocation:&str,content:&str)->Result<Value> {
+    let bytes=content.as_bytes();
+    if bytes.len()>LIMIT{return Err("artifact exceeds text limit".into());}
+    let sha=format!("{:x}",Sha256::digest(bytes));
+    let dir=state.join("artifacts");fs::create_dir_all(&dir)?;
+    let path=dir.join(&sha);
+    if !path.exists(){
+        let tmp=dir.join(format!("retained-{invocation}.tmp"));
+        let mut file=OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(bytes)?;file.sync_all()?;
+        match fs::hard_link(&tmp,&path){Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>(),other=>other?,}
+        fs::remove_file(tmp)?;File::open(&dir)?.sync_all()?;
+    }
+    verified(&path,&sha)?;
+    Ok(json!({"invocation":invocation,"sha256":sha,"size":bytes.len()}))
+}
+
 pub fn put(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -161,6 +180,7 @@ pub fn read(db: &Connection, state: &Path, call: &str, reference: &Value) -> Res
     if !imported
         && !capabilities::accessible(db, &job, &r.invocation)?
         && !installed_probe_readable(db, &job, &r)?
+        && !crate::case_manifest::readable_artifact(db,&job,reference)?
         && !crate::case_records::artifact_readable(db, call, reference)?
     {
         return Err("artifact outside job authority".into());

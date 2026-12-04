@@ -1,0 +1,730 @@
+//! A derived, immutable-evidence index. This projection grants no routing or approval authority.
+use crate::store::Result;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// Reconstruct from Core receipts, never operator exports or mutable Flow history.
+/// The caller persists the resulting value as a restricted versioned case section.
+pub fn project(db: &Connection, case: &str) -> Result<Value> {
+    let intake: String =
+        db.query_row("SELECT input FROM calls WHERE id=?", [case], |r| r.get(0))?;
+    let _: Value = serde_json::from_str(&intake)?;
+    let mut entries = Vec::new();
+    let mut query = db.prepare(
+        "SELECT c.id,c.tool,c.result,o.id,json_extract(o.request,'$.role'),c.job,c.artifact_sha256,json_extract(o.request,'$.review_approval')
+         FROM occurrences o JOIN assignment_calls a ON a.assignment=o.id
+         JOIN calls c ON c.id=a.invocation
+         WHERE o.issue=? AND c.state='succeeded'
+         AND c.tool NOT IN ('case.record.read.v1','receipt.inspect.v1','artifact.read.v1','source.read.v1','scratch.read.v1','scratch.clear.v1') ORDER BY c.rowid")?;
+    let rows = query.query_map([case], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+    for row in rows {
+        let (receipt, tool, result, occurrence, role, job, artifact, review_contract) = row?;
+        let result: Value = result
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or(Value::Null);
+        let mut pins = BTreeMap::new();
+        let mut sources =
+            db.prepare("SELECT role,commit_id FROM job_source_commits WHERE job=? ORDER BY role")?;
+        for pin in sources.query_map([&job], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (name, pin) = pin?;
+            pins.insert(name, pin);
+        }
+        let provenance =
+            json!({"receipt":receipt,"occurrence":occurrence,"role":role,"source":pins});
+        entries.push(
+            json!({"purpose":if tool=="case.report.v1" {"report"} else {"receipt"},
+            "tool":tool,"reference":{"invocation":receipt},"provenance":provenance}),
+        );
+        // Only a receipt's explicit artifact references carry a purpose. Artifact.put alone
+        // does not assert that an unlabelled file is an approved installed test program.
+        collect(db, &job, &result, "", &provenance, &mut entries)?;
+        if let Some(sha) = artifact {
+            if result.get("invocation") == Some(&json!(receipt)) && result["sha256"] == sha {
+                entries
+                    .push(json!({"purpose":"artifact","reference":result,"provenance":provenance}));
+            }
+        }
+        if result.get("checkpoint").is_some() || result.get("conflict").is_some() {
+            entries.push(json!({"purpose":"composition_checkpoint","reference":{"invocation":receipt,"section":"result"},"provenance":provenance}));
+        }
+        if tool == "case.report.v1" {
+            entries.push(json!({"purpose":"findings","reference":{"invocation":receipt,"section":"detail"},"provenance":provenance}));
+            if let Some(detail) = result["detail"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            {
+                collect(db, &job, &detail, "detail", &provenance, &mut entries)?;
+                if role.as_deref().is_some_and(|r| r.starts_with("tester.")) {
+                    entries.push(json!({"purpose":"test_plan","reference":{"invocation":receipt,"section":"detail"},"provenance":provenance}));
+                }
+                if review_contract.is_some() && result["outcome"] == "passed" {
+                    if let Some(plan) = detail["batch_plan"].as_str() {
+                        entries.push(json!({"purpose":"approved_plan","reference":{"invocation":plan,"section":"detail"},
+                            "approval_receipt":receipt,"provenance":provenance}));
+                    }
+                }
+                if detail.get("batch_plan").is_some() || detail.get("recipe_sha256").is_some() {
+                    entries.push(json!({"purpose":"approval_bindings","bindings":detail,
+                        "reference":{"invocation":receipt,"section":"detail"},"provenance":provenance}));
+                }
+            }
+        }
+    }
+    let mut records=db.prepare("SELECT section,revision,content,receipt,writer,occurrence,source_pin FROM case_record_revisions
+        WHERE case_id=? AND section NOT LIKE 'reviewed/manifest%' AND section NOT LIKE 'reviewed/handoff-%'
+        AND section NOT LIKE 'restricted/%' ORDER BY section,revision")?;
+    for row in records.query_map([case], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, u64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })? {
+        let (section, revision, content, receipt, writer, occurrence, source) = row?;
+        let content: Value = serde_json::from_str(&content)?;
+        entries.push(json!({"purpose":"case_record","reference":{"section":section,"revision":revision},
+            "provenance":{"receipt":receipt,"writer":writer,"occurrence":occurrence,"source":source}}));
+        if let Some(reference) = content.get("artifact") {
+            entries.push(json!({"purpose":content.get("purpose").and_then(Value::as_str).unwrap_or("artifact"),
+                "reference":reference,"record":{"section":section,"revision":revision},
+                "provenance":{"receipt":receipt,"writer":writer,"occurrence":occurrence,"source":source}}));
+        }
+    }
+    Ok(json!({"schema":"ascin.case-manifest.v1","case":case,
+        "brief":{"section":"reviewed/intake","revision":1},"criteria":{"section":"reviewed/intake","revision":1},"entries":entries}))
+}
+
+fn purpose(path: &str) -> &str {
+    let field = path.rsplit('.').next().unwrap_or(path);
+    match field {
+        "regression" => "source_regression",
+        "program" | "installed_program" => "installed_program",
+        "fixture" | "fixtures" => "fixture",
+        "recipe" => "installed_recipe",
+        "plan" | "batch_plan_artifact" => "test_plan",
+        "patch" => "source_patch",
+        "checkpoint" => "composition_checkpoint",
+        "resolution" => "composition_resolution",
+        _ => "artifact_reference",
+    }
+}
+fn collect(
+    db: &Connection,
+    job: &str,
+    value: &Value,
+    path: &str,
+    provenance: &Value,
+    entries: &mut Vec<Value>,
+) -> Result<()> {
+    let mut scoped = provenance.clone();
+    if let Some(criterion) = value.get("criterion").or_else(|| value.get("criteria")) {
+        scoped["criterion"] = criterion.clone();
+    }
+    let provenance = &scoped;
+    if let Some(id) = value.as_str().filter(|_| {
+        matches!(
+            purpose(path),
+            "installed_program" | "fixture" | "installed_recipe" | "test_plan"
+        )
+    }) {
+        use rusqlite::OptionalExtension;
+        let artifact: Option<String> = db
+            .query_row(
+                "SELECT result FROM calls WHERE id=? AND state='succeeded'
+            AND tool='artifact.put.v1' AND artifact_sha256 IS NOT NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(artifact) = artifact {
+            collect(
+                db,
+                job,
+                &serde_json::from_str::<Value>(&artifact)?,
+                path,
+                provenance,
+                entries,
+            )?;
+        }
+        return Ok(());
+    }
+    if let (Some(id), Some(sha), Some(size)) = (
+        value["invocation"].as_str(),
+        value["sha256"].as_str(),
+        value["size"].as_u64(),
+    ) {
+        let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE id=? AND state='succeeded' AND artifact_sha256=?)",
+            params![id,sha],|r|r.get(0))?;
+        if !valid || !crate::capabilities::accessible(db, job, id)? {
+            return Err(format!("manifest artifact reference lacks settled custody: {id}").into());
+        }
+        entries.push(json!({"purpose":purpose(path),"field":path,"reference":{"invocation":id,"sha256":sha,"size":size},
+            "criterion":provenance.get("criterion"),"provenance":provenance}));
+        return Ok(());
+    }
+    match value {
+        Value::Object(fields) => {
+            for (key, child) in fields {
+                collect(
+                    db,
+                    job,
+                    child,
+                    &if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    },
+                    provenance,
+                    entries,
+                )?;
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect(db, job, child, path, provenance, entries)?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+/// Refresh only the derived index. Its immutable pages preserve every approved historical pin.
+pub fn refresh(db: &Connection, case: &str, receipt: &str) -> Result<Value> {
+    crate::case_records::ensure_case(db, case)?;
+    let manifest = project(db, case)?;
+    let digest = format!("{:x}", Sha256::digest(manifest.to_string().as_bytes()));
+    let previous = crate::case_records::read(db, case, "reviewed/manifest", None)?;
+    if let Some(previous) = &previous {
+        if previous["content"]["sha256"] == digest {
+            return Ok(previous.clone());
+        }
+    }
+    let entries = manifest["entries"]
+        .as_array()
+        .ok_or("manifest entries missing")?;
+    // Split by encoded bytes as well as entry count. No catalog read is unbounded.
+    let mut pages: Vec<Vec<Value>> = Vec::new();
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    for entry in entries {
+        let size = entry.to_string().len();
+        if size > 14000 {
+            return Err(
+                "manifest entry exceeds section budget; retain long bodies by reference".into(),
+            );
+        }
+        if bytes + size > 14000 || page.len() == 8 {
+            pages.push(std::mem::take(&mut page));
+            bytes = 0;
+        }
+        page.push(entry.clone());
+        bytes += size;
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    for (i, entries) in pages.iter().enumerate() {
+        let section = format!("reviewed/manifest-{digest}/page-{i}");
+        if crate::case_records::read(db, case, &section, Some(1))?.is_none() {
+            crate::case_records::put_validated(
+                db,
+                case,
+                &section,
+                0,
+                &json!({"entries":entries}),
+                "core:manifest",
+                None,
+                "",
+                receipt,
+            )?;
+        }
+    }
+    let revision = previous
+        .as_ref()
+        .and_then(|v| v["revision"].as_u64())
+        .unwrap_or(0);
+    let root = json!({"schema":"ascin.case-manifest.v1","sha256":digest,"pages":pages.len(),
+        "count":entries.len(),"page_section_prefix":format!("reviewed/manifest-{digest}/page-"),
+        "page_revision":1,"brief":manifest["brief"],"criteria":manifest["criteria"]});
+    crate::case_records::put_validated(
+        db,
+        case,
+        "reviewed/manifest",
+        revision,
+        &root,
+        "core:manifest",
+        None,
+        "",
+        receipt,
+    )?;
+    crate::case_records::read(db, case, "reviewed/manifest", None)?
+        .ok_or_else(|| "manifest unavailable".into())
+}
+
+/// Exact content-addressed references in immutable manifest pages extend case custody.
+/// A known digest alone, another case, or an unindexed receipt never grants access.
+pub fn readable_artifact(db: &Connection, job: &str, reference: &Value) -> Result<bool> {
+    let allowed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM calls a JOIN occurrences o ON o.id=a.id
+        JOIN case_record_revisions r ON r.case_id=o.issue JOIN json_each(r.content,'$.entries') e
+        WHERE a.job=?1 AND a.state='running' AND r.section GLOB 'reviewed/manifest-*/page-*'
+        AND json_extract(e.value,'$.reference.invocation')=?2
+        AND json_extract(e.value,'$.reference.sha256')=?3
+        AND json_extract(e.value,'$.reference.size')=?4)",
+        params![
+            job,
+            reference["invocation"].as_str(),
+            reference["sha256"].as_str(),
+            reference["size"].as_u64()
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(allowed)
+}
+
+/// Persist scope text and order before a provider starts. Assignment retries reuse this pin.
+pub fn bind_handoff(db: &Connection, assignment: &str, instructions: &str) -> Result<Value> {
+    let (case, job): (String, String) = db.query_row(
+        "SELECT o.issue,c.job FROM occurrences o JOIN calls c ON c.id=o.id WHERE o.id=?",
+        [assignment],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let section = format!("reviewed/handoff-{assignment}");
+    if let Some(saved) = crate::case_records::read(db, &case, &section, Some(1))? {
+        return Ok(saved);
+    }
+    let manifest = refresh(db, &case, assignment)?;
+    let bound = crate::jobs::lookup(db, &job)?.ok_or("assignment job unavailable")?;
+    let (state, worker): (String, String) = db.query_row(
+        "SELECT c.state,o.worker FROM occurrences o JOIN calls c ON c.id=o.id WHERE o.id=?",
+        [assignment],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let actor = if state == "running" {
+        crate::participants::Actor::Assignment(assignment.into())
+    } else {
+        crate::participants::Actor::Participant(worker)
+    };
+    let scopes = crate::jobs::durable_start_here(db, &actor, &bound)?;
+    let read_first_note = crate::jobs::read_first_note(
+        db,
+        &actor,
+        &bound,
+        16000usize.saturating_sub(instructions.len()),
+    )?;
+    let context: Value = serde_json::from_str(instructions).unwrap_or(Value::Null);
+    let material = json!({"instructions":instructions,"read_first_note":read_first_note,"start_here":scopes,
+        "required_references":context.get("required_references"),"read_first":context.get("read_first"),
+        "context_start_here":context.get("start_here"),"evidence":context.get("evidence")});
+    let text = material.to_string();
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut ordinal = 0;
+    while start < text.len() {
+        let mut end = (start + 8000).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let chunk_section = format!("{section}/scope-{ordinal}");
+        crate::case_records::put_validated(
+            db,
+            &case,
+            &chunk_section,
+            0,
+            &json!({"text":&text[start..end]}),
+            "core:handoff",
+            Some(assignment),
+            "",
+            assignment,
+        )?;
+        chunks.push(json!({"section":chunk_section,"revision":1}));
+        start = end;
+        ordinal += 1;
+    }
+    let pin = json!({"manifest":{"section":"reviewed/manifest","revision":manifest["revision"]},
+        "scope_chunks":chunks,"scope_sha256":format!("{:x}",Sha256::digest(text.as_bytes())),
+        "scope_format":"concatenate text chunks in order, then parse JSON"});
+    crate::case_records::put_validated(
+        db,
+        &case,
+        &section,
+        0,
+        &pin,
+        "core:handoff",
+        Some(assignment),
+        "",
+        assignment,
+    )?;
+    crate::case_records::read(db, &case, &section, Some(1))?
+        .ok_or_else(|| "handoff unavailable".into())
+}
+
+pub fn handoff_pin(db: &Connection, assignment: &str) -> rusqlite::Result<Option<Value>> {
+    use rusqlite::OptionalExtension;
+    db.query_row("SELECT json_object('case',o.issue,'section',r.section,'revision',r.revision) FROM occurrences o
+        JOIN case_record_revisions r ON r.case_id=o.issue AND r.section='reviewed/handoff-'||o.id
+        WHERE o.id=? AND r.revision=1",[assignment],|r|r.get::<_,String>(0)).optional()
+        .map(|s|s.map(|v|serde_json::from_str(&v).expect("SQLite JSON")))
+}
+
+pub fn catalog(
+    db: &Connection,
+    case: &str,
+    revision: Option<u64>,
+    purpose: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let root = crate::case_records::read(db, case, "reviewed/manifest", revision)?
+        .ok_or("manifest revision not found")?;
+    if limit == 0 || limit > 64 {
+        return Err("manifest page limit must be 1..64".into());
+    }
+    let prefix = root["content"]["page_section_prefix"]
+        .as_str()
+        .ok_or("invalid manifest prefix")?;
+    let mut query=db.prepare("SELECT e.value FROM case_record_revisions r JOIN json_each(r.content,'$.entries') e
+        WHERE r.case_id=?1 AND r.revision=1 AND r.section GLOB ?2
+        AND (?3 IS NULL OR json_extract(e.value,'$.purpose')=?3)
+        ORDER BY CAST(substr(r.section,length(?4)+1) AS INTEGER),CAST(e.key AS INTEGER) LIMIT ?5 OFFSET ?6")?;
+    let rows = query.query_map(
+        params![
+            case,
+            format!("{prefix}*"),
+            purpose,
+            prefix,
+            limit + 1,
+            offset
+        ],
+        |r| r.get::<_, String>(0),
+    )?;
+    let mut entries = rows
+        .map(|r| Ok(serde_json::from_str::<Value>(&r?)?))
+        .collect::<Result<Vec<_>>>()?;
+    let more = entries.len() > limit;
+    entries.truncate(limit);
+    Ok(
+        json!({"case":case,"section":"reviewed/manifest","revision":root["revision"],
+        "entries":entries,"next":if more{Some(offset+limit)}else{None}}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Tool, Work};
+    use std::sync::Mutex;
+    fn work(id: &str, tool: &str, input: Value) -> Work {
+        Work {
+            participant: false,
+            id: id.into(),
+            tool: Tool {
+                id: tool.into(),
+                description: "".into(),
+                program: "@ascin".into(),
+                args: vec![],
+                output_binary: None,
+                protocol: None,
+                input_schema: None,
+                artifact_field: None,
+                output_schema: None,
+            },
+            source: ".".into(),
+            commit: Some("source-pin".into()),
+            input,
+        }
+    }
+    fn fixture(db: &Connection) {
+        db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY,tool TEXT,job TEXT,state TEXT,input TEXT,result TEXT,artifact_sha256 TEXT);
+            CREATE TABLE jobs(id TEXT,owner TEXT);
+            CREATE TABLE job_source_commits(job TEXT,role TEXT,commit_id TEXT);
+            CREATE TABLE assignments(invocation TEXT,settings TEXT);
+            CREATE TABLE assignment_calls(invocation TEXT,assignment TEXT);
+            CREATE TABLE occurrences(id TEXT,issue TEXT,request TEXT);
+            CREATE TABLE occurrence_handoffs(assignment TEXT,invocation TEXT);
+            CREATE TABLE handoffs(invocation TEXT,recipient TEXT);
+            CREATE TABLE tools(id TEXT);CREATE TABLE job_actions(job_type TEXT,tool TEXT,role TEXT,operation TEXT);
+            CREATE TABLE job_scratch(source_set TEXT,name TEXT,invocation TEXT,PRIMARY KEY(source_set,name));
+            CREATE VIEW job_source_sets AS SELECT id AS job,'job:'||id AS source_set FROM jobs;").unwrap();
+        db.execute_batch(include_str!("case_records.sql")).unwrap();
+        db.execute_batch("INSERT INTO jobs VALUES('origin',NULL),('jt',NULL),('jr',NULL),('jo',NULL);
+            INSERT INTO calls VALUES('case','intake','origin','succeeded','{\"request\":\"original brief\",\"criteria\":[\"keep pins\"]}',NULL,NULL);
+            INSERT INTO calls VALUES('other-case','intake','origin','succeeded','{}',NULL,NULL);
+            INSERT INTO job_source_commits VALUES('jt','source','exact-review-source');
+            INSERT INTO occurrences VALUES('tester','case','{\"role\":\"tester.flow.v1\"}'),('reviewer','case','{\"role\":\"reviewer.flow.v1\"}'),('other','other-case','{}');
+            INSERT INTO calls VALUES('tester','agent','jt','running','{}',NULL,NULL),('reviewer','agent','jr','running','{}',NULL,NULL),('other','agent','jo','running','{}',NULL,NULL);
+            INSERT INTO assignments VALUES('tester','{\"id\":\"tester.flow.v1\",\"tools\":[{\"id\":\"case.record.read.v1\"}]}');
+            INSERT INTO assignments SELECT 'reviewer',replace(settings,'tester.flow.v1','reviewer.flow.v1') FROM assignments WHERE invocation='tester';
+            INSERT INTO assignments SELECT 'other',settings FROM assignments WHERE invocation='tester';
+            INSERT INTO calls VALUES('read','case.record.read.v1','jr','running','{}',NULL,NULL),('foreign-read','case.record.read.v1','jo','running','{}',NULL,NULL);
+            INSERT INTO assignment_calls VALUES('read','reviewer'),('foreign-read','other');").unwrap();
+    }
+    fn call(db: &Connection, id: &str, tool: &str, result: Value, sha: Option<&str>) {
+        db.execute(
+            "INSERT INTO calls VALUES(?,?,'jt','succeeded','{}',?,?)",
+            params![id, tool, result.to_string(), sha],
+        )
+        .unwrap();
+        db.execute("INSERT INTO assignment_calls VALUES(?,'tester')", [id])
+            .unwrap();
+    }
+    #[test]
+    fn historical_catalog_registered_read_revision_immutability_and_case_custody() {
+        let db = Connection::open_in_memory().unwrap();
+        fixture(&db);
+        let regression = json!({"invocation":"regression","sha256":"a".repeat(64),"size":12});
+        let program = json!({"invocation":"program","sha256":"b".repeat(64),"size":13});
+        call(
+            &db,
+            "regression",
+            "artifact.put.v1",
+            regression.clone(),
+            regression["sha256"].as_str(),
+        );
+        call(
+            &db,
+            "program",
+            "artifact.put.v1",
+            program.clone(),
+            program["sha256"].as_str(),
+        );
+        call(
+            &db,
+            "baseline",
+            "case.check.v1",
+            json!({"regression":regression,"passed":false}),
+            None,
+        );
+        call(
+            &db,
+            "plan",
+            "case.report.v1",
+            json!({"detail":json!({"program":"program","criteria":["keep pins"]}).to_string()}),
+            None,
+        );
+        let first = refresh(&db, "case", "plan").unwrap();
+        let selected = catalog(&db, "case", Some(1), Some("source_regression"), 0, 1).unwrap();
+        assert_eq!(selected["entries"][0]["reference"], regression);
+        assert_eq!(
+            selected["entries"][0]["provenance"]["source"]["source"],
+            "exact-review-source"
+        );
+        assert_eq!(
+            catalog(&db, "case", Some(1), Some("installed_program"), 0, 16).unwrap()["entries"][0]
+                ["reference"],
+            program
+        );
+        assert!(readable_artifact(&db, "jr", &regression).unwrap());
+        assert!(!readable_artifact(&db, "jo", &regression).unwrap());
+        assert!(!readable_artifact(
+            &db,
+            "jr",
+            &json!({"invocation":"regression","sha256":"b".repeat(64),"size":12})
+        )
+        .unwrap());
+        let db = Mutex::new(db);
+        crate::case_records::run(&db,std::path::Path::new("."),&work("read","case.record.read.v1",json!({"section":"reviewed/manifest","revision":1,"purpose":"installed_program","limit":1}))).unwrap();
+        assert!(crate::case_records::run(
+            &db,
+            std::path::Path::new("."),
+            &work(
+                "foreign-read",
+                "case.record.read.v1",
+                json!({"section":"reviewed/manifest","revision":1})
+            )
+        )
+        .is_err());
+        let db = db.lock().unwrap();
+        call(
+            &db,
+            "new-report",
+            "case.report.v1",
+            json!({"detail":"later findings"}),
+            None,
+        );
+        let second = refresh(&db, "case", "new-report").unwrap();
+        assert_eq!(second["revision"], 2);
+        assert_eq!(
+            crate::case_records::read(&db, "case", "reviewed/manifest", Some(1))
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        assert!(db
+            .execute("UPDATE case_record_revisions SET content='{}'", [])
+            .is_err());
+    }
+    #[test]
+    fn scratch_clear_preserves_exact_case_artifact_for_fresh_role() {
+        let db = Connection::open_in_memory().unwrap();
+        fixture(&db);
+        db.execute_batch("INSERT INTO calls VALUES('scratch','scratch.write.v1','jt','running','{}',NULL,NULL),('clear','scratch.clear.v1','jt','running','{}',NULL,NULL);
+            INSERT INTO assignment_calls VALUES('scratch','tester'),('clear','tester');").unwrap();
+        let db = Mutex::new(db);
+        let state =
+            std::env::temp_dir().join(format!("ascin-manifest-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        crate::contexts::scratch(
+            &db,
+            &state,
+            &work(
+                "scratch",
+                "scratch.write.v1",
+                json!({"name":"fixture.json","content":"exact fixture\n"}),
+            ),
+        )
+        .unwrap();
+        crate::contexts::scratch(&db, &state, &work("clear", "scratch.clear.v1", json!({})))
+            .unwrap();
+        let db = db.lock().unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM job_scratch", [], |r| r
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        refresh(&db, "case", "scratch").unwrap();
+        let entry = &catalog(&db, "case", None, Some("scratch_work"), 0, 16).unwrap()["entries"][0];
+        let reference = &entry["reference"];
+        assert!(readable_artifact(&db, "jr", reference).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(
+                state
+                    .join("artifacts")
+                    .join(reference["sha256"].as_str().unwrap())
+            )
+            .unwrap(),
+            "exact fixture\n"
+        );
+        std::fs::remove_dir_all(state).unwrap();
+    }
+    #[test]
+    fn durable_full_scope_order_survives_restart_and_replacement() {
+        let path = std::env::temp_dir().join(format!("ascin-scope-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let root = env!("CARGO_MANIFEST_DIR");
+        let pin = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["-C", root, "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let exact =
+            crate::authoring::read_file(std::path::Path::new(root), &pin, "Cargo.toml").unwrap();
+        let reason = "selected scope reason ".repeat(40);
+        let instructions=json!({"instruction":"Preserve these exact scope lines.","required_references":["plan"],"read_first":["scope seven","scope one"],"evidence":[{"id":"plan","scope":"criterion-seven"}]}).to_string();
+        {
+            let db = Connection::open(&path).unwrap();
+            fixture(&db);
+            db.execute_batch("ALTER TABLE jobs ADD COLUMN receiver TEXT DEFAULT 'receiver';
+                ALTER TABLE jobs ADD COLUMN job_type TEXT DEFAULT 'development';
+                ALTER TABLE jobs ADD COLUMN source_set TEXT DEFAULT 'source';ALTER TABLE jobs ADD COLUMN candidate TEXT;
+                ALTER TABLE occurrences ADD COLUMN worker TEXT DEFAULT 'worker';
+                CREATE TABLE job_shared_sources(job TEXT,source_set TEXT);CREATE TABLE job_start_here(job TEXT,hints TEXT);
+                CREATE TABLE source_members(source_set TEXT,role TEXT,operation TEXT,path TEXT);
+                CREATE TABLE assignment_context(assignment TEXT,job TEXT);
+                CREATE TABLE agent_actions(role TEXT,tool TEXT);
+                CREATE TABLE agent_roles(id TEXT,job_type TEXT,source_set TEXT);
+                CREATE TABLE participants(id TEXT,receiver TEXT,role TEXT);
+                INSERT INTO agent_actions VALUES('reviewer.flow.v1','source.read.v1');
+                INSERT INTO job_actions VALUES('development','source.read.v1','code','read');").unwrap();
+            db.execute("UPDATE assignments SET settings=json_insert(settings,'$.tools[#]',json('{\"id\":\"source.read.v1\"}')) WHERE invocation='reviewer'",[]).unwrap();
+            db.execute(
+                "INSERT INTO source_members VALUES('source','code','read',?)",
+                [root],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO job_source_commits VALUES('jr','code',?)",
+                [&pin],
+            )
+            .unwrap();
+            let hints=(1..=7).rev().map(|line|json!({"source_set":"source","role":"code","commit":pin,"path":"Cargo.toml","start_line":line,"end_line":line,"reason":reason})).collect::<Vec<_>>();
+            db.execute(
+                "INSERT INTO job_start_here VALUES('jr',?)",
+                [json!(hints).to_string()],
+            )
+            .unwrap();
+            call(
+                &db,
+                "plan",
+                "case.report.v1",
+                json!({"detail":"settled plan"}),
+                None,
+            );
+            let record = bind_handoff(&db, "reviewer", &instructions).unwrap();
+            assert_eq!(record["revision"], 1);
+        }
+        let db = Connection::open(&path).unwrap();
+        let saved = crate::case_records::read(&db, "case", "reviewed/handoff-reviewer", Some(1))
+            .unwrap()
+            .unwrap();
+        let mut material = String::new();
+        for chunk in saved["content"]["scope_chunks"].as_array().unwrap() {
+            let part =
+                crate::case_records::read(&db, "case", chunk["section"].as_str().unwrap(), Some(1))
+                    .unwrap()
+                    .unwrap();
+            material.push_str(part["content"]["text"].as_str().unwrap());
+        }
+        let material: Value = serde_json::from_str(&material).unwrap();
+        assert_eq!(material["instructions"], instructions);
+        assert_eq!(material["start_here"].as_array().unwrap().len(), 7);
+        assert_eq!(material["start_here"][0]["reference"]["reason"], reason);
+        assert_eq!(
+            material["start_here"][0]["text"],
+            exact.split_inclusive('\n').nth(6).unwrap()
+        );
+        assert_eq!(material["start_here"][6]["reference"]["start_line"], 1);
+        assert_eq!(material["required_references"], json!(["plan"]));
+        assert_eq!(material["read_first"], json!(["scope seven", "scope one"]));
+        let db = Mutex::new(db);
+        crate::case_records::run(
+            &db,
+            std::path::Path::new("."),
+            &work(
+                "read",
+                "case.record.read.v1",
+                json!({"section":"reviewed/handoff-reviewer","revision":1}),
+            ),
+        )
+        .unwrap();
+        assert!(crate::case_records::run(
+            &db,
+            std::path::Path::new("."),
+            &work(
+                "foreign-read",
+                "case.record.read.v1",
+                json!({"section":"reviewed/handoff-reviewer","revision":1})
+            )
+        )
+        .is_err());
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+}

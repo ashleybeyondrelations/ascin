@@ -255,6 +255,7 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
         return Ok(None);
     };
     let mut value: Value = serde_json::from_str(&row).expect("SQLite generated JSON");
+    if let Some(pin)=crate::case_manifest::handoff_pin(db,id)? {value["case_handoff"]=pin;}
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?1)",
         [value["origin_job"].as_str()], |row| row.get::<_, bool>(0),
@@ -777,6 +778,7 @@ pub async fn start(
     }
     crate::case_records::ensure_case(&tx, &req.issue).map_err(internal)?;
     crate::case_records::attach(&tx, &id).map_err(internal)?;
+    crate::case_manifest::bind_handoff(&tx,&id,&req.instructions).map_err(internal)?;
     let response = status(&tx, &id).map_err(internal)?.unwrap();
     tx.commit().map_err(internal)?;
     let _ = h.provision_wake.try_send(());
@@ -1355,7 +1357,8 @@ mod repeated_blocker_tests {
              CREATE TABLE continuations(parent TEXT,answer TEXT);
              CREATE TABLE assignments(invocation TEXT PRIMARY KEY,settings TEXT);
              CREATE TABLE allowance_pauses(id TEXT PRIMARY KEY,assignment TEXT,snapshot TEXT);
-             CREATE TABLE cancelled_jobs(job TEXT PRIMARY KEY);",
+             CREATE TABLE cancelled_jobs(job TEXT PRIMARY KEY);
+             CREATE TABLE case_record_revisions(case_id TEXT,section TEXT,revision INTEGER);",
         ).unwrap();
         for (case, prerequisite, correction, repair, gate) in [
             ("repeat", "stale-base", "refresh-pin", Some("passed"), true),

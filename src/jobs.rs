@@ -297,6 +297,20 @@ pub(crate) fn authorized_start_here(db: &Connection, actor: &Actor, job: &Job) -
     Ok(hints)
 }
 
+/// Materialize the selected pinned scope, including hints omitted by the inline budget.
+pub(crate) fn durable_start_here(db:&Connection,actor:&Actor,job:&Job)->crate::store::Result<Vec<Value>> {
+    let mut selected=Vec::new();
+    for hint in authorized_start_here(db,actor,job)? {
+        let (repo,pin)=readable_pin(db,actor,job,&hint)?.ok_or("starting scope lost authority")?;
+        let text=crate::authoring::read_file(std::path::Path::new(&repo),&pin,&hint.path)?;
+        // Preserve the original line endings and final newline in the selected range.
+        let text=text.split_inclusive('\n').skip(hint.start_line.saturating_sub(1) as usize)
+            .take((hint.end_line-hint.start_line+1) as usize).collect::<String>();
+        selected.push(json!({"reference":hint,"text":text}));
+    }
+    Ok(selected)
+}
+
 pub fn readback(db: &Connection, actor: &Actor, job: Job) -> rusqlite::Result<JobReadback> {
     let start_here = authorized_start_here(db, actor, &job)?;
     let release_publications = release::job_publications(db, &job.id)?;

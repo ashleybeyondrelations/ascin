@@ -1294,7 +1294,10 @@
         },
         "revision": {
           "type": "integer"
-        }
+        },
+        "offset": {"type": "integer"},
+        "limit": {"type": "integer"},
+        "purpose": {"type": "string"}
       },
       "required": [
         "section"

@@ -3,6 +3,7 @@ mod artifacts;
 mod authoring;
 mod bridges;
 mod case_check;
+mod case_manifest;
 mod case_records;
 mod chains;
 mod compositions;

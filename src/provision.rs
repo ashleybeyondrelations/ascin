@@ -442,6 +442,11 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
                 &tx, &crate::participants::Actor::Assignment(id.clone()), &bound,
                 16000usize.saturating_sub(instructions.len()))?)
         } else { instructions };
+        let instructions = if occurrence {
+            let saved=crate::case_manifest::bind_handoff(&tx,&id,&instructions)?;
+            let pointer=format!("\nRead durable case scope first with case.record.read.v1 {{\"section\":\"{}\",\"revision\":1}}; it pins the manifest revision and complete ordered scope.",saved["section"].as_str().ok_or("handoff section missing")?);
+            if instructions.len()+pointer.len()>16000 {pointer} else {format!("{instructions}{pointer}")}
+        } else {instructions};
         tx.commit()?;
         return Ok(Some(Assignment {
             id,

@@ -97,6 +97,18 @@ def perform_queued_route(context, report):
 
 def perform(context):
     stage=context["stage"]
+    if os.environ.get("ASCIN_TEST_CASE_RECORDS") == "1" and stage in ("Scoper", "Reviewer"):
+        manifest = yield task("case.record.read.v1", {"section":"reviewed/manifest"})
+        assert manifest["result"]["content"]["schema"] == "ascin.case-manifest.v1", manifest
+        revision = manifest["result"]["revision"]
+        catalog = yield task("case.record.read.v1", {"section":"reviewed/manifest", "revision":revision, "limit":1})
+        assert catalog["result"]["revision"] == revision, catalog
+        if stage == "Scoper":
+            update = yield task("case.record.update.v1", {"section":"draft/scoper.flow.v1/transport", "expected_revision":0,
+                "content":{"text":"Exact scope retained through public provider tools."}})
+            assert update["result"].get("revision") == 1 or update["result"].get("conflict") is True, update
+        scope = yield task("case.record.read.v1", {"section":"draft/scoper.flow.v1/transport", "revision":1})
+        assert scope["result"]["content"]["text"] == "Exact scope retained through public provider tools.", scope
     evidence=context.get("evidence",[])
     def report(outcome,detail,receipts=()):
         return task("case.report.v1",{"outcome":outcome,"detail":detail,"evidence":[r["id"] for r in receipts]})

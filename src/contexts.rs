@@ -103,6 +103,7 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
             return Err("receipt outside job authority".into());
         }
         let mut receipt = json!(store::receipt(&tx, id)?.ok_or("receipt unavailable")?);
+        if let Some(pin)=crate::case_manifest::handoff_pin(&tx,id)? {receipt["case_handoff"]=pin;}
         if assignment == Some(id) {
             let job = jobs::lookup(&tx, &origin)?.ok_or("assignment job unavailable")?;
             let hints = jobs::authorized_start_here(&tx, &actor, &job)?;
@@ -147,7 +148,7 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
 }
 
 /// Resolve scratch from the admitted invocation. Callers supply only an entry name.
-pub fn scratch(db: &Mutex<Connection>, work: &Work) -> Result<()> {
+pub fn scratch(db: &Mutex<Connection>, state: &std::path::Path, work: &Work) -> Result<()> {
     let mut db = db.lock().expect("database lock");
     let tx = db.transaction()?;
     let set: String = tx.query_row(
@@ -183,7 +184,23 @@ pub fn scratch(db: &Mutex<Connection>, work: &Work) -> Result<()> {
                 DO UPDATE SET invocation=excluded.invocation",
                 params![set, name, work.id],
             )?;
-            json!({"source_set":set,"name":name})
+            {
+                let case:Option<(String,String)>=tx.query_row("SELECT o.issue,o.id FROM assignment_calls a
+                    JOIN occurrences o ON o.id=a.assignment WHERE a.invocation=?",[&work.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if let Some((case,occurrence))=case {
+                    let reference=crate::artifacts::retain_text(state,&work.id,content)?;
+                    tx.execute("UPDATE calls SET artifact_sha256=? WHERE id=?",params![reference["sha256"].as_str(),work.id])?;
+                    crate::case_records::ensure_case(&tx,&case)?;
+                    use sha2::{Digest,Sha256};
+                    let section=format!("draft/scratch/{}",format!("{:x}",Sha256::digest(name.as_bytes())));
+                    let previous=crate::case_records::read(&tx,&case,&section,None)?;
+                    let revision=previous.as_ref().and_then(|v|v["revision"].as_u64()).unwrap_or(0);
+                    crate::case_records::put_validated(&tx,&case,&section,revision,
+                        &json!({"artifact":reference,"purpose":"scratch_work","name":name}),
+                        "core:scratch",Some(&occurrence),work.commit.as_deref().unwrap_or(""),&work.id)?;
+                    json!({"source_set":set,"name":name,"retained":reference,"case_section":section})
+                } else {json!({"source_set":set,"name":name})}
+            }
         } else {
             if input.len() != 1 {
                 return Err("read takes only an entry name".into());

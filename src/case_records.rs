@@ -103,6 +103,9 @@ pub fn put_validated(
 struct Read {
     section: String,
     revision: Option<u64>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    purpose: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,7 +126,14 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         if namespace == "restricted" {
             return Err("restricted case section is machine owned".into());
         }
-        if req.section == "reviewed/intake" {
+        if req.section == "reviewed/manifest" {
+            if req.revision.is_none() {crate::case_manifest::refresh(&tx,&case,&work.id)?;}
+            if req.offset.is_some() || req.limit.is_some() || req.purpose.is_some() {
+                crate::case_manifest::catalog(&tx,&case,req.revision,req.purpose.as_deref(),req.offset.unwrap_or(0),req.limit.unwrap_or(16))?
+            } else {read(&tx,&case,&req.section,req.revision)?.ok_or("manifest revision not found")?}
+        } else if req.offset.is_some() || req.limit.is_some() || req.purpose.is_some() {
+            return Err("catalog paging applies only to reviewed/manifest".into());
+        } else if req.section == "reviewed/intake" {
             let (request, pin): (String, String) = tx.query_row(
                 "SELECT initial_request,source_pin FROM logical_cases WHERE case_id=?",
                 [&case],

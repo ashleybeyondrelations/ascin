@@ -421,7 +421,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         "release.stage.v1" => crate::staging::stage(db, state, work),
         "release.deliver.v1" => crate::staging::deliver(db, state, work),
         "scratch.write.v1" | "scratch.read.v1" | "scratch.clear.v1" => {
-            crate::contexts::scratch(db, work)
+            crate::contexts::scratch(db, state, work)
         }
         "case.record.read.v1" | "case.record.update.v1" => crate::case_records::run(db, state, work),
         "case.report.v1" => crate::occurrences::report(db, work),
