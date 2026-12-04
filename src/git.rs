@@ -185,25 +185,63 @@ pub fn compose(
     members: &[(String, String)],
 ) -> Result<String> {
     match compose_with_installed(repo,index,selected,None,members,None)? {
-        Composition::Complete { commit } => Ok(commit),
+        Composition::Complete { commit, .. } => Ok(commit),
         Composition::Conflict { .. } => Err("unexpected managed conflict".into()),
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConflictRepair {
     checkpoint: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    blobs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    edits: BTreeMap<String, Vec<ConflictEdit>>,
 }
 
-const BATCH_CONFLICT_FILE_BYTES: usize = 256 * 1024;
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConflictEdit {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+pub(crate) const BATCH_CONFLICT_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const BATCH_CONFLICT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const BATCH_CONFLICT_READ_BYTES: usize = 32 * 1024;
+pub(crate) const BATCH_REPAIR_ARTIFACT_BYTES: usize = 512 * 1024;
+const CONFLICT_MANIFEST: &str = "Ascin conflict manifest v1\n";
+
+pub(crate) fn conflict_manifest(repo: &Path, checkpoint: &str) -> Result<serde_json::Value> {
+    check_pin(repo, checkpoint)?;
+    let message = text(repo, &["show", "-s", "--format=%B", checkpoint])?;
+    let body = message.strip_prefix(CONFLICT_MANIFEST).ok_or("source pin is not a retained conflict checkpoint")?;
+    Ok(serde_json::from_str(body.trim())?)
+}
+
+fn conflict_budget(path: &str, observed: usize, limit: usize, resource: &str) -> Result<()> {
+    if observed > limit {
+        return Err(format!("composition resource limit: path={path} resource={resource} observed={observed} limit={limit}; retained member source pins remain readable; Mediator must authorize a narrower repair or resource policy").into());
+    }
+    Ok(())
+}
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum Composition {
-    Complete { commit: String },
-    Conflict { checkpoint: String, delta: String, paths: Vec<String> },
+    Complete { kind: &'static str, commit: String },
+    Conflict {
+        kind: &'static str,
+        checkpoint: String,
+        delta: String,
+        paths: Vec<String>,
+        files: serde_json::Value,
+        budgets: serde_json::Value,
+    },
 }
 
 fn batch_commit(repo: &Path, tree: &str, parent: &str, message: &str) -> Result<String> {
@@ -269,20 +307,49 @@ fn retain_batch_conflict(repo: &Path, index: &Path, parent: &str, delta: &str)
         return Err("Git did not produce a bounded text conflict".into());
     }
     let mut paths = BTreeMap::new();
+    let mut manifest = serde_json::Map::new();
+    let mut total = 0usize;
     for (path, stages) in conflicts {
         let [Some((base_mode, base)), Some((our_mode, ours)), Some((their_mode, theirs))] = stages
         else { return Err("batch conflict includes a file addition or removal".into()); };
         if base_mode != our_mode || our_mode != their_mode {
             return Err("batch conflict includes a file mode change".into());
         }
+        for blob in [base, ours, theirs] {
+            let size = run(repo, &["cat-file", "-s", blob])?.parse::<usize>()?;
+            conflict_budget(&path, size, BATCH_CONFLICT_FILE_BYTES, "source-blob-bytes")?;
+            total = total.checked_add(size).ok_or("composition byte budget overflow")?;
+        }
         let markers = command(repo).args(["merge-file", "--object-id", "--stdout", "--diff3",
             "-L","combined-so-far","-L","member-base","-L","incoming-member",ours,base,theirs]).output()?;
-        if !matches!(markers.status.code(), Some(1..=127)) || markers.stdout.len() > BATCH_CONFLICT_FILE_BYTES
-            || !std::str::from_utf8(&markers.stdout)?.contains("<<<<<<< combined-so-far")
-        {
-            return Err("could not retain a bounded text conflict for Implementer".into());
+        conflict_budget(&path, markers.stdout.len(), BATCH_CONFLICT_FILE_BYTES, "conflict-file-bytes")?;
+        total = total.checked_add(markers.stdout.len()).ok_or("composition byte budget overflow")?;
+        conflict_budget(&path, total, BATCH_CONFLICT_TOTAL_BYTES, "retained-aggregate-bytes")?;
+        let text = std::str::from_utf8(&markers.stdout)
+            .map_err(|error| format!("composition conflict is not UTF-8: path={path}: {error}"))?;
+        if !matches!(markers.status.code(), Some(1..=127)) || !text.contains("<<<<<<< combined-so-far") {
+            return Err(format!("could not retain ordinary text conflict: path={path}").into());
+        }
+        if text.contains('\0') { return Err(format!("composition conflict contains NUL: {path}").into()); }
+        let mut sections = Vec::new();
+        let mut start = None;
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            if line.starts_with("<<<<<<< combined-so-far") { start = Some(offset); }
+            offset += line.len();
+            if line.starts_with(">>>>>>> incoming-member") {
+                if let Some(start) = start.take() { sections.push(serde_json::json!({"start":start,"end":offset})); }
+            }
         }
         set_batch_blob(repo, index, &path, our_mode, &markers.stdout)?;
+        let blob = command(repo).env("GIT_INDEX_FILE", index).args(["rev-parse", &format!(":{path}")]).output()?;
+        if !blob.status.success() { return Err("could not identify retained conflict blob".into()); }
+        conflict_budget(&path, sections.len(), 1024, "conflict-section-count")?;
+        for retained in [base, ours, theirs] {
+            run(repo, &["update-ref", &format!("refs/ascin/conflict-blobs/{retained}"), retained])?;
+        }
+        manifest.insert(path.clone(), serde_json::json!({"blob":String::from_utf8(blob.stdout)?.trim(),
+            "base":base,"current":ours,"incoming":theirs,"size":text.len(),"sections":sections}));
         paths.insert(path,our_mode.to_owned());
     }
     let tree = command(repo).env("GIT_INDEX_FILE", index).arg("write-tree").output()?;
@@ -290,7 +357,8 @@ fn retain_batch_conflict(repo: &Path, index: &Path, parent: &str, delta: &str)
         return Err("could not retain the conflict checkpoint".into());
     }
     let tree = String::from_utf8(tree.stdout)?;
-    let checkpoint = batch_commit(repo, tree.trim(), parent, &format!("Ascin batch conflict {delta}"))?;
+    let message = format!("{CONFLICT_MANIFEST}{}", serde_json::json!({"delta":delta,"files":manifest}));
+    let checkpoint = batch_commit(repo, tree.trim(), parent, &message)?;
     Ok((checkpoint, paths))
 }
 
@@ -364,18 +432,43 @@ fn compose_with_installed(
                 }
                 let (checkpoint, paths) = retain_batch_conflict(repo,index,selected,commit)?;
                 let Some(repair) = repairs.next() else {
-                    return Ok(Composition::Conflict { checkpoint, delta:commit.to_owned(), paths:paths.into_keys().collect() });
+                    let manifest = conflict_manifest(repo, &checkpoint)?;
+                    return Ok(Composition::Conflict { kind:"conflict", checkpoint, delta:commit.to_owned(), paths:paths.into_keys().collect(), files:manifest["files"].clone(),
+                        budgets:serde_json::json!({"file_bytes":BATCH_CONFLICT_FILE_BYTES,"retained_bytes":BATCH_CONFLICT_TOTAL_BYTES,"read_bytes":BATCH_CONFLICT_READ_BYTES,"artifact_bytes":BATCH_REPAIR_ARTIFACT_BYTES}) });
                 };
-                if repair.checkpoint != checkpoint || !paths.keys().eq(repair.files.keys()) {
+                let compact = !repair.edits.is_empty();
+                if repair.checkpoint != checkpoint || (compact && (!repair.files.is_empty()
+                    || !paths.keys().eq(repair.edits.keys()) || !paths.keys().eq(repair.blobs.keys())))
+                    || (!compact && (!paths.keys().eq(repair.files.keys()) || !repair.blobs.is_empty())) {
                     return Err("composition repair differs from the exact conflict checkpoint or paths".into());
                 }
+                let mut total = 0usize;
                 for (path, mode) in paths {
-                    let text = &repair.files[&path];
-                    if text.len() > BATCH_CONFLICT_FILE_BYTES || text.contains('\0') || text.lines().any(|line|
-                        ["<<<<<<< combined-so-far","||||||| member-base",">>>>>>> incoming-member"]
-                            .iter().any(|marker| line.starts_with(marker)))
-                    {
-                        return Err("composition repair contains unresolved markers or oversized content".into());
+                    let text = if compact {
+                        let blob = run(repo, &["rev-parse", &format!("{checkpoint}:{path}")])?;
+                        if repair.blobs[&path] != blob { return Err(format!("composition repair stale blob: {path}").into()); }
+                        let original = text(repo, &["cat-file", "blob", &blob])?;
+                        let mut resolved = String::new();
+                        let mut cursor = 0;
+                        for edit in &repair.edits[&path] {
+                            if edit.start < cursor || edit.end < edit.start || edit.end > original.len()
+                                || !original.is_char_boundary(edit.start) || !original.is_char_boundary(edit.end) {
+                                return Err(format!("composition repair invalid or overlapping byte range: {path}").into());
+                            }
+                            resolved.push_str(&original[cursor..edit.start]);
+                            resolved.push_str(&edit.text);
+                            conflict_budget(&path, resolved.len(), BATCH_CONFLICT_FILE_BYTES, "resolved-file-bytes")?;
+                            cursor = edit.end;
+                        }
+                        resolved.push_str(&original[cursor..]);
+                        resolved
+                    } else { repair.files[&path].clone() };
+                    conflict_budget(&path, text.len(), BATCH_CONFLICT_FILE_BYTES, "resolved-file-bytes")?;
+                    total = total.checked_add(text.len()).ok_or("composition byte budget overflow")?;
+                    conflict_budget(&path, total, BATCH_CONFLICT_TOTAL_BYTES, "resolved-aggregate-bytes")?;
+                    if text.contains('\0') || text.lines().any(|line|
+                        ["<<<<<<<", "|||||||", "=======", ">>>>>>>"].iter().any(|marker| line.starts_with(marker))) {
+                        return Err(format!("composition repair contains unresolved markers or NUL: {path}").into());
                     }
                     set_batch_blob(repo,index,&path,&mode,text.as_bytes())?;
                 }
@@ -387,7 +480,7 @@ fn compose_with_installed(
         }
         let tree = checked(context().arg("write-tree").output()?)?;
         let commit = batch_commit(repo, &tree, selected, "Ascin production batch")?;
-        Ok(Composition::Complete { commit })
+        Ok(Composition::Complete { kind:"complete", commit })
     })();
     if index.exists() {
         fs::remove_file(index)?;
@@ -418,6 +511,10 @@ pub fn compose_command(args: &[std::ffi::OsString]) -> Result<()> {
     }) {
         return Err("batch composition requires exact retained commits".into());
     }
+    for repair in input.repairs.as_deref().unwrap_or_default() {
+        let observed = serde_json::to_vec(repair)?.len();
+        conflict_budget("<repair-artifact>", observed, BATCH_REPAIR_ARTIFACT_BYTES, "repair-artifact-bytes")?;
+    }
     let repository=Path::new(repository);
     let base=if covers(repository,&input.head,&input.serving)? {
         None
@@ -431,7 +528,7 @@ pub fn compose_command(args: &[std::ffi::OsString]) -> Result<()> {
     };
     let installed=base.as_deref().map(|base|(base,input.serving.as_str()));
     let composed=compose_with_installed(repository,Path::new(index),&input.head,installed,&input.members,input.repairs.as_deref())?;
-    if let (None, Composition::Complete { commit }) = (&input.repairs, &composed) {
+    if let (None, Composition::Complete { commit, .. }) = (&input.repairs, &composed) {
         println!("{commit}");
     } else {
         println!("{}", serde_json::to_string(&composed)?);

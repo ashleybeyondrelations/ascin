@@ -45,7 +45,7 @@ pub struct Receipt {
     pub deployment_failure: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 45] = [
+const MIGRATIONS: [(&str, &str); 46] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -112,6 +112,7 @@ const MIGRATIONS: [(&str, &str); 45] = [
     ("allowance-pauses.v43", include_str!("allowance_pauses.sql")),
     ("regression-replacements.v44", include_str!("regression_replacements.sql")),
     ("case-records.v45", include_str!("case_records.sql")),
+    ("source-sections.v46", include_str!("source_sections.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -682,6 +683,29 @@ mod tests {
         assert_eq!(db.query_row("SELECT definition FROM tools WHERE id='case.route.v1'", [], |r| r.get::<_,String>(0))?, stored);
         assert_eq!(db.query_row("SELECT result FROM calls WHERE id='saved-route'", [], |r| r.get::<_,String>(0))?, "{\"retained\":true}");
         prepare(&mut db, "schema44-upgrade", false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn source_section_contract_migrates_exact_legacy_definition_and_keeps_calls() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        prepare(&mut db, "source-section-upgrade", false)?;
+        let stored: String = db.query_row("SELECT definition FROM tools WHERE id='source.read.v1'", [], |r| r.get(0))?;
+        let mut prior: serde_json::Value = serde_json::from_str(&stored)?;
+        for key in ["blob", "side", "length", "offset"] {
+            prior["input_schema"]["properties"].as_object_mut().unwrap().remove(key);
+        }
+        let prior: Tool = serde_json::from_value(prior)?;
+        db.execute("UPDATE tools SET definition=? WHERE id='source.read.v1'", [serde_json::to_string(&prior)?])?;
+        db.execute("INSERT INTO calls(id,tool,state,input,result) VALUES('saved-source','source.read.v1','succeeded','{\"path\":\"README.md\"}','{\"content\":\"retained\"}')", [])?;
+        db.execute_batch(include_str!("source_sections.sql"))?;
+        assert_eq!(db.query_row("SELECT definition FROM tools WHERE id='source.read.v1'", [], |r| r.get::<_,String>(0))?, stored);
+        assert_eq!(db.query_row("SELECT result FROM calls WHERE id='saved-source'", [], |r| r.get::<_,String>(0))?, "{\"content\":\"retained\"}");
+        // An unknown registration is deliberately not normalized into authority.
+        db.execute("UPDATE tools SET definition=json_set(definition,'$.input_schema.required',json('[\"path\"]')) WHERE id='source.read.v1'", [])?;
+        let altered: String = db.query_row("SELECT definition FROM tools WHERE id='source.read.v1'", [], |r| r.get(0))?;
+        db.execute_batch(include_str!("source_sections.sql"))?;
+        assert_eq!(db.query_row("SELECT definition FROM tools WHERE id='source.read.v1'", [], |r| r.get::<_,String>(0))?, altered);
         Ok(())
     }
 

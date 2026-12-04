@@ -408,10 +408,10 @@ pub(crate) fn open_with_batch_source(
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }
         if found.is_none() && authorized_batch_source {
-            found = tx.query_row("SELECT 'ascin.coordination',w.path,json_extract(b.proof,'$.repair_conflict.result.checkpoint')
+            found = tx.query_row("SELECT 'ascin.coordination',w.path,coalesce(json_extract(b.proof,'$.repair_conflict.result.checkpoint'),json_extract(b.request,'$.expected_main'))
                 FROM production_batches b CROSS JOIN workspace w
                 WHERE (b.stage='planning-repair' OR (b.stage='planning-migration-support'
-                    AND json_extract(b.proof,'$.migration_hold.step')='repair'))
+                    AND json_extract(b.proof,'$.migration_hold.step') IN ('repair','compose')))
                   AND json_extract(b.proof,'$.repair_conflict.id')=?",
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }

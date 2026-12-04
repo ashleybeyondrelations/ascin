@@ -451,7 +451,7 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             repair = {"checkpoint":checkpoint,"files":{"shared.py":"feature = ('first', 'second')\n" + retained_context}}
             self.assertNotEqual(compose([{**repair,"checkpoint":first}]).returncode, 0)
             self.assertNotEqual(compose([{**repair,"files":{**repair["files"],"third-only":"bad"}}]).returncode, 0)
-            oversized = {**repair,"files":{"shared.py":"x" * (256 * 1024 + 1)}}
+            oversized = {**repair,"files":{"shared.py":"x" * (512 * 1024 + 1)}}
             self.assertNotEqual(compose([oversized]).returncode, 0)
             fixed = compose([repair])
             self.assertEqual(fixed.returncode, 0, fixed.stderr)

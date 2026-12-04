@@ -568,6 +568,8 @@ class BatchTargets:
                 self.open(job, "ascin.case.v1")
                 for n, record in enumerate(records):
                     raw = self.native.read_probe_artifact(job, record["artifact"], f"repair-{n}", "Implementer")
+                    if len(raw) > 512 * 1024:
+                        raise ValueError(f"composition repair artifact observed={len(raw)} limit={512 * 1024}")
                     resolution = json.loads(raw)
                     if resolution["checkpoint"] != record["checkpoint"]:
                         raise ValueError("repair artifact differs from the retained conflict checkpoint")
@@ -580,7 +582,20 @@ class BatchTargets:
         if result.returncode:
             raise ValueError(result.stderr.strip()[-512:])
         composition = json.loads(result.stdout) if managed else {"commit":result.stdout.strip()}
-        oid(composition.get("commit", composition.get("checkpoint")))
+        complete = composition.get("commit")
+        conflict = composition.get("checkpoint")
+        if bool(complete) == bool(conflict):
+            raise ValueError("composition result must contain exactly one candidate commit or retained checkpoint")
+        kind = "complete" if complete else "conflict"
+        if composition.get("kind", kind) != kind:
+            raise ValueError("composition result kind differs from its candidate/checkpoint")
+        composition["kind"] = kind
+        oid(complete or conflict)
+        if conflict:
+            oid(composition.get("delta"))
+            paths = composition.get("paths")
+            if not isinstance(paths, list) or not paths or len(paths) > 8 or len(set(paths)) != len(paths):
+                raise ValueError("composition conflict requires exact bounded affected paths")
         if managed and self.policy.get("allow_reviewed_migrations") is True:
             deltas = migrations.collision_evidence(self.git.repository, input["members"])
             if composition.get("checkpoint") and deltas["collisions"]:

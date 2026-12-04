@@ -253,6 +253,19 @@ fn versioned(batch: &Value) -> bool {
     matches!(batch["request"]["workflow_version"].as_u64(), Some(2 | 3 | 4))
 }
 
+fn retain_composition_recovery(batch: &mut Value) {
+    if batch["proof"]["migration_hold"]["composition"] != true {
+        return;
+    }
+    let record = json!({"hold":batch["proof"]["migration_hold"],"mediation":batch["proof"]["migration_mediation"]});
+    if !batch["proof"]["composition_recoveries"].is_array() {
+        batch["proof"]["composition_recoveries"] = json!([]);
+    }
+    batch["proof"]["composition_recoveries"].as_array_mut().unwrap().push(record);
+    batch["proof"]["migration_hold"] = Value::Null;
+    batch["proof"]["migration_mediation"] = Value::Null;
+}
+
 fn requires_program_acceptance(batch: &Value) -> bool {
     if batch["proof"]["verify"]["result"]["deferred_programs"].is_object() { return true; }
     if let Some(bindings)=batch["proof"]["disposable-readiness"]["result"]["recipes"]["members"].as_object() {
@@ -265,7 +278,7 @@ fn requires_program_acceptance(batch: &Value) -> bool {
 fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static str)> {
     match batch["stage"].as_str()? {
         "planning-migration-support" => Some(("migration_mediation", MIGRATION_MEDIATOR,
-            if batch["proof"]["migration_hold"]["step"] == "repair" { "repair_conflict" } else { "migration-baselines" })),
+            if matches!(batch["proof"]["migration_hold"]["step"].as_str(), Some("repair"|"compose")) { "repair_conflict" } else { "migration-baselines" })),
         "planning-source" if versioned(batch) =>
             Some(("implementer","batch-implementer.flow.v2","generation")),
         "planning-repair" if batch["request"]["workflow_version"] == 4
@@ -833,6 +846,10 @@ fn utility_operation_id(batch: &Value, id: &str, stage: &str, suffix: &str) -> S
         ("disposable-readiness", Some(receipt)) => format!("{suffix}:{receipt}"),
         _ => suffix,
     };
+    let suffix = if stage == "compose" {
+        batch["proof"]["migration_mediation"]["report"].as_str()
+            .map(|report| format!("{suffix}:{report}")).unwrap_or(suffix)
+    } else { suffix };
     operation_id(id, stage, &suffix)
 }
 
@@ -1150,8 +1167,8 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         "repairs":batch["proof"]["repairs"],"recipe":batch["proof"]["plan_checks"]["recipe"],
         "migration":batch["proof"]["migrator"]["report"],"migration_source":batch["proof"]["migration-source"]["id"],
         "migration_artifact":batch["proof"]["migrator"]["artifact"]});
-    for key in ["migration_hold", "migration_mediation"] {
-        if batch["proof"][key].is_object() {
+    for key in ["migration_hold", "migration_mediation", "composition_recoveries"] {
+        if batch["proof"][key].is_object() || batch["proof"][key].is_array() {
             evidence[key] = batch["proof"][key].clone();
         }
     }
@@ -1545,7 +1562,8 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     batch["proof"]["migration_mediation"] = json!({
                         "occurrence":occurrence,"report":report,"owner_decision":owner_decision
                     });
-                    let next = if batch["proof"]["migration_hold"]["step"] == "repair" { "planning-repair" }
+                    let next = if batch["proof"]["migration_hold"]["step"] == "compose" { "compose" }
+                        else if batch["proof"]["migration_hold"]["step"] == "repair" { "planning-repair" }
                         else if batch["proof"]["migration_hold"]["readiness"].is_object() { "migration-baselines" }
                         else { "planning-migration" };
                     return set(db,batch,next,"Mediator recorded the migration correction");
@@ -1585,7 +1603,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                         passed &= inspected(db, &occurrence, &outcome, &required)?;
                     }
                     if matches!(key,"plan_checks" | "repair") {
-                        let limit = if key == "repair" { 512 * 1024 } else { 8192 };
+                        let limit = if key == "repair" { crate::git::BATCH_REPAIR_ARTIFACT_BYTES as i64 } else { 8192 };
                         let artifact = reported_artifact(db, &occurrence, &outcome, limit)?;
                         passed &= artifact.is_some();
                         if let Some(artifact) = artifact {
@@ -1660,6 +1678,10 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     return set(db,batch,"recover","Installer recorded a recovery hold for owner review");
                 }
 
+                if key == "repair" && !passed && batch["proof"]["migration_hold"].is_null() {
+                    batch["proof"]["migration_hold"] = json!({"composition":true,"occurrence":occurrence,"report":report,"step":"repair","prior":reference});
+                    return set(db,batch,"planning-migration-support","Composition repair is unresolved or a required read/artifact is missing; Mediator must inspect the exact report and checkpoint");
+                }
                 if passed {
                     let next=match stage.as_str() {
                         "planning-source" | "planning-repair" => "compose",
@@ -1678,6 +1700,11 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 return set(db,batch,"rejected","batch role did not approve this revision; inspect the saved decision");
             }
             Some((state,_,_)) if !matches!(state.as_str(),"queued"|"running"|"allowance-paused") => {
+                if key == "repair" && batch["proof"]["migration_hold"].is_null() {
+                    batch["proof"]["migration_hold"] = json!({"composition":true,"occurrence":occurrence,"step":"repair","prior":reference,
+                        "diagnostic":format!("repair assignment settled as {state} without a resolution report")});
+                    return set(db,batch,"planning-migration-support","Composition worker did not retain a resolution; Mediator must reconcile replacement against the exact checkpoint");
+                }
                 if stage=="planning-recovery" {
                     batch["proof"]["recovery_error"]=json!(true);
                     return set(db,batch,"recover","Installer did not settle; recovery requires owner review");
@@ -1832,7 +1859,9 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             }
         }
         "compose" if success && result["main"]==batch["request"]["expected_main"]
-            && result["membership_sha256"]==manifest && hex(&result["commit"],&[40,64]) => {
+            && result["membership_sha256"]==manifest && hex(&result["commit"],&[40,64])
+            && (result["kind"].is_null() || result["kind"] == "complete") && result["checkpoint"].is_null() => {
+            retain_composition_recovery(batch);
             batch["proof"]["source"]=result["commit"].clone();
             let next = if versioned(batch) { "planning-checks" } else { "planning-migration" };
             set(db,batch,next,"")
@@ -1858,14 +1887,23 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             set(db,batch,"publish",""),
         "compose" if versioned(batch) && success && result["main"] == batch["request"]["expected_main"]
             && result["membership_sha256"] == manifest && hex(&result["checkpoint"], &[40,64])
-            && hex(&result["delta"], &[40,64])
+            && hex(&result["delta"], &[40,64]) && result["commit"].is_null() && (result["kind"].is_null() || result["kind"] == "conflict")
             && result["paths"].as_array().is_some_and(|paths| !paths.is_empty() && paths.len() <= 8)
             && batch["proof"]["repairs"].as_array().map_or(0, Vec::len) < 4 =>
         {
+            if result["checkpoint"] != batch["proof"]["repair_conflict"]["result"]["checkpoint"] {
+                retain_composition_recovery(batch);
+            }
             batch["proof"]["repair_conflict"] = receipt;
             set(db,batch,"planning-repair","")
         }
-        "compose" => set(db,batch,"rejected","combined source needs Implementer reconciliation"),
+        "compose" if versioned(batch) && batch["proof"]["migration_hold"].is_null() => {
+            batch["proof"]["repair_conflict"] = receipt.clone();
+            batch["proof"]["migration_hold"] = json!({"composition":true,"step":"compose","prior":receipt["id"],
+                "diagnostic":receipt["detail"],"required_decision":"Inspect retained member sources and the exact failed composition receipt; resolve resource/read policy within the frozen member set or ask the owner"});
+            set(db,batch,"planning-migration-support","Composition cannot progress; retained failure and resource diagnostics require Mediator recovery")
+        }
+        "compose" => set(db,batch,"rejected","combined source remains unresolved after Mediator recovery; inspect retained composition evidence"),
         "prepare" if success && result["commit"] == source && result["membership_sha256"] == manifest
             && hex(&result["artifact_sha256"], &[64])
             && (!batch["proof"]["disposable-readiness"]["result"]["migration_package"].is_object()
@@ -2042,7 +2080,7 @@ pub async fn advance(
         let reference=updated["proof"][prior]["id"].as_str().ok_or_else(missing)?.to_owned();
         updated["decision"]=json!({"step":key,"prior":updated["proof"][prior],
             "occurrence":decision_id(&updated,key,&reference)});
-        if key == "migration_mediation" {
+        if key == "migration_mediation" && updated["proof"]["migration_hold"]["occurrence"].is_string() {
             updated["decision"]["parent"] = updated["proof"]["migration_hold"]["occurrence"].clone();
         }
         if matches!(key,"migrator"|"repair") && updated["proof"]["migration_mediation"].is_object()
@@ -2279,6 +2317,13 @@ pub(crate) fn decision_context(
     if let Some(id) = evidence["program_readiness_failure"].as_str() {
         references.push(id.to_owned());
     }
+    if let Some(recoveries) = evidence["composition_recoveries"].as_array() {
+        for recovery in recoveries {
+            for id in [&recovery["hold"]["prior"], &recovery["hold"]["report"], &recovery["mediation"]["report"]] {
+                if let Some(id) = id.as_str() { references.push(id.to_owned()); }
+            }
+        }
+    }
     for id in references {
         db.execute("INSERT OR IGNORE INTO occurrence_handoffs SELECT ?2,id FROM calls WHERE id=?1 AND state IN ('succeeded','failed')",
             params![id,occurrence]).map_err(internal)?;
@@ -2381,6 +2426,26 @@ mod tests {
         batch["proof"]["migration_mediation"] = json!({"report":"decision"});
         assert_ne!(decision_id(&batch,"repair","conflict"),initial);
         assert_eq!(decision_role(&batch), Some(("repair","batch-migrator.flow.v2","repair_conflict")));
+    }
+
+    #[test]
+    fn composition_mediation_retries_once_per_decision_and_retains_history() {
+        let mut batch = json!({"id":"batch","stage":"planning-migration-support",
+            "request":{"workflow_version":4},"proof":{"migration_hold":{"composition":true,
+                "step":"compose","prior":"failed-compose"},"repair_conflict":{"id":"failed-compose"}}});
+        assert_eq!(decision_role(&batch), Some(("migration_mediation",MIGRATION_MEDIATOR,"repair_conflict")));
+        let initial = utility_operation_id(&batch,"batch","compose","");
+        batch["proof"]["migration_mediation"] = json!({"occurrence":"mediator","report":"decision"});
+        let retry = utility_operation_id(&batch,"batch","compose","");
+        assert_ne!(initial, retry);
+        assert_eq!(retry, utility_operation_id(&batch,"batch","compose",""));
+        retain_composition_recovery(&mut batch);
+        assert!(batch["proof"]["migration_hold"].is_null());
+        assert!(batch["proof"]["migration_mediation"].is_null());
+        assert_eq!(batch["proof"]["composition_recoveries"][0]["hold"]["prior"], "failed-compose");
+        assert_eq!(batch["proof"]["composition_recoveries"][0]["mediation"]["report"], "decision");
+        retain_composition_recovery(&mut batch);
+        assert_eq!(batch["proof"]["composition_recoveries"].as_array().unwrap().len(), 1);
     }
 
     fn test_db() -> Connection {

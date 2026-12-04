@@ -48,7 +48,11 @@
       "properties": {
         "path": {
           "type": "string"
-        }
+        },
+        "offset": {"type":"integer"},
+        "length": {"type":"integer"},
+        "blob": {"type":"string"},
+        "side": {"type":"string"}
       },
       "required": [],
       "additionalProperties": false

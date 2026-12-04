@@ -21,29 +21,63 @@ pub(crate) const MAX_BYTES: usize = 512 * 1024;
 #[serde(deny_unknown_fields)]
 struct Read {
     path: Option<String>,
+    offset: Option<usize>,
+    length: Option<usize>,
+    blob: Option<String>,
+    side: Option<String>,
 }
 
 pub(crate) fn read(tree: &Path, base: &str, input: Value) -> Result<Value> {
-    let Read { path } = serde_json::from_value(input)?;
+    let Read { path, offset, length, blob, side } = serde_json::from_value(input)?;
+    let section = offset.is_some() || length.is_some() || blob.is_some() || side.is_some();
     let Some(path) = path else {
+        if section {
+            return Err("section read requires a tracked path".into());
+        }
         let raw = git::text(tree, &["ls-tree", "-r", "--name-only", "-z", base])?;
         if raw.len() > MAX_BYTES {
             return Err("file listing exceeds 512 KiB".into());
         }
         return Ok(json!({"commit":base,"files":raw.split_terminator('\0').collect::<Vec<_>>()}));
     };
+    if section {
+        validate_path(&path)?;
+        let offset = offset.ok_or("section read requires offset")?;
+        let length = length.ok_or("section read requires length")?;
+        if length == 0 || length > git::BATCH_CONFLICT_READ_BYTES {
+            return Err(format!("source section length observed={length} limit={}", git::BATCH_CONFLICT_READ_BYTES).into());
+        }
+        let side = side.as_deref().unwrap_or("blob");
+        if !["blob", "base", "current", "incoming"].contains(&side) {
+            return Err("unknown conflict side".into());
+        }
+        let manifest = git::conflict_manifest(tree, base)?;
+        let expected = manifest["files"][&path][side].as_str().ok_or("path is outside retained conflict manifest")?;
+        if blob.as_deref() != Some(expected) {
+            return Err("section blob differs from exact checkpoint/path/side".into());
+        }
+        let size = git::run(tree, &["cat-file", "-s", expected])?.parse::<usize>()?;
+        if size > git::BATCH_CONFLICT_FILE_BYTES || offset > size {
+            return Err(format!("source section out of bounds: path={path} size={size} offset={offset} file_limit={}",
+                git::BATCH_CONFLICT_FILE_BYTES).into());
+        }
+        let content = git::text(tree, &["cat-file", "blob", expected])?;
+        let mut end = offset.saturating_add(length).min(size);
+        if !content.is_char_boundary(offset) {
+            return Err("section offset is not a UTF-8 boundary".into());
+        }
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Ok(json!({"commit":base,"checkpoint":base,"path":path,"blob":expected,"side":side,
+            "offset":offset,"end":end,"size":size,"content":&content[offset..end],"eof":end==size}));
+    }
     let content = read_file(tree, base, &path)?;
     Ok(json!({"commit":base,"path":path,"content":content}))
 }
 
 pub(crate) fn read_file(tree: &Path, base: &str, path: &str) -> Result<String> {
-    if path
-        .split('/')
-        .any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git"))
-        || path.contains(['\\', '\0'])
-    {
-        return Err("expected a tracked repository-relative path".into());
-    }
+    validate_path(path)?;
     let blob = format!("{base}:{path}");
     if git::run(tree, &["cat-file", "-t", &blob])? != "blob" {
         return Err("requested path is not a file".into());
@@ -53,6 +87,17 @@ pub(crate) fn read_file(tree: &Path, base: &str, path: &str) -> Result<String> {
     }
     // Reading the Git blob also prevents a tracked symlink from following a host path.
     git::text(tree, &["cat-file", "blob", &blob])
+}
+
+fn validate_path(path: &str) -> Result<()> {
+    if path
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git"))
+        || path.contains(['\\', '\0'])
+    {
+        return Err("expected a tracked repository-relative path".into());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
