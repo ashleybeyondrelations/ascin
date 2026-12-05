@@ -544,6 +544,51 @@ class Lifecycle(unittest.TestCase):
             self.assertTrue(read(pool.release_record(host.name))["released"])
             self.assertEqual(self.observe(peer), peer_proof)
 
+    def test_uncertain_activation_mediates_without_reset_and_preserves_binding(self):
+        from native_receiver import ReconciliationRequired
+        pool = self.pool()
+        host = pool.reserve("case-a", CASES["case-a"])
+        (host/"journal.json").write_text(json.dumps({"pending":"unknown", "selected":None}))
+        failure = {"id":"failed-deploy", "deployment_failure":{"reservation":{
+            "issue":"case-a", "publication":CASES["case-a"], "slot":host.name,
+            "definition":"pinned", "artifact_sha256":"a"*64}}}
+        binding = failure["deployment_failure"]["reservation"]
+        with self.assertRaises(ReconciliationRequired):
+            pool.release("case-a", CASES["case-a"], reconciled=lambda target:
+                         NativeTargets.confirm_failed_target_reconciled(target, {"after":{"selected":None}}))
+        self.assertTrue(host.exists())
+        self.assertFalse(pool.release_record(host.name).exists())
+        report = {"report_id":"inspected-deployer", "exports":[{
+            "tool":"receipt.inspect.v1", "result":failure}],
+            "report":{"outcome":"failed", "detail":"Rework after release failure"}}
+        with closing(open_store(self.root/"uncertain-flow.sqlite")) as db:
+            db.execute("INSERT INTO issues VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+                "case-a","job","request",json.dumps({"mediate":"Mediator"}),"pinned","Deployer",2,
+                "running","","previous-occurrence",0))
+            db.execute("INSERT INTO steps VALUES(?,?,?,?,NULL)", ("case-a",2,"Deployer","{}"))
+            flow = object.__new__(Flow)
+            flow.db = db
+            # Ordinary reset execution remains pending without advancing or losing evidence.
+            flow.delivery = SimpleNamespace(call=lambda *_: {"state":"remote-running"})
+            issue = dict(db.execute("SELECT * FROM issues").fetchone())
+            self.assertFalse(flow.reset_failed_disposable(issue, failure, binding, report))
+            self.assertEqual(db.execute("SELECT stage FROM issues").fetchone()[0], "Deployer")
+            flow.delivery = SimpleNamespace(call=lambda *_: {
+                "state":"failed", "detail":"the failed Core activation still requires reconciliation"})
+            self.assertFalse(flow.reset_failed_disposable(issue, failure, binding, report))
+            current = dict(db.execute("SELECT * FROM issues").fetchone())
+            self.assertEqual((current["stage"], current["state"], current["position"]),
+                             ("Mediator", "running", 3))
+            handoff = json.loads(db.execute("SELECT result FROM steps").fetchone()[0])
+            self.assertEqual(handoff["mediation_resume"], "Deployer")
+            self.assertEqual(handoff["report"]["outcome"], "mediate")
+            self.assertEqual(handoff["disposable_recovery"]["reservation"], binding)
+            self.assertEqual(handoff["disposable_recovery"]["failure"], failure["id"])
+            self.assertEqual(handoff["disposable_recovery"]["reconciliation"], report["report_id"])
+            self.assertIn("reset-disposable-", handoff["disposable_recovery"]["reset"])
+            self.assertEqual(report["report"]["outcome"], "failed")
+            self.assertTrue(host.exists())
+
     def test_terminal_failure_dispatch_waits_for_reconciliation_and_reuses_slot(self):
         pool = self.pool()
         a = pool.reserve("case-a", CASES["case-a"])
@@ -553,7 +598,7 @@ class Lifecycle(unittest.TestCase):
         proof = self.root/"retained-deployment-proof.json"
         proof.write_text(json.dumps(prior))
         journal = a/"journal.json"
-        journal.write_text(json.dumps({"pending":"core-install"}))
+        journal.write_text(json.dumps({"pending":None}))
         binding = {"issue":"case-a", "definition":"reviewed", "publication":CASES["case-a"],
                    "slot":a.name, "artifact_sha256":prior["artifact_sha256"]}
         failure = {"id":"deploy-a", "tool":"maintenance.deploy.v1", "state":"failed",
@@ -610,10 +655,7 @@ class Lifecycle(unittest.TestCase):
             connector = SimpleNamespace(call=delivery)
             after = cycle(db, connector, native)
             self.assertEqual(after, waiting["id"])
-            self.assertEqual(cycle(db, connector, native, after), reset_work["id"])
-            self.assertEqual(settled, {})
             self.assertEqual(self.observe(a), prior)
-            journal.write_text(json.dumps({"pending":None}))
             a_unit = read(a/"host.json")["unit"]
             self.keep_serving.add(a_unit)
             self.assertEqual(cycle(db, connector, native, after), reset_work["id"])

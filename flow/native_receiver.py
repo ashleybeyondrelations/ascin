@@ -27,6 +27,10 @@ import runtime_install as runtime
 from slot_runtime import SlotRuntime
 
 
+class ReconciliationRequired(ValueError):
+    """Activation evidence needs a fresh inspected recovery decision."""
+
+
 OPERATIONS = {
     "maintenance.deploy.v1": ("disposable", True),
     "maintenance.observe.v1": ("disposable", False),
@@ -1535,7 +1539,7 @@ class NativeTargets:
                         self.confirm_failed_target_reconciled(host, {"after":self.deployment_snapshot(host)})
                 try:
                     pool.release(issue, identifier(slot["publication"]), reconciled=reconcile)
-                except ResetPending:
+                except (ResetPending, ReconciliationRequired):
                     continue  # A hold on one slot must not block the other case.
 
     def accepted_reservation(self, work, outcome):
@@ -1603,12 +1607,12 @@ class NativeTargets:
         journal = host/"journal.json"
         if journal.exists():
             if read(journal)["pending"] is not None:
-                raise ResetPending("the failed Core activation still requires reconciliation")
+                raise ReconciliationRequired("the failed Core activation still requires reconciliation")
         elif failure.get("after", {}).get("selected") is not None:
-            raise ResetPending("the failed Core activation journal is unavailable")
+            raise ReconciliationRequired("the failed Core activation journal is unavailable")
         for path in (host/"flow/runtime").glob("activation-*.json"):
             if read(path)["phase"] not in ("confirmed", "rolled-back"):
-                raise ResetPending("the failed Flow switch still requires reconciliation")
+                raise ReconciliationRequired("the failed Flow switch still requires reconciliation")
 
     def release_failed(self, work):
         if self.disposable is None or self.disposable.pool is None or work["job"] != "flow-deployment":
@@ -1644,7 +1648,7 @@ class NativeTargets:
             if guest:
                 if failure.get("phase") != "preparation":
                     if not guest.guest.folder.exists() or not guest.rpc("reconcile", failure):
-                        raise ResetPending("guest activation is not reconciled")
+                        raise ReconciliationRequired("guest activation is not reconciled")
             else:
                 self.confirm_failed_target_reconciled(host, failure)
         reset = pool.release(issue, publication, reconciled=reconcile)

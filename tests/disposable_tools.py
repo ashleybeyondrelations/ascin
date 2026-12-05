@@ -27,13 +27,13 @@ print(json.dumps({'id':'reader','operation':'identity','name':'reader','receiver
 reader=json.loads(sys.stdin.readline())
 name='generated-'+b['call'][-24:]
 assert call('open','operator','PUT','/jobs/'+name,{'receiver':'ascin.coordination','job_type':'ascin.development.v1'})['status']==200
-value={'issue':b['issue'],'build':b['target']['release'],'value':'written-by-generated-tool'}
+value={'issue':b['issue'],'build':b['target']['release'],'value':b['arguments']['left']}
 assert call('write','operator','PUT','/jobs/'+name+'/messages/observed',{'topic':'test.observation','body':value})['status']==200
 read=call('read','operator','GET','/jobs/'+name+'/messages')
 assert read['status']==200 and read['body'][0]['body']==value,read
 assert call('denied','reader','GET','/jobs/'+name+'/messages')['status']==403
 assert call('read-after-denial','operator','GET','/jobs/'+name+'/messages')['body']==read['body']
-print(json.dumps({'fields':{'matches':True}}),flush=True)
+print(json.dumps({'fields':{'matches':read['body'][0]['body']['value']==b['arguments']['right']}}),flush=True)
 '''
 REQUIREMENTS = [
     {'operation':'identity','name':'reader','receiver':'ascin.coordination','role':'tester.v1'},
@@ -68,7 +68,7 @@ def exercise(root):
             (guest/'host.json').write_text(json.dumps({'port':int(api.url.rsplit(':',1)[1])}))
             binding={'issue':'new-runtime-test','batch':'two-member-batch','hub':api('/hub')['hub'],
                      'target':{'fresh_target':guest.name,'release':'combined-candidate'},'recipe':{'sha256':'frozen'}}
-            request={'id':'generated','operation':'utility','tool':f.tool,'arguments':{'left':'a','right':'b'}}
+            request={'id':'generated','operation':'utility','tool':f.tool,'arguments':{'left':'written-by-generated-tool','right':'written-by-generated-tool'}}
             call='test-'+digest([binding,request])[:40]
             tool_binding={**binding,'tool':entry['implementation'],'call':call,'arguments':request['arguments']}
             def execute_operation(ident,operation):

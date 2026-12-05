@@ -1274,11 +1274,16 @@ class Flow:
         # Older workers accepted free-text failure reports. Reconcile those holds
         # before polling or submitting a revised publication as well as at rework.
         if checks_enabled and stage == "Deploy":
-            for index, prior in enumerate(history):
+            recovered_failures = set()
+            for index in range(len(history) - 1, -1, -1):
+                prior = history[index]
                 if prior["stage"] != "Deployer" or prior["report"]["outcome"] != "failed":
                     continue
                 failure = next((entry for entry in reversed(history[:index])
                                 if entry["stage"] in ("Deploy", "Verify", "RehearsalTamper")), {})
+                if failure.get("id") in recovered_failures:
+                    continue
+                recovered_failures.add(failure.get("id"))
                 binding = failure.get("deployment_failure", {}).get("reservation")
                 if binding and not self.reset_failed_disposable(issue, failure, binding, prior):
                     return
@@ -2016,7 +2021,8 @@ class Flow:
         inspected = {entry["result"]["id"] for entry in result.get("exports", [])
                      if entry["tool"] == "receipt.inspect.v1" and entry.get("result")}
         if failure["id"] not in inspected:
-            self.block(issue, "Deployer must inspect the original failure before releasing its reservation.")
+            self.mediate_failed_disposable(issue, failure, binding, result,
+                                           "Deployer must inspect the original failure before releasing its reservation.")
             return False
         request = "reset-disposable-" + digest([issue["id"], result["report_id"]])[:32]
         inputs = {"failure":failure["id"], "reconciliation":result["report_id"]}
@@ -2027,10 +2033,32 @@ class Flow:
         observed = receipt.get("result") or {}
         expected = {**binding, **inputs, "issue":issue["id"], "released":True, "baseline":"empty"}
         if receipt["state"] != "succeeded" or any(observed.get(key) != value for key, value in expected.items()):
-            self.block(issue, "Failed disposable reset requires reconciliation: " + request)
+            self.mediate_failed_disposable(issue, failure, binding, result,
+                "Failed disposable reset requires reconciliation: " + request + ": " +
+                str(receipt.get("detail") or observed.get("error") or "reset evidence differs from its reservation"),
+                request=request)
             return False
         result["disposable_reset"] = {"receipt":request, **observed}
         return True
+
+    def mediate_failed_disposable(self, issue, failure, binding, result, reason, *, request=None):
+        mediator = json.loads(issue["definition"]).get("mediate")
+        if not mediator:
+            self.block(issue, reason)
+            return
+        recovery = {"failure":failure["id"], "reservation":binding,
+                    "reconciliation":result["report_id"], "reason":reason}
+        if request:
+            recovery["reset"] = request
+        handoff = {"id":"occ-" + digest([issue["id"], issue["position"]])[:36],
+                   "stage":"Deployer", "exports":result.get("exports", []),
+                   "report":{"outcome":"mediate", "detail":encode({"disposable_recovery":recovery})},
+                   "disposable_recovery":recovery, "mediation_resume":"Deployer",
+                   "deployment_failure":failure["deployment_failure"]}
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO steps VALUES(?,?,?,?,NULL)",
+                            (issue["id"], issue["position"], issue["stage"], "{}"))
+            self.settle_step(issue, handoff, mediator, "running", reason, issue["parent"])
 
     def advance_disposable_registry(self, issue, history, result, parent, registry):
         deployed = next(entry for entry in reversed(history) if entry["stage"] == "Deploy")
