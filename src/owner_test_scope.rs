@@ -81,6 +81,13 @@ fn proposal(
             "scope adjustment requires a quiescent utility/planning hold before staging",
         ));
     }
+    if batch["proof"]["prepare"].is_object()
+        || batch["proof"]["utility_returns"]
+            .as_object()
+            .is_some_and(|returns| returns.values().any(|prior| prior["prepare"].is_object()))
+    {
+        return Err(conflict("test scope change requires pre-staging planning; reconcile an already prepared target before narrowing"));
+    }
     let tool = batch["proof"]["awaiting_utility"]
         .as_str()
         .ok_or_else(|| conflict("no unsupported-capability utility hold"))?;

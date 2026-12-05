@@ -94,6 +94,13 @@ def exercise(root):
     with hub(repo,state) as api:
         result=api('/production-batches/batch-four');assert result['stage']=='queued'
         assert 'owner_test_exceptions' not in result['proof']
+    with sqlite3.connect(state/'coordination.sqlite') as db:
+        db.execute("update production_batches set stage='accepted' where id='batch-four'")
+        _,proof=seed(db,'batch-staged','member-staged')
+        proof['prepare']={'state':'succeeded','result':{'selected':{'generation':1}}}
+        db.execute("update production_batches set proof=? where id='batch-staged'",(json.dumps(proof),))
+    with hub(repo,state) as api:
+        denied(409,lambda:call(api,'owner','/production-batches/batch-staged/test-scope/member-staged/needs-provider'))
     print('Owner responsibility, exact proposal, untouched frozen scope, replay/restart, optional policy file and revocation passed.')
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as tmp:exercise(Path(tmp))
