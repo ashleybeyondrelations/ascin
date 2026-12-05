@@ -198,10 +198,11 @@ fn evidence(
 }
 
 /// Runtime-partitioned tests apply to candidate-bound release and batch jobs.
+// Operator-built release jobs require the same runtime qualification as candidate jobs.
 pub(crate) fn is_candidate_release(db: &Connection, call: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?
-         AND j.job_type IN ('ascin.build-release.v1','ascin_maintenance_batch') AND j.candidate IS NOT NULL)",
+         AND j.job_type IN ('ascin.build-release.v1','ascin_maintenance_batch'))",
         [call], |row| row.get(0),
     )
 }
