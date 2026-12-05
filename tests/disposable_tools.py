@@ -72,7 +72,7 @@ def exercise(root):
             call='test-'+digest([binding,request])[:40]
             tool_binding={**binding,'tool':entry['implementation'],'call':call,'arguments':request['arguments']}
             def execute_operation(ident,operation):
-                return dispatch(guest,'batch-tool-step',[tool_binding,REQUIREMENTS,ident,operation])
+                return acceptance_program.guest_result(dispatch(guest,'batch-tool-step',[tool_binding,REQUIREMENTS,ident,operation]))
             def run_tool():
                 return disposable_tools.execute(root/'repo',f.manager,{f.tool:entry},binding,call,request,
                     run=acceptance_program.run,execute_operation=execute_operation,retain=write_once,directory=root/'program-ledger')
@@ -90,6 +90,16 @@ def exercise(root):
             try:execute_operation('bad',{'id':'bad','operation':'request','identity':'operator','method':'PUT','path':'/jobs/escape/../secret','body':{}})
             except ValueError:pass
             else:raise AssertionError('undeclared API path accepted')
+            from types import SimpleNamespace
+            from urllib.error import URLError
+            def unavailable(*args):
+                raise URLError('temporary isolated transport failure')
+            broker=disposable_tools.Broker(SimpleNamespace(call=unavailable),guest,tool_binding,REQUIREMENTS,lambda _:None)
+            for method,kind in [('GET',acceptance_program.RetryableRead),('PUT',acceptance_program.UncertainWrite)]:
+                path='/jobs/controlled/messages' if method=='GET' else '/jobs/controlled'
+                try:broker.execute('transient',{'id':'transient','operation':'request','identity':'operator','method':method,'path':path})
+                except kind:pass
+                else:raise AssertionError('transport failure lost its recovery classification')
             # Outer acceptance needs no preexisting observation. The registered tool produces it.
             source="""import json,sys
 json.loads(sys.stdin.readline())

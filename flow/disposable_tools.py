@@ -7,7 +7,7 @@ import re
 import secrets
 import tempfile
 import subprocess
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from ascin_flow import Client, digest
 from installed_checks import program_requirements, scalar
@@ -129,7 +129,18 @@ class Broker:
         try:
             return {"status":200, "body":actor.call(request["method"], request["path"], request.get("body"))}
         except HTTPError as error:
+            if error.code == 503:
+                self.unavailable(request, error)
             return {"status":error.code, "body":error.read(4096).decode(errors="replace")}
+        except (URLError, ConnectionError, TimeoutError) as error:
+            self.unavailable(request, error)
+
+    @staticmethod
+    def unavailable(request, error):
+        from acceptance_program import RetryableRead, UncertainWrite
+        if request["method"] == "GET":
+            raise RetryableRead("The registered test tool read did not settle.") from error
+        raise UncertainWrite("The registered test tool write requires reconciliation.") from error
 
 
 def execute(repository, registry, catalog, binding, ident, request, *, run, execute_operation, retain, directory):

@@ -281,9 +281,9 @@ class FixtureBroker:
         if set(request) - {"id","operation","identity","method","path","body"}:
             raise ValueError("invalid disposable API request")
         method, path, identity = (request.get(key) for key in ("method","path","identity"))
-        if (method not in ("GET","PUT") or not isinstance(path,str) or not HTTP_PATH.fullmatch(path)
+        if (method not in ("GET","PUT","DELETE") or not isinstance(path,str) or not HTTP_PATH.fullmatch(path)
                 or not isinstance(identity,str) or identity not in self.policy["identities"]
-                or method == "GET" and "body" in request):
+                or method in ("GET", "DELETE") and "body" in request):
             raise ValueError("test request is outside the enrolled disposable policy")
         scope = self.policy["identities"][identity]
         if not any(method == route["method"] and re.fullmatch(route["path"],path) for route in scope["routes"]):
@@ -395,6 +395,13 @@ class FixtureBroker:
         else:
             fields, receipts = actions[request["action"]]()
         return {"fields":fields,"receipts":receipts}
+
+
+def guest_result(result):
+    for key, error in (("retry_read", RetryableRead), ("uncertain_write", UncertainWrite), ("pending", TimeoutError)):
+        if key in result:
+            raise error(result[key])
+    return result["result"]
 
 
 def use_utility(registry, utilities, binding, ident, request, completed):

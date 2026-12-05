@@ -1550,11 +1550,7 @@ class BatchTargets:
                     if request["operation"] == "request" and request["method"] == "GET":
                         raise acceptance_program.RetryableRead("The batch guest did not answer the read.") from error
                     raise
-                for key, error in (("retry_read",acceptance_program.RetryableRead),
-                                   ("uncertain_write",acceptance_program.UncertainWrite), ("pending",TimeoutError)):
-                    if key in result:
-                        raise error(result[key])
-                return result["result"]
+                return acceptance_program.guest_result(result)
         else:
             broker = acceptance_program.FixtureBroker(api, policy, binding, ledger, write_once,
                                           restart_unit=restart_unit,
@@ -1571,8 +1567,9 @@ class BatchTargets:
                 tool_binding = {**binding, "tool":entry["implementation"], "call":ident,
                                 "arguments":request["arguments"]}
                 def tool_operation(operation_id, operation):
-                    return api.rpc("batch-tool-step", tool_binding, entry["disposable"]["requirements"],
-                                   operation_id, operation)
+                    result = api.rpc("batch-tool-step", tool_binding, entry["disposable"]["requirements"],
+                                     operation_id, operation)
+                    return acceptance_program.guest_result(result)
                 return disposable_tools.execute(self.git.repository, self.core, utilities, binding, ident, request,
                     run=acceptance_program.run, execute_operation=tool_operation, retain=write_once,
                     directory=ledger/ident)

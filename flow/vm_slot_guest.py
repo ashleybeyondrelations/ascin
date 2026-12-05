@@ -160,7 +160,7 @@ def dispatch(host, operation, args):
         return SlotRuntime(host,host.name).stage(Path(config["repository"]),commit)
     if operation == "batch-tool-step":
         from disposable_tools import Broker
-        from acceptance_program import FixtureBroker
+        from acceptance_program import FixtureBroker, RetryableRead, UncertainWrite
         from native_batch import write_once
         binding, requirements, ident, request = args
         if (binding["hub"] != api.call("GET", "/hub")["hub"]
@@ -172,7 +172,14 @@ def dispatch(host, operation, args):
             restarter = FixtureBroker(api,{"restart":True},binding,host,write_once,
                                       restart_unit=unit,restart_service=service)
             return restarter.restart(operation_id)
-        return Broker(api,host,binding,requirements,restart).execute(ident,request)
+        try:
+            return {"result":Broker(api,host,binding,requirements,restart).execute(ident,request)}
+        except RetryableRead as error:
+            return {"retry_read":str(error)}
+        except UncertainWrite as error:
+            return {"uncertain_write":str(error)}
+        except TimeoutError as error:
+            return {"pending":str(error)}
     if operation in ("batch-program-ready","batch-program-step"):
         from acceptance_program import FixtureBroker, RetryableRead, UncertainWrite, check_fixture_readiness
         from native_batch import write_once
