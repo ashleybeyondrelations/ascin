@@ -45,7 +45,7 @@ pub struct Receipt {
     pub deployment_failure: Option<serde_json::Value>,
 }
 
-const MIGRATIONS: [(&str, &str); 47] = [
+const MIGRATIONS: [(&str, &str); 48] = [
     ("maintenance.v1", include_str!("maintenance.sql")),
     ("git-sources.v2", include_str!("git_sources.sql")),
     ("authoring.v3", include_str!("authoring.sql")),
@@ -114,6 +114,7 @@ const MIGRATIONS: [(&str, &str); 47] = [
     ("case-records.v45", include_str!("case_records.sql")),
     ("source-sections.v46", include_str!("source_sections.sql")),
     ("batch-case-records.v47", include_str!("batch_case_records.sql")),
+    ("bounded-flow-status.v48", include_str!("bounded_status.sql")),
 ];
 
 pub fn migration_names(from: usize, to: usize) -> Vec<&'static str> {
@@ -254,6 +255,11 @@ pub enum Admission {
     Draining,
     Forbidden,
     Conflict,
+    Retired,
+}
+
+pub(crate) fn retired(db: &Connection, id: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM retired_call_identities WHERE id=?)", [id], |r| r.get(0))
 }
 
 #[cfg(test)]
@@ -287,6 +293,12 @@ pub fn admit_as(
     job: Option<&str>,
     input: &serde_json::Value,
 ) -> Result<Admission> {
+    if retired(db, id)? {
+        let caller: Option<String> = db.query_row("SELECT caller FROM retired_call_identities WHERE id=?", [id], |r| r.get(0))?;
+        return Ok(if matches!(actor, crate::participants::Actor::Operator) || caller.as_deref() == Some(actor.label().as_str()) {
+            Admission::Retired
+        } else { Admission::Forbidden });
+    }
     if matches!(tool, "case.route.v1" | crate::case_records::ASSIGNMENT_CONTEXT)
         && !actor.action(db, job.unwrap_or(""), tool, input)?
     {
@@ -371,6 +383,7 @@ fn admit_in(
     input: &serde_json::Value,
     parent: Option<&str>,
 ) -> Result<Admission> {
+    if retired(db, id)? { return Ok(Admission::Retired); }
     if let Some(found) = receipt(db, id)? {
         let saved = found.job.as_ref().map(|j| j.id.as_str());
         let same_job = saved == job || (job.is_none() && saved == Some("legacy:queued"));
@@ -383,6 +396,11 @@ fn admit_in(
                 Admission::Conflict
             },
         );
+    }
+    if let Some(job) = job {
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM retired_job_identities WHERE id=?)", [job], |row| row.get::<_, bool>(0))? {
+            return Ok(Admission::Retired);
+        }
     }
     if parent.is_none() && crate::rollout::paused(db)? {
         return Ok(Admission::Draining);
@@ -530,7 +548,18 @@ pub struct Work {
     pub input: serde_json::Value,
 }
 
+#[cfg(test)]
 pub fn claim(db: &mut Connection, revisable: bool) -> Result<Option<Work>> {
+    claim_inner(db, revisable, None)
+}
+
+pub(crate) fn claim_with_storage(db: &mut Connection, revisable: bool, state: &std::path::Path,
+                                settings: &crate::runtime_settings::StorageSettings) -> Result<Option<Work>> {
+    claim_inner(db, revisable, Some((state, settings)))
+}
+
+fn claim_inner(db: &mut Connection, revisable: bool,
+               storage: Option<(&std::path::Path, &crate::runtime_settings::StorageSettings)>) -> Result<Option<Work>> {
     let tx = db.transaction()?;
     crate::lifetime::expire(&tx)?;
     // Settle invalid work so it cannot block other jobs on the queue.
@@ -541,38 +570,51 @@ pub fn claim(db: &mut Connection, revisable: bool) -> Result<Option<Work>> {
         [],
     )?;
     crate::tool_sets::recover_waiting(&tx)?;
-    let entry: Option<(String, String, String, Option<String>,String)> = tx
-        .query_row(
-            "SELECT c.id,t.definition,s.path,COALESCE(r.commit_id,s.commit_id),c.input FROM calls c JOIN tools t ON t.id=c.tool
-         LEFT JOIN tool_revisions r ON r.id=c.tool_revision JOIN call_sources s ON s.id=c.id
-         WHERE c.state='queued' AND c.tool<>'release.activate.v1' AND (c.tool_revision IS NOT NULL)=?2
-           AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id)
-           AND (?1=0 OR EXISTS (
-             SELECT 1 FROM assignment_calls ac JOIN calls parent ON parent.id=ac.assignment
-             WHERE ac.invocation=c.id AND parent.state='running'))
-         ORDER BY c.rowid LIMIT 1",
-            [crate::rollout::paused(&tx)?,revisable],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
-        )
-        .optional()?;
-    let claimed = if let Some((id, raw, path, commit, input)) = entry {
-        let tool = serde_json::from_str(&raw)?;
-        tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
-        let participant: bool = tx.query_row(
-            "SELECT j.owner IS NOT NULL FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?",
-            [&id],
-            |r| r.get(0),
-        )?;
-        Some(Work {
-            participant,
-            id,
-            tool,
-            source: path.into(),
-            input: serde_json::from_str(&input)?,
-            commit,
-        })
-    } else {
-        None
+    let claimed = loop {
+        let entry: Option<(String, String, String, Option<String>,String)> = tx
+            .query_row(
+                "SELECT c.id,t.definition,s.path,COALESCE(r.commit_id,s.commit_id),c.input FROM calls c JOIN tools t ON t.id=c.tool
+             LEFT JOIN tool_revisions r ON r.id=c.tool_revision JOIN call_sources s ON s.id=c.id
+             WHERE c.state='queued' AND c.tool<>'release.activate.v1' AND (c.tool_revision IS NOT NULL)=?2
+               AND (c.detail IS NULL OR c.detail NOT LIKE 'storage admission held:%')
+               AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id)
+               AND (?1=0 OR EXISTS (
+                 SELECT 1 FROM assignment_calls ac JOIN calls parent ON parent.id=ac.assignment
+                 WHERE ac.invocation=c.id AND parent.state='running'))
+             ORDER BY c.rowid LIMIT 1",
+                [crate::rollout::paused(&tx)?,revisable],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((id, raw, path, commit, input)) = entry {
+            let tool: Tool = serde_json::from_str(&raw)?;
+            if let Some((state, settings)) = storage {
+                if crate::storage::costly(&tool.id) || tool.output_binary.is_some() || tool.program == "cargo" {
+                    if let Err(error) = crate::storage::admit(&tx, state, settings, settings.admission_bytes, None) {
+                        let detail = error.to_string();
+                        let detail = if detail.starts_with("storage admission held:") { detail } else { format!("storage admission held: {detail}") };
+                        tx.execute("UPDATE calls SET detail=?1 WHERE id=?2", params![detail,id])?;
+                        continue;
+                    }
+                }
+            }
+            tx.execute("UPDATE calls SET state='running' WHERE id=?", [&id])?;
+            let participant: bool = tx.query_row(
+                "SELECT j.owner IS NOT NULL FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            break Some(Work {
+                participant,
+                id,
+                tool,
+                source: path.into(),
+                input: serde_json::from_str(&input)?,
+                commit,
+            });
+        } else {
+            break None;
+        }
     };
     tx.commit()?;
     Ok(claimed)
@@ -774,6 +816,39 @@ mod tests {
         assert!(claim(&mut db, false)?.is_none());
         db.execute("DELETE FROM rollout_gate", [])?;
         assert_eq!(claim(&mut db, false)?.unwrap().id, "accepted");
+        Ok(())
+    }
+
+    #[test]
+    fn storage_admission_holds_before_start_and_keeps_retry_and_cancel_contracts() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ascin-admission-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        std::fs::create_dir(&root)?;
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db, "checkout")?;
+        db.execute("UPDATE receiver_bindings SET source_set='ascin.build-sources.v1' WHERE job_type='ascin.maintenance.v1'", [])?;
+        assert!(matches!(open(&mut db,"job",&maintenance())?,Opening::Open(_)));
+        admit(&db,"blocked",CHECK,Some("job"),&Null)?;
+        let mut settings = crate::runtime_settings::StorageSettings::default();
+        settings.admission_bytes = 1;
+        settings.free_space_reserve_bytes = u64::MAX-1;
+        assert!(claim_with_storage(&mut db,false,&root,&settings)?.is_none());
+        let receipt=receipt(&db,"blocked")?.ok_or("missing held receipt")?;
+        assert_eq!(receipt.state,"queued");
+        assert!(receipt.detail.unwrap().starts_with("storage admission held:"));
+        assert_eq!(db.query_row("SELECT started_ms FROM call_lifetimes WHERE invocation='blocked'",[],|r|r.get::<_,Option<i64>>(0))?,None);
+        assert!(matches!(admit(&db,"blocked",CHECK,Some("job"),&Null)?,Admission::Accepted(_)));
+        crate::storage::resume_held(&db,&root,&settings)?;
+        assert!(claim_with_storage(&mut db,false,&root,&settings)?.is_none());
+        settings.free_space_reserve_bytes = 0;
+        crate::storage::resume_held(&db,&root,&settings)?;
+        assert_eq!(claim_with_storage(&mut db,false,&root,&settings)?.unwrap().id,"blocked");
+        admit(&db,"cancellable",CHECK,Some("job"),&Null)?;
+        settings.free_space_reserve_bytes = u64::MAX-2;
+        assert!(claim_with_storage(&mut db,false,&root,&settings)?.is_none());
+        crate::lifetime::cancel(&db,"cancellable",false)?;
+        assert_eq!(super::receipt(&db,"cancellable")?.unwrap().state,"cancelled");
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

@@ -1,0 +1,290 @@
+"""Signed, restart-safe installation of compact Core and Flow databases.
+
+The user service may run automatic lifecycle maintenance only at an idle boundary.
+An explicit --apply runs the same fenced path. Source databases are renamed for
+rollback until authenticated health succeeds, then obsolete copies are released.
+"""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from urllib.request import Request, urlopen
+
+from host_journal import durable_json, maintenance_lock, read_json
+import runtime_data as data
+
+
+def service(action, name):
+    return subprocess.run(["systemctl", "--user", action, name], capture_output=True,
+                          text=True, timeout=45, check=action != "is-active").returncode == 0
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def connect(path):
+    return closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True))
+
+
+def idle(core):
+    with connect(core) as db:
+        return not db.execute("""SELECT 1 FROM calls WHERE state NOT IN
+            ('succeeded','failed','cancelled','expired') LIMIT 1""").fetchone()
+
+
+def release_resources(core, flow, state, settings, preview=False):
+    """Release exact owned paths and orphans under a fresh consumer barrier."""
+    from data_lifecycle import analyze
+    from storage_cleanup import cleanup, discover_resources, bounded_rollback
+    state = Path(state).resolve()
+    host = state.parent.parent
+
+    def discover():
+        protected = {"version": 1, "consumers": []}
+        manifest = state / "storage-consumers.json"
+        if manifest.exists():
+            protected = read_json(manifest)
+            data.require(protected.get("version") == 1 and isinstance(protected.get("consumers"), list),
+                         "invalid storage consumer manifest")
+        journal_path = host / "journal.json"
+        if journal_path.exists() and state.parent.name == "datasets":
+            for selection in bounded_rollback(read_json(journal_path), settings,
+                                              journal_mtime=journal_path.stat().st_mtime):
+                digest = selection.get("artifact_sha256")
+                if digest:
+                    protected["consumers"].append({"consumer": "installation:" + str(selection.get("generation")),
+                        "reason": "current, pending or bounded rollback release",
+                        "release_event": "host selection or rollback window expires",
+                        "artifact_sha256s": [digest]})
+        with data.readonly(core) as db:
+            with data.readonly(flow) if flow else closing(sqlite3.connect(":memory:")) as flow_db:
+                analysis = analyze(db, flow_db)
+                # Reviewed source/package holds survive while redundant worker
+                # scratch can leave at an individual test checkpoint.
+                for row in analysis["jobs"]:
+                    row["holds"] = [hold for hold in row["holds"] if hold["reason"] in (
+                        "invocation is unsettled", "provider turn needs reconciliation", "continuation is pending")]
+                return discover_resources(db, state, analysis, protected=protected)
+
+    discovered = discover()
+    if not discovered["candidates"] or not discovered["roots"]:
+        return {"resources": [], "files": 0, "logical_bytes": 0, "returned_bytes": 0, "holds": []}
+
+    def recheck(candidate):
+        return any(row["path"] == candidate["path"] and row["consumer"] == candidate["consumer"]
+                   for row in discover()["candidates"])
+    return cleanup(discovered["candidates"], discovered["protected"], settings,
+                   roots=discovered["roots"], preview=preview, fenced=not preview, recheck=recheck)
+
+
+def health(host, selected):
+    config = read_json(host / "host.json")
+    token = (host / "service.token").read_text().strip()
+    deadline = time.monotonic() + 25
+    while True:
+        try:
+            request = Request(f'http://127.0.0.1:{config["port"]}/hub',
+                              headers={"Authorization": "Bearer " + token})
+            with urlopen(request, timeout=3) as response:
+                result = json.load(response)
+            data.require(result["hub"] == config["hub_id"] and
+                         result["generation"] == selected["generation"] and
+                         result["release"] == selected["release_id"], "compact runtime identity differs")
+            intent = read_json(host / "data-maintenance.json")
+            validation = intent["phase"] == "installed"
+            data.require(result.get("validation_only") is validation,
+                         "Core did not confirm the required read-only validation fence")
+            # These authorized reads exercise configuration/role lookup while
+            # the validation instance has no schedulers or writable connection.
+            for route in ("/tools", "/registry", "/grants"):
+                time.sleep(1)
+                check = Request(f'http://127.0.0.1:{config["port"]}' + route,
+                                headers={"Authorization": "Bearer " + token})
+                with urlopen(check, timeout=3) as response:
+                    json.load(response)
+            return result
+        except (OSError, ValueError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
+
+
+def restore(intent):
+    # Missing backup means the corresponding rename had not happened yet.
+    for entry in reversed(intent["files"]):
+        source, backup = Path(entry["path"]), Path(entry["backup"])
+        if backup.exists():
+            for suffix in ("-wal", "-shm"):
+                Path(str(source) + suffix).unlink(missing_ok=True)
+            os.replace(backup, source)
+            sync_directory(source.parent)
+
+
+def recover(host, control=service):
+    path = host / "data-maintenance.json"
+    if not path.exists():
+        return
+    intent = read_json(path)
+    if intent["phase"] in ("complete", "restored"):
+        return
+    for unit in intent["units"]:
+        control("stop", unit)
+    if intent["phase"] != "verified":
+        restore(intent)
+        intent["phase"] = "restored"
+    else:
+        for entry in intent["files"]:
+            Path(entry["backup"]).unlink(missing_ok=True)
+        intent["phase"] = "complete"
+    durable_json(path, intent)
+    for unit in reversed(intent["running"]):
+        control("start", unit)
+
+
+def maintain(host, source, writers=(), mode="lifecycle", automatic=False, control=service,
+             check_health=health):
+    host, source = Path(host).resolve(), Path(source).resolve()
+    config = read_json(host / "host.json")
+    units = list(dict.fromkeys([*writers, config["unit"]]))
+    data.require(all(unit.endswith(".service") and not unit.startswith("-") for unit in units), "invalid writer unit")
+    with maintenance_lock(host / "maintenance.lock"):
+        recover(host, control)
+        journal = read_json(host / "journal.json")
+        data.require(journal["pending"] is None, "finish the pending host transaction first")
+        selected = journal["selected"]
+        core = host / "datasets" / selected["dataset_id"] / "coordination.sqlite"
+        flow = host / "flow" / "flow.sqlite"
+        flow = flow if flow.exists() else None
+        settings_path = host / "runtime-settings.json"
+        settings = read_json(settings_path).get("storage", {}) if settings_path.exists() else {}
+        if automatic and (not settings.get("cleanup_enabled", True) or not idle(core)):
+            return {"state": "held", "reason": "cleanup disabled or work is unsettled"}
+        if automatic:
+            anticipated = data.preview(core, flow, mode=mode, source=source)
+            resource_preview = release_resources(core, flow, core.parent, settings, preview=True)
+            if not anticipated["work_changes"] and resource_preview.get("files", 0) == 0:
+                return {"state": "idle", "reason": "no expired lifecycle data or released resources"}
+        running = [unit for unit in units if control("is-active", unit)]
+        intent_path = host / "data-maintenance.json"
+        intent = {"version": 1, "phase": "fencing", "units": units, "running": running, "files": []}
+        durable_json(intent_path, intent)
+        candidate = host / "retirement-candidate"
+        try:
+            for unit in units:
+                control("stop", unit)
+            data.require(idle(core), "unsettled effects or workers prevent maintenance")
+            # Shutdown may checkpoint WAL. Preview is bound after every writer is fenced.
+            for path in (core, flow):
+                if path:
+                    with sqlite3.connect(path) as db:
+                        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            resources = release_resources(core, flow, core.parent, settings)
+            if candidate.exists():
+                shutil.rmtree(candidate)
+            preview = data.preview(core, flow, mode=mode, source=source)
+            data.require(not preview["holds"], "retirement is held by active consumers")
+            if automatic and not preview["work_changes"]:
+                intent.update(phase="complete", resource_cleanup=resources)
+                durable_json(intent_path, intent)
+                for unit in reversed(running):
+                    control("start", unit)
+                return {"state": "complete", "resource_cleanup": resources, "database_changes": False}
+            built = data.build(core, flow, candidate, expected_preview=preview["preview_sha256"], mode=mode, source=source)
+            data.validate(candidate)
+            approval = {"version": 1, "action": "retire-runtime-data", "host_id": config["host_id"],
+                        "hub_id": config["hub_id"], "selected": selected,
+                        "preview_sha256": preview["preview_sha256"], "candidate_sha256": built["candidate_sha256"]}
+            approval_path = candidate / "approval.json"
+            durable_json(approval_path, approval)
+            signature = candidate / "approval.sig"
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", host / "keys/approval.pem",
+                            "-in", approval_path, "-out", signature], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", host / "approval.pub",
+                            "-in", approval_path, "-sigfile", signature], check=True, capture_output=True)
+            data.require(read_json(host / "journal.json") == journal, "host selection changed")
+            fresh = data.preview(core, flow, mode=mode, source=source)
+            data.require(fresh["preview_sha256"] == preview["preview_sha256"], "consumer holds changed")
+            for label, original in (("core", core), ("flow", flow)):
+                if original:
+                    backup = original.with_name(original.name + ".retirement-backup")
+                    data.require(not backup.exists(), "unreconciled compact backup")
+                    intent["files"].append({"path": str(original), "backup": str(backup),
+                        "candidate": str(candidate / built["candidates"][label]["name"])})
+            intent.update(phase="prepared", approval=approval, signature=signature.read_bytes().hex())
+            durable_json(intent_path, intent)
+            for entry in intent["files"]:
+                original = Path(entry["path"])
+                for suffix in ("-wal", "-shm"):
+                    Path(str(original) + suffix).unlink(missing_ok=True)
+                os.replace(original, entry["backup"])
+                os.replace(entry["candidate"], original)
+                sync_directory(original.parent)
+            intent["phase"] = "installed"
+            durable_json(intent_path, intent)
+            released_resources = release_resources(core, flow, core.parent, settings)
+            control("start", config["unit"])
+            check_health(host, selected)
+            # A validation instance admits no writes and runs no workers. Stop
+            # it before committing the boundary after which rollback would lose
+            # newly admitted work. Recovery of verified always keeps the compact
+            # dataset, including when normal startup's acknowledgement is lost.
+            control("stop", config["unit"])
+            intent["phase"] = "verified"
+            durable_json(intent_path, intent)
+            if config["unit"] in running:
+                control("start", config["unit"])
+                check_health(host, selected)
+            released = sum(Path(entry["backup"]).stat().st_size for entry in intent["files"])
+            for entry in intent["files"]:
+                Path(entry["backup"]).unlink()
+                sync_directory(Path(entry["backup"]).parent)
+            intent.update(phase="complete", released_file_bytes=released,
+                          candidate_bytes=sum(value["bytes"] for value in built["candidates"].values()))
+            durable_json(intent_path, intent)
+            for unit in reversed(running):
+                if unit != config["unit"]:
+                    control("start", unit)
+            shutil.rmtree(candidate)
+            return {"state": "complete", "removed_file_bytes": released - intent["candidate_bytes"],
+                    "available_bytes": shutil.disk_usage(host).free, "preview_sha256": preview["preview_sha256"],
+                    "resource_cleanup": [resources, released_resources]}
+        except BaseException:
+            # Recover from partial coordinated replacement before any writer resumes.
+            recover(host, control)
+            raise
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("host", type=Path)
+    cli.add_argument("--source", required=True, type=Path)
+    cli.add_argument("--writer", action="append", default=[])
+    cli.add_argument("--mode", choices=("status", "lifecycle", "runtime"), default="lifecycle")
+    cli.add_argument("--apply", action="store_true")
+    cli.add_argument("--automatic", action="store_true")
+    args = cli.parse_args()
+    os.umask(0o077)
+    if not (args.apply or args.automatic):
+        host = args.host.resolve()
+        selected = read_json(host / "journal.json")["selected"]
+        result = data.preview(host / "datasets" / selected["dataset_id"] / "coordination.sqlite",
+                              host / "flow/flow.sqlite", mode=args.mode, source=args.source)
+    else:
+        result = maintain(args.host, args.source, args.writer, args.mode, args.automatic)
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

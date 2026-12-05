@@ -1,5 +1,8 @@
 # Ascin to-do list
 
+**Current maintenance priority (December 5).** The owner authorized implementing and rolling out [runtime recovery and retirement R01–R06](docs/ARCHITECTURE-ACTION-BRIEFS.md#runtime-recovery-and-retirement-current-maintenance-priority). The source includes bounded status, inactive database trimming, signed recovery and maintenance, lifecycle cleanup and central storage budgets. Follow the host maintenance receipts for measured reclamation and the rollout checkpoint for installed status. Source and a minimal private configuration kit are the recovery target.
+
+
 ## Phase work
 
 - [ ] **Phase 3 next milestone.** Complete the first managed batch rollout. [Phase 3 delivery order](IMPLEMENTATION-BRIEFS.md#delivery-order) · [Batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md)
@@ -9,9 +12,9 @@
 
 ## December 4 review action queue
 
-**Current integration, December 5.** Retained composition `a50bd3e` (B02, worker archival and H05) is integrated locally with B14 owner test-scope decisions and optional remembered SourceSet policy. The actual frozen three-member batch resumes to independent planning on a fenced database copy with only the excluded criterion removed; live scope/evidence has not been changed. Focused owner/provenance/replay/restart/policy tests pass. Full signed qualification and rollout are pending. Source retention and replay evidence: `.ascin/retained/implementation/b02-sidebar-h05-20261205/`.
+**Current integration, December 5.** Composition `a50bd3e` (B02, worker archival and H05) and B14 are on pushed main. The owner subsequently authorized discarding obsolete case history. Their original three source jobs and revision-20 batch job were canceled during storage maintenance after integration. The unsupported publication-fault assertion remains unproven. R01–R06 are being qualified for the replacement rollout.
 
-- [ ] **TOP PRIORITY — B14: owner-signed responsibility for an unsupported test.** Let the authenticated owner accept a narrowly bound test-scope exception on the exact frozen batch/candidate; carry it through remaining gates as owner-assumed, never test-passed. Retain the original test and follow-up, preserve all other checks, and reconcile the missing-tool dependency. Explicit owner “remember” stores a versioned standing exception in the shared project SourceSet for all authorized Mediators; otherwise the exception file is unchanged. [Brief](docs/ARCHITECTURE-ACTION-BRIEFS.md#b14--apply-owner-signed-responsibility-for-a-specific-unsupported-test). Explicitly includes continuing the existing revision-20 batch from its utility-child owner gate using the saved decision and retained composition, without removing B02 or creating a successor. Ahead of other unsubmitted improvements. Drafted December 5; not submitted.
+- [x] **B14 source implementation.** Owner-signed narrow test exceptions and opt-in remembered policy are merged in main. The old batch was retired during authorized storage cleanup. A future managed run still needs live proof of the unsupported publication-fault behavior.
 
 - [ ] **Deferred B02 installed proof: `uncertain-publication-stays-open`.** Owner requested excluding this test and its missing disposable publication-fixture provider from batch `approved-batch-68f73aae4f5fff47a4067cf32cad8a04a661`. The criterion remains unproven; retain the utility child, source and receipts for later provider work and independent installed validation. Owner decision submitted to the utility child's Mediator gate; application to the frozen parent batch is pending supported scope handling. Evidence: `.ascin/retained/batch-runs/b02-sidebar-h05-r20/owner-test-deferral.json`.
 

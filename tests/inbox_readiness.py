@@ -281,6 +281,7 @@ class InboxReadiness(unittest.TestCase):
                 owner = Client(api.url,token)
                 owner.call("PUT","/jobs/status-fixture",{"receiver":"flow","job_type":"ascin.monitor.v1"})
                 api("/grants/only-status",{"recipient":"disposable-callback-owner","job":"status-fixture","tool":"flow.status.v1"})
+                api("/grants/only-compact-status",{"recipient":"disposable-callback-owner","job":"status-fixture","tool":"flow.status.compact.v1"})
                 selected = owner.call("GET","/hub")
                 request = {"batch":"batch-one","issue":"member-one","combined_recipe":{}, "hub":selected["hub"],
                     "target":{key:selected[key] for key in ("generation","release")},"step":"status", "operation":"flow-stage",
@@ -293,6 +294,14 @@ class InboxReadiness(unittest.TestCase):
                 policy = {"hub":selected["hub"],"fixture":{"configuration":str(config)}}
                 check_fixture_readiness(policy,[{"operation":"fixture","action":"flow-stage","stage":"Acceptor"}])
                 receiver = Client(api.url+"/receivers/flow",(root/"keys/flow-receiver").read_text().strip())
+                # A previously started fixture is published by its enrolled receiver;
+                # this reader still has no start grant or retained local start state.
+                api("/invocations/"+issue,{"job":"status-fixture","tool":"flow.start.v1","input":{"request":"Existing fixture"}})
+                work = receiver.call("POST","/claim")
+                receiver.call("PUT","/outcomes/"+work["id"],{"attempt":work["attempt"],"outcome":{"issue":issue}})
+                summary = {"schema":"flow.status.compact.v1","id":issue,"state":"eligible","steps":[{
+                    "stage":"Acceptor","receipt":{"report_id":"report-accepted","report":{"outcome":"passed"}}}]}
+                receiver.call("PUT","/status/"+issue,{"job":"status-fixture","summary":summary})
                 errors = []
                 def answer():
                     try:
@@ -300,9 +309,8 @@ class InboxReadiness(unittest.TestCase):
                         while time.monotonic() < deadline:
                             work = receiver.call("POST","/claim")
                             if work:
-                                receiver.call("PUT","/outcomes/"+work["id"],{"attempt":work["attempt"],"outcome":{
-                                    "id":issue,"state":"eligible","steps":[{"stage":"Acceptor","receipt":{
-                                        "report_id":"report-accepted","report":{"outcome":"passed"}}}]}})
+                                receiver.call("PUT","/outcomes/"+work["id"],{"attempt":work["attempt"],
+                                    "outcome":{**summary,"observation_revision":digest(summary)}})
                                 return
                             time.sleep(.02)
                         raise AssertionError("status receiver did not receive scoped request")

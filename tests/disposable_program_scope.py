@@ -46,13 +46,13 @@ class DisposablePrograms(unittest.TestCase):
             broker = FixtureBroker(Mock(url=policy["core"]), {"hub":"disposable", "fixture":{
                 "configuration":str(root/"fixture.json"), "actions":["flow-stage"]}},
                 self.binding, root, None)
-            def receipt(_actor, ident, job, tool, inputs):
-                return {"id":ident,"result":{"id":self.issue,"state":"waiting","steps":[{
-                    "stage":"Scoper","receipt":{"report_id":"report-one","report":{"outcome":"scoped"}}}]}}
-            with patch("scenario_flow.Client",return_value=actor), patch("scenario_flow.operation_receipt",side_effect=receipt), patch("time.time",return_value=100):
+            observation = ({"id":self.issue,"state":"waiting","steps":[{
+                "stage":"Scoper","receipt":{"report_id":"report-one","report":{"outcome":"scoped"}}}]},
+                "scenario-status-unchanged")
+            with patch("scenario_flow.Client",return_value=actor), patch("scenario_flow.observe_status",return_value=observation):
                 results = [broker.execute("request-"+step, {"id":step,"operation":"fixture", "action":"flow-stage",
                     "arguments":{"stage":"Scoper","outcome":"scoped"}}) for step in ("first","second","first")]
-            self.assertNotEqual(results[0]["receipts"][0], results[1]["receipts"][0])
+            self.assertEqual(results[0]["receipts"][0], results[1]["receipts"][0])
             self.assertEqual(results[0],results[2])
 
     def test_named_routes_cover_retained_programs(self):

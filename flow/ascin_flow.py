@@ -26,6 +26,9 @@ import notice_delivery
 
 
 SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
+COMPACT_STATUS_TOOL = "flow.status.compact.v1"
+COMPACT_STATUS_STEPS = 16
+COMPACT_STATUS_BYTES = 16 * 1024 - 128
 MIGRATION_MEDIATOR = {
     "role":"batch-migration-mediator.flow.v1", "worker":"flow-batch-migration-mediator",
     "profile":"astra-6.2-medium.v1",
@@ -115,6 +118,8 @@ def open_store(path):
             issue TEXT NOT NULL, position INTEGER NOT NULL, pins TEXT NOT NULL,
             manifest TEXT, PRIMARY KEY(issue,position));
         CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS retired_replies(id TEXT PRIMARY KEY,attempt TEXT NOT NULL,
+            outcome_sha256 TEXT NOT NULL,retired_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS published_eligibility(
             issue TEXT PRIMARY KEY REFERENCES issues(id));
         CREATE TABLE IF NOT EXISTS case_decisions(
@@ -484,6 +489,69 @@ class Flow:
         status["owner_notice_deliveries"] = notice_delivery.describe(self.db, issue["id"])
         return status
 
+    def compact_status(self, issue):
+        """Bounded observations point to receipts; full history remains an explicit v1 read."""
+        rows = list(self.db.execute(
+            "SELECT position,stage,result FROM steps WHERE issue=? ORDER BY position DESC LIMIT ?",
+            (issue["id"], COMPACT_STATUS_STEPS)))
+        steps = []
+        for row in reversed(rows):
+            source = json.loads(row["result"]) if row["result"] else None
+            receipt = None
+            if source:
+                receipt = {key:source[key] for key in ("id", "report_id", "parent", "state") if key in source}
+                if source.get("report"):
+                    receipt["report"] = {"outcome":source["report"].get("outcome")}
+                if source.get("scope_gate"):
+                    receipt["scope_gate"] = True
+            steps.append({"position":row["position"], "stage":row["stage"], "receipt":receipt})
+        count = self.db.execute("SELECT count(*) FROM steps WHERE issue=?", (issue["id"],)).fetchone()[0]
+        decisions = [{"parent":row["parent"], "decision_sha256":digest(row["decision"])} for row in
+                     self.db.execute("SELECT parent,decision FROM case_decisions WHERE issue=? "
+                                     "ORDER BY position DESC,parent LIMIT 16", (issue["id"],))]
+        status = {key:issue[key] for key in ("id", "digest", "stage", "state", "position")}
+        status.update(schema=COMPACT_STATUS_TOOL, detail=issue["detail"][:512], steps=steps,
+                      step_count=count, steps_truncated=count > len(steps),
+                      case_sources={"owner_decisions":decisions},
+                      detail_tool="flow.status.v1")
+        if issue["state"] == "eligible" and self.eligibility_published(issue["id"]):
+            batches = self.delivery.call("GET", "/production-eligibility/"+issue["id"])
+            if isinstance(batches, dict):
+                waiting = batches.get("waiting")
+                if waiting:
+                    placement = waiting.get("placement") or {}
+                    status["production_waiting"] = {"placement":{
+                        key:placement[key] for key in ("job", "batch", "revision") if key in placement}}
+                batches = batches["batches"]
+            status["production_batches"] = [
+                {key:batch[key] for key in ("id", "batch_job", "stage", "revision") if key in batch}
+                for batch in batches[-4:]]
+            if batches and batches[-1]["stage"] == "accepted":
+                status.update(stage="AcceptProduction", state="accepted")
+        if len(encode(status).encode()) > COMPACT_STATUS_BYTES:
+            raise ValueError("compact status exceeds its bounded contract")
+        return status
+
+    def publish_compact_status(self):
+        """Only changed summaries replace the current row; unchanged waits write nothing."""
+        now = time.monotonic()
+        if now < getattr(self, "_compact_status_at", 0):
+            return
+        self._compact_status_at = now + 1
+        published = getattr(self, "_compact_published", {})
+        for issue in self.db.execute("SELECT * FROM issues ORDER BY rowid").fetchall():
+            if issue["id"] in published and issue["state"] not in ("running", "waiting", "eligible"):
+                # Publish a final transition once, then stop observing settled cases.
+                prior_state, _ = published[issue["id"]]
+                if prior_state == issue["state"]:
+                    continue
+            summary = self.compact_status(issue)
+            revision = digest(summary)
+            if published.get(issue["id"], (None,None))[1] != revision:
+                self.receiver.call("PUT", "/status/"+issue["id"], {"job":issue["job"], "summary":summary})
+                published[issue["id"]] = (issue["state"], revision)
+        self._compact_published = published
+
     def start_issue(self, work):
         ident = work["id"]
         text = work["input"]["request"]
@@ -849,9 +917,17 @@ class Flow:
             else:
                 if work["tool"] == "flow.start.v1":
                     outcome = self.start_issue(work)
-                elif work["tool"] == "flow.status.v1":
+                elif work["tool"] in ("flow.status.v1", COMPACT_STATUS_TOOL):
                     issue = self.db.execute("SELECT * FROM issues WHERE id=? AND job=?",(work["input"]["issue"],work["job"])).fetchone()
-                    outcome = self.describe(issue) if issue else self.batch_status(work)
+                    if work["tool"] == COMPACT_STATUS_TOOL and issue:
+                        outcome = self.compact_status(issue)
+                        revision = digest(outcome)
+                        if work["input"].get("revision") not in (None, revision):
+                            outcome = {"error":"compact status revision changed"}
+                        else:
+                            outcome["observation_revision"] = revision
+                    else:
+                        outcome = self.describe(issue) if issue else self.batch_status(work)
                     if outcome is None:
                         outcome = {"error":"issue outside caller job"}
                 elif work["tool"] == "monitor.health.v1":
@@ -859,7 +935,13 @@ class Flow:
                 else:
                     outcome = {"error":"operation outside enrolled Flow contract"}
                 self.db.execute("INSERT INTO replies VALUES(?,?,?)",(work["id"],work["attempt"],encode(outcome)))
-        self.receiver.call("PUT","/outcomes/"+work["id"],{"attempt":work["attempt"],"outcome":outcome})
+        report = {"attempt":work["attempt"], "outcome":outcome}
+        retired = self.db.execute("SELECT * FROM retired_replies WHERE id=?", (work["id"],)).fetchone()
+        if retired:
+            if retired["attempt"] != work["attempt"] or not outcome.get("retired") or outcome.get("invocation") != work["id"]:
+                raise ValueError("retired observation identity conflicts with the saved reply")
+            report["retired_outcome_sha256"] = retired["outcome_sha256"]
+        self.receiver.call("PUT","/outcomes/"+work["id"],report)
 
     def health(self):
         for binding in self.receiver.call("GET","/connectors"):
@@ -2847,6 +2929,7 @@ def main():
                     health_at=time.monotonic()+25
                 flow.receive()
                 flow.tick()
+                flow.publish_compact_status()
             except (URLError, TimeoutError, ConnectionError) as e:
                 if args.once: raise
                 print(f"Core communication: {e}",file=sys.stderr,flush=True)

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from urllib.error import HTTPError
 
 import installed_checks as installed
 
@@ -173,9 +174,17 @@ def main():
     for _ in range(120):
         if time.monotonic() >= deadline:
             break
-        ident = f"{issue}-status-{os.urandom(6).hex()}"
-        status = submit(ident, "flow.status.v1", {"issue": issue})
+        try:
+            status = api.call("GET", "/flow-status/"+issue)
+        except HTTPError as error:
+            if error.code == 404:
+                time.sleep(1)
+                continue
+            raise
         if status["state"] == "accepted":
+            # Read detailed evidence once after completion with a replayable identity.
+            ident = issue+"-detail-"+status["observation_revision"][:12]
+            status = submit(ident, "flow.status.v1", {"issue": issue})
             print(json.dumps(assert_completed(status), sort_keys=True))
             return
         if status["state"] in ("blocked", "waiting", "eligible"):

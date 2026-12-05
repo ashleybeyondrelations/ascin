@@ -521,6 +521,8 @@ The active [batch rollout briefs](docs/BATCH-ROLLOUT-BRIEFS.md) extend the singl
 
 ### P3-07B Clean scratch after each job
 
+**Current retention policy, December 5.** Apply [R01–R06](docs/ARCHITECTURE-ACTION-BRIEFS.md#runtime-recovery-and-retirement-current-maintenance-priority). Earlier instructions to retain artifacts and receipts protect actual pending consumers; they do not require keeping every completed case's history indefinitely. Individual Test Acceptance releases its settled worker/test/build resources while the pending batch retains only necessary inputs. Completed delivery or cancellation releases each member's expired holds. Committed source and minimal private runtime configuration are the recovery target; bulk archival is not a prerequisite for cleanup in this phase. Implement the compatible retirement path before deleting data current tools still require.
+
 **Assignment checkpoints.**
 
 1. Reclaim one successful disposable job’s temporary build directory after retaining its patch, artifact and receipts. Use this case for P3-07A.1. Stop when Test Acceptor verifies cleanup and the next role can use the retained evidence.
@@ -1000,7 +1002,7 @@ The Q&A distinguishes confirmed decisions, proposals, historical reports and mis
 | When registering operations and scaling | Set each operation’s timeout, disconnect, retry, rollback and warning behavior. Decide who may extend a time or token allowance. Time and token extensions are separate from the settled owner approval for two additional rework attempts. |
 | When enrolling the batch roles | Choose the new Batcher, Migrator and Installer model/effort profiles and register their briefs, source bindings and action limits. Reuse existing role profiles where they fit. Configure compatible grouping, capacity and permitted exclusions for the job type. |
 | Before the first live production batch | Enroll target receivers, signing authority, owner suite, target-specific acceptance and recovery policy. Use the explicit request for the selected batch revision and confirm the exact tested commit on canonical GitHub main. |
-| Before unattended promotion or local cleanup | Name the baseline-suite authority, verified off-drive archive destination, artifact classes and retention period. Keep required evidence after rollback. |
+| Before unattended promotion or local cleanup | Keep baseline-suite and runtime recovery authority explicit. The owner's December 5 policy uses committed source and a minimal private runtime configuration kit, with current installation and bounded rollback; complete off-drive job archives are not a prerequisite for cleanup in this phase. Apply the active [R01–R06 retirement plan](docs/RUNTIME-DATA-RETIREMENT-PLAN.txt), retaining only concrete live consumer holds. Broader off-drive archive automation remains separate Phase 5 work. |
 | At the Phase 4 Workflo pilot | Bind the Workflo database and Java client SourceSet and record the deployed shared JAR. Approval is triggered by more than six files **or** more than 100 changed lines. The proposed changed-line, rename and binary counting rules await the Workflo owner’s decision. |
 
 The archived review gives the proposed timeout values, reporting and handoff schemas, and update procedure for the per-issue flow copy. The active briefs locate each decision at the point it needs to be made. [Q&A 62 parameters](docs/archive/phase-3-review/ascin-phase-3-briefs-751b1d6.md#item-62-the-nine-missing-parameters) · [Deployment plan](DEPLOYMENT-PLAN.md)

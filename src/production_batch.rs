@@ -1497,28 +1497,17 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             let Some(approved) = available_utility(db, batch, &tool)? else {
                 let dependency = &batch["proof"]["utility_requests"][&tool];
                 if let Some(child) = dependency["case"].as_str() {
-                    let poll = batch["proof"]["utility_poll"].as_u64().unwrap_or(0);
-                    let status = operation_id(&id, "utility-status", &format!("{child}:{poll}"));
-                    if let Some(receipt) = store::receipt(db, &status).map_err(internal)? {
-                        if receipt.state == "succeeded" {
-                            let result = receipt.result.unwrap_or(Value::Null);
-                            if !result["error"].is_null()
-                                || matches!(result["state"].as_str(), Some("blocked" | "rejected" | "failed" | "cancelled" | "accepted")) {
-                                batch["proof"]["utility_failure"] = json!({"status":status,"result":result});
-                                return set(db, batch, "rejected", "linked utility child stopped. Inspect its retained status and resume through a reviewed batch attempt");
-                            }
-                            batch["proof"]["utility_poll"] = json!(poll + 1);
-                        } else if !matches!(receipt.state.as_str(), "queued" | "running" | "remote-queued" | "remote-running") {
-                            batch["proof"]["utility_failure"] = json!({"status":status,"state":receipt.state,"detail":receipt.detail});
-                            return set(db, batch, "rejected", "linked utility status failed. Inspect the retained utility status invocation");
-                        }
-                    } else {
-                        let job: String = db.query_row("SELECT job FROM calls WHERE id=?", [child], |row| row.get(0)).map_err(internal)?;
-                        match store::admit_as(db, &Actor::Operator, &status, "flow.status.v1", Some(&job),
-                            &json!({"issue":child})).map_err(internal)? {
-                            Admission::Accepted(_) => {}
-                            Admission::Draining => return Err(crate::draining()),
-                            _ => return set(db, batch, "rejected", "linked utility child status could not be admitted"),
+                    // Observation is a replaceable current row, never a fresh
+                    // permanent full-history invocation for an unchanged wait.
+                    let current: Option<(String,String)> = db.query_row(
+                        "SELECT revision,summary FROM compact_flow_status WHERE issue=?", [child],
+                        |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(internal)?;
+                    if let Some((revision, summary)) = current {
+                        let result: Value = serde_json::from_str(&summary).map_err(internal)?;
+                        if matches!(result["state"].as_str(), Some("blocked" | "rejected" | "failed" | "cancelled" | "accepted")) {
+                            batch["proof"]["utility_failure"] = json!({"status":{
+                                "kind":"compact-flow-status","issue":child,"revision":revision},"result":result});
+                            return set(db, batch, "rejected", "linked utility child stopped. Inspect its retained status and resume through a reviewed batch attempt");
                         }
                     }
                     return set(db, batch, "queued", "Waiting for the exact reviewed utility activation and child status");
@@ -2689,6 +2678,32 @@ mod tests {
     }
 
     #[test]
+    fn utility_child_unchanged_wait_does_not_admit_status_calls() {
+        let mut db=Connection::open_in_memory().unwrap();
+        store::initialize(&mut db,"/workspace").unwrap();
+        db.execute_batch("INSERT INTO jobs(id,receiver,job_type,source_set)
+            VALUES('utility-job','ascin.coordination','ascin.maintenance.v1','ascin.build-sources.v3');
+            INSERT INTO calls(id,tool,state,job,input) VALUES('utility-child','coordination.check.v1','succeeded','utility-job','{}');
+            INSERT INTO compact_flow_status VALUES('utility-child','utility-job','waiting','{\"state\":\"waiting\"}',1);").unwrap();
+        let tool="utility.not-available.v1";
+        let proof=json!({"awaiting_utility":tool,"utility_requests":{(tool):{"case":"utility-child"}}});
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,proof)
+            VALUES('waiting-batch','{}','[]',1,1,?)",[proof.to_string()]).unwrap();
+        let before:i64=db.query_row("SELECT count(*) FROM calls",[],|r|r.get(0)).unwrap();
+        let mut batch=get_in(&db,"waiting-batch").unwrap().unwrap();
+        for _ in 0..100 { progress(&db,std::path::Path::new("."),&mut batch).unwrap(); }
+        assert_eq!(get_in(&db,"waiting-batch").unwrap().unwrap()["stage"],"queued");
+        assert_eq!(db.query_row("SELECT count(*) FROM calls",[],|r|r.get::<_,i64>(0)).unwrap(),before);
+        db.execute("UPDATE compact_flow_status SET revision='blocked',summary='{\"state\":\"blocked\"}'",[]).unwrap();
+        progress(&db,std::path::Path::new("."),&mut batch).unwrap();
+        let failed=get_in(&db,"waiting-batch").unwrap().unwrap();
+        assert_eq!(failed["stage"],"rejected");
+        assert_eq!(failed["proof"]["utility_failure"]["status"]["revision"],"blocked");
+        assert_eq!(failed["proof"]["utility_failure"]["result"]["state"],"blocked");
+        assert_eq!(db.query_row("SELECT count(*) FROM calls",[],|r|r.get::<_,i64>(0)).unwrap(),before);
+    }
+
+    #[test]
     fn missing_utility_waits_without_reserving_the_batch_lane() {
         let mut db = Connection::open_in_memory().unwrap();
         store::initialize(&mut db, "/workspace").unwrap();
@@ -3093,6 +3108,7 @@ mod tests {
         ).unwrap();
         db.execute_batch(
             "CREATE TABLE assignment_context(assignment TEXT, job TEXT);
+             CREATE TABLE retired_call_identities(id TEXT PRIMARY KEY,caller TEXT);
              ALTER TABLE calls ADD COLUMN tool TEXT;
              ALTER TABLE calls ADD COLUMN input TEXT;
              INSERT INTO calls(id,job,state) VALUES ('outside','unrelated-job','running');

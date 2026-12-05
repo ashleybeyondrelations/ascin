@@ -53,8 +53,12 @@ impl Actor {
         if matches!(self, Self::Operator) {
             return Ok(true);
         }
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM retired_call_identities WHERE id=?1 AND caller=?2)",
+            params![id,self.label()], |r| r.get::<_,bool>(0))? {
+            return Ok(true);
+        }
         let record: Option<(Option<String>, Option<String>)> = db.query_row(
-            "SELECT job, CASE WHEN tool='flow.status.v1' AND json_extract(result,'$.kind')='batch'
+            "SELECT job, CASE WHEN tool IN ('flow.status.v1','flow.status.compact.v1') AND json_extract(result,'$.kind')='batch'
                 THEN json_extract(input,'$.issue') END FROM calls WHERE id=?",
             [id], |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;

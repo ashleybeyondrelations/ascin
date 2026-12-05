@@ -2,28 +2,14 @@ use crate::authoring::ToolRequest;
 use crate::store::{self, Result, Tool};
 use rusqlite::{params, Connection};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
 
-fn archive(binary: &Path, directory: &Path, id: &str) -> Result<String> {
-    let staged = directory.join(format!("call-{id}.tmp"));
-    fs::copy(binary, &staged)?;
-    let mut file = File::open(&staged)?;
-    let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
-    drop(file);
-    let digest = format!("{:x}", hash.finalize());
-    let artifact = directory.join(&digest);
-    if artifact.exists() {
-        fs::remove_file(staged)?;
-    } else {
-        fs::rename(staged, artifact)?;
-    }
-    Ok(digest)
+fn archive(binary: &Path, directory: &Path, _id: &str) -> Result<String> {
+    crate::storage::archive(binary, directory)
 }
 
 fn is_preflight(tool: &str) -> bool {
@@ -230,8 +216,16 @@ pub fn run(
     state_dir: PathBuf,
     revisable: bool,
 ) -> Result<()> {
+    let settings_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from).unwrap_or_else(|| state_dir.clone());
+    let settings = crate::runtime_settings::RuntimeSettings::load(&settings_root)?.storage;
+    let mut storage_retry = std::time::Instant::now() - std::time::Duration::from_secs(30);
     loop {
-        let next = store::claim(&mut *db.lock().expect("database lock"), revisable)?;
+        if storage_retry.elapsed() >= std::time::Duration::from_secs(30) {
+            let conn = db.lock().expect("database lock");
+            crate::storage::resume_held(&conn, &state_dir, &settings)?;
+            storage_retry = std::time::Instant::now();
+        }
+        let next = store::claim_with_storage(&mut *db.lock().expect("database lock"), revisable, &state_dir, &settings)?;
         if let Some(mut work) = next {
             let probe_build = work.tool.id == "coordination.build.v1"
                 && crate::scratch_probe::probe_build_id(&work.id);
@@ -346,8 +340,11 @@ pub fn run(
                 crate::tool_sets::settle_parent(&tx, &work.id)?;
             }
             tx.commit()?;
-        } else if wake.lock().expect("worker wake lock").recv().is_err() {
-            return Ok(());
+        } else {
+            match wake.lock().expect("worker wake lock").recv_timeout(std::time::Duration::from_secs(30)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                _ => (),
+            }
         }
     }
 }

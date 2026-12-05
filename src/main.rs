@@ -12,6 +12,7 @@ mod compositions;
 mod connectors;
 mod contexts;
 mod events;
+mod flow_status;
 mod git;
 mod grants;
 mod inventory;
@@ -40,6 +41,7 @@ mod role_briefs;
 mod revisions;
 mod rollout;
 mod runtime_settings;
+mod storage;
 mod schema;
 mod scratch_probe;
 mod source_sets;
@@ -82,6 +84,28 @@ struct Hub {
 
 type HttpError = (StatusCode, String);
 
+static VALIDATION_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn validation_only() -> bool {
+    VALIDATION_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn validation_requested(host: Option<&std::path::Path>, state: &std::path::Path) -> store::Result<bool> {
+    if std::env::var("ASCIN_RUNTIME_VALIDATE").as_deref() == Ok("1") {
+        return Ok(true);
+    }
+    let Some(host) = host else { return Ok(false); };
+    let path = host.join("data-maintenance.json");
+    if !path.exists() { return Ok(false); }
+    // The enrolled protected host journal supplies a restrictive fence even
+    // when an older launcher has not learned the optional environment flag.
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    if record["phase"] != "installed" { return Ok(false); }
+    let database = state.join("coordination.sqlite");
+    Ok(record["files"].as_array().is_some_and(|files| files.iter().any(|entry|
+        entry["path"].as_str().is_some_and(|path| std::path::Path::new(path) == database))))
+}
+
 async fn authorize(
     State(hub): State<Hub>,
     request: Request,
@@ -94,6 +118,10 @@ async fn authorize(
         != Some(&hub.authorization)
     {
         return Err(StatusCode::UNAUTHORIZED);
+    }
+    if validation_only() && request.method() != axum::http::Method::GET
+        && request.method() != axum::http::Method::HEAD {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok(next.run(request).await)
 }
@@ -118,6 +146,10 @@ async fn identify(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::UNAUTHORIZED)?
     };
+    if validation_only() && request.method() != axum::http::Method::GET
+        && request.method() != axum::http::Method::HEAD {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     request.extensions_mut().insert(actor);
     Ok(next.run(request).await)
 }
@@ -370,6 +402,11 @@ async fn submit(
         )
         .map_err(internal)?;
         if let Admission::Accepted(receipt) = &result {
+            if !prior && storage::costly(&call.tool) {
+                storage::admit(&tx, &hub.state, &hub.settings.storage,
+                    hub.settings.storage.admission_bytes, Some(&id))
+                    .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
+            }
             if call.expected_tool_revision.as_ref().is_some_and(|expected| {
                 receipt.implementation.as_ref().map(|pin| &pin.revision) != Some(expected)
             }) {
@@ -424,6 +461,7 @@ async fn submit(
             StatusCode::CONFLICT,
             "ID already used for different invocation parameters".into(),
         )),
+        Admission::Retired => Err((StatusCode::GONE, "invocation receipt retired; its identity cannot be reused".into())),
         Admission::Draining => Err(draining()),
         Admission::BadInput => Err((
             StatusCode::BAD_REQUEST,
@@ -454,6 +492,9 @@ async fn lookup(
     let db = hub.db.lock().expect("database lock");
     if !actor.receipt(&db, &id).map_err(internal)? {
         return Err(participants::forbidden());
+    }
+    if store::retired(&db, &id).map_err(internal)? {
+        return Err((StatusCode::GONE, "invocation receipt retired; its identity cannot be reused".into()));
     }
     store::receipt(&db, &id)
         .map_err(internal)?
@@ -526,15 +567,21 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .open(state.join("hub.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock)?;
     let host_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from);
+    let validation = validation_requested(host_root.as_deref(), &state)?;
+    VALIDATION_ONLY.store(validation, std::sync::atomic::Ordering::Relaxed);
     let settings = RuntimeSettings::load(host_root.as_deref().unwrap_or(&state))?;
     for dir in ["artifacts", "logs"] {
         fs::create_dir_all(state.join(dir))?;
     }
     let mut connection = Connection::open(state.join("coordination.sqlite"))?;
-    store::initialize(
+    store::prepare(
         &mut connection,
         source.to_str().ok_or("source path requires UTF-8")?,
+        !validation,
     )?;
+    if validation {
+        connection.execute_batch("PRAGMA query_only=ON;")?;
+    } else {
     if let Err(error)=owner_test_scope::refresh_exports(&connection,&state) {
         eprintln!("Owner exception SourceSet export needs retry: {error}");
     }
@@ -551,6 +598,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         }
     }
     native_tool::enroll(&connection, &state)?;
+    }
     let db = Arc::new(Mutex::new(connection));
     let (wake, receiver) = mpsc::sync_channel(1);
     let (revision_wake, revision_rx) = mpsc::sync_channel(2);
@@ -569,6 +617,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         wake: wake.clone(),
         authorization: Arc::from(format!("Bearer {token}")),
     };
+    if !validation {
     let event_hub = hub.clone();
     std::thread::spawn(move || {
         if let Err(e) = events::run(event_hub) {
@@ -576,6 +625,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             std::process::exit(1)
         }
     });
+    }
     let app = Router::new()
         .route("/tool-checks/{id}", put(capabilities::require_check))
         .route("/consumer-roles/{role}", put(capabilities::expose))
@@ -683,6 +733,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/disposable-scratch/{issue}/{id}", get(scratch_probe::retained_build))
         .route("/production-eligibility/{issue}", put(production_batch::eligible).get(production_batch::issue_batches))
         .route("/batch-placements/{issue}", put(batch_jobs::place).get(batch_jobs::choices))
+        .route("/flow-status/{issue}", get(flow_status::inspect))
         .route("/batch-jobs/{id}", get(batch_jobs::inspect))
         .route("/batch-splits/{issue}", put(batch_jobs::split))
         .route("/batch-followups/{issue}", put(batch_jobs::propose_split))
@@ -750,11 +801,13 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             axum::routing::post(receiver::claim),
         )
         .route("/receivers/{receiver}/outcomes/{id}", put(receiver::report))
+        .route("/receivers/{receiver}/status/{issue}", put(flow_status::publish))
         .with_state(hub.clone());
     let port: u16 = std::env::var("ASCIN_PORT")
         .unwrap_or_else(|_| "0".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    if !validation {
     let cleanup_hub = hub.clone();
     std::thread::spawn(move || provision_wake::run(cleanup_hub));
     let provision_rx = Arc::new(Mutex::new(provision_rx));
@@ -799,6 +852,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             std::process::exit(1);
         }
     });
+    }
     println!("http://{}", listener.local_addr()?);
     axum::serve(listener, app).await?;
     Ok(())

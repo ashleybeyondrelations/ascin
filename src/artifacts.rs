@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::File,
+    io::Read,
     path::Path,
     sync::Mutex,
 };
@@ -50,16 +50,8 @@ pub fn retain_text(state:&Path,invocation:&str,content:&str)->Result<Value> {
     let bytes=content.as_bytes();
     if bytes.len()>LIMIT{return Err("artifact exceeds text limit".into());}
     let sha=format!("{:x}",Sha256::digest(bytes));
-    let dir=state.join("artifacts");fs::create_dir_all(&dir)?;
-    let path=dir.join(&sha);
-    if !path.exists(){
-        let tmp=dir.join(format!("retained-{invocation}.tmp"));
-        let mut file=OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        file.write_all(bytes)?;file.sync_all()?;
-        match fs::hard_link(&tmp,&path){Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>(),other=>other?,}
-        fs::remove_file(tmp)?;File::open(&dir)?.sync_all()?;
-    }
-    verified(&path,&sha)?;
+    let dir=state.join("artifacts");
+    crate::storage::install(&dir,&sha,&mut &bytes[..],&sha,false)?;
     Ok(json!({"invocation":invocation,"sha256":sha,"size":bytes.len()}))
 }
 
@@ -77,20 +69,7 @@ pub fn put(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
         return Err("artifact size or digest mismatch".into());
     }
     let dir = state.join("artifacts");
-    let path = dir.join(&sha);
-    if !path.exists() {
-        let tmp = dir.join(format!("packet-{}.tmp", work.id));
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        match fs::hard_link(&tmp, &path) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            other => other?,
-        }
-        fs::remove_file(tmp)?;
-        File::open(&dir)?.sync_all()?;
-    }
-    verified(&path, &sha)?;
+    crate::storage::install(&dir,&sha,&mut &bytes[..],&sha,false)?;
     let mut db = db.lock().expect("database lock");
     let tx = db.transaction()?;
     tx.execute(

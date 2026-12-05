@@ -1,0 +1,210 @@
+"""Bounded fixtures for inactive retirement, authority retention and clean recovery."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT/"src"))
+import runtime_data as data
+import runtime_recovery as recovery
+
+
+def fixture(root):
+    core, flow = root/"core.sqlite", root/"flow.sqlite"
+    with closing(sqlite3.connect(core)) as db:
+        db.executescript("""
+            PRAGMA user_version=48;
+            CREATE TABLE workspace(path TEXT NOT NULL);
+            CREATE TABLE tools(id TEXT PRIMARY KEY,definition TEXT NOT NULL);
+            CREATE TABLE participants(id TEXT PRIMARY KEY,role TEXT NOT NULL,token_sha256 TEXT NOT NULL);
+            CREATE TABLE jobs(id TEXT PRIMARY KEY,owner TEXT REFERENCES participants(id));
+            CREATE TABLE calls(id TEXT PRIMARY KEY,tool TEXT REFERENCES tools(id),job TEXT REFERENCES jobs(id),
+                caller TEXT,state TEXT,input TEXT,result TEXT);
+            CREATE TABLE packets(position INTEGER PRIMARY KEY,cause TEXT REFERENCES calls(id),job TEXT REFERENCES jobs(id),topic TEXT,body TEXT,id TEXT);
+            CREATE TABLE deliveries(packet INTEGER REFERENCES packets(position),outcome TEXT);
+            CREATE TABLE receiver_attempts(invocation TEXT PRIMARY KEY REFERENCES calls(id),attempt TEXT,outcome TEXT);
+            CREATE TABLE cancelled_jobs(job TEXT PRIMARY KEY REFERENCES jobs(id),actor TEXT);
+            CREATE TABLE tool_revisions(id TEXT PRIMARY KEY REFERENCES calls(id),candidate TEXT REFERENCES calls(id));
+            CREATE TABLE tool_bindings(receiver TEXT,revision TEXT REFERENCES tool_revisions(id),activation TEXT REFERENCES calls(id));
+            CREATE TABLE retired_call_identities(id TEXT PRIMARY KEY,tool TEXT NOT NULL,job TEXT,caller TEXT,input_sha256 TEXT NOT NULL,state TEXT NOT NULL,retired_ms INTEGER NOT NULL);
+        """)
+        db.execute("INSERT INTO workspace VALUES(?)", (str(root),))
+        db.executemany("INSERT INTO tools VALUES(?,?)", [(t, data.encode({"id": t})) for t in ("flow.start.v1", "flow.status.v1", "probe.echo.v1")])
+        db.execute("INSERT INTO participants VALUES('owner','owner-role','private-hash')")
+        db.executemany("INSERT INTO jobs VALUES(?,'owner')", [("old",), ("active",)])
+        payload = data.encode({"kind": "batch", "state": "waiting", "history": ["x"*1024]*160})
+        for index in range(4):
+            name = "status-" + str(index)
+            db.execute("INSERT INTO calls VALUES(?,'flow.status.v1','active','participant:owner','succeeded',?,?)", (name, '{"issue":"case"}', payload))
+            db.execute("INSERT INTO receiver_attempts VALUES(?,?,?)", (name, "attempt-"+str(index), payload))
+            db.execute("INSERT INTO packets VALUES(?,?,'active','result.flow.status.v1',?,?)", (index+1, name, data.encode({"invocation":name, "result":json.loads(payload), "state":"succeeded"}), "result:"+name))
+        db.execute("INSERT INTO calls VALUES('source-candidate','probe.echo.v1','old','participant:owner','succeeded','{}','{}')")
+        db.execute("INSERT INTO calls VALUES('selected-revision','probe.echo.v1','old','participant:owner','succeeded','{}','{}')")
+        db.execute("INSERT INTO calls VALUES('unneeded-old','probe.echo.v1','old','participant:owner','succeeded','{}','{}')")
+        db.execute("INSERT INTO calls VALUES('active-proof','probe.echo.v1','active','participant:owner','succeeded','{\"evidence\":[\"status-0\"]}','{}')")
+        db.execute("INSERT INTO tool_revisions VALUES('selected-revision','source-candidate')")
+        db.execute("INSERT INTO tool_bindings VALUES('reusable','selected-revision','selected-revision')")
+        db.execute("INSERT INTO cancelled_jobs VALUES('old','participant:owner')")
+        db.commit()
+    with closing(sqlite3.connect(flow)) as db:
+        db.executescript("""
+            CREATE TABLE issues(id TEXT PRIMARY KEY,job TEXT,state TEXT);
+            CREATE TABLE steps(issue TEXT,position INTEGER,input TEXT,result TEXT);
+            CREATE TABLE replies(id TEXT PRIMARY KEY,attempt TEXT,outcome TEXT);
+            CREATE TABLE originating_threads(issue TEXT PRIMARY KEY REFERENCES issues(id),enrollment TEXT);
+            CREATE TABLE originating_thread_outbox(packet TEXT PRIMARY KEY,issue TEXT REFERENCES issues(id),job TEXT,sent INTEGER);
+            INSERT INTO issues VALUES('old-case','old','cancelled'),('case','active','accepted');
+            INSERT INTO steps VALUES('old-case',1,'{}','{}'),('case',1,'{}','{}');
+            INSERT INTO originating_threads VALUES('case','{"origin":"signed-owner"}');
+        """)
+        for index in range(4):
+            db.execute("INSERT INTO replies VALUES(?,?,?)", ("status-"+str(index), "attempt-"+str(index), payload))
+        db.commit()
+    return core, flow
+
+
+class RetirementTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.core, self.flow = fixture(self.root)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def build(self, mode="status", **options):
+        preview = data.preview(self.core, self.flow, mode=mode, **options)
+        dest = self.root/"candidate"
+        receipt = data.build(self.core, self.flow, dest, mode=mode, expected_preview=preview["preview_sha256"], **options)
+        return dest, receipt
+
+    def test_status_retires_four_copies_preserves_pins_and_retry_digest(self):
+        before = data.file_digest(self.core), data.file_digest(self.flow)
+        dest, receipt = self.build()
+        self.assertEqual(receipt["preview"]["retire_status_observations"], 2)
+        self.assertEqual(before, (data.file_digest(self.core), data.file_digest(self.flow)))
+        with closing(sqlite3.connect(dest/"coordination.sqlite")) as db:
+            original = json.loads(sqlite3.connect(self.core).execute("SELECT result FROM calls WHERE id='status-1'").fetchone()[0])
+            marker = json.loads(db.execute("SELECT result FROM calls WHERE id='status-1'").fetchone()[0])
+            self.assertTrue(marker["retired"])
+            self.assertEqual(marker["kind"], "batch")
+            self.assertEqual(db.execute("SELECT outcome_sha256 FROM retired_observations WHERE invocation='status-1'").fetchone()[0], data.digest(original))
+            self.assertGreater(len(db.execute("SELECT result FROM calls WHERE id='status-0'").fetchone()[0]), 100000)
+            self.assertGreater(len(db.execute("SELECT result FROM calls WHERE id='status-3'").fetchone()[0]), 100000)
+            self.assertTrue(json.loads(db.execute("SELECT body FROM packets WHERE cause='status-1'").fetchone()[0])["result"]["retired"])
+            self.assertTrue(json.loads(db.execute("SELECT outcome FROM receiver_attempts WHERE invocation='status-1'").fetchone()[0])["retired"])
+        with closing(sqlite3.connect(dest/"flow.sqlite")) as db:
+            self.assertTrue(json.loads(db.execute("SELECT outcome FROM replies WHERE id='status-1'").fetchone()[0])["retired"])
+        self.assertEqual(data.validate(dest)["integrity"], "ok")
+        self.assertLess(sum(v["bytes"] for v in receipt["candidates"].values()), self.core.stat().st_size+self.flow.stat().st_size)
+
+    def test_runtime_keeps_binding_provenance_without_case_graph(self):
+        dest, receipt = self.build("runtime")
+        with closing(sqlite3.connect(dest/"coordination.sqlite")) as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT id FROM calls")}, {"selected-revision", "source-candidate"})
+            self.assertIsNotNone(db.execute("SELECT 1 FROM retired_call_identities WHERE id='unneeded-old'").fetchone())
+            self.assertEqual(db.execute("SELECT token_sha256 FROM participants").fetchone()[0], "private-hash")
+            self.assertEqual(db.execute("SELECT actor FROM cancelled_jobs WHERE job='old'").fetchone()[0], "participant:owner")
+            self.assertIsNotNone(db.execute("SELECT 1 FROM retired_job_identities WHERE id='old'").fetchone())
+        with closing(sqlite3.connect(dest/"flow.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM issues").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM replies").fetchone()[0], 0)
+        data.validate(dest)
+
+    def test_cross_job_consumer_keeps_exact_receipt_and_retry(self):
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("UPDATE calls SET input='{\"evidence\":[\"unneeded-old\"]}' WHERE id='active-proof'")
+            db.execute("INSERT INTO receiver_attempts VALUES('unneeded-old','old-attempt','{\"exact\":true}')")
+            db.commit()
+        dest, _ = self.build("lifecycle")
+        with closing(sqlite3.connect(dest/"coordination.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT result FROM calls WHERE id='unneeded-old'").fetchone()[0], '{}')
+            self.assertEqual(db.execute("SELECT outcome FROM receiver_attempts WHERE invocation='unneeded-old'").fetchone()[0], '{"exact":true}')
+            self.assertEqual(db.execute("SELECT actor FROM cancelled_jobs WHERE job='old'").fetchone()[0], 'participant:owner')
+        data.validate(dest)
+
+    def test_float_replay_digest_uses_original_core_wire_bytes(self):
+        core_wire, flow_wire = '{"value":0.00001}', '{"value":1e-05}'
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("UPDATE receiver_attempts SET outcome=? WHERE invocation='status-1'", (core_wire,))
+            db.execute("UPDATE calls SET result=? WHERE id='status-1'", (core_wire,))
+            db.commit()
+        with closing(sqlite3.connect(self.flow)) as db:
+            db.execute("UPDATE replies SET outcome=? WHERE id='status-1'", (flow_wire,))
+            db.commit()
+        dest, _ = self.build()
+        import hashlib
+        expected = hashlib.sha256(core_wire.encode()).hexdigest()
+        self.assertNotEqual(expected, data.digest(json.loads(core_wire)))
+        for name, table, key in (("coordination.sqlite", "retired_observations", "invocation"), ("flow.sqlite", "retired_replies", "id")):
+            with closing(sqlite3.connect(dest/name)) as db:
+                self.assertEqual(db.execute("SELECT outcome_sha256 FROM " + table + " WHERE " + key + "='status-1'").fetchone()[0], expected)
+
+    def test_lifecycle_removes_only_released_job_and_preserves_active_callbacks(self):
+        dest, receipt = self.build("lifecycle")
+        self.assertEqual(receipt["preview"]["retire_jobs"], ["old"])
+        with closing(sqlite3.connect(dest/"coordination.sqlite")) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM calls WHERE id='unneeded-old'").fetchone())
+            self.assertIsNotNone(db.execute("SELECT 1 FROM calls WHERE id='active-proof'").fetchone())
+        with closing(sqlite3.connect(dest/"flow.sqlite")) as db:
+            self.assertEqual(list(db.execute("SELECT id FROM issues")), [("case",)])
+            self.assertEqual(db.execute("SELECT enrollment FROM originating_threads").fetchone()[0], '{"origin":"signed-owner"}')
+        data.validate(dest)
+
+    def test_pending_effect_and_stale_preview_fail_without_source_change(self):
+        first = data.preview(self.core, self.flow)
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("UPDATE calls SET state='remote-running' WHERE id='active-proof'")
+            db.commit()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            data.build(self.core, self.flow, self.root/"stale", expected_preview=first["preview_sha256"])
+        preview = data.preview(self.core, self.flow, mode="runtime")
+        self.assertTrue(preview["holds"])
+        with self.assertRaisesRegex(ValueError, "holds"):
+            data.build(self.core, self.flow, self.root/"held", mode="runtime", expected_preview=preview["preview_sha256"])
+        self.assertFalse((self.root/"held").exists())
+
+    def test_unknown_schema_and_pending_delivery_require_classification(self):
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("INSERT INTO deliveries VALUES(2,NULL)")
+            db.commit()
+        self.assertEqual(data.preview(self.core, self.flow)["retire_status_observations"], 1)
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("CREATE TABLE future_authority(secret TEXT)")
+        with self.assertRaisesRegex(ValueError, "unclassified"):
+            data.preview(self.core, self.flow)
+
+    def test_signed_private_recovery_rejects_projection_or_tampered_authority(self):
+        source = self.root/"source"
+        subprocess.run(["git", "init", "-q", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "Source", "--allow-empty"], check=True)
+        dest, _ = self.build("runtime", source=source)
+        key, public = self.root/"approval.key", self.root/"approval.pub"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key)], check=True, capture_output=True)
+        key.chmod(0o600)
+        subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout", "-out", str(public)], check=True, capture_output=True)
+        secret = self.root/"service.token"
+        secret.write_text("fixture-private-token")
+        secret.chmod(0o600)
+        kit = self.root/"kit"
+        recovery.export(dest, kit, signing_key=key, source=source, private_files={"service.token":secret})
+        restored = self.root/"restored"
+        result = recovery.restore(kit, restored, trusted_public_key=public, source=source)
+        self.assertTrue(result["authenticated"])
+        self.assertEqual((restored/"service.token").read_text(), "fixture-private-token")
+        with closing(sqlite3.connect(kit/"coordination.sqlite")) as db:
+            db.execute("UPDATE participants SET token_sha256='forged'")
+            db.commit()
+        with self.assertRaisesRegex(ValueError, "differs"):
+            recovery.restore(kit, self.root/"forged", trusted_public_key=public, source=source)
+        self.assertFalse((self.root/"forged").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

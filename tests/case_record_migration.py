@@ -1,4 +1,4 @@
-"""Exact schema44→47 seed migration and durable case-record continuity."""
+"""Exact schema44→48 seed migration and durable case-record continuity."""
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -54,11 +54,11 @@ class CaseRecordMigration(unittest.TestCase):
     def test_real_inventory_classifies_new_tables_and_exact_input_upgrade(self):
         path, db, scripts = self.fixture()
         before = snapshot_inventory(path)
-        for version in (45, 46, 47):
+        for version in (45, 46, 47, 48):
             db.executescript(scripts[version])
             after = snapshot_inventory(path)
             verify_continuity(before, after)
-        self.assertEqual(after['schema_version'], 47)
+        self.assertEqual(after['schema_version'], 48)
         self.assertEqual(before['records']['calls'], after['records']['calls'])
         self.assertEqual(before['artifact_sha256s'], after['artifact_sha256s'])
         migrated = json.loads(db.execute("SELECT definition FROM tools WHERE id='source.read.v1'").fetchone()[0])
@@ -89,7 +89,7 @@ class CaseRecordMigration(unittest.TestCase):
 
     def test_populated_case_records_and_batch_bindings_survive_backup_and_loss_is_rejected(self):
         path, db, scripts = self.fixture()
-        for version in (45, 46, 47):
+        for version in (45, 46, 47, 48):
             db.executescript(scripts[version])
         db.execute("INSERT INTO logical_cases VALUES('saved-read','{\"brief\":\"retained\"}','{\"source\":\"pin\"}')")
         db.execute("INSERT INTO case_record_revisions VALUES('saved-read','reviewed/handoff-work',1,"
@@ -125,7 +125,7 @@ class CaseRecordMigration(unittest.TestCase):
         db.execute("UPDATE tools SET definition=? WHERE id='source.read.v1'", (compact(definition),))
         db.commit()
         before = snapshot_inventory(path)
-        for version in (45, 46, 47):
+        for version in (45, 46, 47, 48):
             db.executescript(scripts[version])
         after = snapshot_inventory(path)
         verify_continuity(before, after)
@@ -136,7 +136,7 @@ class CaseRecordMigration(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_continuity(before, changed)
 
-    def test_launcher_build_packages_schema47_inventory_helper(self):
+    def test_launcher_build_packages_schema48_inventory_helper(self):
         from launcher_bundle import build, verified_files
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = root / 'ascin-launcher.zip'
@@ -144,7 +144,7 @@ class CaseRecordMigration(unittest.TestCase):
         with ZipFile(archive) as package:
             files = {name: package.read(name) for name in package.namelist()}
         manifest = verified_files(files)
-        self.assertEqual(manifest['coordinator_schemas'], list(range(5, 48)))
+        self.assertEqual(manifest['coordinator_schemas'], list(range(5, 49)))
         self.assertEqual(files['migration_snapshot.py'], (ROOT / 'src/migration_snapshot.py').read_bytes())
 
     def test_custom_registration_is_not_normalized_into_seed(self):
@@ -152,7 +152,7 @@ class CaseRecordMigration(unittest.TestCase):
         db.execute("UPDATE tools SET definition=json_set(definition,'$.input_schema.required',json('[\"path\"]')) WHERE id='source.read.v1'")
         db.commit()
         before = snapshot_inventory(path)
-        for version in (45, 46, 47):
+        for version in (45, 46, 47, 48):
             db.executescript(scripts[version])
         after = snapshot_inventory(path)
         verify_continuity(before, after)

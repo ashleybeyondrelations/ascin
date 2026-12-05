@@ -156,7 +156,7 @@ def check_fixture_readiness(policy, requirements):
         if "start-flow" in fixture_actions:
             tools.append("flow.start.v1")
         if fixture_actions & {"flow-stage", "continue-owner", "batch-status"}:
-            tools.append("flow.status.v1")
+            tools.extend(("flow.status.v1", "flow.status.compact.v1"))
         grants = actor.call("GET", "/grants") if tools else []
         now = time.time()
         for tool in tools:
@@ -308,7 +308,7 @@ class FixtureBroker:
             body = actor.call(method,read_path,request.get("body"))
             if scoped and method == "GET":
                 if path.startswith("/invocations/"):
-                    permitted = (body.get("tool") == "flow.status.v1"
+                    permitted = (body.get("tool") in ("flow.status.v1", "flow.status.compact.v1")
                                  and (body.get("result") or {}).get("id") == issue)
                 elif path.startswith("/occurrences/"):
                     permitted = body.get("issue") == issue

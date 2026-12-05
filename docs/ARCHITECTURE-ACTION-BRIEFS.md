@@ -10,7 +10,9 @@ The original reviews are preserved unchanged: [support programs](archive/archite
 
 ## Direction and refinements
 
-**Highest-priority next improvement.** [B14, owner-signed responsibility for a specific unsupported test](#b14--apply-owner-signed-responsibility-for-a-specific-unsupported-test), precedes further unsubmitted briefs. It makes an authenticated owner scope decision effective across frozen batch gates while retaining the test as unproven.
+**Current maintenance priority, December 5.** The owner paused rollout to address storage. The runtime-only trimming utility and lifecycle cleanup are split into [R01–R06](#runtime-recovery-and-retirement-current-maintenance-priority), with the operating boundary and event rules in the [runtime data retirement plan](RUNTIME-DATA-RETIREMENT-PLAN.txt). R01–R06 have been implemented directly for the authorized storage maintenance rollout; no separate Flow cases were submitted. Preserve compatibility while replacing repeated status storage and retiring old case data. Committed source and a small private operational configuration kit are the recovery target; full historical job archives are not a prerequisite for cleanup in this phase.
+
+**B14 source status.** [Owner-signed responsibility for a specific unsupported test](#b14--apply-owner-signed-responsibility-for-a-specific-unsupported-test) and the imported batch features are in pushed source. Production Core completed the prior cutover before the pause. The owner has now authorized the storage maintenance rollout and retired the obsolete integrated batch jobs. B14 keeps an excluded test unproven. This status does not mark the old blocked managed batch accepted.
 
 **Queue update.** The [selective-lookup/minimal-handoff briefs H01–H06](HANDOFF-LOOKUP-BRIEFS.md) follow B01. H01/H02 are deployed and H03/H04 are submitted. The H03 run exposed [P3-07D.1a, failed disposable reservation recovery](../IMPLEMENTATION-BRIEFS.md#p3-07d1a-reconcile-a-failed-disposable-reservation-before-deploying-a-revised-candidate), now the next new case before H05/H06. Preserve active scopes and the prerequisite deployment boundaries. These preparation/view/individual/batch delivery groups supersede the original first-batch recommendation below. B02 remains pending after that sequence. H01–H06 extend the shipped case-store work; C14 below remains a later method-extraction refactor and must not duplicate their prompt behavior change.
 
@@ -46,11 +48,53 @@ Podman stays the normal test environment, native compilation stays available, an
 
 Verification for this reconciliation: source inspection; isolated receipt-reuse exercise; a temporary two-commit packaging fixture; and `EXPLAIN QUERY PLAN` on the actual Flow schema. No production fault was injected. These planning checks do not establish the outstanding managed two-member rollout or its historical member assertions.
 
+## Runtime recovery and retirement: current maintenance priority
+
+Each submission below is a small problem statement. The linked plan supplies operator sequencing and retention rules; agents still develop their own test plans. The owner authorized implementation and rollout. Install compatible providers before retiring old payloads; use the signed maintenance path for live data.
+
+### R01 — Recover a clean runtime without old case history
+
+**Submission.** Make a clean working Ascin installation recoverable from committed source and a small protected operational configuration kit. Preserve required identity, authority, selected reusable capabilities, remembered owner policies and current release metadata without carrying old case graphs along with them. Show what is source-replayable and what minimal private configuration must be exported. Keep secrets out of Git.
+
+**Observable outcome.** An isolated fresh bootstrap can enroll and use the necessary Core, Flow and receiver operations without importing historical case/stage databases. Nonstandard configuration has a self-contained authorized replay description; a projection file does not invent authority.
+
+### R02 — Stop storing full status snapshots on every poll
+
+**Submission.** Make routine status observation small and bounded. Waiting for an unchanged case or owner decision should not generate permanent full-history snapshots every few seconds. Fetch detailed receipts explicitly when needed, preserve existing callers, and avoid retaining the same large outcome separately in Core results, packets, retry storage and Flow replies.
+
+**Observable outcome.** A long unchanged wait has bounded storage growth, while transitions and detailed authorized reads remain available. New compact providers are deployed before callers switch; duplicate attempts retain correct replay behavior.
+
+### R03 — Build a compact runtime or lifecycle database safely
+
+**Submission.** Provide a preview-first trimming utility that can build an inactive compact Ascin database containing only its runtime configuration, or runtime plus explicitly needed active work. Retire obsolete case and stage data across all stores without weakening authorization, immutable records, active retries or unresolved effects. Retired receipt identities have explicit behavior.
+
+**Dependency.** Use R01's keep manifest and R02's bounded status path. The preview reports what will remain, what will be removed, actual consumer holds and temporary space required. Building a candidate must not modify the running database.
+
+### R04 — Validate and install a trimmed database
+
+**Submission.** Make a validated compact database usable through the supported maintenance path. Check that it can run Ascin with the expected permissions, tools, current release, callback enrollment and restart behavior before switching. Recheck pending effects and consumer holds; keep a bounded recovery option and verify disk space is actually reclaimed.
+
+**Dependency.** R03 produces the candidate. A failed check leaves the current installation usable; the utility must not make multiple full history copies to prove that history was removed.
+
+### R05 — Retire case and batch data at lifecycle checkpoints
+
+**Submission.** Automatically release work data when its case or batch no longer needs it. Individual Test Acceptance releases its worker/test resources while retaining only inputs the pending batch needs. Cancellation reconciles effects and clears the case's remaining resources. Batch Test Acceptance releases test resources; completed delivery or batch cancellation releases remaining batch holds for every member and clears unneeded member data. Keep a concrete hold only for a real remaining consumer, and reconcile missed cleanup after restart.
+
+**Dependency.** Deploy the retirement and compatibility support from R01–R04 first. The [plan's lifecycle checkpoints](RUNTIME-DATA-RETIREMENT-PLAN.txt) distinguish combined test acceptance from outstanding publication/deployment and define shared-member cancellation behavior. Cleanup must never delete another consumer's source or claim an unproven test passed.
+
+### R06 — Share immutable artifacts and enforce storage budgets
+
+**Submission.** Avoid duplicate immutable binaries and reclaim unused artifacts, environments and build/rehearsal caches after their last consumer releases them. Use verified content sharing where safe, keep writable state independent, and make cleanup limits and free-space reserve part of central settings. Low space should trigger bounded reclamation before new expensive work is admitted.
+
+**Dependency.** Integrate with R05's ownership/consumer tracking. Keep current installation and a bounded rollback; an unused cache must not retain a binary forever. Record a short cleanup result rather than archiving every removed payload.
+
+**Suggested delivery groups.** R01 and R02 can be prepared together. R03 precedes R04. R05 and R06 follow the deployed retirement providers. Every intermediate release must keep the existing case/tool route usable; no brief is submitted by this plan.
+
 ## Batch correctness: Phase 3 extensions
 
 ### B14 — Apply owner-signed responsibility for a specific unsupported test
 
-**Priority.** Highest-priority next improvement, ahead of B10–B13 and further unsubmitted work. Preserve the active batch and its evidence; this draft does not itself change the deployed acceptance rules.
+**Status.** Source is implemented, pushed and qualified with the imported batch features. Remaining production Flow rollout is owner-paused. R01–R06 are now the operational maintenance priority. Manual source integration did not mark the original blocked managed batch accepted; preserve B14's unproven/owner-assumed distinction.
 
 **Submission.** Let the authenticated case/batch owner narrow the test scope when the system lacks the capability to perform a specific check. Present the exact unproven test, the missing capability and the impact, then let the owner explicitly accept responsibility for that test on the named candidate and batch revision. Store and apply that decision through all remaining gates so the batch can continue with its other checks. Keep the excluded test visibly owner-assumed and unproven, with its evidence and follow-up retained; never represent the sign-off as a passing test. Offer an explicit remember option that makes the same scoped owner decision available to future Mediators through a durable shared exception store in the project SourceSet. Without that option, do not add an entry to the shared exception file.
 

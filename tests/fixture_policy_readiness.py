@@ -59,7 +59,7 @@ class FixturePolicy(unittest.TestCase):
             requirements = [start, {"operation":"fixture","action":"flow-stage","stage":"Tester"}]
             identity = {"participant":"disposable-callback-owner","receiver":"flow","agent_roles":[{"id":"monitor.v1"}]}
             grants = [{"recipient":"disposable-callback-owner","tool":tool,"job":"fixture-job"}
-                      for tool in ("flow.start.v1","flow.status.v1")]
+                      for tool in ("flow.start.v1","flow.status.v1","flow.status.compact.v1")]
             with patch("acceptance_program.Client") as client:
                 client.return_value.call.side_effect = lambda method,path: identity if path == "/registry" else grants
                 check_fixture_readiness(policy,requirements)

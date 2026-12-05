@@ -31,6 +31,10 @@ python3 flow/ascin_flow.py "$CORE_URL" flow "$FLOW_STATE" flow/maintenance.json
 
 Enrollment reads `ASCIN_TOKEN`. Flow reads `ASCIN_FLOW_TOKEN`, `ASCIN_RECEIVER_TOKEN` and optionally `ASCIN_FLOW_DELIVERY_TOKEN`. Use a protected local state directory. The feature caller needs a job on the Flow receiver and a grant for `flow.start.v1`. Invoke it with a `request` string. Use the returned issue ID with `flow.status.v1` from the same job. An owner answers a clarification or approves further rework with a JSON string at `PUT /occurrences/{id}/continue`. The independent approver grants publication for the exact passing check and deployment for the exact publication. A target implements `maintenance.deploy.v1` and `maintenance.observe.v1` and returns the serving commit on observation.
 
+Routine monitoring uses authenticated `GET /flow-status/{issue}`. Its `flow.status.compact.v1` summary contains at most 16 recent step receipt references, 16 owner-decision digests, four batch placements and 512 detail characters, within 16 KiB. Flow publishes one replaceable current row per case through its authenticated receiver; unchanged publications and read polls create no history. Settled cases stop being observed. The response's `observation_revision` identifies its exact contents. When durable evidence is needed, invoke `flow.status.compact.v1` with `issue` and that `revision`, reusing the invocation ID for unchanged observations. A changed revision fails explicitly so the caller can reread. Case access follows the owning job; receiver credentials cannot publish another receiver's jobs.
+
+Deploy schema 48, the Flow publisher and compact tool enrollment before switching monitors. A missing provider is an explicit wait. Scenario and runtime monitors reuse one small receipt per observed transition and request the unchanged `flow.status.v1` full contract only when they need history beyond the compact window. Retired full observations return an explicit `retired` marker. Exact original receiver retries remain digest-acknowledged; changed outcomes conflict. A receiver replaying its retired reply sends the matching `retired_outcome_sha256` with the exact saved retirement marker. Deleted invocation identities return HTTP 410 to their authorized caller and cannot be admitted again.
+
 #### Following the latest role brief
 
 A Flow stage can set `"brief_revision": "latest"` alongside its enrolled `role` and `worker`. At case open, Flow reads `GET /resolve/role-briefs` once as its dispatcher and pins the highest compatible numbered revision for each opted-in worker. The native maintenance route definition opts in Scoper, Tester, Coder and Reviewer. Omit the field to use the enrolled role's exact instructions, or specify a compatible revision such as `coder.flow.v2` to pin it explicitly.
@@ -84,11 +88,26 @@ Core reads `runtime-settings.json` from the private state directory for a direct
   "assignment_seconds": 600,
   "issue_seconds": 86400,
   "issue_tokens": 8000000,
-  "office_tokens_per_utc_day": 120000000
+  "office_tokens_per_utc_day": 120000000,
+  "storage": {
+    "cleanup_enabled": true,
+    "free_space_reserve_bytes": 2147483648,
+    "admission_bytes": 536870912,
+    "reclaim_max_bytes": 1073741824,
+    "reclaim_max_files": 128,
+    "diagnostic_seconds": 0,
+    "diagnostic_bytes": 0,
+    "rollback_seconds": 86400,
+    "rollback_count": 1
+  }
 }
 ```
 
-All five entries are required integers. Set `worker_count` from 1 through 64, `assignment_seconds` from 1 through `issue_seconds`, and `issue_tokens` from 1 through `office_tokens_per_utc_day`. Startup fails before dispatch if the file is unreadable, malformed or invalid. Edit the file as the service operator and restart Core to apply changes. Call `GET /runtime-settings` with the Core operator bearer credential to see the active settings and their application boundary. The response contains the five numbers and the restart boundary.
+The five provisioning entries are required integers. Set `worker_count` from 1 through 64, `assignment_seconds` from 1 through `issue_seconds`, and `issue_tokens` from 1 through `office_tokens_per_utc_day`. Existing five-entry files remain valid; omitted storage entries use the defaults above. Startup fails before dispatch if the file is unreadable, malformed or invalid. Edit the file as the service operator and restart Core to apply changes. Call `GET /runtime-settings` with the Core operator bearer credential to see the effective settings and restart boundary.
+
+Costly admission reserves the configured work estimate and free-space reserve, including other running work. A shortage first attempts bounded orphan reclamation, then returns an actionable storage hold. Internally queued work held for storage retries every 30 seconds and after restart. Immutable digest-addressed files can share verified read-only bytes on the same filesystem and within the same trust domain; compiler outputs, writable state and untrusted sources are copied. `storage-cleanup.json` keeps only the latest admission-time cleanup counts. Lifecycle maintenance releases exact owned resources and advances large build directories in bounded chunks; a single file larger than `reclaim_max_bytes` remains held until the operator raises that limit.
+
+Diagnostics remain only while both their age and aggregate byte caps permit them; zero defaults discard settled diagnostics after their lifecycle barrier. Cleanup protects live consumers, the installed and pending release, and at most one rollback release within `rollback_seconds`. Legacy host journals use their modification time when no confirmation timestamp exists. `storage-consumers.json` can declare additional version-1 holds as `{"version":1,"consumers":[{"consumer":"batch:example","reason":"combined test input","release_event":"batch delivered","paths":[],"artifact_sha256s":[]}]}`. A hold must name its consumer, reason and release event; paths must be absolute and canonical.
 
 A worker handles one provisioning attempt at a time. Independent cases can overlap up to `worker_count` while Core runs at most one active attempt per logical issue and preserves its durable claims. Headless mode for eligible new Flow assignments uses the existing `ASCIN_CODEX_HEADLESS_WORKERS=1` setting. Disposable reservations and logical-issue admission keep their own limits.
 

@@ -18,6 +18,39 @@ pub(crate) struct RuntimeSettings {
     pub issue_seconds: i64,
     pub issue_tokens: i64,
     pub office_tokens_per_utc_day: i64,
+    #[serde(default)]
+    pub storage: StorageSettings,
+}
+
+/// Bounded cleanup policy. Missing storage settings preserve existing operator files.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct StorageSettings {
+    pub cleanup_enabled: bool,
+    pub free_space_reserve_bytes: u64,
+    pub admission_bytes: u64,
+    pub reclaim_max_bytes: u64,
+    pub reclaim_max_files: usize,
+    pub diagnostic_seconds: u64,
+    pub diagnostic_bytes: u64,
+    pub rollback_seconds: u64,
+    pub rollback_count: usize,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            cleanup_enabled: true,
+            free_space_reserve_bytes: 2 * 1024 * 1024 * 1024,
+            admission_bytes: 512 * 1024 * 1024,
+            reclaim_max_bytes: 1024 * 1024 * 1024,
+            reclaim_max_files: 128,
+            diagnostic_seconds: 0,
+            diagnostic_bytes: 0,
+            rollback_seconds: 86_400,
+            rollback_count: 1,
+        }
+    }
 }
 
 impl Default for RuntimeSettings {
@@ -28,6 +61,7 @@ impl Default for RuntimeSettings {
             issue_seconds: 86_400,
             issue_tokens: 8_000_000,
             office_tokens_per_utc_day: 120_000_000,
+            storage: StorageSettings::default(),
         }
     }
 }
@@ -53,11 +87,15 @@ impl RuntimeSettings {
         let settings: Self = serde_json::from_slice(bytes).map_err(|error| {
             // A serde diagnostic can include an operator's input verbatim.
             let problem = if error.is_data() {
-                "expected exactly the five documented integer settings"
+                "expected documented runtime and storage settings"
             } else {
                 "invalid JSON"
             };
-            format!("{problem} at line {}, column {}", error.line(), error.column())
+            format!(
+                "{problem} at line {}, column {}",
+                error.line(),
+                error.column()
+            )
         })?;
         if !(1..=64).contains(&settings.worker_count) {
             return Err("worker_count must be between 1 and 64".into());
@@ -67,6 +105,23 @@ impl RuntimeSettings {
         }
         if settings.issue_tokens < 1 || settings.office_tokens_per_utc_day < settings.issue_tokens {
             return Err("require 1 <= issue_tokens <= office_tokens_per_utc_day".into());
+        }
+        if settings.storage.reclaim_max_files == 0 || settings.storage.reclaim_max_files > 10_000 {
+            return Err("storage.reclaim_max_files must be between 1 and 10000".into());
+        }
+        if settings.storage.reclaim_max_bytes == 0 || settings.storage.admission_bytes == 0 {
+            return Err("storage admission and reclamation byte budgets must be positive".into());
+        }
+        if settings.storage.rollback_count > 1 || settings.storage.rollback_seconds > 31 * 86_400 {
+            return Err("storage rollback must be at most one release and 31 days".into());
+        }
+        if settings
+            .storage
+            .free_space_reserve_bytes
+            .checked_add(settings.storage.admission_bytes)
+            .is_none()
+        {
+            return Err("storage reserve plus admission budget overflows".into());
         }
         Ok(settings)
     }
@@ -120,7 +175,14 @@ mod tests {
                 workers
             );
         }
-        for invalid in [json!(0), json!(-1), json!(65), json!(true), json!(1.5), json!("input-secret")] {
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(65),
+            json!(true),
+            json!(1.5),
+            json!("input-secret"),
+        ] {
             input["worker_count"] = invalid;
             let Err(error) = RuntimeSettings::parse(&serde_json::to_vec(&input)?) else {
                 panic!("accepted invalid worker_count");
@@ -140,6 +202,35 @@ mod tests {
         input.as_object_mut().unwrap().remove("assignment_seconds");
         assert!(RuntimeSettings::parse(&serde_json::to_vec(&input)?).is_err());
         assert!(RuntimeSettings::parse(b"{").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_legacy_files_and_validates_storage_policy() -> Result<()> {
+        let mut input = serde_json::to_value(RuntimeSettings::default())?;
+        input.as_object_mut().unwrap().remove("storage");
+        assert_eq!(
+            RuntimeSettings::parse(&serde_json::to_vec(&input)?)?
+                .storage
+                .rollback_count,
+            1
+        );
+        input["storage"] = json!({"cleanup_enabled":false,"diagnostic_bytes":4096});
+        let parsed = RuntimeSettings::parse(&serde_json::to_vec(&input)?)?;
+        assert!(!parsed.storage.cleanup_enabled);
+        assert_eq!(parsed.storage.diagnostic_bytes, 4096);
+        for invalid in [
+            json!({"rollback_count":2}),
+            json!({"reclaim_max_files":0}),
+            json!({"admission_bytes":0}),
+            json!({"unknown":"operator-secret"}),
+        ] {
+            input["storage"] = invalid;
+            let error = RuntimeSettings::parse(&serde_json::to_vec(&input)?)
+                .err()
+                .ok_or("accepted invalid storage")?;
+            assert!(!error.to_string().contains("operator-secret"));
+        }
         Ok(())
     }
 }

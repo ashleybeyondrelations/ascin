@@ -172,7 +172,7 @@ pub async fn claim(
             .map_err(internal)?;
         payload["origin"] = json!({"caller":caller,"owner":owner});
     }
-    if receiver == "flow" && tool == "flow.status.v1" {
+    if receiver == "flow" && matches!(tool.as_str(), "flow.status.v1" | crate::flow_status::TOOL) {
         let caller: Option<String> = tx.query_row(
             "SELECT caller FROM calls WHERE id=?",
             [&id],
@@ -247,6 +247,7 @@ pub async fn claim(
 pub struct Report {
     attempt: String,
     outcome: Value,
+    retired_outcome_sha256: Option<String>,
 }
 
 pub async fn report(
@@ -271,6 +272,24 @@ pub async fn report(
         return Err(conflict());
     };
     let outcome = report.outcome;
+    let retired: Option<(String,String)> = tx.query_row(
+        "SELECT attempt,outcome_sha256 FROM retired_observations WHERE invocation=?", [&id],
+        |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)?;
+    if let Some((attempt, digest)) = retired {
+        let original_retry = report.retired_outcome_sha256.is_none()
+            && digest == crate::flow_status::digest(&outcome);
+        let retired_ack = report.retired_outcome_sha256.as_deref() == Some(digest.as_str())
+            && outcome.get("retired") == Some(&json!(true))
+            && outcome.get("invocation") == Some(&json!(id))
+            && previous.as_deref() == Some(outcome.to_string().as_str());
+        if attempt != report.attempt || !(original_retry || retired_ack) {
+            return Err(conflict());
+        }
+        // The original full observational outcome has expired. Exact duplicate
+        // acknowledgement is still safe, including during a maintenance pause.
+        return Ok(Json(json!({"id":id,"state":state,"retired":true})));
+    }
+    if report.retired_outcome_sha256.is_some() { return Err(conflict()); }
     if let Some(previous) = previous {
         if previous != outcome.to_string() {
             return Err(conflict());

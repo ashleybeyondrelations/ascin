@@ -3,7 +3,7 @@ use crate::{artifacts, store::Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -32,15 +32,7 @@ pub fn pin(db: &Connection, id: &str) -> Result<()> {
             let mut hash = Sha256::new();
             std::io::copy(&mut File::open(&binary)?, &mut hash)?;
             let digest = format!("{:x}", hash.finalize());
-            let path = dir.join(&digest);
-            if !path.exists() {
-                let temp = dir.join(format!("native-{id}.tmp"));
-                fs::copy(binary, &temp)?;
-                File::open(&temp)?.sync_all()?;
-                fs::rename(temp, &path)?;
-                File::open(&dir)?.sync_all()?;
-            }
-            artifacts::verified(&path, &digest)?;
+            crate::storage::install(&dir, &digest, &mut File::open(&binary)?, &digest, true)?;
             db.execute("UPDATE native_runtime SET digest=?", [&digest])?;
             digest
         }

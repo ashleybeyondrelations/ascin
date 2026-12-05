@@ -322,7 +322,7 @@ fn number_new_role_thread(
     .optional()
 }
 
-fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
+fn claim(db: &mut Connection, state: &Path, storage: &crate::runtime_settings::StorageSettings) -> Result<Option<Assignment>> {
     let tx = db.transaction()?;
     if crate::rollout::paused(&tx)? {
         return Ok(None);
@@ -345,6 +345,7 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
          LEFT JOIN occurrences o ON o.id=c.id
          LEFT JOIN calls reset ON reset.id=json_extract(a.settings,'$.role_thread_initial_reset')
          WHERE c.state='queued' AND coalesce(json_extract(a.settings,'$.role_thread_retry_at'),0)<=unixepoch()
+           AND (c.detail IS NULL OR c.detail NOT LIKE 'storage admission held:%')
            AND NOT EXISTS (
                SELECT 1 FROM calls running JOIN assignments active ON active.invocation=running.id
                LEFT JOIN occurrences scope ON scope.id=running.id
@@ -373,6 +374,12 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
             tx.commit()?;
             return Ok(None);
         };
+        if let Err(error) = crate::storage::admit(&tx, state, storage, storage.admission_bytes, None) {
+            let detail = error.to_string();
+            let detail = if detail.starts_with("storage admission held:") { detail } else { format!("storage admission held: {detail}") };
+            tx.execute("UPDATE calls SET detail=?1 WHERE id=?2", params![detail,id])?;
+            continue;
+        }
         if reset_pending {
             defer_for_writer(&tx, &id, WRITER_RETRY_SECONDS)?;
             continue;
@@ -1079,8 +1086,13 @@ fn settle_attempt(
 }
 
 pub fn run(hub: Hub, rx: Arc<Mutex<mpsc::Receiver<()>>>) -> Result<()> {
+    let mut storage_retry = std::time::Instant::now() - Duration::from_secs(30);
     loop {
-        let next = claim(&mut hub.db.lock().expect("database lock"))?;
+        if storage_retry.elapsed() >= Duration::from_secs(30) {
+            crate::storage::resume_held(&hub.db.lock().expect("database lock"), &hub.state, &hub.settings.storage)?;
+            storage_retry = std::time::Instant::now();
+        }
+        let next = claim(&mut hub.db.lock().expect("database lock"), &hub.state, &hub.settings.storage)?;
         if let Some(a) = next {
             // A wake can represent several queued assignments. Let another worker
             // claim before this worker enters the provider.

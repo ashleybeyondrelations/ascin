@@ -1,5 +1,18 @@
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn runtime_retirement_preserves_authority_replay_and_consumers() {
+    for script in ["tests/runtime_data.py", "tests/runtime_maintenance.py", "tests/data_lifecycle.py", "tests/storage_cleanup.py"] {
+        assert!(Command::new("python3").args(["-B", script]).status()
+            .expect("Python is required for runtime retirement checks").success(), "{script} failed");
+    }
+    for script in ["tests/bounded_status.py", "tests/runtime_validation.py"] {
+        assert!(Command::new("python3").args(["-B", script, env!("CARGO_BIN_EXE_ascin")]).status()
+            .expect("Python is required for live Core retirement checks").success(), "{script} failed");
+    }
+}
+
 // Exercise the actual coordination binary and public HTTP contract from Cargo's check chain.
 #[test]
 fn maintenance_jobs_build_their_original_commits() {

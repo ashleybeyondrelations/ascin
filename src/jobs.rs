@@ -363,6 +363,9 @@ pub(crate) fn open_with_batch_source(
     owner: Option<&str>,
     authorized_batch_source: bool,
 ) -> rusqlite::Result<Opening> {
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM retired_job_identities WHERE id=?)", [id], |row| row.get::<_, bool>(0))? {
+        return Ok(Opening::SourceUnavailable("job data has expired; open a new case identity".into()));
+    }
     if let Some(p) = owner {
         let actor = crate::participants::Actor::Participant(p.to_owned());
         let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM participants p JOIN agent_roles r ON r.id=p.role JOIN receiver_bindings b ON b.receiver=p.receiver AND b.source_set=r.source_set AND b.job_type=r.job_type WHERE p.id=? AND r.job_type=? AND p.receiver=?)",params![p,request.job_type,request.receiver],|r|r.get(0))?;

@@ -22,8 +22,8 @@ JOB = "disposable-callback-fixture"
 ACTIONS = {
     "start-flow": (["brief"], ["issue", "started"], ["flow.start.v1"]),
     "flow-stage": (["stage", "outcome", "awaiting-owner"], ["report", "gate", "reached"],
-                   ["flow.status.v1", "case.report.v1"]),
-    "continue-owner": (["gate"], ["continued", "gate"], ["flow.status.v1", "case.report.v1"]),
+                   ["flow.status.v1", "flow.status.compact.v1", "case.report.v1"]),
+    "continue-owner": (["gate"], ["continued", "gate"], ["flow.status.v1", "flow.status.compact.v1", "case.report.v1"]),
     "owner-notice": (["kind", "reference"], ["delivered", "notice"], [inbox.SCOPE_TOOL, inbox.ACCEPTANCE_TOOL]),
 }
 
@@ -129,6 +129,8 @@ def install(url, keys, config, *, credential, admin, enrollment):
     for verb in ("start", "status"):
         tool = "flow."+verb+".v1"
         admin.call("PUT", "/grants/disposable-callback-"+verb, {"recipient":OWNER, "job":JOB, "tool":tool})
+    admin.call("PUT", "/grants/disposable-callback-compact-status", {
+        "recipient":OWNER, "job":JOB, "tool":"flow.status.compact.v1"})
 
     if config.get("container", False) and not Path("/run/.containerenv").is_file():
         raise ValueError("container callback setup requires the isolated Podman runtime")
@@ -207,7 +209,7 @@ def program_policy(keys, hub, folder, other="disposable-test-other"):
     gate_routes = [{"name":"read-gate","method":"GET","path":"/occurrences/[A-Za-z0-9-]+", "fixture_case":True},
                    {"name":"continue-gate","method":"PUT","path":"/occurrences/[A-Za-z0-9-]+/continue", "fixture_case":True},
                    {"name":"fixture-status-receipt", "method":"GET",
-                    "path":"/invocations/scenario-status-[a-f0-9]{40}", "fixture_case":True}]
+                    "path":"/invocations/scenario-(?:status|detail)-[a-f0-9]{40}", "fixture_case":True}]
     notice_routes = [{"name":name,"method":"GET","fixture_case":True,"path":"/jobs/"+job+"/messages(?:/[A-Za-z0-9-]+)?"}
                      for name, job in (("scope-inbox",inbox.SCOPE_JOB),("acceptance-inbox",inbox.ACCEPTANCE_JOB))]
     notice_routes += [{"name":name+"-latest", "method":"GET", "fixture_case":True,

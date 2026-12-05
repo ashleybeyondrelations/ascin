@@ -1,5 +1,5 @@
 use crate::{
-    artifacts, release, revisions,
+    release, revisions,
     store::{Admission, Result, Work},
 };
 use rusqlite::{params, Connection};
@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read},
+    fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
@@ -28,41 +28,10 @@ pub(crate) fn install(
     digest: &str,
     executable: bool,
 ) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    let final_path = dir.join(name);
-    if final_path.exists() {
-        artifacts::verified(&final_path, digest)?;
-        return Ok(());
-    }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let temp = dir.join(format!(".stage-{id}-{nonce}"));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)?;
-    let result = (|| -> Result<()> {
-        io::copy(reader, &mut file)?;
-        artifacts::verified(&temp, digest)?;
-        #[cfg(unix)]
-        if executable {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-        file.sync_all()?;
-        match fs::hard_link(&temp, &final_path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                artifacts::verified(&final_path, digest)?;
-            }
-            other => other?,
-        }
-        File::open(dir)?.sync_all()?;
-        Ok(())
-    })();
-    fs::remove_file(temp)?;
-    result
+    let _ = id;
+    crate::storage::install(dir, name, reader, digest, executable)
 }
+
 fn install_bytes(dir: &Path, name: &str, id: &str, data: &[u8]) -> Result<String> {
     let digest = format!("{:x}", Sha256::digest(data));
     install(dir, name, id, &mut &data[..], &digest, false)?;

@@ -6,6 +6,7 @@
     },
     "test:git_source": {
       "tests": {
+        "runtime_retirement_preserves_authority_replay_and_consumers": "native",
         "disconnected_sessions_resume_or_hand_off_once": "native",
         "enrolled_linux_host_flow_rehearses_a_feature": "container-userns",
         "enrolled_linux_host_participants_extend_the_registered_toolset": "container-userns",

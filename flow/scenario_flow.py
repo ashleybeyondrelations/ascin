@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlsplit
 from ascin_flow import Client, digest, encode
 from native_batch import write_once
 from originating_thread import core_reference, sign_enrollment
-from runtime_probe import operation_receipt
+from runtime_probe import detailed_status, observe_status, operation_receipt
 
 
 def reference(value):
@@ -79,13 +79,7 @@ class Fixture:
         return {"issue":self.issue, "started":True}, [started["id"]]
 
     def status(self):
-        # Polling needs a fresh receipt, while start, notice and continuation reuse their original identities.
-        from time import time
-        poll = "scenario-status-" + digest([self.issue, self.request["step"], int(time()) // 2])[:40]
-        receipt = operation_receipt(self.owner, poll, self.job, "flow.status.v1", {"issue":self.issue})
-        if receipt["result"].get("id") != self.issue:
-            raise ValueError("status belongs to a different fixture")
-        return receipt["result"], receipt["id"]
+        return observe_status(self.owner, self.issue, self.job)
 
     def batch_status(self, control):
         arguments = self.request["arguments"]
@@ -119,17 +113,21 @@ class Fixture:
     def stage(self):
         expected = self.request["arguments"]
         status, observed = self.status()
-        for step in status["steps"]:
-            receipt = step["receipt"] or {}
-            if (step["stage"] == expected["stage"]
-                    and (receipt.get("report") or {}).get("outcome") == expected["outcome"]
-                    and receipt.get("report_id")):
-                fields = {"report":reference(receipt["report_id"]), "reached":True}
-                if receipt.get("scope_gate"):
-                    fields["gate"] = reference(receipt["id"])
-                if expected.get("awaiting-owner") and ("gate" not in fields or status["state"] != "waiting"):
-                    continue
-                return fields, [observed, fields["report"]]
+        for _ in range(2):
+            for step in status["steps"]:
+                receipt = step["receipt"] or {}
+                if (step["stage"] == expected["stage"]
+                        and (receipt.get("report") or {}).get("outcome") == expected["outcome"]
+                        and receipt.get("report_id")):
+                    fields = {"report":reference(receipt["report_id"]), "reached":True}
+                    if receipt.get("scope_gate"):
+                        fields["gate"] = reference(receipt["id"])
+                    if expected.get("awaiting-owner") and ("gate" not in fields or status["state"] != "waiting"):
+                        continue
+                    return fields, [observed, fields["report"]]
+            if not status.get("steps_truncated"):
+                break
+            status, observed = detailed_status(self.owner, self.issue, self.job, status)
         if status["state"] in ("accepted", "eligible", "blocked", "cancelled"):
             raise ValueError("the fixture settled without the required stage")
         raise TimeoutError("waiting for the fixture's required stage")
@@ -147,7 +145,10 @@ class Fixture:
         if current["continuation"] != answer:
             raise ValueError("the Core gate did not settle the enrolled owner's answer")
         status, observed = self.status()
-        if not any(decision["parent"] == gate and decision["decision"] == answer
+        if status.get("steps_truncated"):
+            # An old gate can be outside the compact window on an idempotent replay.
+            status, observed = detailed_status(self.owner, self.issue, self.job, status)
+        if not any(decision["parent"] == gate and decision.get("decision_sha256", digest(decision.get("decision"))) == digest(answer)
                    for decision in status["case_sources"]["owner_decisions"]):
             raise TimeoutError("waiting for Flow to record the owner's continuation")
         resumed = next((step["receipt"] for step in status["steps"] if step["receipt"]

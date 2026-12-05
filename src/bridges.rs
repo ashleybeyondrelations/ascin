@@ -76,6 +76,7 @@ pub async fn local(State(hub): State<Hub>) -> Result<Json<Value>, HttpError> {
         "generation": journal["selected"]["generation"],
         "dataset": journal["selected"]["dataset_id"],
         "draining": crate::rollout::paused(&db).map_err(internal)?,
+        "validation_only": crate::validation_only(),
     });
     if let Some(fingerprint) = crate::revisions::approval_fingerprint() {
         observation["tool_approval_sha256"] = json!(fingerprint);

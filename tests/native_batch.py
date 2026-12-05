@@ -1019,7 +1019,7 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
                 "scope_gate":{"question":"Continue?"},"continuation":None}
         fixture.owner.call.side_effect = [gate,None,{**gate,"scope_gate":None,"continuation":fixture.policy["answer"]}]
         fixture.status = Mock(return_value=({"case_sources":{"owner_decisions":[
-            {"parent":"gate-one","decision":fixture.policy["answer"]}]}, "steps":[
+            {"parent":"gate-one","decision_sha256":digest(fixture.policy["answer"])}]}, "steps":[
             {"receipt":{"parent":"gate-one","report_id":"resumed-report"}}]}, "status"))
         fields, evidence = fixture.continue_owner()
         self.assertTrue(fields["continued"])
