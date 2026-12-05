@@ -7,11 +7,26 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from host_journal import durable_json
-from runtime_maintenance import recover
+from host_journal import durable_json, maintenance_lock
+from runtime_maintenance import recover, lock_sources
 
 
 class Recovery(unittest.TestCase):
+    def test_unstopped_flow_writer_prevents_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            core, flow = root / "coordination.sqlite", root / "flow.sqlite"
+            core.write_bytes(b"original core")
+            flow.write_bytes(b"original flow")
+            with maintenance_lock(Path(str(flow) + ".lock")):
+                with self.assertRaises(BlockingIOError):
+                    lock_sources(core, flow)
+            core_locks, flow_locks = lock_sources(core, flow)
+            core_locks.close()
+            flow_locks.close()
+            self.assertEqual(core.read_bytes(), b"original core")
+            self.assertEqual(flow.read_bytes(), b"original flow")
+
     def test_partial_swap_restores_both_and_original_service_state(self):
         for swapped in (0, 1, 2):
             with self.subTest(swapped=swapped), tempfile.TemporaryDirectory() as temp:

@@ -533,7 +533,9 @@ fn smoke_candidate(state: &Path, work: &Work, digest: &str, schema: Option<u64>,
     fs::create_dir(&dir)?;
     let result = (|| -> Result<Value> {
         let binary = dir.join("candidate");
-        crate::storage::share(&artifact(state, digest)?, &dir, "candidate", digest, true, true)?;
+        let retained = artifact(state, digest)?;
+        verify(&retained, digest)?;
+        crate::storage::share(&retained, &dir, "candidate", digest, true, true)?;
         verify(&binary, digest)?;
         let log = File::create(state.join("logs").join(format!("call-{}.log", work.id)))?;
         let mut command = if isolate {

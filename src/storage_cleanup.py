@@ -26,7 +26,7 @@ DEFAULTS = {
     "rollback_seconds": 86400,
     "rollback_count": 1,
 }
-KINDS = {"artifact", "environment", "build-cache", "rehearsal-cache", "diagnostic"}
+KINDS = {"artifact", "environment", "build-cache", "rehearsal-cache", "diagnostic", "retired-dataset"}
 
 
 def policy(settings=None):
@@ -243,6 +243,125 @@ def bounded_rollback(journal, settings=None, *, now=None, journal_mtime=None):
         if prior:
             protected.append(max(prior, key=lambda value: value.get("generation", -1)))
     return protected
+
+
+def _dataset_process_hold(dataset):
+    """Inspect the owning user's processes, including open/mapped/deleted files."""
+    for process in Path("/proc").iterdir():
+        if not process.name.isdigit():
+            continue
+        relevant = True
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            arguments = (process / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            relevant = any("ascin" in argument.lower() or str(dataset.parent.parent) in argument for argument in arguments)
+            if any((part := argument.split("=", 1)[-1]) == str(dataset) or part.startswith(str(dataset) + "/") for argument in arguments):
+                return "process " + process.name + " names the dataset in its command"
+            for link in [process / "cwd", process / "exe", *(process / "fd").iterdir()]:
+                try:
+                    target = os.readlink(link).removesuffix(" (deleted)")
+                except FileNotFoundError:
+                    continue
+                # Maintenance itself holds this barrier across deletion. Every
+                # other FD, including its own open SQLite connection, is a hold.
+                if process.name == str(os.getpid()) and target == str(dataset / "hub.lock"):
+                    continue
+                if target == str(dataset) or target.startswith(str(dataset) + "/"):
+                    return "process " + process.name + " holds a dataset file or working directory"
+            if str(dataset) + "/" in (process / "maps").read_text(errors="replace"):
+                return "process " + process.name + " maps a dataset file"
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            # Session helpers and privileged terminals can deny ptrace-style
+            # inspection. Managed consumers must honor hub.lock; any process
+            # naming Ascin or this host must also remain fully inspectable.
+            if relevant:
+                return "Ascin or host process inspection is unavailable"
+    return None
+
+
+def _dataset_unit_hold(dataset):
+    # Persistent and transient user service definitions are future consumers
+    # even when their process has not yet opened the dataset.
+    for root in (Path.home() / ".config/systemd/user", Path("/run/user") / str(os.getuid()) / "systemd"):
+        if not root.exists():
+            continue
+        for unit in root.rglob("*.service"):
+            try:
+                if unit.stat().st_size > 256 * 1024:
+                    return "user unit exceeds bounded reference inspection"
+                if str(dataset) in unit.read_text(errors="replace"):
+                    return "user service unit still names the dataset"
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                return "user unit reference inspection is unavailable"
+    return None
+
+
+def discover_host_datasets(host, journal, settings=None, *, journal_mtime=None, now=None, owned_locks=(), protected=None):
+    """Nominate only confirmed obsolete host payloads; preserve small identity metadata."""
+    import fcntl
+    host = _absolute(host)
+    directory = host / "datasets"
+    result = {"candidates": [], "roots": [], "holds": []}
+    if not directory.exists():
+        return result
+    _absolute(directory)
+    protected_paths = [_absolute(path) for hold in (protected or {}).get("consumers", []) for path in hold.get("paths", [])]
+    protected_consumers = {hold.get("consumer") for hold in (protected or {}).get("consumers", [])}
+    protected_ids = {row["dataset_id"] for row in bounded_rollback(journal, settings, now=now,
+                   journal_mtime=journal_mtime) if row.get("dataset_id")}
+    known = {row["dataset_id"] for transaction in journal.get("transactions", {}).values()
+             if transaction.get("phase") == "confirmed"
+             for key in ("previous", "target") if (row := transaction.get(key)) and row.get("dataset_id")}
+    result["roots"].append(str(directory))
+    for identifier in sorted(known - protected_ids):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", identifier):
+            raise ValueError("invalid journal dataset identity")
+        dataset = directory / identifier
+        if not dataset.exists():
+            continue
+        consumer = "dataset:" + identifier
+        reason = None
+        try:
+            _absolute(dataset)
+            identity = dataset / "dataset.json"
+            if consumer in protected_consumers or any(_intersects(dataset, path) for path in protected_paths):
+                reason = "declared consumer still holds the dataset"
+            elif identity.is_symlink() or json.loads(identity.read_text()) != {"hub_id": journal["hub_id"], "dataset_id": identifier}:
+                reason = "dataset identity differs from the host journal"
+            else:
+                if str(dataset) not in owned_locks:
+                    # Preview never creates or changes an old dataset's lock.
+                    try:
+                        fd = os.open(dataset / "hub.lock", os.O_RDONLY | os.O_NOFOLLOW)
+                    except FileNotFoundError:
+                        fd = None
+                    if fd is not None:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        finally:
+                            os.close(fd)
+                reason = _dataset_process_hold(dataset) or _dataset_unit_hold(dataset)
+        except (OSError, ValueError):
+            reason = "dataset ownership or exclusive lock is unavailable"
+        if reason:
+            result["holds"].append({"path": str(dataset), "consumer": consumer, "reason": reason})
+            continue
+        # Keep dataset.json, rollout metadata, settings and every unknown/source
+        # entry. A partial byte-limited pass must preserve identity for its retry.
+        for name in ("coordination.sqlite", "coordination.sqlite-wal", "coordination.sqlite-shm",
+                     "artifacts", "logs", "build", "release-checks", "checkouts", "checks"):
+            payload = dataset / name
+            if payload.exists():
+                result["candidates"].append({"path": str(payload), "kind": "retired-dataset",
+                    "consumer": consumer, "released": True,
+                    "release_event": "confirmed host selection and rollback window released dataset",
+                    "dataset_root": str(dataset)})
+    return result
 
 
 def discover_resources(core, state, lifecycle, *, protected=None):

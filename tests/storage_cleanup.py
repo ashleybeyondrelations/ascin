@@ -1,14 +1,17 @@
 """Focused storage retirement guards; all mutations are temporary fixtures."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 import sqlite3
+import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from storage_cleanup import cleanup, policy, bounded_rollback, discover_resources
+from storage_cleanup import cleanup, policy, bounded_rollback, discover_resources, discover_host_datasets
 
 
 class StorageCleanup(unittest.TestCase):
@@ -153,6 +156,92 @@ class StorageCleanup(unittest.TestCase):
         actual = release_resources(core, None, self.root, {})
         self.assertEqual(actual["files"], 1)
         self.assertFalse(owned.exists())
+
+    def host_datasets(self):
+        selections = {name: {"dataset_id": name, "generation": number}
+                      for number, name in ((1, "old"), (3, "rollback"), (4, "current"), (5, "pending"))}
+        for name in (*selections, "unknown"):
+            path = self.root / "datasets" / name
+            path.mkdir(parents=True)
+            (path / "dataset.json").write_text(json.dumps({"hub_id": "hub", "dataset_id": name}))
+            (path / "coordination.sqlite").write_bytes(b"old-database")
+            (path / "source-notes.txt").write_text("preserve source-owned metadata")
+        journal = {"hub_id": "hub", "selected": selections["current"], "pending": "next", "transactions": {
+            "old": {"phase": "confirmed", "previous": None, "target": selections["old"]},
+            "recent": {"phase": "confirmed", "confirmed_unix": 1000,
+                       "previous": selections["rollback"], "target": selections["current"]},
+            "next": {"phase": "prepared", "previous": selections["current"], "target": selections["pending"]}}}
+        return journal
+
+    def test_host_dataset_current_pending_and_rollback_window(self):
+        journal = self.host_datasets()
+        fresh = discover_host_datasets(self.root, journal, {"rollback_seconds": 10}, now=1001)
+        self.assertEqual({row["consumer"] for row in fresh["candidates"]}, {"dataset:old"})
+        expired = discover_host_datasets(self.root, journal, {"rollback_seconds": 10}, now=1011)
+        self.assertEqual({row["consumer"] for row in expired["candidates"]}, {"dataset:old", "dataset:rollback"})
+        self.assertTrue((self.root / "datasets/unknown/coordination.sqlite").exists())
+
+    def test_host_dataset_open_fd_and_lock_are_consumer_holds(self):
+        from host_journal import maintenance_lock
+        journal = self.host_datasets()
+        old = self.root / "datasets/old"
+        with (old / "coordination.sqlite").open("rb"):
+            held = discover_host_datasets(self.root, journal, now=1001)
+            self.assertFalse(held["candidates"])
+            self.assertIn("process", held["holds"][0]["reason"])
+        with maintenance_lock(old / "hub.lock"):
+            held = discover_host_datasets(self.root, journal, now=1001)
+            self.assertFalse(held["candidates"])
+            self.assertIn("lock", held["holds"][0]["reason"])
+
+    def test_host_dataset_payload_retirement_preserves_identity_and_source(self):
+        journal = self.host_datasets()
+        found = discover_host_datasets(self.root, journal, now=1001)
+        result = cleanup(found["candidates"], self.protected, roots=found["roots"], preview=False,
+                         fenced=True, recheck=lambda _: True)
+        self.assertEqual(result["files"], 1)
+        old = self.root / "datasets/old"
+        self.assertFalse((old / "coordination.sqlite").exists())
+        self.assertTrue((old / "dataset.json").exists())
+        self.assertTrue((old / "source-notes.txt").exists())
+
+    def test_host_dataset_unit_and_declared_consumers_hold_payloads(self):
+        journal = self.host_datasets()
+        old = self.root / "datasets/old"
+        protected = {"version": 1, "consumers": [{"consumer": "manual-reader", "reason": "needed input",
+            "release_event": "reader completes", "paths": [str(old / "coordination.sqlite")]}]}
+        held = discover_host_datasets(self.root, journal, now=1001, protected=protected)
+        self.assertFalse(held["candidates"])
+        self.assertIn("declared consumer", held["holds"][0]["reason"])
+        units = self.root / ".config/systemd/user"
+        units.mkdir(parents=True)
+        (units / "old.service").write_text("[Service]\nWorkingDirectory=" + str(old) + "\n")
+        with patch("storage_cleanup.Path.home", return_value=self.root):
+            held = discover_host_datasets(self.root, journal, now=1001)
+        self.assertFalse(held["candidates"])
+        self.assertIn("unit", held["holds"][0]["reason"])
+
+    def test_managed_maintenance_rechecks_old_datasets_and_keeps_byte_cap(self):
+        from runtime_maintenance import release_resources
+        journal = self.host_datasets()
+        journal["transactions"]["recent"]["confirmed_unix"] = time.time()
+        (self.root / "journal.json").write_text(json.dumps(journal))
+        core = self.root / "datasets/current/coordination.sqlite"
+        core.unlink()
+        with sqlite3.connect(core) as db:
+            db.executescript("CREATE TABLE jobs(id); CREATE TABLE calls(id,job,state,tool,artifact_sha256);")
+        old = self.root / "datasets/old"
+        (old / "artifacts").mkdir()
+        (old / "artifacts/payload").write_bytes(b"artifact")
+        held = release_resources(core, None, core.parent, {"reclaim_max_bytes": 4}, preview=True)
+        self.assertEqual(held["files"], 0)
+        self.assertTrue(any("byte budget" in row["reason"] for row in held["holds"]))
+        actual = release_resources(core, None, core.parent, {"reclaim_max_bytes": 64})
+        self.assertEqual(actual["files"], 2)
+        self.assertFalse((old / "coordination.sqlite").exists())
+        self.assertFalse((old / "artifacts").exists())
+        self.assertTrue((old / "dataset.json").exists())
+        self.assertTrue((self.root / "datasets/rollback/coordination.sqlite").exists())
 
 
 if __name__ == "__main__":

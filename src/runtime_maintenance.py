@@ -5,7 +5,7 @@ An explicit --apply runs the same fenced path. Source databases are renamed for
 rollback until authenticated health succeeds, then obsolete copies are released.
 """
 import argparse
-from contextlib import closing
+from contextlib import closing, ExitStack
 import hashlib
 import json
 import os
@@ -47,9 +47,10 @@ def idle(core):
 def release_resources(core, flow, state, settings, preview=False):
     """Release exact owned paths and orphans under a fresh consumer barrier."""
     from data_lifecycle import analyze
-    from storage_cleanup import cleanup, discover_resources, bounded_rollback
+    from storage_cleanup import cleanup, discover_resources, bounded_rollback, discover_host_datasets
     state = Path(state).resolve()
     host = state.parent.parent
+    held = set()
 
     def discover():
         protected = {"version": 1, "consumers": []}
@@ -59,8 +60,11 @@ def release_resources(core, flow, state, settings, preview=False):
             data.require(protected.get("version") == 1 and isinstance(protected.get("consumers"), list),
                          "invalid storage consumer manifest")
         journal_path = host / "journal.json"
+        obsolete = {"candidates": [], "roots": [], "holds": []}
         if journal_path.exists() and state.parent.name == "datasets":
-            for selection in bounded_rollback(read_json(journal_path), settings,
+            journal = read_json(journal_path)
+            obsolete = discover_host_datasets(host, journal, settings, journal_mtime=journal_path.stat().st_mtime, owned_locks=held, protected=protected)
+            for selection in bounded_rollback(journal, settings,
                                               journal_mtime=journal_path.stat().st_mtime):
                 digest = selection.get("artifact_sha256")
                 if digest:
@@ -76,17 +80,30 @@ def release_resources(core, flow, state, settings, preview=False):
                 for row in analysis["jobs"]:
                     row["holds"] = [hold for hold in row["holds"] if hold["reason"] in (
                         "invocation is unsettled", "provider turn needs reconciliation", "continuation is pending")]
-                return discover_resources(db, state, analysis, protected=protected)
+                found = discover_resources(db, state, analysis, protected=protected)
+                found["candidates"].extend(obsolete["candidates"])
+                found["roots"].extend(obsolete["roots"])
+                found["holds"] = obsolete["holds"]
+                return found
 
     discovered = discover()
     if not discovered["candidates"] or not discovered["roots"]:
-        return {"resources": [], "files": 0, "logical_bytes": 0, "returned_bytes": 0, "holds": []}
+        return {"resources": [], "files": 0, "logical_bytes": 0, "returned_bytes": 0, "holds": discovered.get("holds", [])}
 
-    def recheck(candidate):
-        return any(row["path"] == candidate["path"] and row["consumer"] == candidate["consumer"]
-                   for row in discover()["candidates"])
-    return cleanup(discovered["candidates"], discovered["protected"], settings,
-                   roots=discovered["roots"], preview=preview, fenced=not preview, recheck=recheck)
+    from contextlib import ExitStack
+    with ExitStack() as locks:
+        def recheck(candidate):
+            if not any(row["path"] == candidate["path"] and row["consumer"] == candidate["consumer"]
+                       for row in discover()["candidates"]):
+                return False
+            if candidate.get("dataset_root") and candidate["dataset_root"] not in held:
+                locks.enter_context(maintenance_lock(Path(candidate["dataset_root"]) / "hub.lock"))
+                held.add(candidate["dataset_root"])
+            return True
+        result = cleanup(discovered["candidates"], discovered["protected"], settings,
+                         roots=discovered["roots"], preview=preview, fenced=not preview, recheck=recheck)
+        result["holds"].extend(discovered.get("holds", []))
+        return result
 
 
 def health(host, selected):
@@ -132,6 +149,20 @@ def restore(intent):
             sync_directory(source.parent)
 
 
+def lock_sources(core, flow):
+    """Verify stopped writers even when a caller omitted or misnamed a unit."""
+    core_locks, flow_locks = ExitStack(), ExitStack()
+    try:
+        core_locks.enter_context(maintenance_lock(Path(core).parent / "hub.lock"))
+        if flow:
+            flow_locks.enter_context(maintenance_lock(Path(str(flow) + ".lock")))
+        return core_locks, flow_locks
+    except BaseException:
+        core_locks.close()
+        flow_locks.close()
+        raise
+
+
 def recover(host, control=service):
     path = host / "data-maintenance.json"
     if not path.exists():
@@ -141,14 +172,19 @@ def recover(host, control=service):
         return
     for unit in intent["units"]:
         control("stop", unit)
-    if intent["phase"] != "verified":
-        restore(intent)
-        intent["phase"] = "restored"
-    else:
+    with ExitStack() as locks:
         for entry in intent["files"]:
-            Path(entry["backup"]).unlink(missing_ok=True)
-        intent["phase"] = "complete"
-    durable_json(path, intent)
+            original = Path(entry["path"])
+            lock = Path(str(original) + ".lock") if original.name == "flow.sqlite" else original.parent / "hub.lock"
+            locks.enter_context(maintenance_lock(lock))
+        if intent["phase"] != "verified":
+            restore(intent)
+            intent["phase"] = "restored"
+        else:
+            for entry in intent["files"]:
+                Path(entry["backup"]).unlink(missing_ok=True)
+            intent["phase"] = "complete"
+        durable_json(path, intent)
     for unit in reversed(intent["running"]):
         control("start", unit)
 
@@ -175,15 +211,20 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             anticipated = data.preview(core, flow, mode=mode, source=source)
             resource_preview = release_resources(core, flow, core.parent, settings, preview=True)
             if not anticipated["work_changes"] and resource_preview.get("files", 0) == 0:
-                return {"state": "idle", "reason": "no expired lifecycle data or released resources"}
+                holds = resource_preview.get("holds", [])
+                return {"state": "held" if holds else "idle", "holds": holds[:16],
+                        "reason": "resource ownership or cleanup budget hold" if holds else
+                                  "no expired lifecycle data or released resources"}
         running = [unit for unit in units if control("is-active", unit)]
         intent_path = host / "data-maintenance.json"
         intent = {"version": 1, "phase": "fencing", "units": units, "running": running, "files": []}
         durable_json(intent_path, intent)
         candidate = host / "retirement-candidate"
+        core_locks, flow_locks = ExitStack(), ExitStack()
         try:
             for unit in units:
                 control("stop", unit)
+            core_locks, flow_locks = lock_sources(core, flow)
             data.require(idle(core), "unsettled effects or workers prevent maintenance")
             # Shutdown may checkpoint WAL. Preview is bound after every writer is fenced.
             for path in (core, flow):
@@ -198,6 +239,8 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             if automatic and not preview["work_changes"]:
                 intent.update(phase="complete", resource_cleanup=resources)
                 durable_json(intent_path, intent)
+                core_locks.close()
+                flow_locks.close()
                 for unit in reversed(running):
                     control("start", unit)
                 return {"state": "complete", "resource_cleanup": resources, "database_changes": False}
@@ -234,6 +277,7 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             intent["phase"] = "installed"
             durable_json(intent_path, intent)
             released_resources = release_resources(core, flow, core.parent, settings)
+            core_locks.close()
             control("start", config["unit"])
             check_health(host, selected)
             # A validation instance admits no writes and runs no workers. Stop
@@ -253,6 +297,7 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             intent.update(phase="complete", released_file_bytes=released,
                           candidate_bytes=sum(value["bytes"] for value in built["candidates"].values()))
             durable_json(intent_path, intent)
+            flow_locks.close()
             for unit in reversed(running):
                 if unit != config["unit"]:
                     control("start", unit)
@@ -262,8 +307,13 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
                     "resource_cleanup": [resources, released_resources]}
         except BaseException:
             # Recover from partial coordinated replacement before any writer resumes.
+            core_locks.close()
+            flow_locks.close()
             recover(host, control)
             raise
+        finally:
+            core_locks.close()
+            flow_locks.close()
 
 
 def main():
