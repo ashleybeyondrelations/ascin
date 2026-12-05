@@ -12,6 +12,7 @@ import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from urllib.parse import urlparse
 
 PROJECT = Path(__file__).resolve().parents[1]
 BINARY = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else PROJECT/"target/debug/ascin"
@@ -23,6 +24,7 @@ from ascin_flow import Client
 from enroll import enroll
 import originating_thread as thread
 import provisioner_wake as provisioner
+import runtime_maintenance
 
 
 @contextmanager
@@ -90,6 +92,19 @@ def check():
                 config = {"ASCIN_HOST_ROOT":str(host)}
             with core(repo, state, **config) as api:
                 assert api("/hub")["validation_only"] is True
+                if mode == "host-journal":
+                    # The launcher label differs from Core's stable DB identity
+                    # on real hosts. Maintenance must validate the latter.
+                    datasets = host/"datasets"
+                    datasets.mkdir()
+                    (datasets/"fixture").symlink_to(state, target_is_directory=True)
+                    (host/"host.json").write_text(data.encode({"port":urlparse(api.url).port,
+                        "hub_id":"independent-launcher-host-label"}))
+                    (host/"service.token").write_text("fixture-owner-token")
+                    identity = api("/hub")
+                    verified = runtime_maintenance.health(host, {"dataset_id":"fixture",
+                        "generation":identity["generation"],"release_id":identity["release"]})
+                    assert verified["hub"] == identity["hub"]
                 assert api("/tools") and api("/registry")
                 try:
                     api("/jobs/forbidden", {"receiver":"ascin.coordination", "job_type":"ascin.maintenance.v1"})

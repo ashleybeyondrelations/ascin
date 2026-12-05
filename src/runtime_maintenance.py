@@ -127,6 +127,12 @@ def release_resources(core, flow, state, settings, preview=False, backups=(), ba
 def health(host, selected):
     config = read_json(host / "host.json")
     token = (host / "service.token").read_text().strip()
+    # Launcher host labels identify the installation, not Core's durable API
+    # identity. Bind health to the exact selected database being validated.
+    with connect(host / "datasets" / selected["dataset_id"] / "coordination.sqlite") as db:
+        identities = db.execute("SELECT id FROM hub_identity").fetchall()
+    data.require(len(identities) == 1, "selected dataset has no unique Core identity")
+    expected_hub = identities[0][0]
     deadline = time.monotonic() + 25
     while True:
         try:
@@ -134,7 +140,7 @@ def health(host, selected):
                               headers={"Authorization": "Bearer " + token})
             with urlopen(request, timeout=3) as response:
                 result = json.load(response)
-            data.require(result["hub"] == config["hub_id"] and
+            data.require(result["hub"] == expected_hub and
                          result["generation"] == selected["generation"] and
                          result["release"] == selected["release_id"], "compact runtime identity differs")
             intent = read_json(host / "data-maintenance.json")
