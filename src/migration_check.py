@@ -43,12 +43,16 @@ def migrate(binary, database, *options):
     ))
 
 
-def serve_probe(binary, repository, database, folder, *, continue_probe=False):
+def serve_probe(binary, repository, database, folder, *, continue_probe=False, move_database=False):
     # Only the synthetic source-read invocation can be dispatched in this throwaway copy.
     # All original rows stay intact in the separate snapshot used for continuity checks.
     folder.mkdir()
     probe = folder / "coordination.sqlite"
-    backup_database(database, probe)
+    if move_database:
+        # The restored database is already a throwaway copy, not authoritative input.
+        database.replace(probe)
+    else:
+        backup_database(database, probe)
     with closing(sqlite3.connect(probe)) as db, db:
         db.execute(
             "UPDATE calls SET state='rehearsal-held' WHERE state IN ('queued','running') AND id<>?",
@@ -104,9 +108,16 @@ def rehearse(request):
     target, previous = request["target"], request["previous"]
     new_manifest, old_manifest = target["manifest"], previous["manifest"]
     repository, artifacts = Path(request["repository"]), Path(request["artifacts"])
-    original = Path("original.sqlite").resolve()
+    snapshot = Path(request["snapshot"]).resolve()
+    if request.get("private_snapshot"):
+        require(snapshot == Path("input.sqlite").resolve(), "private snapshot must be the verifier's input copy")
+        original = snapshot
+    else:
+        original = Path("original.sqlite").resolve()
+        backup_database(snapshot, original)
+    require(shutil.disk_usage(Path.cwd()).free >= 2 * original.stat().st_size + 128 * 1024 * 1024,
+            "insufficient disk space for two disposable recovery copies")
     migrated = Path("rehearsal.sqlite").resolve()
-    backup_database(Path(request["snapshot"]), original)
     snapshot_sha256 = digest(original)
     before = snapshot_inventory(original)
     from_schema = before["schema_version"]
@@ -144,7 +155,12 @@ def rehearse(request):
         restored = Path("restored.sqlite").resolve()
         backup_database(original, restored)
         require(snapshot_inventory(restored) == before, "restored snapshot differs from original")
-        recovered["before_write"] = serve_probe(old, repository, restored, Path("old-service").resolve())
+        old_service = Path("old-service").resolve()
+        try:
+            recovered["before_write"] = serve_probe(old, repository, restored, old_service, move_database=True)
+        finally:
+            # Recovery has been observed; retain its receipt, not another full database.
+            shutil.rmtree(old_service, ignore_errors=True)
 
     migrate(new, migrated, "--admit-probe")
     after_write = snapshot_inventory(migrated)
@@ -183,6 +199,9 @@ def deadline(signum, frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGALRM, deadline)
-    signal.alarm(75)
     os.umask(0o077)
-    print(json.dumps(rehearse(json.load(sys.stdin))))
+    request = json.load(sys.stdin)
+    # Bound rehearsal time while allowing retained databases larger than tiny fixtures.
+    snapshot_bytes = Path(request["snapshot"]).stat().st_size
+    signal.alarm(min(1800, 75 + snapshot_bytes // (64 * 1024 * 1024)))
+    print(json.dumps(rehearse(request)))

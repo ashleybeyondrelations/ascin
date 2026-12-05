@@ -191,6 +191,8 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
         }
         payload["repository_pins"] = serde_json::from_slice(&proof.stdout)?;
         payload["snapshot"] = json!(copy);
+        // This is our isolated VACUUM copy, never the caller's live snapshot.
+        payload["private_snapshot"] = json!(true);
         let mut command = if work.participant {
             payload["snapshot"] = json!("/work/input.sqlite");
             payload["artifacts"] = json!("/artifacts");
