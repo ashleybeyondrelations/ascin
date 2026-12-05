@@ -61,6 +61,17 @@ pub fn project(db: &Connection, case: &str) -> Result<Value> {
                     .push(json!({"purpose":"artifact","reference":result,"provenance":provenance}));
             }
         }
+        if tool == "case.check.v1" {
+            if let Some(passed) = result["passed"].as_bool() {
+                entries.push(json!({
+                    "purpose":"source_check","reference":{"invocation":receipt,"section":"result"},
+                    "provenance":provenance,"criterion":result.get("criterion").or_else(|| result.get("criteria")),
+                    "status":if passed {"passed"} else {"failed"},
+                    "base":result["base"],"tree":result["tree"],"commit":result["commit"],
+                    "regression":result["regression"],"patch":result["patch"]
+                }));
+            }
+        }
         if result.get("checkpoint").is_some() || result.get("conflict").is_some() {
             entries.push(json!({"purpose":"composition_checkpoint","reference":{"invocation":receipt,"section":"result"},"provenance":provenance}));
         }
@@ -72,13 +83,26 @@ pub fn project(db: &Connection, case: &str) -> Result<Value> {
             {
                 collect(db, &job, &detail, "detail", &provenance, &mut entries)?;
                 if role.as_deref().is_some_and(|r| r.starts_with("tester.")) {
-                    entries.push(json!({"purpose":"test_plan","reference":{"invocation":receipt,"section":"detail"},"provenance":provenance}));
+                    let plan = detail.get("batch_acceptance").unwrap_or(&detail);
+                    entries.push(json!({"purpose":"test_plan","reference":{"invocation":receipt,"section":"detail"},
+                        "provenance":provenance,"criterion":plan.get("criterion").or_else(|| plan.get("criteria")),
+                        "assertions":plan["assertions"]}));
                 }
                 if review_contract.is_some() && result["outcome"] == "passed" {
                     if let Some(plan) = detail["batch_plan"].as_str() {
                         entries.push(json!({"purpose":"approved_plan","reference":{"invocation":plan,"section":"detail"},
                             "approval_receipt":receipt,"provenance":provenance}));
                     }
+                }
+                // Only reports submitted through the enforced Reviewer contract are approvals.
+                if role.as_deref() == Some("reviewer.flow.v1") && result["outcome"] == "passed"
+                    && review_contract.as_deref().is_some_and(|contract| {
+                        serde_json::from_str::<Value>(contract).is_ok_and(|value|
+                            value["schema"] == "ascin.reviewer-approval.v1")
+                    })
+                {
+                    entries.push(json!({"purpose":"approval_binding","provenance":provenance,
+                        "reference":{"invocation":receipt,"section":"detail"}}));
                 }
                 if detail.get("batch_plan").is_some() || detail.get("recipe_sha256").is_some() {
                     entries.push(json!({"purpose":"approval_bindings","bindings":detail,
@@ -111,6 +135,7 @@ pub fn project(db: &Connection, case: &str) -> Result<Value> {
                 "provenance":{"receipt":receipt,"writer":writer,"occurrence":occurrence,"source":source}}));
         }
     }
+    entries.extend(crate::batch_case_records::catalogued_member_entries(db, case)?);
     Ok(json!({"schema":"ascin.case-manifest.v1","case":case,
         "brief":{"section":"reviewed/intake","revision":1},"criteria":{"section":"reviewed/intake","revision":1},"entries":entries}))
 }
@@ -321,6 +346,11 @@ pub fn readable_artifact(db: &Connection, job: &str, reference: &Value) -> Resul
         "SELECT EXISTS(SELECT 1 FROM calls a JOIN occurrences o ON o.id=a.id
         JOIN case_record_revisions r ON r.case_id=COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue) JOIN json_each(r.content,'$.entries') e
         WHERE a.job=?1 AND a.state='running' AND r.section GLOB 'reviewed/manifest-*/page-*'
+        AND (json_type(o.request,'$.test_evidence') IS NOT 'object' OR r.section GLOB (
+             SELECT json_extract(m.content,'$.page_section_prefix')||'*'
+             FROM case_record_revisions h JOIN case_record_revisions m ON m.case_id=h.case_id
+             AND m.section='reviewed/manifest' AND m.revision=json_extract(h.content,'$.manifest.revision')
+             WHERE h.case_id=r.case_id AND h.section='reviewed/handoff-'||o.id AND h.revision=1))
         AND json_extract(e.value,'$.reference.invocation')=?2
         AND json_extract(e.value,'$.reference.sha256')=?3
         AND json_extract(e.value,'$.reference.size')=?4)",
@@ -341,7 +371,15 @@ pub fn readable_receipt(db: &Connection, assignment: &str, receipt: &str) -> Res
         JOIN case_record_revisions r ON r.case_id=COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue) JOIN json_each(r.content,'$.entries') e
         JOIN calls c ON c.id=?2 AND c.state='succeeded'
         WHERE o.id=?1 AND a.state='running' AND r.section GLOB 'reviewed/manifest-*/page-*'
-        AND (json_extract(e.value,'$.reference.invocation')=?2 OR json_extract(e.value,'$.provenance.receipt')=?2))",
+        AND (json_type(o.request,'$.test_evidence') IS NOT 'object' OR (
+             json_extract(e.value,'$.purpose') NOT IN ('approved_plan','approval_bindings')
+             AND r.section GLOB (
+             SELECT json_extract(m.content,'$.page_section_prefix')||'*'
+             FROM case_record_revisions h JOIN case_record_revisions m ON m.case_id=h.case_id
+             AND m.section='reviewed/manifest' AND m.revision=json_extract(h.content,'$.manifest.revision')
+             WHERE h.case_id=r.case_id AND h.section='reviewed/handoff-'||o.id AND h.revision=1)))
+        AND (json_extract(e.value,'$.reference.invocation')=?2 OR
+             (json_type(e.value,'$.frozen_member') IS NULL AND json_extract(e.value,'$.provenance.receipt')=?2)))",
         params![assignment,receipt],|r|r.get(0))?)
 }
 
@@ -470,6 +508,98 @@ pub fn catalog(
         json!({"case":case,"section":"reviewed/manifest","revision":root["revision"],
         "entries":entries,"next":if more{Some(offset+limit)}else{None}}),
     )
+}
+
+/// Read only the immutable manifest named by the current assignment's handoff.
+pub fn test_evidence(
+    db: &Connection,
+    case: &str,
+    assignment: &str,
+    revision: Option<u64>,
+    purpose: Option<&str>,
+    criterion: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    if !(1..=64).contains(&limit) || offset > i64::MAX as usize - limit {
+        return Err("invalid evidence page bounds".into());
+    }
+    if purpose.is_none() && criterion.is_none() {
+        return Err("test evidence needs a purpose or criterion".into());
+    }
+    let handoff = crate::case_records::read(
+        db, case, &format!("reviewed/handoff-{assignment}"), Some(1),
+    )?.ok_or("admitted handoff unavailable")?;
+    let pinned = handoff["content"]["manifest"]["revision"].as_u64().ok_or("missing manifest pin")?;
+    if revision.is_some_and(|r| r != pinned) {
+        return Err("test evidence revision differs from the admitted manifest".into());
+    }
+    let root = crate::case_records::read(db, case, "reviewed/manifest", Some(pinned))?
+        .ok_or("admitted manifest unavailable")?;
+    let prefix = root["content"]["page_section_prefix"].as_str().ok_or("invalid manifest prefix")?;
+    let page_revision = root["content"]["page_revision"].as_u64().ok_or("missing manifest page revision")?;
+    let request: String = db.query_row("SELECT request FROM occurrences WHERE id=?", [assignment], |r| r.get(0))?;
+    let request: Value = serde_json::from_str(&request)?;
+    let selection = &request["test_evidence"];
+    let baseline = selection["baseline"].as_str();
+    let patch = selection["patch"].as_str();
+    let recipe = selection["recipe"].as_str();
+    let candidate_baseline = baseline.filter(|_| purpose == Some("candidate_result"));
+    let approval_chain = (purpose == Some("regression_approval"))
+        .then(|| selection["approval_chain"].to_string());
+    let (actual_purpose, field, id) = match purpose {
+        Some("active_regression") =>
+            (Some("source_regression"), Some("$.provenance.receipt"), baseline),
+        Some("baseline_result") =>
+            (Some("receipt"), Some("$.reference.invocation"), baseline),
+        Some("candidate_patch") =>
+            (Some("artifact"), Some("$.reference.invocation"), patch),
+        Some("candidate_result") =>
+            (Some("source_check"), Some("$.patch.invocation"), patch),
+        Some("installed_recipe") if recipe.is_some() =>
+            (Some("artifact"), Some("$.reference.invocation"), recipe),
+        Some("regression_approval") => (Some("report"), None, None),
+        Some("approval_bindings") => (Some("approval_binding"), None, None),
+        other => (other, None, None),
+    };
+    let mut query = db.prepare(
+        "SELECT e.value FROM case_record_revisions r JOIN json_each(r.content,'$.entries') e
+         WHERE r.case_id=?1 AND r.revision=?2 AND r.section GLOB ?3
+         AND (?4 IS NULL OR json_extract(e.value,'$.purpose')=?4)
+         AND json_extract(e.value,'$.purpose') NOT IN ('approved_plan','approval_bindings')
+         AND (?5 IS NULL OR json_extract(e.value,?5)=?6)
+         AND (?7 IS NULL OR json_extract(e.value,'$.criterion')=?7
+              OR EXISTS(SELECT 1 FROM json_each(e.value,'$.criterion') WHERE value=?7)
+              OR EXISTS(SELECT 1 FROM json_each(e.value,'$.assertions') WHERE value=?7))
+         AND (?11 IS NULL OR json_extract(e.value,'$.reference.invocation') IN (SELECT value FROM json_each(?11)))
+         AND (?12 IS NULL OR json_extract(e.value,'$.regression') IN (
+             SELECT json_extract(exact.value,'$.reference')
+             FROM case_record_revisions pinned JOIN json_each(pinned.content,'$.entries') exact
+             WHERE pinned.case_id=?1 AND pinned.revision=?2 AND pinned.section GLOB ?3
+             AND json_extract(exact.value,'$.purpose')='source_regression'
+             AND json_extract(exact.value,'$.provenance.receipt')=?12))
+         ORDER BY CAST(substr(r.section,length(?8)+1) AS INTEGER), CAST(e.key AS INTEGER)
+         LIMIT ?9 OFFSET ?10",
+    )?;
+    let rows = query.query_map(
+        params![case, page_revision, format!("{prefix}*"), actual_purpose, field, id,
+            criterion, prefix, limit + 1, offset, approval_chain, candidate_baseline],
+        |r| r.get::<_, String>(0),
+    )?;
+    let mut entries = Vec::new();
+    let mut bytes = 0;
+    let mut next = None;
+    for row in rows {
+        let row = row?;
+        if entries.len() == limit || (!entries.is_empty() && bytes + row.len() > 15000) {
+            next = Some(offset + entries.len());
+            break;
+        }
+        bytes += row.len();
+        entries.push(serde_json::from_str::<Value>(&row)?);
+    }
+    Ok(json!({"case":case,"section":"reviewed/manifest","revision":pinned,
+        "entries":entries,"next":next}))
 }
 
 #[cfg(test)]
@@ -762,6 +892,69 @@ mod tests {
             .execute("UPDATE case_record_revisions SET content='{}'", [])
             .is_err());
     }
+    #[test]
+    fn selective_evidence_uses_the_admitted_pin_and_preserves_exact_results() {
+        let db = Connection::open_in_memory().unwrap();
+        fixture(&db);
+        let regression = json!({"invocation":"regression","sha256":"a".repeat(64),"size":12});
+        call(&db, "regression", "artifact.put.v1", regression.clone(), regression["sha256"].as_str());
+        for i in 0..24 {
+            call(&db, &format!("irrelevant-{i}"), "case.report.v1", json!({"detail":"unrelated"}), None);
+        }
+        let baseline = json!({"regression":regression,"patch":null,"passed":false,
+            "base":"pinned-base","tree":"baseline-tree","criteria":["exact-test"]});
+        call(&db, "baseline", "case.check.v1", baseline.clone(), None);
+        call(&db, "pending", "case.check.v1", baseline.clone(), None);
+        db.execute("UPDATE calls SET state='running' WHERE id='pending'", []).unwrap();
+        let patch = json!({"invocation":"patch","sha256":"b".repeat(64),"size":23});
+        call(&db, "patch", "artifact.put.v1", patch.clone(), patch["sha256"].as_str());
+        let mut passing = baseline.clone();
+        passing["passed"] = json!(true);
+        passing["tree"] = json!("candidate-tree");
+        passing["patch"] = patch;
+        call(&db, "passing", "case.check.v1", passing.clone(), None);
+        let old = json!({"invocation":"old-regression","sha256":"c".repeat(64),"size":11});
+        call(&db, "old-regression", "artifact.put.v1", old.clone(), old["sha256"].as_str());
+        passing["regression"] = old;
+        passing["criteria"] = json!(["superseded-test"]);
+        call(&db, "superseded", "case.check.v1", passing, None);
+        call(&db, "unapproved", "case.report.v1",
+            json!({"detail":r#"{"batch_plan":"foreign-plan"}"#}), None);
+        db.execute("UPDATE occurrences SET request=json_set(request,'$.test_evidence',json(?1)) WHERE id='reviewer'",
+            [r#"{"baseline":"baseline","patch":"patch"}"#]).unwrap();
+        let manifest = refresh(&db, "case", "baseline").unwrap();
+        let pin = manifest["revision"].as_u64().unwrap();
+        crate::case_records::put_validated(&db, "case", "reviewed/handoff-reviewer", 0,
+            &json!({"manifest":{"section":"reviewed/manifest","revision":pin}}),
+            "core:handoff", Some("reviewer"), "", "reviewer").unwrap();
+        let query = |purpose, criterion, offset, limit| {
+            test_evidence(&db, "case", "reviewer", None, purpose, criterion, offset, limit).unwrap()
+        };
+        let selected = query(Some("active_regression"), None, 0, 8);
+        assert_eq!(selected["entries"][0]["reference"], regression);
+        assert_eq!(selected["entries"][0]["provenance"]["source"]["source"], "exact-review-source");
+        let first = query(Some("source_check"), Some("exact-test"), 0, 1);
+        assert_eq!(first["entries"][0]["status"], "failed");
+        assert_eq!(first["entries"][0]["tree"], "baseline-tree");
+        assert_eq!(first["next"], 1);
+        let second = query(Some("source_check"), Some("exact-test"), 1, 1);
+        assert_eq!(second["entries"][0]["status"], "passed");
+        assert_eq!(second["entries"][0]["tree"], "candidate-tree");
+        assert!(second["next"].is_null());
+        assert_eq!(query(Some("candidate_result"), None, 0, 8)["entries"], second["entries"]);
+        assert_eq!(query(Some("approval_bindings"), None, 0, 8)["entries"], json!([]));
+        assert!(!readable_receipt(&db, "reviewer", "pending").unwrap());
+        assert!(!readable_receipt(&db, "other", "baseline").unwrap());
+        assert!(!readable_receipt(&db, "reviewer", "foreign-plan").unwrap());
+        call(&db, "later", "case.check.v1", baseline, None);
+        let later = refresh(&db, "case", "later").unwrap()["revision"].as_u64().unwrap();
+        assert_ne!(later, pin);
+        assert!(test_evidence(&db, "case", "reviewer", Some(later), Some("source_check"), None, 0, 8).is_err());
+        assert_eq!(query(Some("source_check"), Some("exact-test"), 0, 1), first);
+        assert!(!readable_receipt(&db, "reviewer", "later").unwrap());
+        assert!(readable_artifact(&db, "jr", &regression).unwrap());
+    }
+
     #[test]
     fn scratch_clear_preserves_exact_case_artifact_for_fresh_role() {
         let db = Connection::open_in_memory().unwrap();

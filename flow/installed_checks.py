@@ -174,19 +174,20 @@ def program_requirements(value):
             raise HandoffError("Tester", "Each program requirement must name an operation.")
         operation = item.get("operation")
         fields = ({"operation", "identity", "method", "route" if "route" in item else "path"} if operation == "request" else
+                  {"operation", "name", "receiver", "role"} if operation == "identity" else
                   {"operation"} if operation == "restart" else
                   {"operation", "tool"} if operation == "utility" else {"operation", "action"})
         if operation == "fixture" and item.get("action") == "flow-stage" and "stage" in item:
             fields.add("stage")
         if operation == "fixture" and item.get("action") == "owner-notice" and "kind" in item:
             fields.add("kind")
-        if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture"):
+        if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture", "identity"):
             raise HandoffError("Tester", "Invalid program operation declaration.")
         if any(not isinstance(v, str) or not v or len(v) > 256 for v in item.values()):
             raise HandoffError("Tester", "Program declarations need bounded string values.")
         if "kind" in item and item["kind"] not in ("scope", "acceptance"):
             raise HandoffError("Tester", "Declare the owner notice kind as scope or acceptance.")
-        if operation == "request" and (item["method"] not in ("GET", "PUT") or
+        if operation == "request" and (item["method"] not in ("GET", "PUT", "DELETE") or
                 ("path" in item and not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", item["path"]))):
             raise HandoffError("Tester", "Declare a disposable API method and an exact path or enrolled route.")
         key = json.dumps(item, sort_keys=True)

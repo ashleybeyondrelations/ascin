@@ -577,6 +577,20 @@ Rehearse one ordinary Podman case alongside two host-level requests. Prove that 
 
 **Stop point.** Install two different reviewed candidates at the same time and verify each case observes its own artifact and test records. Replay a deployment across restart and confirm it retains its original slot. Cancel one case and confirm that its reset leaves the other case serving. Show a third case waiting and then receiving the cleaned slot without seeing the prior case’s data.
 
+### P3-07D.1a Reconcile a failed disposable reservation before deploying a revised candidate
+
+**Submission.** A failed deployment returned to Coder can retain its disposable reservation and stall the revised candidate. Make recovery durable, reconcile the failed attempt and confirm reset before admitting the revision. Preserve same-publication retries, evidence and other cases' isolation. Route uncertain recovery to Mediator and settle cancellation before releasing capacity. Deploy compatible prerequisites before callers depend on them.
+
+**Problem.** H03 failed its initial release checks before activation. Deployer inspected the failure and returned the case for source rework, but its accepted report omitted the exact `{disposition: terminal, reason}` JSON shape required by `installed_checks.terminal_deployment`. Flow skipped failed-reservation cleanup. The revised publication encountered `CapacityUnavailable` because the same case still held its old publication's reservation. The receiver left that attempt remote-running. H03 was later explicitly canceled and manually reconciled through the standard receiver outcome protocol, followed by reservation reset and receiver restart. The retained receipt confirms the revised target was never created and the old reservation reached an empty baseline. Evidence: `.ascin/retained/batch-runs/h02-h04-scope-lookup/h03-cancel-reconciled.json` and its reconciliation scripts. Source remains in `.ascin/retained/deferred/h03-selective-test-evidence/`.
+
+**Outcome.** Validate and durably record the recovery decision using the inspected failure, exact reservation and settled Deployer evidence. A missing or malformed disposition must produce an actionable recovery state. Confirm possible install effects and registered reset before allowing a different publication. Replays and restarts retain the original recovery identity and legitimate retries of the same publication remain idempotent. Send unresolved effects or prerequisites to Mediator and use the existing owner gate for authority or data-preservation decisions. For cancellation, prevent pending delivery from allocating or installing, durably settle its exact remote attempt and then reconcile and reset the held reservation.
+
+**Compatibility and completion.** Accept, deploy and verify additive prerequisites before submitting dependent callers. Preserve existing tool contracts, pinned cases and evidence reads through old and fresh workers, recovery and restart. Retire an older path only after callers drain or supported conversion is proven. Have the system author and independently verify tests showing a failed release followed by source correction reaches same-case acceptance without manual reservation edits, duplicate recovery and restart produce one reset and revised reservation, same-publication retries retain their slot, uncertain activation remains visibly held, and cancellation cannot allocate after reset. Keep other cases usable and retain failure and acceptance evidence separately.
+
+Parent: P3-07D.1. Keep pool ownership and reconciliation requirements. The H03 rehearsal worker's inline-evidence defect remains outside this brief.
+
+**Queue.** Next new case, ahead of H05/H06 and B02. Drafted only. Use the Submission paragraph at intake and let the system develop its test plan. H03 is canceled with source retained. Keep H04 on its admitted scope.
+
 ### P3-08A.0 Configure a six-worker provisioning pool
 
 > Start with six configurable headless workers, as selected by the owner for this rollout.

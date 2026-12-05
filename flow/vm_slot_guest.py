@@ -158,6 +158,21 @@ def dispatch(host, operation, args):
         commit, callback = args
         write_once(host/"batch-callback.json",{"callback":callback})
         return SlotRuntime(host,host.name).stage(Path(config["repository"]),commit)
+    if operation == "batch-tool-step":
+        from disposable_tools import Broker
+        from acceptance_program import FixtureBroker
+        from native_batch import write_once
+        binding, requirements, ident, request = args
+        if (binding["hub"] != api.call("GET", "/hub")["hub"]
+                or binding["target"]["fresh_target"] != host.name):
+            raise ValueError("registered test tool has a different disposable binding")
+        def restart(operation_id):
+            service = container_service(host,"flow") if container else None
+            unit = None if container else SlotRuntime(host,host.name).service.unit
+            restarter = FixtureBroker(api,{"restart":True},binding,host,write_once,
+                                      restart_unit=unit,restart_service=service)
+            return restarter.restart(operation_id)
+        return Broker(api,host,binding,requirements,restart).execute(ident,request)
     if operation in ("batch-program-ready","batch-program-step"):
         from acceptance_program import FixtureBroker, RetryableRead, UncertainWrite, check_fixture_readiness
         from native_batch import write_once

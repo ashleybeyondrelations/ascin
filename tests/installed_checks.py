@@ -117,6 +117,7 @@ class InstalledChecks(unittest.TestCase):
         self.issue = "case-fresh"
         self.flow.start_issue({"id": self.issue, "job": "intake",
                                "input": {"request": "Prove the installed build opens a job on its own source pin."}})
+        self.save("intake", self.issue, "flow.start.v1", {"issue":self.issue})
         replace = patch("native_receiver.subprocess.run", side_effect=self.activate)
         replace.start()
         self.addCleanup(replace.stop)
@@ -285,7 +286,11 @@ class InstalledChecks(unittest.TestCase):
             self.assertEqual(contract["fields"]["check"]["passing_check"]["regression"], self.regression)
             self.assertTrue(set(contract["receipts"]).issubset(body["evidence"]))
             self.assertNotIn("installed_tester", context)
-            self.assertNotIn("detail", context["history"]["Coder"])
+            if "evidence_lookup" in context:
+                self.assertEqual(context["evidence_lookup"]["section"], "reviewed/test-evidence")
+                self.assertNotIn("Coder", context["history"])
+            else:
+                self.assertNotIn("detail", context["history"]["Coder"])
             detail = encode({"recipe_sha256": self.recipe["sha256"], "patch": self.candidate_patch,
                              "check": "review-check", "reason": "Checks the fresh disposable job's source pin."})
             exports = [self.save(job, "review-check", "case.check.v1", self.checked),
@@ -321,6 +326,8 @@ class InstalledChecks(unittest.TestCase):
         if area == "handoffs":
             self.handoffs.append(tuple(parts))
             return None
+        if area == "jobs" and len(parts) == 2 and parts[1] == "cancel" and method == "GET":
+            return {"job":ident, "cancelled":False}
         if area == "jobs" and method == "PUT":
             self.jobs[ident] = body
             return {"source_commits": {"coordination-source": COMMIT}}

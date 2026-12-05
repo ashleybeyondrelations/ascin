@@ -626,13 +626,18 @@ class BatchTargets:
                     composition["program_capabilities"]["batch_status"] = {
                         "arguments":{"as":["observer","unrelated"]},
                         "result":"fields.status from the batch containing only the started fixture case"}
+        composition["disposable_tools"] = {"available":self.guest_pool() is not None,
+            "contract":"utilities/README.md", "scope":"assigned isolated guest", "routes":"reviewed API paths"}
         if "production_observation_reads" in self.policy:
             composition["production_observation_reads"] = self.policy["production_observation_reads"]
         return {**composition,"main":input["main"],"membership_sha256":input["membership_sha256"]}
 
     def scenario_utilities(self):
         try:
-            return self.core.call("GET", "/resolve/batch-utilities")
+            catalog = self.core.call("GET", "/resolve/batch-utilities")
+            import disposable_tools
+            return {name:disposable_tools.load(self.git.repository, name, entry)
+                    for name,entry in catalog.items()}
         except HTTPError as error:
             if error.code != 404:
                 raise
@@ -1005,6 +1010,8 @@ class BatchTargets:
             raise ValueError("Program readiness: register the selected Batch Test Acceptor utilities before review")
         if selected_utilities:
             recipes["program_utilities"] = {name:utilities[name] for name in sorted(selected_utilities)}
+            if any("disposable" in entry for entry in recipes["program_utilities"].values()) and not self.guest_pool():
+                raise ValueError("Program readiness: registered test tools require a dedicated disposable guest")
         for member in input["members"]:
             issue = member["issue"]
             verify = self.core.call("GET","/invocations/"+member["disposable_verification"])
@@ -1434,7 +1441,7 @@ class BatchTargets:
             verified["deferred_programs"] = deferred
             for capability in ("program_actions", "program_utilities"):
                 if enrolled := recipes.get(capability):
-                    verified[capability] = {name:{key:entry[key] for key in ("inputs", "fields")}
+                    verified[capability] = {name:{key:entry[key] for key in ("inputs", "fields", "disposable") if key in entry}
                                             for name,entry in enrolled.items()}
         write_once(self.plan_path(batch).with_name("verified.json"),verified)
         return verified
@@ -1554,14 +1561,34 @@ class BatchTargets:
         utilities = plan["recipes"].get("program_utilities", {})
         def utility(ident, request, completed):
             acceptance_program.require_operation(requirements, request)
+            if "disposable" in utilities.get(request.get("tool"), {}):
+                if not isolated:
+                    raise ValueError("registered test tools require an isolated disposable")
+                import disposable_tools
+                entry = utilities[request["tool"]]
+                tool_binding = {**binding, "tool":entry["implementation"], "call":ident,
+                                "arguments":request["arguments"]}
+                def tool_operation(operation_id, operation):
+                    return api.rpc("batch-tool-step", tool_binding, entry["disposable"]["requirements"],
+                                   operation_id, operation)
+                return disposable_tools.execute(self.git.repository, self.core, utilities, binding, ident, request,
+                    run=acceptance_program.run, execute_operation=tool_operation, retain=write_once,
+                    directory=ledger/ident)
             return acceptance_program.use_utility(self.core, utilities, binding, ident, request, completed)
         steps = acceptance_program.run(source,binding,member["batch_acceptance"]["plan"]["assertions"],
                                        execute=execute,retain=write_once,directory=ledger,
                                        **({"utility":utility} if utilities else {}))
         if self.installed_target(batch,selection,selection_id)[1] != selection:
             raise ValueError("disposable changed while the test program ran")
+        inbox = "batch-test-results-" + digest([batch["id"], issue, selection, ref])[:32]
+        self.core.call("PUT", "/jobs/"+inbox, {"receiver":"ascin.coordination", "job_type":"ascin.development.v1"})
+        for step in steps:
+            self.core.call("PUT", "/jobs/"+inbox+"/messages/"+step["id"], {
+                "topic":"test.acceptance-result", "body":{"issue":issue, "batch":batch["id"],
+                "verification":verified["id"], "target":selection, "recipe":ref, "criterion":step["id"], "result":step}})
         return {"member":issue,"verification":verified["id"],"passed":True,
-                "batch_acceptance":{"binding":member["batch_acceptance"],"target":selection,"recipe":ref,"steps":steps}}
+                "batch_acceptance":{"binding":member["batch_acceptance"],"target":selection,"recipe":ref,
+                                    "steps":steps, "results_inbox":inbox}}
 
     def publish(self, ident, input, batch):
         verified=batch["proof"]["verify"]

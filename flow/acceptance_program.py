@@ -435,7 +435,7 @@ def limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def run(source, binding, assertions, *, execute, retain, directory, utility=None):
+def run(source, binding, assertions, *, execute, retain, directory, utility=None, output_fields=None):
     """The program sees a private protocol, never the target token or host filesystem."""
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as files:
@@ -450,13 +450,13 @@ def run(source, binding, assertions, *, execute, retain, directory, utility=None
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                 preexec_fn=limits) as process:
             try:
-                return exchange(process, binding, assertions, execute, retain, directory, utility)
+                return exchange(process, binding, assertions, execute, retain, directory, utility, output_fields)
             finally:
                 if process.poll() is None:
                     process.kill()
 
 
-def exchange(process, binding, assertions, execute, retain, directory, utility=None):
+def exchange(process, binding, assertions, execute, retain, directory, utility=None, output_fields=None):
     deadline = time.monotonic() + 50
     completed = {}
     buffer = b""
@@ -488,6 +488,15 @@ def exchange(process, binding, assertions, execute, retain, directory, utility=N
         request = message()
         if not isinstance(request, dict):
             raise ValueError("disposable recipe messages must be objects")
+        if output_fields is not None and set(request) == {"fields"}:
+            fields = request["fields"]
+            if (not isinstance(fields, dict) or set(fields) != set(output_fields)
+                    or not all(scalar(value) for value in fields.values()) or not completed):
+                raise ValueError("registered test tool needs scalar outputs and actual operation evidence")
+            process.stdin.close()
+            if process.wait(timeout=max(1, deadline-time.monotonic())):
+                raise ValueError("registered test tool failed")
+            return {"fields":fields, "receipts":list(completed.values())}
         if set(request) == {"assertions"}:
             results = request["assertions"]
             if (not isinstance(results, list) or len(results) != len(assertions)
@@ -532,7 +541,7 @@ def exchange(process, binding, assertions, execute, retain, directory, utility=N
                     raise ValueError("this disposable program has no reviewed utilities")
                 result = utility(invocation, request, completed)
             else:
-                raw_write = request.get("operation") == "request" and request.get("method") == "PUT"
+                raw_write = request.get("operation") == "request" and request.get("method") != "GET"
                 if raw_write:
                     # Raw writes have no general reconciliation contract. If we lose
                     # the reply after sending one, retain the intent and hold.

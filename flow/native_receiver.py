@@ -604,6 +604,7 @@ class NativeTargets:
         self.receiver = receiver
         self.rehearsal = None
         self.batch = None
+        self.delivery_db = None
 
     def record(self, ident, tool):
         result = self.core.call("GET", "/invocations/"+identifier(ident))
@@ -1465,6 +1466,51 @@ class NativeTargets:
             result["scratch_probe"] = self.scratch_cleanup_probe(api, host, work, deployed, candidate, case)
         return result
 
+    def deployment_case(self, work):
+        """Resolve case identity from retained receipts, never from caller labels."""
+        if work["tool"] == "maintenance.deploy.v1":
+            publication, _ = reviewed_candidate(self.core, identifier(work["input"]["publication_receipt"]),
+                                                allow_preflight=True)
+            return self.occurrence(publication)["issue"]
+        if work["tool"] == "maintenance.observe.v1":
+            deployed = self.receipt(work["input"]["deployment_receipt"], "maintenance.deploy.v1")
+            return (deployed.get("installed_checks") or {}).get("issue")
+        return None
+
+    def case_cancelled(self, issue):
+        origin = self.core.call("GET", "/invocations/" + identifier(issue))
+        job = identifier(origin["job"]["id"])
+        return self.core.call("GET", "/jobs/" + job + "/cancel")["cancelled"]
+
+    def cancellation_requested(self, work):
+        issue = self.deployment_case(work)
+        if issue and self.delivery_db is not None:
+            with self.delivery_db:
+                self.delivery_db.execute("INSERT OR IGNORE INTO case_deliveries VALUES(?,?)", (work["id"], issue))
+                prior = self.delivery_db.execute("SELECT issue FROM case_deliveries WHERE id=?", (work["id"],)).fetchone()
+                if prior[0] != issue:
+                    raise ValueError("native delivery changed its case identity")
+        return bool(issue and self.case_cancelled(issue))
+
+    def unsettled_case_deployments(self, issue):
+        # Include attempts predating this receiver revision. A local delivery DB
+        # alone cannot prove that a remote attempt is settled.
+        after = 0
+        while True:
+            rows = self.core.call("GET", "/resolve/invocations?job=flow-deployment&after=" + str(after))
+            if not rows:
+                return False
+            for row in rows:
+                after = row["cursor"]
+                if (row["tool"] in ("maintenance.deploy.v1", "maintenance.observe.v1")
+                        and row["state"] in ("queued", "running", "remote-queued", "remote-running", "waiting", "handoff")):
+                    known = self.delivery_db.execute("SELECT issue FROM case_deliveries WHERE id=?",
+                                                     (row["id"],)).fetchone() if self.delivery_db is not None else None
+                    # Public receipts intentionally omit inputs. An older attempt
+                    # becomes attributable when claimed through the normal receiver.
+                    if known is None or known[0] == issue:
+                        return True
+
     def reclaim_cancelled(self):
         if self.disposable is None or self.disposable.pool is None:
             return
@@ -1482,8 +1528,13 @@ class NativeTargets:
                     continue
                 raise
             if status["cancelled"]:
+                if self.unsettled_case_deployments(issue):
+                    continue
+                def reconcile(host):
+                    if not self.vm(host):
+                        self.confirm_failed_target_reconciled(host, {"after":self.deployment_snapshot(host)})
                 try:
-                    pool.release(issue, identifier(slot["publication"]))
+                    pool.release(issue, identifier(slot["publication"]), reconciled=reconcile)
                 except ResetPending:
                     continue  # A hold on one slot must not block the other case.
 
@@ -1575,13 +1626,12 @@ class NativeTargets:
                 or failed["job"]["id"] != work["job"] or failed["caller"] != "participant:flow-native-delivery"
                 or occurrence["state"] != "succeeded" or occurrence["role"] != "deployer.flow.v1"
                 or occurrence["report_id"] != report["id"] or report["result"]["outcome"] != "failed"
-                or not installed.terminal_deployment(report["result"]["detail"])
                 or instructions.get("deployment_recovery", {}).get("receipt") != failed["id"]
                 or occurrence["issue"] != binding.get("issue") or occurrence["definition"] != binding.get("definition")
                 or not any(item["tool"] == "receipt.inspect.v1"
                            and (item.get("result") or {}).get("id") == failed["id"]
                            for item in occurrence["exports"])):
-            raise ValueError("reset requires the same case's inspected failure and settled terminal Deployer report")
+            raise ValueError("reset requires the same case's inspected failure and settled failed Deployer report")
         issue, publication = binding["issue"], identifier(binding["publication"])
         pool = self.disposable.pool
         if pool.slot(issue, publication) != binding["slot"]:
@@ -1629,6 +1679,9 @@ def cycle(db, receiver, targets, after=None):
     work=receiver.call("POST",path)
     if not work or work["id"] == after:
         return None
+    if isinstance(targets, NativeTargets):
+        targets.delivery_db = db
+        db.execute("CREATE TABLE IF NOT EXISTS case_deliveries(id TEXT PRIMARY KEY,issue TEXT NOT NULL)")
     saved=db.execute("SELECT attempt,outcome FROM deliveries WHERE id=?",(work["id"],)).fetchone()
     if saved:
         attempt,outcome=saved
@@ -1640,7 +1693,11 @@ def cycle(db, receiver, targets, after=None):
         if work["tool"] in ("maintenance.deploy.v1", "maintenance.observe.v1"):
             recovery = {"phase": "preparation" if work["tool"] == "maintenance.deploy.v1" else "observation"}
         try:
-            result = targets.run(work, recovery) if recovery is not None else targets.run(work)
+            if (work["tool"] in ("maintenance.deploy.v1", "maintenance.observe.v1")
+                    and getattr(targets, "cancellation_requested", lambda _: False)(work)):
+                result = {"error":"Case cancelled before native delivery resumed. Reconcile its reservation before reuse."}
+            else:
+                result = targets.run(work, recovery) if recovery is not None else targets.run(work)
         except (CapacityUnavailable, ResetPending):
             # Keep the original attempt open and let later Verify and release calls run.
             return work["id"]

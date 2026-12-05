@@ -27,8 +27,8 @@ def fixture_repository(path):
 
 
 @contextmanager
-def hub(repo, state):
-    token = secrets.token_hex(32)
+def hub(repo, state, *, operator_token=None):
+    token = operator_token or secrets.token_hex(32)
     env = dict(os.environ, ASCIN_TOKEN=token, ASCIN_PORT="0", CARGO_NET_OFFLINE="true")
     with subprocess.Popen([HUB, repo, state], stdout=subprocess.PIPE, text=True, env=env) as process:
         try:

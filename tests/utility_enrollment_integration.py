@@ -28,7 +28,7 @@ from scenario_flow import fixture_issue
 
 
 @contextmanager
-def utility_fixture(root, *, manifest=None):
+def utility_fixture(root, *, manifest=None, program=None):
     """Admit one frozen utility child and yield its private Core/Flow services."""
     repo,state = root/'repo',root/'state'
     repo.mkdir()
@@ -81,9 +81,9 @@ def utility_fixture(root, *, manifest=None):
         tool='utility.match-observation.v1'
         assert manager.call('GET','/resolve/batch-utilities') == {}
         patch=''
-        for name in ('definition.json','entry.py'):
+        for name in ('definition.json','entry.py') + (('program.py',) if program is not None else ()):
             relative=f'utilities/{tool}/{name}'
-            content=(PROJECT/relative).read_text()
+            content=program if name=='program.py' else (PROJECT/relative).read_text()
             if name=='definition.json' and manifest is not None:
                 content=json.dumps(manifest,indent=2)+'\n'
             patch+=''.join(difflib.unified_diff([],content.splitlines(True),fromfile='/dev/null',tofile='b/'+relative))

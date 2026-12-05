@@ -45,7 +45,7 @@ PROGRAM_ACCEPTOR = {
                   "Use the reviewed Tester program, or write the case-specific Python program and export it "
                   "with artifact.put.v1. Read flow/acceptance_program.py for the protocol. The reviewed "
                   "actions in batch_evidence.program_actions collect observations. The reviewed utilities in "
-                  "batch_evidence.program_utilities compare earlier disposable outputs. Inspect the "
+                  "batch_evidence.program_utilities include registered disposable test tools that can create test state and collect observations, plus computational utilities. Inspect the "
                   "receiver receipt for every installed test before passing."
 }
 
@@ -984,29 +984,30 @@ class Flow:
                             "Keep the deterministic combined steps. For a one-member batch these can "
                             "bind the serving release with hub.field.v1; the member's behavior still "
                             "needs its installed acceptance receipts. "
-                            "If an approved assertion needs an unregistered comparison of observations "
-                            "the runner can already collect, report blocked with this JSON detail shape: "
+                            "If an approved assertion needs a new test tool, including setup or observations on the assigned "
+                            "isolated disposable, report blocked with this JSON detail shape: "
                             '{"utility":"utility.compare-observation.v1","issue":"member issue",'
                             '"assertion":"approved assertion ID","purpose":"inputs and expected comparison"}. '
                             "Use the activated revisions in batch_evidence.utility_requests for dependencies "
                             "already declared by Tester. "
                             "Use exactly one request and cite the composition inspection and any partial "
                             "recipe artifact. Flow will open the utility case and resume this plan after "
-                            "enrollment. Missing authority or data collection belongs to the disposable "
-                            "runner. Preserve that prerequisite and the affected assertion in the report.")
+                            "enrollment. The utility child can author a disposable program and reviewed API requirements using "
+                            "utilities/README.md. The generic guest transport supplies scoped identities and "
+                            "executes those operations. Request a tool for missing setup or data collection as well.")
                     elif decision["step"] == "review":
                         context["instruction"] += " Check the deferred plans and enrolled scenario actions against the exact combined recipe."
                     elif decision["step"] == "accept_combined":
                         context["instruction"] += (
                             " Independently check every deferred assertion and its settled receipts under member_results."
                             " Require the reviewed recipe and exact installed target for each."
-                            " If an approved assertion needs a reusable computational utility over observations"
-                            " the broker is already permitted to collect, report blocked with JSON utility_requests"
+                            " If an approved assertion needs a new test tool for disposable setup, data collection or computation,"
+                            " report blocked with JSON utility_requests"
                             " containing exactly one object with utility, issue, assertion and purpose."
                             " Name the exact approved assertion and inspect the verification receipt."
                             " Flow retains this batch and evidence and returns through planning and independent review"
                             " after the linked utility is reviewed, signed, registered and activated."
-                            " A missing observation or permission must remain a prerequisite for the broker.")
+                            " The reviewed disposable tool can declare the API operations and temporary test identities it needs.")
                 if decision["step"] == "migrator":
                     if batch["proof"].get("utility_acceptance_return"):
                         context["instruction"] += (
@@ -1234,6 +1235,9 @@ class Flow:
         stage=issue["stage"]
         node=spec["steps"][stage]
         checks_enabled = spec.get("installed_checks") is True
+        selective_evidence = (stage in ("Coder", "Reviewer")
+                              and node.get("role") == f"{stage.lower()}.flow.v1"
+                              and "operation" not in node)
         batch_plans = checks_enabled and spec.get("batch_acceptance_plans") and spec.get("batch_placement")
         managed_migration = checks_enabled and spec.get("migration_packages") and not spec.get("rehearsal_case")
         scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE and not checks_enabled
@@ -1267,6 +1271,17 @@ class Flow:
         history = [json.loads(r[0]) for r in self.db.execute(
             "SELECT result FROM steps WHERE issue=? AND position<? AND result IS NOT NULL ORDER BY position",
             (issue["id"], issue["position"]))]
+        # Older workers accepted free-text failure reports. Reconcile those holds
+        # before polling or submitting a revised publication as well as at rework.
+        if checks_enabled and stage == "Deploy":
+            for index, prior in enumerate(history):
+                if prior["stage"] != "Deployer" or prior["report"]["outcome"] != "failed":
+                    continue
+                failure = next((entry for entry in reversed(history[:index])
+                                if entry["stage"] in ("Deploy", "Verify", "RehearsalTamper")), {})
+                binding = failure.get("deployment_failure", {}).get("reservation")
+                if binding and not self.reset_failed_disposable(issue, failure, binding, prior):
+                    return
         previous = history[-1] if history else {}
         waiting = next((entry for entry in reversed(history) if entry["stage"] != mediator), {})
         batch_gap = (batch_plans and stage == mediator and waiting.get("stage") == "Tester"
@@ -1321,7 +1336,7 @@ class Flow:
             latest = {r["stage"]: r for r in history}
             latest = {r["stage"]: r for r in history if latest[r["stage"]] is r}
             evidence={e["id"]:e for r in latest.values() for e in r.get("exports",[])}
-            for entry in history:
+            for entry in (() if selective_evidence else history):
                 for export in entry.get("exports", []):
                     if export["tool"] == "case.check.v1" or (
                             entry["stage"] == "Tester" and export["tool"] == "artifact.put.v1"):
@@ -1406,9 +1421,12 @@ class Flow:
                             ' For a reconciled failure that cannot be retried, report failed with JSON detail '
                             '{"disposition":"terminal","reason":"explain the reconciled outcome"}. '
                             "Flow will verify reset on the original reservation before rework.")
-            route_step = routes.pending(self.db, issue) if spec.get("route_overrides") else None
+            route_state = routes.read(self.db, issue["id"]) if spec.get("route_overrides") else None
+            route_step = routes.pending(self.db, issue, state=route_state) if route_state else None
             if route_step and route_step["entry"]["stage"] == stage:
                 context["route_work"] = route_step["entry"]
+                context["selected_route"] = {key: route_state["active"][key]
+                                             for key in ("revision", "action_receipt", "proposer")}
                 context["instruction"] += " Complete route_work using its authorized receipt references."
                 for reference in route_step["entry"]["evidence"]:
                     evidence.setdefault(reference, {"id":reference,"tool":routing_receipts(history)[reference]})
@@ -1467,6 +1485,11 @@ class Flow:
             review_approval = None
             if checks_enabled:
                 review_approval = self.installed_context(stage, history, latest, context, evidence)
+                if not review_approval and "batch_acceptance" not in context:
+                    selected = next((r["installed_tester"] for r in reversed(history) if r.get("installed_tester")), {})
+                    if recipe := selected.get("recipe"):
+                        context["selected_recipe"] = recipe
+                        evidence.setdefault(recipe["invocation"], {"id":recipe["invocation"], "tool":"artifact.put.v1"})
                 if review_approval:
                     context["review_approval_ref"] = ident
                     context["instruction"] += (
@@ -1590,7 +1613,11 @@ class Flow:
                         route_contract["example"]["steps"][0]["evidence"] = references[:1]
                     else:
                         route_contract.pop("example", None)
-                context["evidence"] = ([{"id": item["id"], "tool": item["tool"]} for item in evidence.values()]
+                test_evidence = None
+                if selective_evidence:
+                    test_evidence = selective_test_handoff(context, latest, evidence, review_approval)
+                context["evidence"] = ([] if selective_evidence else
+                                       [{"id": item["id"], "tool": item["tool"]} for item in evidence.values()]
                                        if review_approval else [item.copy() for item in evidence.values()])
                 for item in context["evidence"]:
                     if item["tool"] == "case.check.v1" and isinstance(item.get("result"), dict):
@@ -1600,7 +1627,8 @@ class Flow:
                 if fact_pins:
                     context["case_fact_inputs"] = [{"section":fact["section"],"revision":fact["revision"]}
                                                     for fact in fact_pins]
-                overflow = compact_handoff(context, history, evidence, occurrence=ident)
+                overflow = compact_handoff(context, history, evidence, occurrence=ident,
+                                           selective_evidence=selective_evidence)
             if "operation" in node:
                 # Inputs are resolved only from exported receipts of this issue.
                 if checks_enabled and stage in ("Deploy", "RehearsalTamper"):
@@ -1637,6 +1665,8 @@ class Flow:
                     body["brief_revision"] = node["brief_revision"]
                 if review_approval:
                     body["review_approval"] = review_approval
+                if test_evidence is not None:
+                    body["test_evidence"] = test_evidence
                 if mediate_blocked:
                     body["mediate_blocked"] = True
             with self.db:
@@ -1786,8 +1816,7 @@ class Flow:
                 handoff_role = self.installed_handoff_recovery(stage, history, result, error, mediator)
                 result["handoff_failure"] = str(error)
                 outcome = "failed"
-        if checks_enabled and stage == "Deployer" and outcome == "failed" and installed.terminal_deployment(
-                result["report"]["detail"]):
+        if checks_enabled and stage == "Deployer" and outcome == "failed":
             failure = next((entry for entry in reversed(history) if entry["id"] == body.get("deployment_failure")), {})
             if binding := failure.get("deployment_failure", {}).get("reservation"):
                 if not self.reset_failed_disposable(issue, failure, binding, result):
@@ -1931,7 +1960,8 @@ class Flow:
         if registered_route and outcome == "passed" and not result.get("handoff_failure"):
             try:
                 instructions = json.loads(body["instructions"]) if "instructions" in body else {}
-                contract = body.get("handoff_overflow", instructions).get("routing_contract")
+                contract = body.get("test_evidence", {}).get(
+                    "routing_contract", body.get("handoff_overflow", instructions).get("routing_contract"))
                 ordered_plan = routes.proposal(self.db, issue, result, contract)
                 if ordered_plan and "regression_replacement" in ordered_plan:
                     regression.validate(ordered_plan["regression_replacement"], regression.candidates(history), regression.selected(history))
@@ -2081,12 +2111,12 @@ class Flow:
                 "Retain saved source regression references after mediation without exporting copies. "
                 "Report passed to Coder when the regression proves the baseline gap. Batch Test Acceptor can "
                 "finish any deferred test steps when the combined candidate is running. "
-                "If an approved assertion needs a reusable computational utility, record utility_requests "
+                "If an approved assertion needs a reusable test tool for setup, observation or computation, record utility_requests "
                 "in JSON report detail as a list with one entry per missing utility. Give each entry "
-                "its utility, issue, approved assertion ID and purpose. Describe the computation over observations "
-                "the broker is already permitted to collect. Flow retains the request for batch planning "
-                "and independently enrolls the utility before the combined test. Missing observation "
-                "authority remains a broker prerequisite.")
+                "its utility, issue, approved assertion ID and purpose. Describe the test operations and expected result. "
+                "Flow retains the request for batch planning and independently enrolls the utility before "
+                "the combined test. Use utilities/README.md for a disposable program that declares its API "
+                "routes and temporary identities; its code runs against the assigned isolated disposable.")
         elif stage == "Tester":
             context["instruction"] += (
                 " When the installed check recipe is needed, export it as one additional artifact."
@@ -2115,6 +2145,8 @@ class Flow:
         if original:
             if stage != "Reviewer":
                 context["installed_baseline"] = original
+            else:
+                context["selected_baseline"] = original
             evidence[original["regression"]["invocation"]] = {"id":original["regression"]["invocation"],"tool":"artifact.put.v1"}
             evidence[original["baseline"]] = {"id":original["baseline"],"tool":"case.check.v1"}
             for approval in original.get("approval_chain", []):
@@ -2138,8 +2170,10 @@ class Flow:
                 context["retained_candidate_patch"] = retained
                 evidence[retained["invocation"]] = {"id":retained["invocation"],"tool":"artifact.put.v1"}
             context["instruction"] += (
-                " Run case.check.v1 with regression set to the exact full installed_baseline.regression reference "
-                "and patch set to your exported patch; export the passing check and that patch. "
+                " Run case.check.v1 with regression set to the exact full "
+                + ("active_regression reference from evidence_lookup" if stage == "Coder"
+                   else "installed_baseline.regression reference")
+                + " and patch set to your exported patch; export the passing check and that patch. "
                 "A byte-identical re-export or supplemental regression does not replace the active approved receipt. "
                 "Reuse the retained patch when correcting a rejected handoff; export a current artifact.read.v1 for its exact reference.")
         routing = context.get("mediation_route", {})
@@ -2458,11 +2492,60 @@ class Flow:
             self.db.execute("UPDATE issues SET state='blocked', detail=? WHERE id=?",(reason,issue["id"]))
 
 
-def compact_handoff(context, history, evidence, *, occurrence=None):
+def selective_test_handoff(context, latest, evidence, review_approval):
+    baseline = context.pop("installed_baseline", None) or context.pop("selected_baseline", None)
+    patch = context.pop("retained_candidate_patch", None)
+    selection = {}
+    if baseline:
+        selection["baseline"] = baseline["baseline"]
+        selection["approval_chain"] = [approval["report"] for approval in baseline.get("approval_chain", [])]
+    else:
+        for item in latest.get("Tester", {}).get("exports", []):
+            result = item.get("result") or {}
+            if item["tool"] == "case.check.v1" and result.get("passed") is False and result.get("patch") is None:
+                selection["baseline"] = item["id"]
+                break
+    if review_approval:
+        patch = review_approval["fields"]["patch"]["equals"]
+    elif context["stage"] == "Reviewer":
+        author = next((step for step in reversed(latest.values())
+                       if step["stage"] in ("Coder", "Repair")), {})
+        for item in reversed(author.get("exports", [])):
+            result = item.get("result") or {}
+            if item["tool"] == "case.check.v1" and type(result.get("passed")) is bool and result.get("patch"):
+                patch = result["patch"]
+                break
+    if patch and patch["invocation"] in evidence:
+        selection["patch"] = patch["invocation"]
+    if review_approval and review_approval["recipe"]:
+        selection["recipe"] = review_approval["recipe"]["invocation"]
+    if contract := context.get("routing_contract"):
+        selection["routing_contract"] = contract
+        context["routing_contract"] = {key:contract[key] for key in ("schema", "tool", "revision")}
+        context["instruction"] += " For delegated routing, inspect your own occurrence for the exact routing contract."
+    for field in ("batch_acceptance", "handoff_failure"):
+        context.pop(field, None)
+    context["history"] = {role: entry for role, entry in context["history"].items()
+                          if role in ("Scoper", "Mediator")}
+    if "continuation_delta" in context:
+        context["continuation_delta"].pop("report", None)
+    context["evidence_lookup"] = {"section":"reviewed/test-evidence", "limit":8}
+    context["instruction"] += (
+        " Use case.record.read.v1 with evidence_lookup and a purpose. Start with active_regression,"
+        " baseline_result and candidate_patch for the admitted selection. For a route without a selection,"
+        " use source_regression and source_patch. Use candidate_result or source_check for results,"
+        " regression_approval for the approved replacement chain, test_plan for plans,"
+        " and findings for settled reports. Set offset to next until it is null. For a criterion ID,"
+        " append /<criterion> to the section. Inspect exact receipts or read exact artifacts from the page."
+    )
+    return selection
+
+
+def compact_handoff(context, history, evidence, *, occurrence=None, selective_evidence=False):
     def fits():
         return len(encode(context).encode("utf-8")) <= (4096 if occurrence else 16000)
 
-    if fits() and (not occurrence or len(evidence) <= 64):
+    if fits() and (not occurrence or len(evidence) <= 64 or selective_evidence):
         return
     overflow = json.loads(encode(context)) if occurrence else None
     context["instruction"] += (
@@ -2474,7 +2557,8 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
         context["instruction"] += (
             " Inspect the handoff_overflow occurrence with receipt.inspect.v1 for the stored handoff."
         )
-    context["evidence"] = [{"id":entry["id"],"tool":entry["tool"]} for entry in evidence.values()]
+    if not selective_evidence:
+        context["evidence"] = [{"id":entry["id"],"tool":entry["tool"]} for entry in evidence.values()]
     if "case_owner_decisions" in context:
         decisions = context["case_owner_decisions"]
         latest = decisions[-1]
@@ -2489,7 +2573,7 @@ def compact_handoff(context, history, evidence, *, occurrence=None):
     for entry in history:
         if fits():
             return overflow
-        prior = context["history"][entry["stage"]]
+        prior = context["history"].get(entry["stage"], {})
         receipt = entry.get("report_id")
         if receipt and prior.get("receipt") == receipt and "detail" in prior:
             evidence[receipt] = {"id":receipt,"tool":"case.report.v1"}

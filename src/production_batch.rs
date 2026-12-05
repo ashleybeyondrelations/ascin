@@ -217,6 +217,19 @@ pub(crate) fn reviewed_utility(db: &Connection, case: &str) -> store::Result<Opt
     {
         return Err("utility definition must name its own entry, scalar contract and reviewed check".into());
     }
+    if let Some(program) = manifest.get("disposable") {
+        if program.as_object().is_none_or(|v| v.len() != 2)
+            || program["entry"] != format!("{directory}program.py")
+            || program["requirements"].as_array().is_none_or(|v| v.is_empty() || v.len() > 96)
+        {
+            return Err("disposable utility needs its own program and bounded reviewed requirements".into());
+        }
+        let program_path = format!("{commit}:{directory}program.py");
+        let bytes: usize = crate::git::run(source, &["cat-file", "-s", &program_path])?.parse()?;
+        if bytes == 0 || bytes > 65536 {
+            return Err("disposable utility program exceeds 64 KiB".into());
+        }
+    }
     Ok(Some(json!({"case":case,"batch":batch,"check_receipt":review,"commit":commit,
         "definition":definition,"check":manifest["check"]})))
 }
@@ -785,7 +798,8 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>,
         let brief = format!(
             "Build the reusable Ascin utility {} for the batch assertion {} on case {}. {}\n\n\
              Use the format in utilities/README.md. Keep all changes in utilities/{}/. It runs in \
-             the isolated tool worker and evaluates data supplied by installed checks. The Tester \
+             the isolated tool worker for computation. For live setup or observation, include a \
+             disposable program with reviewed requirements as documented in that format. The Tester \
              should specify the independent check and Reviewer should verify it against the entry. \
              Flow publishes and validates the reviewed utility separately from a Core release.",
             utility.utility, utility.assertion, utility.issue, utility.purpose, utility.utility);

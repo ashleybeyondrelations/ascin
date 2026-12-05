@@ -116,6 +116,7 @@ struct Start {
     instructions: String,
     handoff_overflow: Option<Value>,
     review_approval: Option<ReviewApproval>,
+    test_evidence: Option<TestEvidence>,
     deployment_failure: Option<String>,
     halted_occurrence: Option<String>,
     #[serde(default)]
@@ -128,6 +129,17 @@ struct Start {
     repeat_blockers: bool,
     recovery_of: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestEvidence {
+    baseline: Option<String>,
+    patch: Option<String>,
+    recipe: Option<String>,
+    #[serde(default)]
+    approval_chain: Vec<String>,
+    routing_contract: Option<Value>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequiredGrant {
@@ -463,12 +475,23 @@ pub async fn start(
         serde_json::from_value(raw.clone()).map_err(|_| conflict("invalid occurrence"))?;
     if req.definition.len() != 64
         || !req.definition.bytes().all(|c| c.is_ascii_hexdigit())
-        || req.evidence.len() > if req.handoff_overflow.is_some() { 512 } else { 64 }
+        || req.evidence.len()
+            > if req.handoff_overflow.is_some() || req.test_evidence.is_some() { 512 } else { 64 }
         || req.handoff_overflow.as_ref().is_some_and(|value| {
             !value.is_object() || value.to_string().len() > 512 * 1024
         })
     {
         return Err(conflict("invalid definition digest or evidence list"));
+    }
+    if let Some(selection) = &req.test_evidence {
+        if !matches!(req.role.as_str(), "coder.flow.v1" | "reviewer.flow.v1")
+            || [&selection.baseline, &selection.patch, &selection.recipe].into_iter().flatten()
+                .chain(&selection.approval_chain).any(|id| !req.evidence.contains(id))
+            || selection.routing_contract.as_ref().is_some_and(|contract|
+                dispatcher != "flow-route" || !contract.is_object() || contract.to_string().len() > 512 * 1024)
+        {
+            return Err(conflict("test evidence selection is outside the receiving custody"));
+        }
     }
     if let Some(approval) = &req.review_approval {
         if dispatcher != "flow-route" || req.role != "reviewer.flow.v1" {
@@ -938,7 +961,8 @@ pub fn route(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     let context = request.get("handoff_overflow")
         .filter(|_| instructions["handoff_overflow"] == assignment)
         .unwrap_or(&instructions);
-    let contract = &context["routing_contract"];
+    let contract = request["test_evidence"].get("routing_contract")
+        .unwrap_or(&context["routing_contract"]);
     validate_route(&work.input, contract, contract["case_state"]["stage"].as_str().unwrap_or(""))?;
     if contract["case_state"]["id"] != issue || contract["case_state"]["digest"] != definition {
         return Err("case_state: routing contract does not match assignment pins".into());

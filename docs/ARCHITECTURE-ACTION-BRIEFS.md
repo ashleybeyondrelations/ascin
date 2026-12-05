@@ -10,7 +10,7 @@ The original reviews are preserved unchanged: [support programs](archive/archite
 
 ## Direction and refinements
 
-**Queue update.** After the already submitted B01 case, run the six [selective-lookup/minimal-handoff briefs H01–H06](HANDOFF-LOOKUP-BRIEFS.md) as the next cases. Their preparation/view/individual/batch delivery groups supersede the original first-batch recommendation below. B02 remains pending after that sequence. H01–H06 extend the shipped case-store work; C14 below remains a later method-extraction refactor and must not duplicate their prompt behavior change.
+**Queue update.** The [selective-lookup/minimal-handoff briefs H01–H06](HANDOFF-LOOKUP-BRIEFS.md) follow B01. H01/H02 are deployed and H03/H04 are submitted. The H03 run exposed [P3-07D.1a, failed disposable reservation recovery](../IMPLEMENTATION-BRIEFS.md#p3-07d1a-reconcile-a-failed-disposable-reservation-before-deploying-a-revised-candidate), now the next new case before H05/H06. Preserve active scopes and the prerequisite deployment boundaries. These preparation/view/individual/batch delivery groups supersede the original first-batch recommendation below. B02 remains pending after that sequence. H01–H06 extend the shipped case-store work; C14 below remains a later method-extraction refactor and must not duplicate their prompt behavior change.
 
 Keep one repository, standalone Core and SQLite. Make build/test capabilities reusable through their registered contracts. Flow owns workflow choices; Core validates authority, evidence and admission; receivers reconcile effects on their actual targets. Retain the durable case records and compact references just deployed rather than introducing another case-data store.
 

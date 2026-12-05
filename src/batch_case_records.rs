@@ -114,6 +114,35 @@ pub fn member(db: &Connection, job: &str, revision: u64, issue: &str) -> Result<
     raw.map(|s|serde_json::from_str(&s).map_err(Into::into)).transpose()
 }
 
+/// Reattach provenance from the exact frozen member manifest named by a validated batch header.
+pub fn catalogued_member_entries(db: &Connection, case: &str) -> Result<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT r.content, e.value FROM case_record_revisions r
+         JOIN batch_member_manifests m ON m.issue=json_extract(r.content,'$.case')
+         JOIN json_each(m.manifest,'$.entries') e
+         JOIN case_record_revisions retained ON retained.case_id=r.case_id
+           AND retained.section=r.section||'-artifact-'||e.key
+           AND retained.writer='production-batch' AND retained.revision=1
+           AND json_extract(retained.content,'$.artifact')=json_extract(e.value,'$.reference')
+           AND json_extract(retained.content,'$.purpose')=json_extract(e.value,'$.purpose')
+         WHERE r.case_id=? AND r.writer='production-batch' AND r.revision=1
+           AND r.section GLOB 'reviewed/frozen-member-*'
+           AND json_extract(m.manifest,'$.revision')=json_extract(r.content,'$.revision')
+           AND json_extract(m.manifest,'$.sha256')=json_extract(r.content,'$.sha256')
+           AND json_array_length(m.manifest,'$.entries')=json_extract(r.content,'$.entries')
+         GROUP BY r.section, e.key, e.value ORDER BY r.section, CAST(e.key AS INTEGER)",
+    )?;
+    let rows = query.query_map([case], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    rows.map(|row| {
+        let (header, entry) = row?;
+        let header: Value = serde_json::from_str(&header)?;
+        let mut entry: Value = serde_json::from_str(&entry)?;
+        entry["frozen_member"] = json!({"case":header["case"],"section":header["section"],
+            "revision":header["revision"],"sha256":header["sha256"]});
+        Ok(entry)
+    }).collect()
+}
+
 /// This entry point is reached only after production_batch validates the saved revision,
 /// exact prior receipt, role, route and evidence. Never resolve identity from free-form context.
 pub fn bind_validated(db: &Connection, occurrence: &str, batch: &Value) -> Result<()> {
@@ -174,11 +203,21 @@ mod tests {
         db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY,input TEXT,job TEXT); CREATE TABLE job_source_commits(job TEXT,role TEXT,commit_id TEXT); CREATE TABLE occurrences(id TEXT PRIMARY KEY); CREATE TABLE tools(id TEXT); CREATE TABLE job_actions(job TEXT,tool TEXT,role TEXT,operation TEXT);").unwrap();
         db.execute_batch(include_str!("case_records.sql")).unwrap();
         db.execute_batch(include_str!("batch_case_records.sql")).unwrap();
-        db.execute_batch("INSERT INTO calls VALUES('generation','{}','batch'); INSERT INTO occurrences VALUES('implementer'),('acceptor');").unwrap();
+        db.execute_batch("INSERT INTO calls VALUES('generation','{}','batch'),('one','{}','case'),('two','{}','case');
+            INSERT INTO occurrences VALUES('implementer'),('acceptor');").unwrap();
         let artifact=|id:&str|json!({"invocation":id,"sha256":"a".repeat(64),"size":42});
         let batch=json!({"proof":{"generation":{"id":"generation"}},"members":[
-            {"issue":"one","case_manifest":{"case":"one","section":"reviewed/manifest","revision":2,"sha256":"first","entries":[{"purpose":"installed_program","reference":artifact("p1")}] }},
+            {"issue":"one","case_manifest":{"case":"one","section":"reviewed/manifest","revision":2,"sha256":"first","entries":[{"purpose":"installed_program","reference":artifact("p1"),
+                "provenance":{"occurrence":"tester-one","receipt":"report-one","role":"tester.flow.v1","source":{"source":"exact-pin"}}}] }},
             {"issue":"two","case_manifest":{"case":"two","section":"reviewed/manifest","revision":3,"sha256":"second","entries":[{"purpose":"fixture","reference":artifact("p2")}] }}]});
+        for member in batch["members"].as_array().unwrap() {
+            db.execute("INSERT INTO batch_member_manifests VALUES('batch',1,?,?)",
+                params![member["issue"].as_str(),member["case_manifest"].to_string()]).unwrap();
+        }
+        let mut neighbor = batch["members"][0]["case_manifest"].clone();
+        neighbor["entries"][0]["reference"] = artifact("foreign-p1");
+        db.execute("INSERT INTO batch_member_manifests VALUES('foreign-batch',1,'one',?)",
+            [neighbor.to_string()]).unwrap();
         bind_validated(&db,"implementer",&batch).unwrap();
         drop(db); // A fresh assignment has no retained worker scratch or process state.
         let db=Connection::open(&path).unwrap();
@@ -187,6 +226,12 @@ mod tests {
         let record=case_records::read(&db,"generation","reviewed/frozen-member-0-artifact-0",Some(1)).unwrap().unwrap();
         assert_eq!(record["content"]["artifact"],artifact("p1"));
         assert_eq!(record["content"]["manifest_revision"],2);
+        let entries = catalogued_member_entries(&db,"generation").unwrap();
+        assert_eq!(entries.len(),2);
+        assert_eq!(entries[0]["reference"],artifact("p1"));
+        assert_eq!(entries[0]["provenance"],batch["members"][0]["case_manifest"]["entries"][0]["provenance"]);
+        assert_eq!(entries[0]["frozen_member"]["revision"],2);
+        assert!(catalogued_member_entries(&db,"foreign").unwrap().is_empty());
         assert!(case_records::read(&db,"generation","reviewed/frozen-member-2",None).unwrap().is_none());
         // Altering caller data cannot replace previously retained reviewed custody.
         let mut changed=batch.clone(); changed["members"][0]["case_manifest"]["entries"][0]["reference"]=artifact("draft-new");

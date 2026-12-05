@@ -26,6 +26,23 @@ MEDIATOR_ADDENDUM = ("The current source grant covers the counter. Tester record
                       "Test Acceptor verifies the installed result on disposable.")
 
 
+def test_evidence(context, purpose):
+    request = {**context["evidence_lookup"], "purpose": purpose}
+    entries = []
+    while True:
+        page = yield task("case.record.read.v1", request)
+        result = page["result"]
+        entries.extend(result["entries"])
+        if result["next"] is None:
+            return entries
+        request = {**request, "offset": result["next"]}
+
+
+def selected_test_reference(context, purpose):
+    [entry] = yield from test_evidence(context, purpose)
+    return entry["reference"]
+
+
 def perform_queued_route(context, report):
     inline = context
     if "handoff_overflow" in context:
@@ -75,8 +92,11 @@ def perform_queued_route(context, report):
         if "route_work" in context:
             assert context["route_work"]["work"] == "Apply the correction from the reviewed baseline."
         patch = yield packet("--- a/counter.py\n+++ b/counter.py\n@@ -1,2 +1,2 @@\n def count():\n-    return 1\n+    return 2\n")
-        ref = next(e["result"]["regression"] for e in context["evidence"]
-                   if e["tool"] == "case.check.v1" and e["result"]["patch"] is None)
+        if "evidence_lookup" in context:
+            ref = yield from selected_test_reference(context, "active_regression")
+        else:
+            ref = next(e["result"]["regression"] for e in context["evidence"]
+                       if e["tool"] == "case.check.v1" and e["result"]["patch"] is None)
         check = yield task("case.check.v1", {"regression": ref, "patch": patch["result"]})
         assert check["result"]["passed"], check
         yield report("passed", "Preserved the pinned baseline and produced a passing patch.", [patch, check])
@@ -86,11 +106,19 @@ def perform_queued_route(context, report):
         yield report("mediate", "Coordinate the source handoff on the same case.")
         return
     assert "routing_contract" not in context, context
-    coder = yield task("receipt.inspect.v1", {"invocation": context["history"]["Coder"]["receipt"]})
-    refs = set(coder["result"]["result"]["evidence"])
-    bound = next(e["result"] for e in context["evidence"]
-                 if e["id"] in refs and e["tool"] == "case.check.v1")
-    check = yield task("case.check.v1", {"regression": bound["regression"], "patch": bound["patch"]})
+    if "evidence_lookup" in context:
+        regression = yield from selected_test_reference(context, "active_regression")
+        patch = yield from selected_test_reference(context, "candidate_patch")
+        results = yield from test_evidence(context, "candidate_result")
+        assert any(result["regression"] == regression and result["patch"] == patch
+                   and result["status"] == "passed" for result in results), results
+    else:
+        coder = yield task("receipt.inspect.v1", {"invocation": context["history"]["Coder"]["receipt"]})
+        refs = set(coder["result"]["result"]["evidence"])
+        bound = next(e["result"] for e in context["evidence"]
+                     if e["id"] in refs and e["tool"] == "case.check.v1")
+        regression, patch = bound["regression"], bound["patch"]
+    check = yield task("case.check.v1", {"regression": regression, "patch": patch})
     assert check["result"]["passed"], check
     yield report("passed", "Independent check passed after normal routing resumed.", [check])
 
@@ -229,19 +257,33 @@ def perform(context):
         if revised:
             diff += rust_patch("[u32; 1]")
         patch = yield packet(diff)
-        regression=next(r["result"] for r in evidence if r["tool"]=="artifact.put.v1")
+        if "evidence_lookup" in context:
+            regression = yield from selected_test_reference(context, "active_regression")
+        else:
+            regression = next(r["result"] for r in evidence if r["tool"] == "artifact.put.v1")
         checked=yield task("case.check.v1",{"regression":regression,"patch":patch["result"]})
         yield report("passed","Proposed a patch against the original base.",[patch,checked])
     elif stage=="Reviewer":
         assert [a["decision"] for a in context["case_addenda"]] == [MEDIATOR_ADDENDUM]
         decisions=[entry["decision"] for entry in context["case_owner_decisions"]]
         assert decisions[0]=="The expected count is two."
-        artifacts=[r["result"] for r in evidence if r["tool"]=="artifact.put.v1"]
-        checked=yield task("case.check.v1",{"regression":artifacts[0],"patch":artifacts[-1]})
+        if "evidence_lookup" in context:
+            regression = yield from selected_test_reference(context, "active_regression")
+            patch = yield from selected_test_reference(context, "candidate_patch")
+        else:
+            artifacts = [r["result"] for r in evidence if r["tool"] == "artifact.put.v1"]
+            regression, patch = artifacts[0], artifacts[-1]
+        checked = yield task("case.check.v1", {"regression":regression, "patch":patch})
         if checked["result"]["passed"]:
             yield report("passed","Independent regression checked.",[checked])
         else:
-            finding = "The reviewed count still differs." if "Reviewer" in context["history"] else "Incorrect count."
+            if "evidence_lookup" in context:
+                results = yield from test_evidence(context, "source_check")
+                previous_review = any(result["provenance"]["role"] == "reviewer.flow.v1"
+                                      and result["status"] == "failed" for result in results)
+            else:
+                previous_review = "Reviewer" in context["history"]
+            finding = "The reviewed count still differs." if previous_review else "Incorrect count."
             detail = {"blocker":{"operation":"case.check.v1","prerequisite":"expected-count",
                                  "recovery":"correct-count"},"finding":finding}
             yield report("failed",json.dumps(detail),[checked])

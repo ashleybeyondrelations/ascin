@@ -355,7 +355,7 @@ class Lifecycle(unittest.TestCase):
                        ("case-a","job","request","{}","frozen","Acceptor",2,"running","",None,0))
             db.execute("INSERT INTO steps VALUES(?,?,?,?,NULL)", ("case-a",2,"Acceptor","{}"))
             result = {"report_id":"acceptor-a","report":report["result"]}
-            flow.advance_disposable_registry({"id":"case-a","position":2},
+            flow.advance_disposable_registry(dict(db.execute("SELECT * FROM issues WHERE id='case-a'").fetchone()),
                                              [{"stage":"Deploy","id":"deploy-a","observed":deployed}],
                                              result,"acceptor-occurrence",REGISTRY)
             self.assertEqual(tuple(db.execute("SELECT stage,position,parent FROM issues").fetchone()),
@@ -490,6 +490,60 @@ class Lifecycle(unittest.TestCase):
             self.assertFalse((host/"flow").exists())
             self.assertEqual(self.observe(b), peer)
 
+    def test_cancelled_case_settles_remote_attempt_before_reset_and_replay(self):
+        pool = self.pool()
+        host = pool.reserve("case-a", CASES["case-a"])
+        peer = pool.reserve("case-b", CASES["case-b"])
+        peer_proof = self.start(peer, "case-b")
+        work = {"id":"revised-deploy", "tool":"maintenance.deploy.v1", "attempt":"original",
+                "input":{"publication_receipt":"revised-publication"}}
+        state = {"remote":"remote-running", "runs":0}
+        def core_call(method, path):
+            if path == "/invocations/case-a":
+                return {"job":{"id":"case-a-job"}}
+            if path == "/invocations/case-b":
+                return {"job":{"id":"case-b-job"}}
+            if path.endswith("/cancel"):
+                return {"cancelled":path == "/jobs/case-a-job/cancel"}
+            if path == "/resolve/invocations?job=flow-deployment&after=0":
+                return [{"cursor":1,"id":work["id"],"tool":work["tool"],"state":state["remote"]}]
+            if path == "/resolve/invocations?job=flow-deployment&after=1":
+                return []
+            if path == "/invocations/" + work["id"]:
+                return work
+            raise AssertionError(path)
+        targets = NativeTargets(SimpleNamespace(call=core_call), {}, self.root/"approvals",
+                                SimpleNamespace(pool=pool))
+        targets.deployment_case = lambda _: "case-a"
+        def forbidden_run(*args):
+            state["runs"] += 1
+            raise AssertionError("cancelled delivery must never allocate or install")
+        targets.run = forbidden_run
+        def delivery(method, path, body=None):
+            if method == "POST":
+                return work
+            self.assertEqual(path, "/outcomes/" + work["id"])
+            self.assertIn("cancelled", body["outcome"]["error"])
+            state["remote"] = "failed"
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE deliveries(id TEXT PRIMARY KEY,attempt TEXT,outcome TEXT)")
+            targets.reclaim_cancelled()
+            self.assertTrue(host.exists())
+            cycle(db, SimpleNamespace(call=delivery), targets)
+            self.assertTrue(host.exists())
+            # Unknown activation must retain its reservation even after settlement.
+            (host/"journal.json").write_text(json.dumps({"pending":"unknown", "selected":None}))
+            targets.reclaim_cancelled()
+            self.assertTrue(host.exists())
+            (host/"journal.json").write_text(json.dumps({"pending":None, "selected":None}))
+            targets.reclaim_cancelled()
+            self.assertFalse(host.exists())
+            cycle(db, SimpleNamespace(call=delivery), targets)
+            targets.reclaim_cancelled()
+            self.assertEqual(state["runs"], 0)
+            self.assertTrue(read(pool.release_record(host.name))["released"])
+            self.assertEqual(self.observe(peer), peer_proof)
+
     def test_terminal_failure_dispatch_waits_for_reconciliation_and_reuses_slot(self):
         pool = self.pool()
         a = pool.reserve("case-a", CASES["case-a"])
@@ -505,8 +559,7 @@ class Lifecycle(unittest.TestCase):
         failure = {"id":"deploy-a", "tool":"maintenance.deploy.v1", "state":"failed",
                    "caller":"participant:flow-native-delivery", "job":{"id":"flow-deployment"},
                    "deployment_failure":{"reservation":binding, "after":{"pending":True}}}
-        disposition = {"disposition":"terminal", "reason":"The original activation is reconciled and abandoned."}
-        result = {"report_id":"deployer-a","report":{"outcome":"failed","detail":json.dumps(disposition)},
+        result = {"report_id":"deployer-a","report":{"outcome":"failed","detail":"Return to Coder after inspected release failure."},
                   "exports":[{"tool":"receipt.inspect.v1","result":failure}]}
         report = {"id":result["report_id"], "job":{"id":"work-deployer-occurrence"},
                   "tool":"case.report.v1", "state":"succeeded", "result":result["report"]}
@@ -553,6 +606,7 @@ class Lifecycle(unittest.TestCase):
                 return run(work, recovery)
 
             native.run = dispatch
+            native.cancellation_requested = lambda _: False
             connector = SimpleNamespace(call=delivery)
             after = cycle(db, connector, native)
             self.assertEqual(after, waiting["id"])

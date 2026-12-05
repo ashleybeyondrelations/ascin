@@ -111,20 +111,24 @@ pub fn run(db: &Mutex<Connection>, work: &Work) -> Result<()> {
             if !hints.is_empty() {
                 receipt["start_here"] = serde_json::to_value(hints)?;
             }
-            let saved: Option<(Option<String>, Option<String>, Option<String>)> = tx.query_row(
+            let saved: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = tx.query_row(
                 "SELECT json_extract(o.request,'$.handoff_overflow'),s.source_set,
-                        json_extract(o.request,'$.review_approval')
+                        json_extract(o.request,'$.review_approval'),
+                        json_extract(o.request,'$.test_evidence.routing_contract')
                  FROM occurrences o LEFT JOIN calls origin ON origin.id=o.issue
                  LEFT JOIN job_source_sets s ON s.job=origin.job WHERE o.id=?",
-                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             ).optional()?;
-            if let Some((overflow, source_set, approval)) = saved {
+            if let Some((overflow, source_set, approval, routing)) = saved {
                 if let Some(content) = overflow {
                     receipt["handoff_overflow"] = json!({"case_source_set":source_set,
                         "content":serde_json::from_str::<serde_json::Value>(&content)?});
                 }
                 if let Some(content) = approval {
                     receipt["review_approval"] = serde_json::from_str(&content)?;
+                }
+                if let Some(content) = routing {
+                    receipt["routing_contract"] = serde_json::from_str(&content)?;
                 }
             }
         }
