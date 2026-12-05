@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
 ROOT=Path(__file__).resolve().parents[1]
-sys.path[:0]=[str(ROOT/'tests'),str(ROOT/'flow')]
+sys.path[:0]=[str(ROOT/'flow'),str(ROOT/'tests')]
 from git_pin import hub,fixture_repository
 
 def call(api, token, path, body=None):
@@ -101,6 +101,20 @@ def exercise(root):
         db.execute("update production_batches set proof=? where id='batch-staged'",(json.dumps(proof),))
     with hub(repo,state) as api:
         denied(409,lambda:call(api,'owner','/production-batches/batch-staged/test-scope/member-staged/needs-provider'))
+    # A detached child stops requesting the obsolete gate without cancelling its
+    # shared owner job or discarding its source/history. Other cases remain active.
+    from ascin_flow import Flow,open_store
+    flow=object.__new__(Flow);flow.db=open_store(root/'flow.sqlite')
+    for ident,stage,state in [('member-one','Batcher','eligible'),('child','Mediator','waiting'),('other-child','Coder','running')]:
+        flow.db.execute("INSERT INTO issues(id,job,request,definition,digest,stage,position,state,detail) VALUES(?,'shared-job','request','{}','pin',?,0,?,'')",(ident,stage,state))
+    flow.db.commit()
+    flow.settle_owner_deferred_utilities({'id':'batch','proof':{'source':'source',
+        'owner_deferred_utilities':{'utility':{'case':'child','issue':'member-one','assertion':'criterion'}},
+        'owner_test_exceptions':{'decision':{'receipt':'decision','binding':{'batch':'batch','source':'source','member':'member-one','criterion':'criterion'}}}}})
+    assert flow.db.execute("select state from issues where id='child'").fetchone()[0]=='deferred'
+    assert flow.db.execute("select state from issues where id='member-one'").fetchone()[0]=='eligible'
+    assert flow.db.execute("select state from issues where id='other-child'").fetchone()[0]=='running'
+    flow.db.close()
     print('Owner responsibility, exact proposal, untouched frozen scope, replay/restart, optional policy file and revocation passed.')
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as tmp:exercise(Path(tmp))

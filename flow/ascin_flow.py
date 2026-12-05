@@ -898,11 +898,31 @@ class Flow:
             return resolve({"export":["Implementer","case.publish.v1"],"field":"id"}, history)
         return resolve({"step":"Compile","field":"id"}, history)
 
+    def settle_owner_deferred_utilities(self, batch):
+        """Core detached a settled child, not its shared originating job."""
+        proof = batch.get("proof", {})
+        for dependency in proof.get("owner_deferred_utilities", {}).values():
+            decision = next((entry for entry in proof.get("owner_test_exceptions", {}).values()
+                if entry.get("binding", {}).get("batch") == batch.get("id")
+                and entry["binding"].get("source") == proof.get("source")
+                and entry["binding"].get("member") == dependency.get("issue")
+                and entry["binding"].get("criterion") == dependency.get("assertion")), None)
+            if not decision or not dependency.get("case"):
+                continue
+            with self.db:
+                self.db.execute("""UPDATE issues SET state='deferred',detail=? WHERE id=?
+                    AND state='waiting' AND stage='Mediator'
+                    AND job=(SELECT job FROM issues WHERE id=?)""",
+                    (encode({"owner_test_exception":decision["receipt"], "batch":batch["id"],
+                        "status":"owner-assumed-unproven", "reason":"Utility follow-up retained outside this batch."}),
+                     dependency["case"], dependency["issue"]))
+
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
         self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","migration-source","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","acceptance-testing","planning-disposable-repair"))
         if not batch:
             return
+        self.settle_owner_deferred_utilities(batch)
         if decision:=batch.get("decision"):
             active = self.definition.get("batch_route")
             pinned = batch["request"]["definition"]

@@ -23,10 +23,19 @@ fn conflict(s: impl Into<String>) -> HttpError {
 fn hash(v: &Value) -> String {
     format!("{:x}", Sha256::digest(v.to_string().as_bytes()))
 }
-fn origin(db: &Connection, issue: &str) -> Result<(String, String, String), HttpError> {
+fn origin_optional(
+    db: &Connection,
+    issue: &str,
+) -> rusqlite::Result<Option<(String, String, String)>> {
     db.query_row("SELECT j.owner,j.source_set,j.id FROM calls c JOIN jobs j ON j.id=c.job WHERE c.id=? AND j.owner IS NOT NULL",
-        [issue],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(internal)
+        [issue],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()
 }
+fn origin(db: &Connection, issue: &str) -> Result<(String, String, String), HttpError> {
+    origin_optional(db, issue)
+        .map_err(internal)?
+        .ok_or_else(|| conflict("case has no authenticated owner binding"))
+}
+
 fn raw(db: &Connection, id: &str) -> Result<Value, HttpError> {
     let (request, members, proof, stage): (String, String, String, String) = db
         .query_row(
@@ -148,7 +157,12 @@ pub fn policies(db: &Connection, case: &str) -> crate::store::Result<Value> {
         }
         return Ok(json!({"section":VIEW,"members":views,"revision_sha256":hash(&json!(views))}));
     }
-    let (principal, set, _) = origin(db, case).map_err(|e| e.1)?;
+    let Some((principal, set, _)) = origin_optional(db, case)? else {
+        return Ok(
+            json!({"section":VIEW,"entries":[],"authority_unavailable":true,
+            "reason":"Legacy case has no authenticated owner binding; no remembered exception applies."}),
+        );
+    };
     let mut q=db.prepare("SELECT content FROM case_record_revisions WHERE section LIKE 'restricted/owner-test-policy/%' AND writer=? ORDER BY rowid")?;
     let mut entries = serde_json::Map::new();
     for item in q.query_map([format!("participant:{principal}")], |r| {
@@ -483,6 +497,9 @@ pub fn apply_remembered(db: &Connection, batch: &mut Value) -> Result<bool, Http
     let Some(criterion) = dep["assertion"].as_str() else {
         return Ok(false);
     };
+    if origin_optional(db, issue).map_err(internal)?.is_none() {
+        return Ok(false);
+    }
     let original = raw(db, batch["id"].as_str().unwrap())?;
     let proposed = proposal(db, &original, issue, criterion)?;
     let view = policies(db, issue).map_err(internal)?;
