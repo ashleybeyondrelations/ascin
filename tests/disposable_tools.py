@@ -27,7 +27,7 @@ print(json.dumps({'id':'reader','operation':'identity','name':'reader','receiver
 reader=json.loads(sys.stdin.readline())
 name='generated-'+b['call'][-24:]
 assert call('open','operator','PUT','/jobs/'+name,{'receiver':'ascin.coordination','job_type':'ascin.development.v1'})['status']==200
-value={'issue':b['issue'],'build':b['target']['release'],'value':b['arguments']['left']}
+value={'issue':b['issue'],'build':b['target']['release'],'value':b['arguments']['left'],'padding':'x'*12000}
 assert call('write','operator','PUT','/jobs/'+name+'/messages/observed',{'topic':'test.observation','body':value})['status']==200
 read=call('read','operator','GET','/jobs/'+name+'/messages')
 assert read['status']==200 and read['body'][0]['body']==value,read
@@ -78,6 +78,7 @@ def exercise(root):
                     run=acceptance_program.run,execute_operation=execute_operation,retain=write_once,directory=root/'program-ledger')
             result=run_tool()
             assert result['fields']=={'matches':True},result
+            assert len(json.dumps(result).encode())>acceptance_program.MAX_MESSAGE
             assert len(result['receipts'])==6
             assert result['receipts'][4]['result']['status']==403
             assert run_tool()==result # Stable retry uses actual operation receipts.

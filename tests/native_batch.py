@@ -541,6 +541,8 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             (receiver.coordinator/"artifacts"/"fixture").symlink_to(HUB)
             (receiver.coordinator/"journal.json").write_text(
                 json.dumps({"pending":None,"selected":{"artifact_sha256":"fixture"}}))
+            receiver.native = Mock()
+            receiver.native.disposable.pool = None
             receiver.git = Mock(repository=repo)
             receiver.git.head.return_value = left
             receiver.current = Mock(return_value=(None,starts[0]))
@@ -827,6 +829,8 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             runtime.core = Mock()
             runtime.core.call.return_value = {"state":"succeeded","result":{"passed":True,"commit":member_source,
                 "artifact_sha256":artifact,"installed_checks":{"issue":"member","recipe":None,"batch_acceptance":plan}}}
+            runtime.core.call.side_effect = lambda method, path, body=None: (
+                {} if path == "/resolve/batch-utilities" else runtime.core.call.return_value)
             runtime.target_inputs = Mock(return_value=(selection, 40, {}))
             runtime.launcher_for = Mock()
             runtime.runtime_readiness = Mock(return_value=(None, {}))

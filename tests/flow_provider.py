@@ -39,7 +39,17 @@ def test_evidence(context, purpose):
 
 
 def selected_test_reference(context, purpose):
-    [entry] = yield from test_evidence(context, purpose)
+    entries = yield from test_evidence(context, purpose)
+    if (not entries and purpose == "active_regression"
+            and context.get("request", "").startswith("Rehearse queued routing")):
+        # A routed Tester can retain the original check without publishing a new
+        # baseline selection. Recover the fixture's one regression from its
+        # admitted source ledger, including checks before the queued route.
+        entries = yield from test_evidence(context, "source_regression")
+        references = {json.dumps(entry["reference"], sort_keys=True) for entry in entries}
+        assert len(references) == 1, entries
+        return json.loads(references.pop())
+    [entry] = entries
     return entry["reference"]
 
 

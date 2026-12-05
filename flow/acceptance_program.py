@@ -557,5 +557,11 @@ def exchange(process, binding, assertions, execute, retain, directory, utility=N
                     raise
             retain(path,{"request":request, "result":result})
         completed[step] = {"id":invocation,"tool":"disposable.test-operation","request":request,"result":result}
-        reply(result)
+        # Keep full operation evidence in the durable receipt. A caller consumes
+        # the tool's scalar fields and stable evidence IDs, avoiding a second
+        # copy of every observed body in the sandbox protocol.
+        if request.get("operation") == "utility" and isinstance(result, dict) and "receipts" in result:
+            reply({**result, "receipts":[{"id":receipt["id"]} for receipt in result["receipts"]]})
+        else:
+            reply(result)
     raise ValueError("disposable test program exceeded its operation limit")
