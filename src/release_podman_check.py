@@ -62,7 +62,9 @@ def nested_container_tests(profile, archive, bindings, groups, timeout):
                 "--network=none", "--stop-timeout=1", "--read-only", "--http-proxy=false", "--cap-drop=ALL",
                 "--security-opt=no-new-privileges", "--uidmap=1000:0:1", "--gidmap=1000:0:1",
                 "--user=1000:1000", "--memory=4g", "--pids-limit=512",
-                "--tmpfs", WORK + ":rw,exec,nosuid,nodev,mode=1777,size=2g",
+                # Capacity includes the normal Core reserve and concurrent work
+                # estimates. tmpfs allocates pages only as fixtures write them.
+                "--tmpfs", WORK + ":rw,exec,nosuid,nodev,mode=1777,size=8g",
                 "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g",
                 *podman_namespace_options(), "--entrypoint=/bin/sleep"]
         # The host account may have only one UID mapping. Copying OCI layers into
