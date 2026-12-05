@@ -90,7 +90,7 @@ pub(crate) fn attach_routing_action(db: &Connection, id: &str) -> Result<()> {
 }
 
 pub fn lookup(db: &Connection, id: &str, settings: &RuntimeSettings) -> Result<Option<Value>> {
-    let raw: Option<(String, Option<String>)> = db
+    let raw: Option<(String, Option<String>, Option<String>)> = db
         .query_row(
             "SELECT json_object('id',c.id,'job',c.job,'state',c.state,
         'instructions',json_extract(c.input,'$.instructions'),'settings',json(json_remove(a.settings,'$.worker')),
@@ -98,19 +98,25 @@ pub fn lookup(db: &Connection, id: &str, settings: &RuntimeSettings) -> Result<O
         'session',a.session,'reported_model',a.reported_model,'reported_effort',a.reported_effort,
         'result',json(c.result),'detail',c.detail,'calls',json((SELECT json_group_array(invocation)
         FROM (SELECT invocation FROM assignment_calls WHERE assignment=c.id ORDER BY rowid)))),
-        json_extract(o.request,'$.review_approval')
+        json_extract(o.request,'$.review_approval'),json_extract(o.request,'$.individual_context')
         FROM assignments a JOIN calls c ON c.id=a.invocation
         LEFT JOIN occurrences o ON o.id=a.invocation WHERE c.id=?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((raw, review_approval)) = raw else {
+    let Some((raw, review_approval, individual_context)) = raw else {
         return Ok(None);
     };
     let mut assignment: Value = serde_json::from_str(&raw)?;
     if let Some(approval) = review_approval {
         assignment["review_approval"] = serde_json::from_str(&approval)?;
+    }
+    // Authorized assignment readback has always supplied control instructions
+    // to the delivery receiver. Keep the new control envelope on that same
+    // receipt-authorized path, separate from the provider's initial prompt.
+    if let Some(context) = individual_context {
+        assignment["individual_context"] = serde_json::from_str(&context)?;
     }
     assignment["allowance"] = crate::allowances::Budget::read(db, id, settings)?.remaining();
     Ok(Some(assignment))
@@ -162,7 +168,7 @@ fn role_thread_scope(
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut role = settings.clone();
     role.as_object_mut().ok_or("invalid role settings")?
-        .retain(|key, _| key != "worker" && !key.starts_with("role_thread_"));
+        .retain(|key, _| key != "worker" && key != "sidebar_cleanup" && !key.starts_with("role_thread_"));
     let scope = json!({"dispatcher":dispatcher,"worker":worker,"owner":owner,
         "receiver":job.receiver,"job_type":job.job_type,"source_set":job.source_set,
         "source_commits":job.source_commits,"shared_sources":job.shared_source_sets,
@@ -209,6 +215,8 @@ fn reuse_role_thread(
            AND json_type(a.settings,'$.role_thread_number')='integer'
            AND json_extract(a.settings,'$.role_thread_naming')='underscore'
            AND a.invocation<>?1
+           AND NOT (json_extract(a.settings,'$.sidebar_cleanup.session') IS a.session
+               AND coalesce(json_extract(a.settings,'$.sidebar_cleanup.state'),'')<>'held')
            AND coalesce(json_extract(a.settings,'$.worker.outcome.kind'),'') NOT IN ('policy','unknown')
            AND coalesce(c.detail,'') NOT LIKE '%flagged for possible cybersecurity risk%'
            AND NOT EXISTS(SELECT 1 FROM assignments retired WHERE json_extract(retired.settings,'$.worker.retired_session')=a.session)
@@ -436,13 +444,19 @@ fn claim(db: &mut Connection) -> Result<Option<Assignment>> {
             "UPDATE calls SET state='running',detail=NULL WHERE id=?",
             [&id],
         )?;
-        let instructions = if occurrence {
+        // A new individual handoff already points to its sealed selective catalog.
+        // Never append the legacy scope/blob bootstrap (including on replacement).
+        let minimal = occurrence && tx.query_row(
+            "SELECT json_type(request,'$.individual_context') IS 'object' FROM occurrences WHERE id=?",
+            [&id], |row| row.get::<_, bool>(0),
+        )?;
+        let instructions = if occurrence && !minimal {
             let bound = crate::jobs::lookup(&tx, &job)?.ok_or("missing occurrence job")?;
             format!("{}{}", instructions, crate::jobs::read_first_note(
                 &tx, &crate::participants::Actor::Assignment(id.clone()), &bound,
                 16000usize.saturating_sub(instructions.len()))?)
         } else { instructions };
-        let instructions = if occurrence {
+        let instructions = if occurrence && !minimal {
             let saved=crate::case_manifest::bind_handoff(&tx,&id,&instructions)?;
             let pointer=format!("\nRead durable case scope first with case.record.read.v1 {{\"section\":\"{}\",\"revision\":1}}; it pins the manifest revision and complete ordered scope.",saved["section"].as_str().ok_or("handoff section missing")?);
             if instructions.len()+pointer.len()>16000 {pointer} else {format!("{instructions}{pointer}")}

@@ -38,6 +38,83 @@ def test_evidence(context, purpose):
         request = {**request, "offset": result["next"]}
 
 
+def read_view(reference):
+    receipt = yield task("case.record.read.v1", reference)
+    result = receipt["result"]
+    assert result["section"] == reference["section"] and result["revision"] == reference["revision"], result
+    content = result["content"]
+    if isinstance(content, dict) and content.get("format") == "concatenate page text in order, then parse JSON":
+        parts = []
+        for number in range(content["pages"]):
+            page = yield task("case.record.read.v1", {"section":content["page_section_prefix"] + str(number),
+                                                     "revision":content["page_revision"]})
+            parts.append(page["result"]["content"]["text"])
+        raw = "".join(parts)
+        assert hashlib.sha256(raw.encode()).hexdigest() == content["sha256"], reference
+        content = json.loads(raw)
+    return content
+
+
+# This fixture is a provider, not Flow: read the admitted catalog through the
+# worker's real registered tools. Only fetch stage inputs and history needed by
+# the scripted decision. The legacy provider route below remains usable.
+TASK_INPUTS = {
+    "Scoper": ("owner_decision",),
+    "Tester": ("case_addenda", "route_work", "routing_contract", "batch_acceptance", "installed_baseline"),
+    "Coder": ("owner_decision", "route_work"),
+    "Reviewer": ("case_addenda", "routing_contract"),
+    "Repair": ("compile_diagnostic", "installed_baseline"),
+    "Mediator": ("case_addenda", "mediation_route_error", "routing_contract", "batch_acceptance"),
+    "Deployer": ("deployment_recovery",),
+    "Migrator": ("disposable_migration",),
+    "Acceptor": ("disposable_candidate", "owner_decision", "operation_history", "installed_verification",
+                 "reviewed_build_receipt", "reviewed_release_suite"),
+}
+
+
+def read_minimal_context(context, lease_case):
+    admitted = context["context"]
+    catalog = yield from read_view(admitted)
+    current = yield from read_view(catalog["task"])
+    stage = context["stage"]
+    assert current["stage"] == stage, current
+    scope = yield from read_view(catalog["approved_scope"])
+    context["request"] = scope["request"]
+    context["evidence_lookup"] = catalog["evidence"]
+    for key in TASK_INPUTS.get(stage, ()):
+        if key in current["inputs"]:
+            context[key] = yield from read_view(current["inputs"][key])
+    if lease_case:
+        if stage in ("Coder", "Reviewer"):
+            context["installed_baseline"] = {"regression": (yield from selected_test_reference(context, "active_regression"))}
+        if stage == "Reviewer":
+            context["candidate_patch"] = yield from selected_test_reference(context, "candidate_patch")
+            plan = yield from read_view(catalog["plan"])
+            context["installed_tester"] = {"batch_acceptance":plan["batch_acceptance"]}
+        return
+    if stage in ("Scoper", "Mediator", "Reviewer", "Acceptor"):
+        roles = {"Scoper":{"Mediator"}, "Mediator":{"Acceptor"}, "Reviewer":{"Mediator","Reviewer"},
+                 "Acceptor":{"Acceptor"}}[stage]
+        if stage == "Mediator" and context["request"].startswith("Rehearse queued routing"):
+            roles = {"Reviewer"}
+        context["history"] = context.pop("operation_history", {})
+        for entry in (yield from test_evidence(context, "findings")):
+            role = entry["provenance"]["role"].split(".")[0].capitalize()
+            if role in roles:
+                context["history"][role] = {"receipt":entry["reference"]["invocation"]}
+        if stage == "Mediator" and "Acceptor" in context["history"]:
+            prior = yield task("receipt.inspect.v1", {"invocation":context["history"]["Acceptor"]["receipt"]})
+            context["history"]["Acceptor"]["outcome"] = prior["result"]["result"]["outcome"]
+    if stage == "Reviewer" and not context["request"].startswith("Rehearse queued routing"):
+        decision = yield from read_view(catalog["decision"])
+        history = yield from read_view(decision["history"])
+        context["case_owner_decisions"] = []
+        for entry in reversed(history):
+            rationale = yield from read_view(entry["rationale"])
+            context["case_owner_decisions"].append({"parent":entry["parent"],
+                                                  "decision":rationale["case_continuation"]})
+
+
 def selected_test_reference(context, purpose):
     entries = yield from test_evidence(context, purpose)
     if (not entries and purpose == "active_regression"
@@ -95,7 +172,7 @@ def perform_queued_route(context, report):
         amended = {**pending, "work": "Apply the correction from the reviewed baseline."}
         proposal = yield task("case.route.v1", {"revision": contract["revision"], "steps": [amended], "resume_stage": None})
         assert proposal["state"] == "succeeded", proposal
-        assert inline.get("handoff_overflow"), "case did not exercise on-demand overflow"
+        assert inline.get("context") or inline.get("handoff_overflow"), "case did not exercise on-demand context"
         yield report("passed", "Original evidence retained.", [evidence])
         return
     if stage == "Coder":
@@ -299,7 +376,16 @@ def perform(context):
             yield report("failed",json.dumps(detail),[checked])
     elif stage=="Repair":
         assert "E0308" in context["compile_diagnostic"], context
-        regression=next(r["result"] for r in evidence if r["tool"]=="artifact.put.v1")
+        if "context" in context:
+            if "installed_baseline" in context:
+                regression = context["installed_baseline"]["regression"]
+            else:
+                entries = yield from test_evidence(context, "source_regression")
+                references = {json.dumps(entry["reference"], sort_keys=True) for entry in entries}
+                assert len(references) == 1, entries
+                regression = json.loads(references.pop())
+        else:
+            regression=next(r["result"] for r in evidence if r["tool"]=="artifact.put.v1")
         patch=yield packet("--- a/counter.py\n+++ b/counter.py\n@@ -1,2 +1,2 @@\n def count():\n-    return 1\n+    return 2\n" + rust_patch("[u32; 2]"))
         checked=yield task("case.check.v1",{"regression":regression,"patch":patch["result"]})
         assert checked["result"]["passed"], checked
@@ -393,9 +479,31 @@ def perform(context):
             return
         observed="Verify" if stage=="Acceptor" else "ObserveProduction"
         serving=json.loads(context["history"][observed]["detail"])
-        publication=context.get("disposable_candidate") or next(r["result"] for r in evidence if r["tool"]=="case.publish.v1")
+        publication = context.get("disposable_candidate")
+        if publication is None:
+            if "context" in context:
+                entries = yield from test_evidence(context, "receipt")
+                [ref] = [entry["reference"]["invocation"] for entry in entries if entry.get("tool") == "case.publish.v1"]
+                published = yield task("receipt.inspect.v1", {"invocation":ref})
+                publication = published["result"]["result"]
+            else:
+                publication = next(r["result"] for r in evidence if r["tool"]=="case.publish.v1")
         assert serving["commit"]==publication["commit"] and serving["count"]==2
         yield report("passed","Observed count 2 on the published revision.")
+
+
+def assignment_program(context, lease_case):
+    if "context" in context and "task" in context:
+        yield from read_minimal_context(context, lease_case)
+    if busy_mediator and context["stage"] == "Mediator" and not context.get("case_addenda"):
+        busy = Path("../busy-threads")
+        busy.mkdir(exist_ok=True)
+        (busy/thread_id).touch()
+    if lease_case and context["stage"] not in ("implementer","migrator","review","test_deployer"):
+        from leased_case_worker import perform as leased_case
+        yield from leased_case(context, Path(lease_case))
+    else:
+        yield from perform(context)
 
 
 def emit(**v):
@@ -486,28 +594,27 @@ for line in sys.stdin:
         text=msg["params"]["input"][0]["text"]
         resumed=text.startswith("Continue the interrupted assignment") or (
             "Continue the same assignment from these settled case receipts" in text)
-        context,_=json.JSONDecoder().raw_decode(text[text.index("{"):])
+        raw = text[text.index("{"):]
+        context, end = json.JSONDecoder().raw_decode(raw)
+        minimal = set(context) == {"job", "task", "context"}
+        if minimal:
+            assert len(raw[:end].encode()) <= 1024
+            context["stage"] = context["task"].split(": ", 1)[0]
+            assert context["stage"] in TASK_INPUTS, context
         if os.environ.get("ASCIN_TEST_COMPOSITION_REPAIR") == "1" and context["stage"] == "repair":
             assert "During repair" in developer_instructions and "not a completed candidate" in developer_instructions, developer_instructions
-        if busy_mediator and context["stage"] == "Mediator" and not context.get("case_addenda"):
-            busy = Path("../busy-threads")
-            busy.mkdir(exist_ok=True)
-            (busy/thread_id).touch()
-        if context.get("request") == "Exercise a lost turn-start reply." and context["stage"] == "Tester":
+        # The lost-reply scenario deliberately cannot read tools before turn
+        # acknowledgement. Its harness selects this failure independently.
+        if context["stage"] == "Tester" and (context.get("request") == "Exercise a lost turn-start reply."
+                or (minimal and os.environ.get("ASCIN_SCRIPTED_LOST_START") == "1")):
             # A turn can exist at the provider even though the reply never arrived.
             (rollouts/thread_id).write_text(json.dumps({"id":"turn","status":"inProgress"}))
             sys.exit(0)
         emit(id=msg["id"],result={"turn":{"id":"turn"}})
         assert title is None
         lease_case = os.environ.get("ASCIN_TEST_LEASED_CASE")
-        if lease_case and context["stage"] not in ("implementer","migrator","review","test_deployer"):
-            from leased_case_worker import perform as leased_case
-            program = leased_case(context, Path(lease_case))
-        else:
-            program = perform(context)
-        pause_after_artifact=(not lease_case and not resumed and context["stage"]=="Tester"
-                              and not context.get("request", "").startswith("Rehearse queued routing")
-                              and context.get("request") != "Exercise a provider halt after saving evidence.")
+        program = assignment_program(context, lease_case)
+        pause_after_artifact = not lease_case and not resumed and context["stage"] == "Tester"
         step=next(program)
         count=100
         if creating and not headless:
@@ -524,7 +631,9 @@ for line in sys.stdin:
                     and receipt["state"] == "failed" and "outside job authority" in receipt.get("detail", ""))
                 or (context.get("unexpected_halt", {}).get("kind") == "provider"
                     and receipt["state"] == "failed")), receipt
-        if pause_after_artifact and step[0] == "artifact_put_v1":
+        if (pause_after_artifact and step[0] == "artifact_put_v1"
+                and not context.get("request", "").startswith("Rehearse queued routing")
+                and context.get("request") != "Exercise a provider halt after saving evidence."):
             if disconnect_worker:
                 failure = {"id":"turn","status":"failed","error":{"message":"Synthetic response disconnect.",
                            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":None}}}}

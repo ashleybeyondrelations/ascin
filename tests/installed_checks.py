@@ -34,14 +34,25 @@ STEPS = [
 
 
 def retained_context(body):
-    """Read the complete assignment retained for receipt.inspect.v1 overflow access."""
+    """Inspect machine control data in this dispatch double, not the provider prompt."""
     inline = json.loads(body["instructions"])
+    if "individual_context" in body:
+        assert set(inline) == {"job","task","context"} and len(body["instructions"].encode()) <= 1024
+        return body["individual_context"]
     if inline.get("handoff_overflow"):
         context = body["handoff_overflow"]
         assert context["stage"] == inline["stage"]
         assert context["issue"] == inline["issue"]
         return context
     return inline
+
+
+def mock_stage(body, stage):
+    context = {**retained_context(body), "stage":stage}
+    if "individual_context" in body:
+        return {**body, "individual_context":context}
+    # Only the local controller double is rewritten; the real body remains pinned.
+    return {**body, "instructions":encode(context)}
 
 
 def ref(ident, content):
@@ -260,7 +271,7 @@ class InstalledChecks(unittest.TestCase):
         return entry(ident, tool, value)
 
     def occurrence(self, ident, body):
-        context = json.loads(body["instructions"])
+        context = retained_context(body)
         stage = context["stage"]
         job = "work-" + ident
         report, exports = "passed", []
@@ -288,7 +299,7 @@ class InstalledChecks(unittest.TestCase):
             self.assertNotIn("installed_tester", context)
             if "evidence_lookup" in context:
                 self.assertEqual(context["evidence_lookup"]["section"], "reviewed/test-evidence")
-                self.assertNotIn("Coder", context["history"])
+                self.assertNotIn("Coder", context.get("history", {}))
             else:
                 self.assertNotIn("detail", context["history"]["Coder"])
             detail = encode({"recipe_sha256": self.recipe["sha256"], "patch": self.candidate_patch,
@@ -315,7 +326,7 @@ class InstalledChecks(unittest.TestCase):
         _, area, *parts = path.split("/")
         ident = parts[0] if parts else None
         if area == "assignments":
-            return deepcopy(self.assignments[ident])
+            return {"id":ident, "job":"work-" + ident, **deepcopy(self.assignments[ident])}
         if area == "occurrences" and method == "PUT":
             self.assignments[ident] = body
             result = self.occurrence(ident, body)
@@ -370,7 +381,7 @@ class InstalledChecks(unittest.TestCase):
         sent = set()
 
         def route(ident, body):
-            context = json.loads(body["instructions"])
+            context = retained_context(body)
             result = original(ident, body)
             if context["stage"] == "Reviewer" and "asked" not in sent:
                 sent.add("asked")
@@ -389,7 +400,7 @@ class InstalledChecks(unittest.TestCase):
             self.assertEqual(self.current()["stage"], "Tester")
             self.flow.advance(self.current())
             self.assertEqual(self.current()["stage"], "Reviewer")
-            step = json.loads(self.assignments[self.current()["parent"]]["instructions"])
+            step = retained_context(self.assignments[self.current()["parent"]])
             self.assertEqual(step["mediation_route"]["work"], "Verify the readback step.")
             self.flow.advance(self.current())
             self.assertEqual(self.current()["stage"], "Compile")
@@ -423,10 +434,10 @@ class InstalledChecks(unittest.TestCase):
 
         def route(ident, body):
             nonlocal first_tester, mediator_report, program
-            context = json.loads(body["instructions"])
+            context = retained_context(body)
             stage = context["stage"]
             if stage == "Acceptor" or stage == "Tester" and not first_tester:
-                result = original(ident, {**body,"instructions":encode({**context,"stage":"Scoper"})})
+                result = original(ident, mock_stage(body, "Scoper"))
             else:
                 result = original(ident, body)
             if stage == "Tester":
@@ -621,7 +632,7 @@ class InstalledChecks(unittest.TestCase):
         original = self.occurrence
         def with_suite(ident, body):
             result = original(ident,body)
-            context = json.loads(body["instructions"])
+            context = retained_context(body)
             self.assertEqual(context["reviewed_release_suite"],suite)
             result["exports"].append(entry("inspect-suite","receipt.inspect.v1",
                 {"id":"settled-suite","state":"succeeded","tool":"coordination.check.v1"}))
@@ -688,7 +699,7 @@ class InstalledChecks(unittest.TestCase):
 
         def substitute_regression(ident, body):
             result = report(ident, body)
-            if json.loads(body["instructions"])["stage"] == "Coder":
+            if retained_context(body)["stage"] == "Coder":
                 for item in result["exports"]:
                     if item["tool"] == "case.check.v1":
                         original = item["result"]["regression"]
@@ -722,7 +733,7 @@ class InstalledChecks(unittest.TestCase):
 
         self.flow.advance(self.current())
         self.assertEqual(self.current()["stage"], "Tester")
-        context = json.loads(self.assignments[self.current()["parent"]]["instructions"])
+        context = retained_context(self.assignments[self.current()["parent"]])
         self.assertIn("unenrolled operation", context["handoff_failure"])
         self.assertEqual(context["installed_baseline"]["baseline"], "baseline-failure")
 
@@ -750,14 +761,26 @@ class InstalledChecks(unittest.TestCase):
         self.advance_to("Deploy")
         candidate = self.receipts["review-check"]
         assignment = self.assignments[candidate["job"]["id"].removeprefix("work-")]
-        context = json.loads(assignment["instructions"])
+        context = retained_context(assignment)
         context["installed_check_contract"] = "unsupported"
-        assignment["instructions"] = encode(context)
+        if "individual_context" not in assignment:
+            assignment["instructions"] = encode(context)
         self.flow.advance(self.current())
         self.assertEqual(self.current()["stage"], "Reviewer")
         self.assertIn("unsupported installed-check contract", self.current()["detail"])
         self.assertEqual(self.installs, 0)
         self.assertEqual(self.marker_reads, 0)
+
+    def test_missing_individual_control_fails_closed_before_install(self):
+        self.advance_to("Deploy")
+        candidate = self.receipts["review-check"]
+        assignment = self.assignments[candidate["job"]["id"].removeprefix("work-")]
+        self.assertIn("individual_context", assignment)
+        del assignment["individual_context"]
+        self.flow.advance(self.current())
+        self.assertEqual(self.current()["stage"], "Reviewer")
+        self.assertIn("malformed installed-check instructions", self.current()["detail"])
+        self.assertEqual(self.installs, 0)
 
     def test_malformed_final_step_declines_before_install(self):
         self.recipe_steps[-1]["path"] = "/jobs/arbitrary"

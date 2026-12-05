@@ -956,6 +956,18 @@ class Flow:
                     if migration_conflict:
                         context["instruction"] += node["instruction"][len(route["repair"]["instruction"]):]
                 context["instruction"] += " Read the complete prior receipt with receipt.inspect.v1 before deciding."
+                if "mediator" in node["role"]:
+                    context["instruction"] += (
+                        " Check reviewed/owner-test-exceptions with case.record.read.v1 before escalating"
+                        " an unsupported test. Core must validate any remembered exception; never assume a test passed.")
+
+                if batch.get("proof", {}).get("owner_test_exceptions"):
+                    context["instruction"] += (
+                        " Core has applied exact authenticated owner test-scope exceptions."
+                        " Use the effective member assertion lists and owner_assumed references in batch_evidence."
+                        " Preserve every remaining criterion. Do not request tools or proof for an excluded criterion,"
+                        " and do not describe it as passed. It remains owner-assumed and unproven.")
+
                 if decision["step"] == "plan_checks" and "production_observation_reads" in (decision["prior"].get("result") or {}):
                     context["instruction"] += (
                         " Include production_observations keyed by each frozen issue. For each, declare a "
@@ -1632,8 +1644,39 @@ class Flow:
                 if fact_pins:
                     context["case_fact_inputs"] = [{"section":fact["section"],"revision":fact["revision"]}
                                                     for fact in fact_pins]
-                overflow = compact_handoff(context, history, evidence, occurrence=ident,
-                                           selective_evidence=selective_evidence)
+                # Keep exact control inputs independent of the model-facing prompt.
+                # Batch roles and unrecognized/custom roles retain their existing handoff.
+                individual_context = None
+                # Report-only provider dispositions cannot call case-record tools.
+                # They retain their established restricted handoff and authority.
+                if stage == "Mediator":
+                    context["instruction"] += (
+                        " Before escalating an unsupported test, read reviewed/owner-test-exceptions"
+                        " and reviewed/owner-test-scope with case.record.read.v1 (omit revision for current policy)."
+                        " Offer only the exact Core proposal for explicit owner responsibility; never approve it yourself.")
+                if (stage in INDIVIDUAL_TASKS and node["role"] == f"{stage.lower()}.flow.v1"
+                        and not (halt and halt["kind"] == "provider")):
+                    individual_context = {key: value for key, value in context.items()
+                                          if key not in ("issue", "request", "assignment", "history",
+                                                         "evidence", "case_owner_decisions")}
+                    # Deterministic operation observations are not case reports in the
+                    # manifest. Retain their latest stage summaries separately, on demand.
+                    operation_history = {
+                        key: {"outcome": entry["report"]["outcome"],
+                              "detail": entry["report"]["detail"], "receipt": entry["id"]}
+                        for key, entry in latest.items() if "observed" in entry
+                    }
+                    if operation_history:
+                        individual_context["operation_history"] = operation_history
+                    # Owner continuations remain inspectable using the same exact
+                    # receipt custody that the former overflow path supplied.
+                    for decision in decisions:
+                        evidence[decision["parent"]] = {"id":decision["parent"], "tool":"case.continuation"}
+                    context = minimal_individual_handoff(ident, stage)
+                    overflow = None
+                else:
+                    overflow = compact_handoff(context, history, evidence, occurrence=ident,
+                                               selective_evidence=selective_evidence)
             if "operation" in node:
                 # Inputs are resolved only from exported receipts of this issue.
                 if checks_enabled and stage in ("Deploy", "RehearsalTamper"):
@@ -1664,6 +1707,8 @@ class Flow:
                     body["halted_occurrence"] = previous["id"]
                 if deployment_failure:
                     body["deployment_failure"] = deployment_failure
+                if individual_context is not None:
+                    body["individual_context"] = individual_context
                 if overflow:
                     body["handoff_overflow"] = overflow
                 if "brief_revision" in node:
@@ -1828,7 +1873,7 @@ class Flow:
                     return
         if outcome == "passed":
             if stage == "Deployer" and body.get("deployment_failure"):
-                references = json.loads(body["instructions"])["deployment_recovery"]
+                references = body.get("individual_context", json.loads(body["instructions"]))["deployment_recovery"]
                 required = {references["receipt"]}
                 if "deployment" in references:
                     required.add(references["deployment"])
@@ -1966,7 +2011,8 @@ class Flow:
             try:
                 instructions = json.loads(body["instructions"]) if "instructions" in body else {}
                 contract = body.get("test_evidence", {}).get(
-                    "routing_contract", body.get("handoff_overflow", instructions).get("routing_contract"))
+                    "routing_contract", body.get("individual_context",
+                        body.get("handoff_overflow", instructions)).get("routing_contract"))
                 ordered_plan = routes.proposal(self.db, issue, result, contract)
                 if ordered_plan and "regression_replacement" in ordered_plan:
                     regression.validate(ordered_plan["regression_replacement"], regression.candidates(history), regression.selected(history))
@@ -2518,6 +2564,30 @@ class Flow:
     def block(self,issue,reason):
         with self.db:
             self.db.execute("UPDATE issues SET state='blocked', detail=? WHERE id=?",(reason,issue["id"]))
+
+
+INDIVIDUAL_TASKS = {
+    "Scoper": "Scope the requested change.",
+    "Tester": "Establish or extend independent regression and acceptance evidence.",
+    "Coder": "Implement the scoped change and run the independent regression.",
+    "Reviewer": "Independently review the candidate and verify the exact evidence.",
+    "Repair": "Resolve the mechanical build failure.",
+    "Migrator": "Review the proposed data migration and preservation intent.",
+    "Deployer": "Review the failed deployment and its prerequisites.",
+    "Acceptor": "Verify the installed candidate against the approved criteria.",
+    "Mediator": "Resolve the waiting role's question within existing authority.",
+}
+
+
+def minimal_individual_handoff(ident, stage):
+    return {
+        "job": "work-" + ident,
+        "task": stage + ": " + INDIVIDUAL_TASKS[stage] + (
+            " Read context with case.record.read.v1 using its section and revision."
+            " Read the task view first, then only relevant scope, plan, decisions and evidence."
+            " Follow the pinned role and exact report contract."),
+        "context": {"section": "reviewed/assignment-" + ident + "/catalog", "revision": 1},
+    }
 
 
 def selective_test_handoff(context, latest, evidence, review_approval):

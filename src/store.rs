@@ -179,6 +179,9 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
          ('ascin.case.v1','case.assignment-context.read.v1','','')",
         [],
     )?;
+    // Receipt-only operation. The owner HTTP boundary authenticates and completes it
+    // within one transaction; no agent role receives this action.
+    tx.execute("INSERT OR IGNORE INTO job_actions SELECT id,'owner.test-scope.v1','','' FROM job_types",[])?;
     for (tool, definition) in definitions {
         let stored: String =
             tx.query_row("SELECT definition FROM tools WHERE id=?", [&tool.id], |r| {

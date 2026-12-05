@@ -27,7 +27,7 @@ class DropDispatchReply(Client):
     def call(self, method, path, body=None):
         receipt = super().call(method, path, body)
         if method == "PUT" and path.startswith("/occurrences/"):
-            context = json.loads(body["instructions"])
+            context = body.get("individual_context", json.loads(body["instructions"]))
             if self.lost is None and context.get("route_work"):
                 self.lost = receipt["id"]
                 raise ConnectionError("lost occurrence admission reply")
@@ -136,8 +136,11 @@ def verify_cases(root, url, token):
             assignment = admin.call("GET", "/assignments/" + receipts[position]["id"])
             assert any(tool["id"] == "case.route.v1" for tool in assignment["settings"]["tools"])
         compacted = [json.loads(row["input"]) for row in rows]
-        assert all(len(body["instructions"].encode()) <= 16000 for body in compacted)
-        assert compacted[5]["handoff_overflow"]
+        assert all(len(body["instructions"].encode()) <= 1024 for body in compacted)
+        for body in compacted:
+            assert set(json.loads(body["instructions"])) == {"job","task","context"}
+            assert "individual_context" in body and "handoff_overflow" not in body
+        assert compacted[5]["individual_context"]["route_work"]
         snapshot = read(db, "route-first")
         assert snapshot["active"] is None and snapshot["history"][-1]["resolution"] == "completed"
         assert [entry["state"] for entry in snapshot["history"][-1]["proposal"]["steps"]] == ["settled", "settled"]
@@ -164,7 +167,7 @@ def verify_cases(root, url, token):
             assert read(db, case)["active"] is None
             count = db.execute("SELECT count(*) FROM steps WHERE issue=?", (case,)).fetchone()[0]
             assert count == (8 if choice == "approve" else 5), (choice, count)
-    print("Queued routing passed guarded dispatch, scoped overflow, lost-reply recovery, and owner approval and cancellation.")
+    print("Queued routing passed guarded dispatch, pinned context reads, lost-reply recovery, and owner approval and cancellation.")
 
 
 if __name__ == "__main__":

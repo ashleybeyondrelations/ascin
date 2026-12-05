@@ -21,6 +21,7 @@ mod migration;
 mod native_tool;
 mod objects;
 mod occurrences;
+mod owner_test_scope;
 mod participants;
 mod provision;
 mod provision_recovery;
@@ -534,6 +535,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         &mut connection,
         source.to_str().ok_or("source path requires UTF-8")?,
     )?;
+    if let Err(error)=owner_test_scope::refresh_exports(&connection,&state) {
+        eprintln!("Owner exception SourceSet export needs retry: {error}");
+    }
     // The exclusive dataset lock leaves no active upload from an earlier process.
     for entry in fs::read_dir(state.join("artifacts"))? {
         let entry = entry?;
@@ -687,6 +691,9 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/batch-jobs/{id}/revise", put(batch_jobs::revise))
         .route("/jobs/{id}/release-manifests", get(batch_jobs::job_manifests))
         .route("/production-batch-queue", put(production_batch::advance))
+        .route("/production-batches/{id}/test-scope/{issue}/{criterion}", get(owner_test_scope::inspect))
+        .route("/production-batches/{id}/test-scope/{decision}", put(owner_test_scope::approve))
+        .route("/owner-test-policies/{issue}/{policy}/revoke", put(owner_test_scope::revoke))
         .route("/production-batches/{id}", put(production_batch::admit).get(production_batch::get))
         .route("/production-batches/{id}/recovery/{request}", put(production_batch::retry_recovery))
         .route("/production-batches/{id}/cleanup/{request}", put(production_batch::retry_cleanup))
@@ -748,6 +755,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .unwrap_or_else(|_| "0".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let cleanup_hub = hub.clone();
+    std::thread::spawn(move || provision_wake::run(cleanup_hub));
     let provision_rx = Arc::new(Mutex::new(provision_rx));
     for _ in 0..settings.worker_count {
         let hub = hub.clone();

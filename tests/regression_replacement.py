@@ -111,12 +111,12 @@ class Replacement(unittest.TestCase):
 
         def route(ident, body):
             nonlocal historical, proposed, retained_patch, owner_id
-            context = json.loads(body['instructions'])
+            context = fixture_module.retained_context(body)
             stage = context['stage']
             counts[stage] = counts.get(stage, 0) + 1
             count = counts[stage]
             if (stage=='Tester' and count==2) or (stage=='Coder' and count==2):
-                result = original(ident, {**body,'instructions':json.dumps({**context,'stage':'Scoper'})})
+                result = original(ident, fixture_module.mock_stage(body, 'Scoper'))
             else:
                 result = original(ident, body)
             if stage=='Tester' and count==1:

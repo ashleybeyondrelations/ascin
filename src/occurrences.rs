@@ -115,6 +115,7 @@ struct Start {
     brief_revision: Option<String>,
     instructions: String,
     handoff_overflow: Option<Value>,
+    individual_context: Option<Value>,
     review_approval: Option<ReviewApproval>,
     test_evidence: Option<TestEvidence>,
     deployment_failure: Option<String>,
@@ -476,9 +477,13 @@ pub async fn start(
     if req.definition.len() != 64
         || !req.definition.bytes().all(|c| c.is_ascii_hexdigit())
         || req.evidence.len()
-            > if req.handoff_overflow.is_some() || req.test_evidence.is_some() { 512 } else { 64 }
+            > if req.handoff_overflow.is_some() || req.test_evidence.is_some() || req.individual_context.is_some() { 512 } else { 64 }
         || req.handoff_overflow.as_ref().is_some_and(|value| {
             !value.is_object() || value.to_string().len() > 512 * 1024
+        })
+        || req.individual_context.as_ref().is_some_and(|value| {
+            req.handoff_overflow.is_some() || !value.is_object() || value.to_string().len() > 512 * 1024
+            || !crate::case_records::valid_minimal_handoff(&id, &req.role, &req.instructions, value)
         })
     {
         return Err(conflict("invalid definition digest or evidence list"));
@@ -603,6 +608,11 @@ pub async fn start(
             return Err(forbidden());
         }
     }
+    let inline: Value = serde_json::from_str(&req.instructions).unwrap_or(Value::Null);
+    let retained = req.individual_context.as_ref().or_else(||
+        req.handoff_overflow.as_ref().filter(|_| inline["handoff_overflow"] == id));
+    let control_context = retained.unwrap_or(&inline);
+    let control_instructions = retained.map(Value::to_string).unwrap_or_else(|| req.instructions.clone());
     let batch_source = if crate::production_batch::is_batch_role(&req.role) {
         let source = crate::production_batch::decision_context(
             &tx,&id,&req.issue,&req.role,&req.definition,&req.instructions,req.handoff_overflow.as_ref())?;
@@ -610,8 +620,7 @@ pub async fn start(
             .map_err(internal)?;
         source
     } else if let Some((source,references))=crate::production_batch::repair_case_context(&tx,&req.issue,
-        &req.handoff_overflow.as_ref().filter(|_| serde_json::from_str::<Value>(&req.instructions)
-            .ok().is_some_and(|v|v["handoff_overflow"]==id)).map(Value::to_string).unwrap_or_else(||req.instructions.clone()))? {
+        &control_instructions)? {
         for reference in references {
             tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)",params![id,reference]).map_err(internal)?;
         }
@@ -620,10 +629,7 @@ pub async fn start(
         None
     };
     if req.role == "acceptor.flow.v1" {
-        let instructions: Value = serde_json::from_str(&req.instructions).unwrap_or(Value::Null);
-        let context = req.handoff_overflow.as_ref()
-            .filter(|_| instructions["handoff_overflow"].as_str() == Some(id.as_str()))
-            .unwrap_or(&instructions);
+        let context = control_context;
         if let Some(build) = context["reviewed_build_receipt"].as_str() {
             let bindings = &context["installed_verification"]["result"]["installed_checks"];
             let prepared = crate::case_check::disposable_build(&tx, build).map_err(internal)?;
@@ -754,7 +760,9 @@ pub async fn start(
         .map_err(internal)?;
     }
     // Validate with the receiving custody; pointers never create grants.
-    required_references(&tx, &id, &newjob, &req.instructions)?;
+    required_references(&tx, &id, &newjob, if req.individual_context.is_some() {
+        &control_instructions
+    } else { &req.instructions })?;
     let worker = Actor::Participant(req.worker.clone());
     for grant in &req.required_grants {
         if crate::grants::eligible(&tx, &worker, &newjob, &grant.tool, &grant.input, &id)
@@ -796,13 +804,18 @@ pub async fn start(
     )
     .map_err(internal)?;
     if dispatcher == "flow-route"
-        && serde_json::from_str::<Value>(&req.instructions).ok()
-            .is_some_and(|context| context["routing_contract"]["schema"]=="ascin.route-override.v1") {
+        && (if req.individual_context.is_some() { control_context } else { &inline })
+            ["routing_contract"]["schema"]=="ascin.route-override.v1" {
         crate::provision::attach_routing_action(&tx, &id).map_err(internal)?;
     }
     crate::case_records::ensure_case(&tx, &req.issue).map_err(internal)?;
     crate::case_records::attach(&tx, &id).map_err(internal)?;
-    crate::case_manifest::bind_handoff(&tx,&id,&req.instructions).map_err(internal)?;
+    let handoff = crate::case_manifest::bind_handoff(&tx,&id,&req.instructions).map_err(internal)?;
+    if let Some(context) = &req.individual_context {
+        crate::case_records::retain_individual_context(
+            &tx, &req.issue, &id, &newjob, &raw, context, &handoff["content"]["manifest"],
+        ).map_err(internal)?;
+    }
     let response = status(&tx, &id).map_err(internal)?.unwrap();
     tx.commit().map_err(internal)?;
     let _ = h.provision_wake.try_send(());
@@ -958,8 +971,8 @@ pub fn route(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
         [&work.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let request: Value = serde_json::from_str(&request)?;
     let instructions: Value = serde_json::from_str(request["instructions"].as_str().ok_or("missing assignment instructions")?)?;
-    let context = request.get("handoff_overflow")
-        .filter(|_| instructions["handoff_overflow"] == assignment)
+    let context = request.get("individual_context").filter(|value| value.is_object())
+        .or_else(|| request.get("handoff_overflow").filter(|_| instructions["handoff_overflow"] == assignment))
         .unwrap_or(&instructions);
     let contract = request["test_evidence"].get("routing_contract")
         .unwrap_or(&context["routing_contract"]);

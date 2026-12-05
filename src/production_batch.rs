@@ -435,9 +435,11 @@ fn get_in(db: &Connection, id: &str) -> Result<Option<Value>, HttpError> {
             row.get::<_, i64>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?, row.get::<_, String>(6)?)),
     ).optional().map_err(internal)?;
     data.map(|(request, members, disposable, production, stage, proof, detail)| {
-        Ok(json!({"id":id, "request":decode(&request)?, "members":decode(&members)?,
+        let mut value=json!({"id":id, "request":decode(&request)?, "members":decode(&members)?,
             "disposable_revision":disposable, "production_revision":production,
-            "stage":stage, "proof":decode(&proof)?, "detail":detail}))
+            "stage":stage, "proof":decode(&proof)?, "detail":detail});
+        crate::owner_test_scope::overlay(db,&mut value)?;
+        Ok(value)
     }).transpose()
 }
 
@@ -854,7 +856,8 @@ fn dispatch_member_utility(db: &Connection, batch: &mut Value) -> Result<bool, H
 }
 
 fn utility_operation_id(batch: &Value, id: &str, stage: &str, suffix: &str) -> String {
-    let epoch = batch["proof"]["utility_acceptance_return"].as_str().unwrap_or("");
+    let epoch = batch["proof"]["test_scope_epoch"].as_str()
+        .or(batch["proof"]["utility_acceptance_return"].as_str()).unwrap_or("");
     let suffix = if !epoch.is_empty() && matches!(stage,
         "migration-baselines" | "disposable-readiness" | "prepare" | "disposable-runtime" | "verify" | "acceptance-testing") {
         format!("{suffix}:{epoch}")
@@ -1184,7 +1187,7 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         "repairs":batch["proof"]["repairs"],"recipe":batch["proof"]["plan_checks"]["recipe"],
         "migration":batch["proof"]["migrator"]["report"],"migration_source":batch["proof"]["migration-source"]["id"],
         "migration_artifact":batch["proof"]["migrator"]["artifact"]});
-    for key in ["migration_hold", "migration_mediation", "composition_recoveries"] {
+    for key in ["migration_hold", "migration_mediation", "composition_recoveries", "owner_test_exceptions"] {
         if batch["proof"][key].is_object() || batch["proof"][key].is_array() {
             evidence[key] = batch["proof"][key].clone();
         }
@@ -1486,6 +1489,7 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     let id = batch["id"].as_str().ok_or_else(missing)?.to_owned();
     let stage = batch["stage"].as_str().ok_or_else(missing)?.to_owned();
     if stage == "queued" {
+        if crate::owner_test_scope::apply_remembered(db,batch)? { return Ok(()); }
         if let Some(tool) = batch["proof"]["awaiting_utility"].as_str().map(str::to_owned) {
             if member_cancelled(db, &stage, batch)? {
                 return set(db, batch, "rejected", "selected issue cancelled while waiting for a utility");

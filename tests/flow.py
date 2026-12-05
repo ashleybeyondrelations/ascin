@@ -159,6 +159,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             "ASCIN_CODEX_HEADLESS_WORKERS":"1" if headless else "0",
             "ASCIN_SCRIPTED_LOCKED_CONTINUATION":"1" if locked_continuation else "0",
             "ASCIN_SCRIPTED_DISCONNECT":"1" if disconnect_worker else "0",
+            "ASCIN_SCRIPTED_LOST_START":"1" if lost_start else "0",
             "ASCIN_TEST_COMPOSITION_REPAIR":"1" if repair_transport else "0"})
     heartbeats=ExitStack()
     core=launch_core()
@@ -246,6 +247,14 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 command.append("--automatic-disposable")
                 env["ASCIN_DISPOSABLE_APPROVER_TOKEN"] = approver.token
             return flow_launcher(command,env,root,target,admin) if flow_launcher else subprocess.Popen(command,env=env)
+
+        def effect_tools(assignment):
+            # Selective bootstrap/restart adds read-only calls. Require all of
+            # them to settle; keep the exact mutating/check/report sequence.
+            calls = [admin.call("GET", "/invocations/" + call) for call in assignment["calls"]]
+            reads = {"case.record.read.v1", "receipt.inspect.v1"}
+            assert all(call["state"] == "succeeded" for call in calls), calls
+            return [call["tool"] for call in calls if call["tool"] not in reads]
 
         def case_status(invocation):
             path="/invocations/"+invocation
@@ -354,7 +363,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                     assert second["state"] == "succeeded" and second["worker_session"]["fresh_thread"], second
                     assert second["session"] != first["session"] and second["worker_session"]["attempt"] >= 2
                     assert (root/"core"/"sessions"/"busy-threads"/first["session"]).is_file()
-                    assert len(second["calls"]) == 1 and mediation[1]["report"]["outcome"] == "passed"
+                    assert effect_tools(second) == ["case.report.v1"] and mediation[1]["report"]["outcome"] == "passed"
                     print("A busy Mediator reservation expired and the same assignment reported once on a fresh thread.")
                     return
             if relay:
@@ -420,7 +429,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             if status=="waiting" and detail.startswith("job token allowance exhausted") and not continued:
                 assignment=detail.rsplit(" ",1)[-1]
                 before=admin.call("GET","/assignments/"+assignment)
-                assert before["state"]=="allowance-paused" and len(before["calls"])==1,before
+                assert before["state"]=="allowance-paused" and effect_tools(before)==["artifact.put.v1"],before
                 path=f"/assignments/{assignment}/continue/test-extension"
                 if headless:
                     flow.terminate()
@@ -469,7 +478,8 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 assert completed["state"] == "succeeded" and worker["mode"] == "headless", completed
                 assert worker["phase"] == "settled" and worker["attempt"] >= 2, worker
                 sessions = root/"core"/"sessions"
-                assert len(completed["calls"]) == 3 and not (sessions/"role-thread-numbers.json").exists()
+                assert effect_tools(completed) == ["artifact.put.v1","case.check.v1","case.report.v1"]
+                assert not (sessions/"role-thread-numbers.json").exists()
                 assert (sessions/"released-threads"/completed["session"]).exists()
                 if disconnect_worker or locked_continuation:
                     assert worker["replaced"] and worker["retired_session"] != completed["session"], completed
@@ -493,7 +503,7 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                 assert recovered["settings"]["role_thread_archive_failure"] == (
                     f"thread/resume: session fixture-{assignment} is archived. Run thread/unarchive first."
                 ), recovered
-                assert len(recovered["calls"]) == 3, recovered
+                assert effect_tools(recovered) == ["artifact.put.v1","case.check.v1","case.report.v1"], recovered
                 assert len([r for r in history if r["stage"]=="Mediator"]) == 1, history
                 print("Verified the restored desktop lane resumed the same assignment once after a restart.")
                 return
@@ -685,6 +695,26 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
             time.sleep(.05);response=owner.call("GET","/invocations/final-status")
         assert response["result"]["state"]=="eligible"
         assert response["result"]["role_briefs"]["Reviewer"]=="reviewer.flow.v3"
+        # Verify actual provider retrieval, not just a dispatcher unit-test prompt.
+        for step in (entry for entry in history if entry["stage"] in ("Tester","Coder","Reviewer")):
+            assignment = admin.call("GET", "/assignments/" + step["id"])
+            raw = assignment["instructions"]
+            inline = json.loads(raw)
+            assert set(inline) == {"job","task","context"} and len(raw.encode()) <= 1024, inline
+            assert inline["job"] == assignment["job"] and assignment["individual_context"]["stage"] == step["stage"]
+            calls = [admin.call("GET", "/invocations/" + call) for call in assignment["calls"]]
+            reads = [call for call in calls if call["tool"] == "case.record.read.v1"]
+            # Invocation readback exposes the settled result, not the submitted input.
+            assert all(call["state"] == "succeeded" for call in reads), reads
+            assert any((call["result"].get("section"), call["result"].get("revision"),
+                        call["result"].get("occurrence"), call["result"].get("receipt")) ==
+                       (inline["context"]["section"], inline["context"]["revision"], step["id"], step["id"])
+                       for call in reads), reads
+            assert not any(call["tool"] == "receipt.inspect.v1" and
+                           (call.get("result") or {}).get("id") == step["id"] for call in calls), calls
+            print(json.dumps({"individual_handoff":{"stage":step["stage"],"initial_bytes":len(raw.encode()),
+                "retrieved_bytes":sum(len(json.dumps(call["result"],ensure_ascii=False).encode()) for call in reads),
+                "reads":len(reads)}}),flush=True)
         for step in (step for step in history if step["stage"] == "Reviewer"):
             settings=admin.call("GET","/assignments/"+step["id"])["settings"]
             assert settings["id"]=="reviewer.flow.v1" and settings["brief_revision"]=="reviewer.flow.v3"

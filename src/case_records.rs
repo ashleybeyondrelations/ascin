@@ -150,7 +150,18 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
             if !Actor::Assignment(occurrence.clone()).action(&tx, &job, &work.tool.id, &work.input)? {
                 return Err("case view outside caller authority".into());
             }
-            read(&tx, &case, &req.section, Some(1))?.ok_or("case view revision not found")?
+            read(&tx, &case, &req.section, Some(1))?.ok_or_else(|| format!(
+                "admitted case view unavailable: {} revision 1; report the missing reference", req.section))?
+        } else if req.section == "reviewed/owner-test-scope" {
+            if !role.contains("mediator") || req.revision.is_some() || req.offset.is_some() || req.limit.is_some() || req.purpose.is_some() {
+                return Err("owner test-scope proposal is available only to admitted Mediators".into());
+            }
+            crate::owner_test_scope::mediator_proposal(&tx,&case)?
+        } else if req.section == crate::owner_test_scope::VIEW {
+            if !role.contains("mediator") || req.revision.is_some() || req.offset.is_some() || req.limit.is_some() || req.purpose.is_some() {
+                return Err("current owner-test policy is available only to admitted Mediators".into());
+            }
+            crate::owner_test_scope::policies(&tx,&case)?
         } else if req.section == TEST_EVIDENCE || req.section.starts_with("reviewed/test-evidence/") {
             let criterion = req.section.strip_prefix("reviewed/test-evidence/");
             if criterion == Some("") {
@@ -208,6 +219,28 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     Ok(())
 }
 
+/// Validate the model-facing reference against the receiving job and role, not a caller's selector.
+pub(crate) fn valid_minimal_handoff(occurrence: &str, role: &str, instructions: &str, context: &Value) -> bool {
+    let supported = ["Scoper", "Tester", "Coder", "Reviewer", "Repair", "Migrator", "Deployer",
+        "Acceptor", "Mediator"];
+    let Ok(inline) = serde_json::from_str::<Value>(instructions) else { return false; };
+    instructions.len() <= 1024
+        && inline.as_object().is_some_and(|object| object.len() == 3)
+        && inline["job"] == format!("work-{occurrence}")
+        && inline["context"] == json!({"section":format!("{}catalog", approved_views::prefix(occurrence)), "revision":1})
+        && inline["task"].as_str().is_some_and(|task| !task.trim().is_empty())
+        && supported.iter().any(|stage| context["stage"] == *stage
+            && role == format!("{}.flow.v1", stage.to_ascii_lowercase()))
+        && context["instruction"].as_str().is_some_and(|task| !task.trim().is_empty())
+}
+
+/// Seal the catalog with the admission transaction, before any provider or worker can read it.
+pub(crate) fn retain_individual_context(db: &Connection, case: &str, occurrence: &str,
+    job: &str, request: &Value, context: &Value, manifest: &Value) -> Result<()> {
+    approved_views::materialize(db, case, occurrence, job, request, context, Some(manifest))?;
+    Ok(())
+}
+
 /// Project the admission request and the manifest pinned by bind_handoff in the same transaction.
 fn assignment_context(db: &Connection, work: &Work, case: &str, occurrence: &str) -> Result<Value> {
     if work.input.as_object().is_none_or(|input| !input.is_empty()) {
@@ -229,8 +262,9 @@ fn assignment_context(db: &Connection, work: &Work, case: &str, occurrence: &str
         .as_str()
         .ok_or("missing admitted instructions")?;
     let inline = serde_json::from_str::<Value>(instructions).unwrap_or_else(|_| json!(instructions));
-    let context = request.get("handoff_overflow")
-        .filter(|overflow| inline["handoff_overflow"] == occurrence && overflow.is_object())
+    let minimal = request.get("individual_context").filter(|value| value.is_object());
+    let context = minimal.or_else(|| request.get("handoff_overflow")
+        .filter(|overflow| inline["handoff_overflow"] == occurrence && overflow.is_object()))
         .unwrap_or(&inline);
     let objective = ["objective", "request", "instruction"]
         .into_iter()
@@ -241,8 +275,9 @@ fn assignment_context(db: &Connection, work: &Work, case: &str, occurrence: &str
     let section = format!("reviewed/handoff-{occurrence}");
     let handoff = read(db, case, &section, Some(1))?.ok_or("admitted handoff unavailable")?;
     let manifest = &handoff["content"]["manifest"];
-    let saved = approved_views::materialize(db, case, occurrence, &job, &request, context)?;
-    Ok(json!({
+    let saved = approved_views::materialize(db, case, occurrence, &job, &request, context,
+        minimal.map(|_| manifest))?;
+    let mut result = json!({
         "objective": objective,
         "views": {
             "intake": {"section":"reviewed/intake","revision":1},
@@ -253,7 +288,20 @@ fn assignment_context(db: &Connection, work: &Work, case: &str, occurrence: &str
             "decision": saved["decision"],
             "criteria": saved["criteria"],
         },
-    }))
+    });
+    if minimal.is_some() {
+        // Preserve the established objective contract for callers explicitly asking
+        // for assignment context. The normal bootstrap reads the catalog directly.
+        let intake: String = db.query_row("SELECT initial_request FROM logical_cases WHERE case_id=?",
+            [case], |row| row.get(0))?;
+        let intake: Value = serde_json::from_str(&intake)?;
+        if let Some(objective) = intake["request"].as_str().or_else(|| intake.as_str()) {
+            result["objective"] = json!(objective);
+        }
+        result["views"]["task"] = saved["task"].clone();
+        result["views"]["start_here"] = saved["start_here"].clone();
+    }
+    Ok(result)
 }
 
 fn validate_content(content: &Value) -> Result<()> {
@@ -356,6 +404,21 @@ mod tests {
             input,
         }
     }
+    #[test]
+    fn minimal_reference_is_bound_to_its_job_role_and_revision() {
+        let mut prompt = json!({"job":"work-tester","task":"Test the scoped change",
+            "context":{"section":"reviewed/assignment-tester/catalog","revision":1}});
+        let control = json!({"stage":"Tester","instruction":"Run the regression"});
+        assert!(valid_minimal_handoff("tester", "tester.flow.v1", &prompt.to_string(), &control));
+        assert!(!valid_minimal_handoff("other", "tester.flow.v1", &prompt.to_string(), &control));
+        assert!(!valid_minimal_handoff("tester", "reviewer.flow.v1", &prompt.to_string(), &control));
+        prompt["context"]["revision"] = json!(2);
+        assert!(!valid_minimal_handoff("tester", "tester.flow.v1", &prompt.to_string(), &control));
+        prompt["context"]["revision"] = json!(1);
+        prompt["history"] = json!({});
+        assert!(!valid_minimal_handoff("tester", "tester.flow.v1", &prompt.to_string(), &control));
+    }
+
     #[test]
     fn assignment_context_uses_admitted_manifest_and_worker() -> Result<()> {
         let db = Connection::open_in_memory()?;

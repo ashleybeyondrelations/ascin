@@ -43,7 +43,8 @@ class IsolatedBatchCore:
             if ident in self.acceptances and self.acceptances[ident] != body:
                 raise AssertionError("A replay changed acceptance instructions")
             self.acceptances[ident] = copy.deepcopy(body)
-            if json.loads(body["instructions"])["stage"] == "Acceptor" and self.disposable_report:
+            context = body.get("individual_context", json.loads(body["instructions"]))
+            if context["stage"] == "Acceptor" and self.disposable_report:
                 return copy.deepcopy(self.disposable_report)
             return {"id": ident, "state": "queued"}
         raise AssertionError((method, path))
@@ -434,7 +435,7 @@ class TestBatchFlow(unittest.TestCase):
                     issue = db.execute("SELECT * FROM issues WHERE id=?", (SCRATCH_CLEANUP_ISSUE,)).fetchone()
                     flow.advance(issue)
                     occurrence, body = next(iter(receiver.acceptances.items()))
-                    handoff = json.loads(body["instructions"])
+                    handoff = body.get("individual_context", json.loads(body["instructions"]))
                     self.assertEqual(handoff["scratch_probe"], reference)
                     self.assertEqual(handoff["scratch_verification"], "verification")
                     self.assertEqual(flow.describe(issue)["scratch_probe"], reference)

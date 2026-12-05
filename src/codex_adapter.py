@@ -406,8 +406,125 @@ def run(provider, request, recovery=None):
                 pass
 
 
+
+def sidebar_cleanup(request):
+    """No turns or tools: reserve one exact idle worker, then ask Core again."""
+    session = str(uuid.UUID(request["session"]))
+    if session != request["session"]:
+        raise ValueError("noncanonical worker session")
+    project = request["project"]
+    args = [os.environ.get("ASCIN_CODEX_BIN", "codex"), "--no-daemon", "app-server",
+            "--listen", "stdio://"]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="utf-8") as provider:
+        messages = queue.Queue()
+        def receive():
+            try:
+                for line in provider.stdout:
+                    messages.put(json.loads(line))
+            finally:
+                messages.put(None)
+        threading.Thread(target=receive, daemon=True).start()
+        deadline = time.monotonic() + 15
+        number = 0
+        archive_requested = False
+
+        def rpc(method, **params):
+            nonlocal number
+            number += 1
+            write(provider.stdin, {"id": number, "method": method, "params": params})
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("sidebar cleanup provider timeout")
+                reply = messages.get(timeout=remaining)
+                if reply is None:
+                    raise RuntimeError("sidebar cleanup provider disconnected")
+                if reply.get("id") == number and "method" not in reply:
+                    if "error" in reply:
+                        raise ProviderRpcError(method, reply["error"])
+                    return reply["result"]
+                if "id" in reply and "method" in reply:
+                    write(provider.stdin, {"id":reply["id"],"error":{
+                        "code":-32601,"message":"sidebar cleanup does not admit tools"}})
+
+        def identity(thread):
+            return (thread.get("id") == session and not thread.get("parentThreadId")
+                    and not thread.get("attachedToThreadId")
+                    and (project is None or thread.get("projectId") == project))
+
+        def answer(state, reason=None):
+            write(sys.stdout, {"session":session,"state":state,"reason":reason})
+
+        try:
+            rpc("initialize", clientInfo={"name":"ascin-sidebar-cleanup","version":"1"},
+                capabilities={"experimentalApi":True})
+            write(provider.stdin, {"method":"initialized"})
+            # A missing archive reply is not authority to archive again. Inspect
+            # the provider's archived collection for this exact stored identity.
+            cursor = None
+            while True:
+                args = {"archived":True,"limit":100}
+                if cursor is not None:
+                    args["cursor"] = cursor
+                page = rpc("thread/list", **args)
+                for thread in page["data"]:
+                    if thread.get("id") == session:
+                        if not identity(thread):
+                            answer("held", "archived identity differs from assignment")
+                        else:
+                            answer("archived")
+                        return
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            thread = rpc("thread/read", threadId=session, includeTurns=False)["thread"]
+            if not identity(thread) or thread.get("status", {}).get("type") not in ("idle","notLoaded"):
+                answer("held", "provider identity or idle status not confirmed")
+                return
+            # A separate live writer makes resume fail. Do not detach or
+            # interrupt it. The acquired writer fences competing provider turns.
+            resumed = rpc("thread/resume", threadId=session)["thread"]
+            if not identity(resumed) or resumed.get("status", {}).get("type") != "idle":
+                answer("held", "provider writer or terminal turn not confirmed")
+                return
+            answer("ready")
+            if json.loads(input()) != {"archive":session}:
+                raise RuntimeError("sidebar cleanup authorization changed")
+            deadline = time.monotonic() + 10
+            checked = rpc("thread/read", threadId=session, includeTurns=False)["thread"]
+            if not identity(checked) or checked.get("status", {}).get("type") != "idle":
+                answer("held", "provider thread is no longer idle")
+                return
+            archive_requested = True
+            rpc("thread/archive", threadId=session)
+            answer("archived")
+        except ProviderRpcError as error:
+            # The archive request may have taken effect before the error. Core
+            # will retain uncertainty and reconcile via the archived collection.
+            if not archive_requested and error.kind == "policy":
+                answer("held", "provider policy hold")
+            elif not archive_requested and "active writer" in str(error):
+                answer("held", "provider session has an active writer")
+            else:
+                raise
+        finally:
+            try:
+                provider.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                provider.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                provider.kill()
+                provider.wait()
+
+
 def main():
     request = json.loads(input())
+    if sys.argv[1:] == ['--sidebar-cleanup']:
+        sidebar_cleanup(request)
+        return
     args = [os.environ.get("ASCIN_CODEX_BIN", "codex"), "--no-daemon", "app-server", "--listen", "stdio://",
             "-c", "web_search='disabled'", "-c", "mcp_servers={}"]
     for feature in ("shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent", "image_generation"):

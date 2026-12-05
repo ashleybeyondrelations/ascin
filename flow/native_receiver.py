@@ -9,6 +9,7 @@ import re
 import sqlite3
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -25,6 +26,9 @@ from ascin_flow import Client, SCRATCH_CLEANUP_ISSUE, digest, encode
 from native_release import ReleaseCheckFailed, invoke, prepare, reviewed_candidate, reviewed_schema, snapshot_input
 import runtime_install as runtime
 from slot_runtime import SlotRuntime
+
+
+from git_publication import PublicationPending
 
 
 class ReconciliationRequired(ValueError):
@@ -47,6 +51,22 @@ def identifier(value):
     if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}",value):
         raise ValueError("invalid native receipt ID")
     return value
+
+
+def assignment_control(assignment):
+    """Use the admitted receiver control context, never model-facing summaries."""
+    inline = json.loads(assignment["instructions"])
+    if not isinstance(inline, dict):
+        raise ValueError("assignment instructions are not an object")
+    if "individual_context" in assignment or set(inline) == {"job", "task", "context"}:
+        ident = assignment.get("id")
+        control = assignment.get("individual_context")
+        if (not isinstance(ident, str) or not isinstance(control, dict)
+                or inline.get("job") != assignment.get("job") or inline.get("job") != "work-" + ident
+                or inline.get("context") != {"section":"reviewed/assignment-" + ident + "/catalog", "revision":1}):
+            raise ValueError("missing or mismatched admitted individual control context")
+        return control
+    return inline
 
 
 def install_staged_file(source, destination, expected):
@@ -750,7 +770,7 @@ class NativeTargets:
             raise ValueError("disposable starting release or reviewed candidate changed after migration inspection")
         report = self.record(inputs["migrator_report"], "case.report.v1")
         occurrence = self.occurrence(report)
-        instructions = json.loads(self.core.call("GET", "/assignments/" + identifier(occurrence["id"]))["instructions"])
+        instructions = assignment_control(self.core.call("GET", "/assignments/" + identifier(occurrence["id"])))
         if (occurrence["role"] != "migrator.flow.v1" or occurrence["issue"] != case["issue"]
                 or occurrence["definition"] != case["definition"] or occurrence["state"] != "succeeded"
                 or occurrence["report_id"] != report["id"] or report["result"]["outcome"] != "passed"
@@ -1123,7 +1143,7 @@ class NativeTargets:
         if role == "reviewer.flow.v1":
             assignment = self.core.call("GET", "/assignments/" + identifier(origin["id"]))
             try:
-                instructions = json.loads(assignment["instructions"])
+                instructions = assignment_control(assignment)
             except (TypeError, ValueError, RecursionError) as error:
                 raise installed.HandoffError("Reviewer", "Review assignment has malformed installed-check instructions.") from error
             if not isinstance(instructions, dict):
@@ -1622,7 +1642,7 @@ class NativeTargets:
         report = self.record(inputs["reconciliation"], "case.report.v1")
         occurrence = self.occurrence(report)
         assignment = self.core.call("GET", "/assignments/"+identifier(occurrence["id"]))
-        instructions = json.loads(assignment["instructions"])
+        instructions = assignment_control(assignment)
         failure = failed.get("deployment_failure") or {}
         binding = failure.get("reservation") or {}
         if (failed["id"] != inputs["failure"] or failed["state"] != "failed"
@@ -1702,6 +1722,11 @@ def cycle(db, receiver, targets, after=None):
                 result = {"error":"Case cancelled before native delivery resumed. Reconcile its reservation before reuse."}
             else:
                 result = targets.run(work, recovery) if recovery is not None else targets.run(work)
+        except PublicationPending as error:
+            # Do not cache a terminal outcome or retire receipt lineage. The
+            # original claim will be reconsidered after other available work.
+            print(f"Git publication {work['id']} attempt {attempt}: {error}", file=sys.stderr, flush=True)
+            return work["id"]
         except (CapacityUnavailable, ResetPending):
             # Keep the original attempt open and let later Verify and release calls run.
             return work["id"]

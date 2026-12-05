@@ -36,6 +36,8 @@ pub(crate) fn headless_session(db: &Connection, id: &str, scope: &str) -> Result
          JOIN calls c ON c.id=a.invocation
          WHERE a.invocation<>?1 AND c.state='succeeded' AND a.session IS NOT NULL
            AND json_extract(a.settings,'$.worker.mode')='headless'
+           AND NOT (json_extract(a.settings,'$.sidebar_cleanup.session') IS a.session
+               AND coalesce(json_extract(a.settings,'$.sidebar_cleanup.state'),'')<>'held')
            AND json_extract(a.settings,'$.worker.scope')=?2
            AND json_extract(a.settings,'$.worker.phase')='settled'
            AND json_type(a.settings,'$.worker.outcome') IS NULL

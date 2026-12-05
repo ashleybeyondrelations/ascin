@@ -1343,5 +1343,17 @@
       ],
       "additionalProperties": false
     }
+  },
+{
+  "id": "owner.test-scope.v1",
+  "description": "Authenticated owner test-scope decision receipt. Issued only by the owner test-scope HTTP boundary.",
+  "program": "@ascin",
+  "args": [],
+  "protocol": "tool-revision.v1",
+  "input_schema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": true
   }
+}
 ]

@@ -111,7 +111,8 @@ class Routing(unittest.TestCase):
         status = self.advance(PROPOSAL)
         self.assertEqual((status["state"], status["stage"]), ("running", "Tester"))
         dispatch = next(iter(self.core.requests.values()))
-        contract = json.loads(dispatch["instructions"])["scope_change_contract"]
+        control = dispatch.get("individual_context", json.loads(dispatch["instructions"]))
+        contract = control["scope_change_contract"]
         self.assertEqual(contract["action"], "scope_change")
         self.assertEqual(contract["allowed_destinations"], {"Coder": [None], "Tester": [None, "Reviewer"]})
         self.assertIn("return_stage", contract["required"])
@@ -165,7 +166,7 @@ class Routing(unittest.TestCase):
         second = second_status["scope_change_gate"]
         request = self.core.requests[second["binding"]["gate"]]
         inline = json.loads(request["instructions"])
-        context = request["handoff_overflow"] if inline.get("handoff_overflow") else inline
+        context = request.get("individual_context", request.get("handoff_overflow", inline))
         self.assertEqual(context["scope_change_revision"], first)
         self.answer(second, "approve", first["binding"])
         self.restart()
@@ -185,7 +186,8 @@ class Routing(unittest.TestCase):
         self.assertIn("evidence[0]", failure)
         self.assertEqual((status["state"], status["stage"]), ("running", "Mediator"))
         self.assertEqual(self.advance(PROPOSAL)["stage"], "Tester")
-        instructions = json.loads(list(self.core.requests.values())[-1]["instructions"])
+        request = list(self.core.requests.values())[-1]
+        instructions = request.get("individual_context", json.loads(request["instructions"]))
         self.assertEqual(instructions["mediation_route_error"], failure)
 
     def test_migration_resumes_only_the_legacy_routing_rejection(self):

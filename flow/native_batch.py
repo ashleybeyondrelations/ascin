@@ -17,6 +17,7 @@ import acceptance_program
 from ascin_flow import Client, digest, encode
 from native_release import invoke, snapshot_input
 from fresh_disposable import Pool, ResetPending
+from git_publication import PublicationPending
 from native_receiver import identifier, install_staged_file, managed_hints, managed_hints_policy, read, reconcile_selected_baseline
 
 
@@ -164,21 +165,46 @@ class CanonicalGit:
         if self.git("rev-parse", "--verify", f"{pin}^{{commit}}") != commit:
             raise ValueError("canonical source pin differs")
 
-    def publish(self, old, new):
+    def publication_head(self):
+        try:
+            return self.head()
+        except (ValueError, subprocess.TimeoutExpired, OSError) as error:
+            diagnostic = str(error) if isinstance(error, ValueError) else type(error).__name__
+            raise PublicationPending("canonical main observation unavailable: " + diagnostic) from error
+
+    def reconcile_publication(self, new):
+        observed = self.publication_head()
+        if observed != new:
+            raise ValueError(f"canonical main changed or did not reach the tested commit {new}: observed {observed}")
+
+    def publish(self, old, new, *, before_push=None, reconcile=False):
         old, new = oid(old), oid(new)
+        if reconcile:
+            self.reconcile_publication(new)
+            return
         self.git("merge-base", "--is-ancestor", old, new)
-        observed = self.head()
+        observed = self.publication_head()
         if observed == new:
+            if before_push is not None:
+                before_push()
             return
         if observed != old:
             raise ValueError(f"canonical main changed from {old} to {observed}")
+        # Persist the exact attempt before crossing the network write boundary.
+        # A crash even before acknowledgement then permits observation only.
+        if before_push is not None:
+            before_push()
         try:
             self.git("push", f"--force-with-lease={MAIN}:{old}", "--", self.remote, f"{new}:{MAIN}")
-        except (ValueError, subprocess.TimeoutExpired):
-            if self.head() != new:
-                raise
-        if self.head() != new:
-            raise ValueError("canonical main did not confirm the tested commit")
+        except (ValueError, subprocess.TimeoutExpired, OSError) as error:
+            # The push may have applied. Only the observed ref can settle it.
+            try:
+                self.reconcile_publication(new)
+            except PublicationPending as pending:
+                diagnostic = str(error) if isinstance(error, ValueError) else type(error).__name__
+                raise PublicationPending(f"canonical push acknowledgement failed: {diagnostic}; {pending}") from pending
+            return
+        self.reconcile_publication(new)
 
 
 def installed_selection(native, host, deployment):
@@ -288,11 +314,17 @@ class BatchTargets:
             "batch-promote": self.promote, "batch-recover": self.recover, "batch-clean": self.clean,
         }[operation]
         try:
-            result = action(work["id"], input, batch)
+            if operation == "batch-publish":
+                result = action(work["id"], input, batch, attempt=work["attempt"])
+            else:
+                result = action(work["id"], input, batch)
         except acceptance_program.RetryableRead as error:
             return {"batch":batch["id"], "error":str(error), "program_failure":"disposable-read"}
         except acceptance_program.UncertainWrite as error:
             return {"batch":batch["id"], "error":str(error), "program_failure":"uncertain-write"}
+        if batch.get("proof", {}).get("owner_test_exceptions"):
+            result = {**result, "owner_test_exceptions":batch["proof"]["owner_test_exceptions"],
+                      "effective_scope_sha256":batch["effective_scope_sha256"]}
         return {"batch":batch["id"], **result}
 
     def current(self, host, deployment):
@@ -1589,7 +1621,7 @@ class BatchTargets:
                 "batch_acceptance":{"binding":member["batch_acceptance"],"target":selection,"recipe":ref,
                                     "steps":steps, "results_inbox":inbox}}
 
-    def publish(self, ident, input, batch):
+    def publish(self, ident, input, batch, *, attempt=None):
         verified=batch["proof"]["verify"]
         if (batch["proof"]["accept_combined"]["report"]!=input["combined_acceptance"]
                 or batch["proof"]["accept_combined"]["outcome"]["outcome"]!="passed"
@@ -1599,14 +1631,26 @@ class BatchTargets:
                 or verified["result"]["commit"]!=input["source"]
                 or input["expected_main"]!=batch["request"]["expected_main"]):
             raise ValueError("Git publication requires the exact tested release")
-        if batch.get("request", {}).get("workflow_version") in (2,3,4):
+        # The protected batch ledger survives receiver restart. Bind the
+        # original invocation and attempt to all reviewed inputs and the exact
+        # canonical target; never infer a new attempt from remote availability.
+        record = None
+        if attempt is not None:
+            record = self.ledger/("git-publication-"+identifier(ident)+".json")
+            binding = {"invocation":ident, "attempt":attempt, "input":input,
+                       "remote":self.git.remote, "ref":MAIN}
+        reconcile = record is not None and record.exists()
+        if reconcile:
+            write_once(record, binding)
+        if not reconcile and batch.get("request", {}).get("workflow_version") in (2,3,4):
             readiness = batch["proof"]["publication-readiness"]["result"]
             if (readiness["disposable_verification"] != verified["id"]
                     or readiness["artifact_sha256"] != input["artifact_sha256"]
                     or readiness["probe_policy_sha256"] != self.production_policy_digest()
                     or self.current(self.host, readiness["selected"]["deployment"])[1] != readiness["selected"]):
                 raise ValueError("production readiness changed after combined acceptance")
-        self.git.publish(input["expected_main"],input["source"])
+        self.git.publish(input["expected_main"],input["source"], reconcile=reconcile,
+                         before_push=(lambda: write_once(record, binding)) if record is not None else None)
         return {"old":input["expected_main"],"new":input["source"],"artifact_sha256":input["artifact_sha256"],
                 "release":input["release"],"disposable_verification":input["disposable_verification"],
                 "combined_acceptance":input["combined_acceptance"]}

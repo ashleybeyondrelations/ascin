@@ -1,8 +1,8 @@
 # Next cases: read case data instead of carrying it in handoffs
 
-December 4, 2026. These six small briefs follow B01 and take priority over B02 and the remaining architecture queue. H01/H02 and the Verify-to-placement repair are deployed in `d168cab`. H03/H04 were submitted together with short requests and signed callbacks. H04 passed individual acceptance and Batcher placement; H03's revised deployment is waiting on its prior failed reservation. H05/H06 are not submitted.
+December 4, 2026. H01–H04 provider reads and failed-reservation recovery are deployed in `260b9f0`. H05 and B02 are now running with signed callbacks. H06 remains pending until H05 is deployed.
 
-**Next new brief.** [P3-07D.1a, failed disposable reservation recovery](../IMPLEMENTATION-BRIEFS.md#p3-07d1a-reconcile-a-failed-disposable-reservation-before-deploying-a-revised-candidate), takes priority before H05/H06. It addresses the cleanup gap exposed by H03 without changing either active case's scope. After that recovery work, retain the prerequisite deployment boundaries for the handoff sequence below.
+**Cleanup brief submitted.** [P3-05A.3a, automatic worker archival](../IMPLEMENTATION-BRIEFS.md#p3-05a3a-archive-settled-workers-after-individual-and-batch-acceptance), covers cancellation, pre-batch acceptance and deployment completion, retaining active-work protection and case evidence. It is running as `p3-05a3a-automatic-worker-sidebar-cleanup` with callbacks enabled and does not change H05 or B02's scope. The handoff sequence keeps its existing dependency-first boundaries.
 
 **Dual-lane intake.** `h01-assignment-context-lookup` and `h02-pinned-role-context` both passed intake with signed callbacks to the originating thread. At 23:44:56 UTC on December 4, both Scoper assignments had active turns in distinct headless sessions. This proves initial execution overlap, not completed parallel acceptance. Retain admission, status and overlap evidence under `.ascin/retained/case-intakes/handoff-lookup-dual/`. B01 passed individual Test Acceptance and was with Batcher at that observation.
 

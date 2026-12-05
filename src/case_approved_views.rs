@@ -100,7 +100,7 @@ impl Snapshot<'_> {
 
 pub(super) fn materialize(
     db: &Connection, case: &str, occurrence: &str, job: &str,
-    request: &Value, context: &Value,
+    request: &Value, context: &Value, manifest: Option<&Value>,
 ) -> Result<Value> {
     let prefix = prefix(occurrence);
     if let Some(catalog) = read(db, case, &format!("{prefix}catalog"), Some(1))? {
@@ -172,7 +172,42 @@ pub(super) fn materialize(
     let decision = snapshot.retain("decision", &json!({
         "decision":decision, "history":history,
     }), occurrence)?;
-    let catalog = json!({"approved_scope":scope,"plan":plan,"decision":decision,"criteria":criteria});
+    let mut catalog = json!({"approved_scope":scope,"plan":plan,"decision":decision,"criteria":criteria});
+    if request["role"].as_str().is_some_and(|role|role.contains("mediator")) {
+        catalog["owner_test_scope"] = json!({"section":"reviewed/owner-test-scope", "current":true,
+            "purpose":"For an unsupported test, offer an exact owner-responsibility proposal rather than repeating a capability blocker."});
+        catalog["owner_test_exceptions"] = json!({"section":crate::owner_test_scope::VIEW,
+            "current":true,"purpose":"Check authenticated standing owner exceptions before escalating the same unsupported test. Each application still requires Core validation."});
+    }
+    if let Some(manifest) = manifest {
+        // Keep each immediate input separately readable. The task view has pointers,
+        // not the old prompt or receipt inventory. Exact grants remain on the occurrence.
+        let mut inputs = serde_json::Map::new();
+        if let Some(fields) = context.as_object() {
+            for (key, value) in fields {
+                if matches!(key.as_str(), "instruction" | "stage" | "request" | "history" |
+                    "evidence" | "case_owner_decisions" | "assignment" | "issue") {
+                    continue;
+                }
+                let value = if key == "routing_contract" {
+                    request["test_evidence"].get("routing_contract").unwrap_or(value)
+                } else { value };
+                let pointer = snapshot.retain(&format!("task-input/{key}"), value, occurrence)?;
+                inputs.insert(key.clone(), pointer);
+            }
+        }
+        let task = snapshot.retain("task", &json!({"stage":context["stage"],
+            "instruction":context["instruction"], "inputs":inputs}), occurrence)?;
+        let bound = crate::jobs::lookup(db, job)?.ok_or("admitted context job unavailable")?;
+        let worker: String = db.query_row("SELECT worker FROM occurrences WHERE id=?", [occurrence],
+            |row| row.get(0))?;
+        let hints = crate::jobs::durable_start_here(db, &crate::participants::Actor::Participant(worker), &bound)?;
+        catalog["task"] = task;
+        catalog["start_here"] = snapshot.retain("start-here", &json!(hints), occurrence)?;
+        catalog["intake"] = json!({"section":"reviewed/intake","revision":1});
+        catalog["manifest"] = manifest.clone();
+        catalog["evidence"] = json!({"section":"reviewed/test-evidence","revision":manifest["revision"],"limit":8});
+    }
     snapshot.retain("catalog", &catalog, occurrence)?;
     Ok(catalog)
 }
