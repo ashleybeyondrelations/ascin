@@ -247,12 +247,20 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             # Only a cheap admission hint belongs before the writer fence.
             # Core can update housekeeping while idle; a complete stamped
             # preview here would repeatedly fail on that normal activity.
-            with data.readonly(core) as db:
+            from data_lifecycle import analyze
+            with ExitStack() as hint:
+                db = hint.enter_context(data.readonly(core))
+                flow_db = hint.enter_context(data.readonly(flow)) if flow else None
                 retired = {r[0] for r in db.execute("SELECT id FROM retired_job_identities")} if "retired_job_identities" in data.tables(db) else set()
-                unretired = {r[0] for r in db.execute("SELECT job FROM cancelled_jobs")} - retired - data.operational_jobs(db)
+                candidates = {r[0] for r in db.execute("SELECT job FROM cancelled_jobs")} - retired - data.operational_jobs(db)
+                lifecycle = analyze(db, flow_db)
+                unretired = candidates if mode == "status" else {
+                    row["job"] for row in lifecycle["jobs"] if row["job"] in candidates and row["retire"]}
+                consumer_holds = [{"job": row["job"], **hold} for row in lifecycle["jobs"]
+                    if row["job"] in candidates for hold in row["holds"]][:16]
             resource_preview = release_resources(core, flow, core.parent, settings, preview=True, backup_roots=backup_roots)
             if not owner_pending and not unretired and resource_preview.get("files", 0) == 0:
-                holds = resource_preview.get("holds", [])
+                holds = resource_preview.get("holds", []) + consumer_holds
                 return {"state": "held" if holds else "idle", "holds": holds[:16],
                         "reason": "resource ownership or cleanup budget hold" if holds else
                                   "no expired lifecycle data or released resources"}

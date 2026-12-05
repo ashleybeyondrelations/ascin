@@ -504,6 +504,11 @@ def _plan(core, flow, mode, jobs=(), issues=(), source=None):
         for table in sorted(selection.names):
             count = db.execute("SELECT count(*) FROM " + ident(table)).fetchone()[0]
             inventory[label][table] = {"keep": len(selection.keep[table]), "remove": count-len(selection.keep[table])}
+    if flow:
+        # Flow creates these compact guards after copying the retained rows.
+        # Validate their predicted additions even on the first retirement, when
+        # the source does not yet contain the guard table.
+        inventory["flow"]["flow_retired_notices"] = flow_adapter_type().notice_guard_counts(flow, flow_kept)
     # Length accounting targets only the growth source, without loading outcomes.
     sizes = {}
     for label, db, selection in (("core", core, kept), ("flow", flow, flow_kept)):
@@ -718,7 +723,7 @@ def validate(destination):
             for table, count in receipt["preview"]["tables"][label].items():
                 if table in ("retired_observations", "retired_replies", "retired_call_identities", "retired_job_identities"):
                     continue
-                require(db.execute("SELECT count(*) FROM " + ident(table)).fetchone()[0] == count["keep"], label + ":" + table + " count differs")
+                require(db.execute("SELECT count(*) FROM " + ident(table)).fetchone()[0] == count["keep"]+count.get("add", 0), label + ":" + table + " count differs")
             if label == "core":
                 require(db.execute("PRAGMA user_version").fetchone()[0] == receipt["preview"]["core_schema"], "candidate schema differs")
                 for table, expected in receipt["preview"]["runtime_roots"].items():

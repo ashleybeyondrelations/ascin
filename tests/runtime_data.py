@@ -374,6 +374,76 @@ class RetirementTests(unittest.TestCase):
         self.assertEqual(archived[0]["detail"], original)
         data.validate(dest)
 
+    def test_repeated_retirement_preserves_notice_guards_and_counts_only_new_packets(self):
+        backups = self.root/"job-backups"
+        with closing(sqlite3.connect(self.flow)) as db:
+            db.execute("INSERT INTO originating_thread_outbox VALUES('old-notice','old-case','flow-originating-thread',1)")
+            db.commit()
+        first, first_receipt = self.build("lifecycle", backup_root=backups)
+        self.assertEqual(first_receipt["preview"]["tables"]["flow"]["flow_retired_notices"],
+                         {"keep":0,"remove":0,"add":1})
+        data.validate(first)
+        with closing(sqlite3.connect(first/"flow.sqlite")) as db:
+            original_guard = db.execute("SELECT * FROM flow_retired_notices WHERE packet='old-notice'").fetchone()
+
+        # Treat the first candidate as the next ordinary runtime. A second job
+        # is canceled, and a legacy copy of the already guarded notice resurfaces.
+        # The old guard must survive even while its issue-owned rows retire again.
+        self.core, self.flow = first/"coordination.sqlite", first/"flow.sqlite"
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("INSERT INTO jobs VALUES('second-old','owner')")
+            db.execute("INSERT INTO calls VALUES('second-receipt','probe.echo.v1','second-old','participant:owner','succeeded','{}','{}')")
+            db.execute("INSERT INTO cancelled_jobs VALUES('second-old','participant:owner')")
+            db.commit()
+        with closing(sqlite3.connect(self.flow)) as db:
+            db.executemany("INSERT INTO issues VALUES(?,?,'cancelled')", [('old-case','old'),('second-case','second-old')])
+            db.executemany("INSERT INTO originating_thread_outbox VALUES(?,?,'flow-originating-thread',1)",
+                           [('old-notice','old-case'),('second-notice','second-case')])
+            db.commit()
+        preview = data.preview(self.core,self.flow,mode="lifecycle",backup_root=backups)
+        self.assertEqual(preview["tables"]["flow"]["flow_retired_notices"], {"keep":1,"remove":0,"add":1})
+        second = self.root/"second-candidate"
+        second_receipt = data.build(self.core,self.flow,second,mode="lifecycle",backup_root=backups,
+                                    expected_preview=preview["preview_sha256"])
+        self.assertTrue(data.validate(second)["backup_verified"])
+        with closing(sqlite3.connect(second/"flow.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT * FROM flow_retired_notices WHERE packet='old-notice'").fetchone(), original_guard)
+            self.assertEqual(db.execute("SELECT count(*) FROM flow_retired_notices").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT state FROM flow_retired_notices WHERE packet='second-notice'").fetchone()[0],
+                             'expired-on-job-cancel')
+            self.assertEqual(db.execute("SELECT count(*) FROM originating_thread_outbox").fetchone()[0], 0)
+            second_guards = list(db.execute("SELECT * FROM flow_retired_notices ORDER BY packet"))
+        self.assertTrue(archive.verify_bundle(first_receipt["backup"])["verified"])
+        self.assertTrue(archive.verify_bundle(second_receipt["backup"])["verified"])
+        # Existing runtime guards stay in SQLite and are never included among
+        # the second job's removed-history backup records.
+        descriptor = second_receipt["backup"]["datasets"]["flow"]
+        with gzip.open(descriptor["archive_path"],"rt") as stream:
+            records = [json.loads(line) for line in stream]
+        self.assertFalse(any(row.get("table") == 'flow_retired_notices' for row in records))
+        self.assertEqual(sum(row.get("table") == 'originating_thread_outbox' for row in records), 2)
+
+        # A further pass adds no guards and preserves both exact prior records.
+        self.core, self.flow = second/"coordination.sqlite", second/"flow.sqlite"
+        preview = data.preview(self.core,self.flow,mode="lifecycle",backup_root=backups)
+        self.assertEqual(preview["tables"]["flow"]["flow_retired_notices"], {"keep":2,"remove":0,"add":0})
+        third = self.root/"third-candidate"
+        third_receipt = data.build(self.core,self.flow,third,mode="lifecycle",backup_root=backups,
+                                   expected_preview=preview["preview_sha256"])
+        data.validate(third)
+        with closing(sqlite3.connect(third/"flow.sqlite")) as db:
+            self.assertEqual(list(db.execute("SELECT * FROM flow_retired_notices ORDER BY packet")), second_guards)
+            db.execute("DELETE FROM flow_retired_notices WHERE packet='second-notice'")
+            db.commit()
+        # Even with a recomputed file checksum, ordinary candidate row-count
+        # validation rejects an omitted guard instead of exempting the table.
+        third_receipt["candidates"]["flow"]["sha256"] = data.file_digest(third/"flow.sqlite")
+        third_receipt.pop("candidate_sha256")
+        third_receipt["candidate_sha256"] = data.digest(third_receipt)
+        (third/"retirement.json").write_text(data.encode(third_receipt)+"\n")
+        with self.assertRaisesRegex(ValueError,"flow:flow_retired_notices count differs"):
+            data.validate(third)
+
 
 if __name__ == "__main__":
     unittest.main()

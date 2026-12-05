@@ -154,6 +154,15 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn(str(self.repo/"flow/job_retirement.py"),unit)
         output=json.loads(subprocess.check_output([sys.executable,"-B","-s","-E",result["bootstrap"],self.host,"--automatic"]))
         self.assertEqual(output["value"],"first")
+        policy=self.host/"runtime-data/policy.json"
+        retained=json.loads(policy.read_text())
+        retained["backup_root"]=str(self.root/"external-backups")
+        policy.write_text(json.dumps(retained))
+        install(self.host,self.repo,["fixture-flow.service"],units=self.root/"units",enable=False)
+        self.assertEqual(json.loads(policy.read_text())["backup_root"],retained["backup_root"])
+        override=self.root/"explicit-backups"
+        install(self.host,self.repo,["fixture-flow.service"],backup_root=override,units=self.root/"units",enable=False)
+        self.assertEqual(json.loads(policy.read_text())["backup_root"],str(override))
 
 
 if __name__=="__main__":

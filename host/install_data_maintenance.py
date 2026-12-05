@@ -77,7 +77,16 @@ def install(host, source, writers=(), *, backup_root=None, units=None, enable=Tr
     subprocess.run(["openssl","pkeyutl","-sign","-rawin","-inkey",host/"keys/approval.pem",
         "-in",runtime/"bootstrap-install.json","-out",runtime/"bootstrap-install.sig"], check=True, capture_output=True, timeout=10)
     (runtime/"bootstrap-install.sig").chmod(0o600)
-    backups = Path(backup_root).resolve() if backup_root else source/".ascin/job-backups"
+    previous_policy = runtime/"policy.json"
+    if backup_root is None and previous_policy.exists():
+        if previous_policy.is_symlink() or previous_policy.stat().st_mode & 0o077:
+            raise ValueError("existing owner utility policy must be private")
+        previous = json.loads(previous_policy.read_text())
+        if (previous.get("version") != 1 or Path(previous["host"]).resolve() != host
+                or Path(previous["repository"]).resolve() != source):
+            raise ValueError("existing owner utility policy names another host or repository")
+        backup_root = previous["backup_root"]
+    backups = Path(backup_root).resolve() if backup_root else (source/".ascin/job-backups").resolve()
     durable(runtime/"policy.json", {"version":1,"host":str(host),"repository":str(source),
         "writers":list(writers),"backup_root":str(backups)})
     policy = host/"flow/job-retirement-policy.json"
@@ -93,9 +102,13 @@ def install(host, source, writers=(), *, backup_root=None, units=None, enable=Tr
     directory = Path(units) if units else Path.home()/".config/systemd/user"
     directory.mkdir(parents=True, exist_ok=True)
     command = [sys.executable,"-B","-s","-E",bootstrap,host,"--automatic"]
+    log = runtime/"maintenance.log"
+    fd = os.open(log, os.O_WRONLY|os.O_CREAT|getattr(os,"O_NOFOLLOW",0), 0o600)
+    os.fchmod(fd, 0o600)
+    os.close(fd)
     (directory/(name+".service")).write_text(
         "[Unit]\nDescription=Verified Ascin owner data utilities\n[Service]\nType=oneshot\nUMask=0077\n"
-        "TimeoutStartSec=1800\nExecStart="+" ".join(map(quote,command))+"\n")
+        "TimeoutStartSec=1800\nStandardOutput=truncate:"+str(log)+"\nStandardError=inherit\nExecStart="+" ".join(map(quote,command))+"\n")
     (directory/(name+".timer")).write_text(
         "[Unit]\nDescription=Reconcile Ascin canceled job data\n[Timer]\nOnBootSec=5min\n"
         "OnUnitActiveSec=5min\nRandomizedDelaySec=30\n[Install]\nWantedBy=timers.target\n")

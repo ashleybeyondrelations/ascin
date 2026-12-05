@@ -49,6 +49,10 @@ class FlowRetirementAdapter:
         if mode != "status":
             remove = {r[0] for r in db.execute("SELECT id,job FROM issues") if r[1] in cancelled_jobs} if "issues" in selected.names else set()
             for table in selected.names:
+                if table == "flow_retired_notices":
+                    # These compact replay guards outlive their canceled issue.
+                    # They are runtime state, not another copy of case history.
+                    continue
                 cols = data.columns(db, table)
                 owner = "id" if table == "issues" else "issue" if "issue" in cols else None
                 if owner:
@@ -63,6 +67,19 @@ class FlowRetirementAdapter:
                     if table in selected.names:
                         selected.keep[table] = {r[0] for r in db.execute("SELECT rowid,packet FROM " + data.ident(table)) if r[1] not in removed_packets}
         return cls(db, selected, observations)
+
+    @staticmethod
+    def notice_guard_counts(db, selection):
+        """Predict INSERT OR IGNORE additions independently of candidate writes."""
+        existing = set()
+        kept = selection.keep.get("flow_retired_notices", set())
+        if "flow_retired_notices" in selection.names:
+            existing = {row[1] for row in db.execute("SELECT rowid,packet FROM flow_retired_notices") if row[0] in kept}
+        incoming = set()
+        if "originating_thread_outbox" in selection.names:
+            incoming = {row[1] for row in db.execute("SELECT rowid,packet FROM originating_thread_outbox")
+                        if row[0] not in selection.keep["originating_thread_outbox"]}
+        return {"keep": len(kept), "remove": 0, "add": len(incoming-existing)}
 
     def archive_schema(self):
         import runtime_data as data
