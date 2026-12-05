@@ -5,7 +5,7 @@ An explicit --apply runs the same fenced path. Source databases are renamed for
 rollback until authenticated health succeeds, then obsolete copies are released.
 """
 import argparse
-from contextlib import closing, ExitStack
+from contextlib import closing, ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -42,6 +42,22 @@ def idle(core):
     with connect(core) as db:
         return not db.execute("""SELECT 1 FROM calls WHERE state NOT IN
             ('succeeded','failed','cancelled','expired') LIMIT 1""").fetchone()
+
+
+@contextmanager
+def fence_admission(core):
+    # A queued call cannot become running after the idle observation. Holding
+    # SQLite's writer lock spans that observation and the actual service stop.
+    # The transaction changes no rows and is released once process locks are held.
+    with closing(sqlite3.connect(core, timeout=1)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute("""SELECT 1 FROM calls WHERE state NOT IN
+                    ('succeeded','failed','cancelled','expired') LIMIT 1""").fetchone():
+                raise ValueError("work became unsettled before the maintenance fence")
+            yield
+        finally:
+            db.rollback()
 
 
 def release_resources(core, flow, state, settings, preview=False):
@@ -216,6 +232,12 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
                         "reason": "resource ownership or cleanup budget hold" if holds else
                                   "no expired lifecycle data or released resources"}
         running = [unit for unit in units if control("is-active", unit)]
+        admission_fence = ExitStack()
+        try:
+            admission_fence.enter_context(fence_admission(core))
+        except (sqlite3.OperationalError, ValueError):
+            admission_fence.close()
+            return {"state": "held", "reason": "work or database writes prevent the maintenance fence"}
         intent_path = host / "data-maintenance.json"
         intent = {"version": 1, "phase": "fencing", "units": units, "running": running, "files": []}
         durable_json(intent_path, intent)
@@ -225,6 +247,7 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             for unit in units:
                 control("stop", unit)
             core_locks, flow_locks = lock_sources(core, flow)
+            admission_fence.close()
             data.require(idle(core), "unsettled effects or workers prevent maintenance")
             # Shutdown may checkpoint WAL. Preview is bound after every writer is fenced.
             for path in (core, flow):
@@ -309,11 +332,13 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             # Recover from partial coordinated replacement before any writer resumes.
             core_locks.close()
             flow_locks.close()
+            admission_fence.close()
             recover(host, control)
             raise
         finally:
             core_locks.close()
             flow_locks.close()
+            admission_fence.close()
 
 
 def main():

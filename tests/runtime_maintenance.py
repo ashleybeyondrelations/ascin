@@ -8,10 +8,26 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from host_journal import durable_json, maintenance_lock
-from runtime_maintenance import recover, lock_sources
+from runtime_maintenance import recover, lock_sources, fence_admission
 
 
 class Recovery(unittest.TestCase):
+    def test_admission_cannot_race_the_idle_check_and_service_stop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            core = Path(temp) / "coordination.sqlite"
+            with sqlite3.connect(core) as db:
+                db.execute("CREATE TABLE calls(id,state)")
+                db.execute("INSERT INTO calls VALUES('prior','succeeded')")
+            with fence_admission(core):
+                with sqlite3.connect(core, timeout=0) as concurrent:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        concurrent.execute("INSERT INTO calls VALUES('racing','running')")
+            with sqlite3.connect(core) as db:
+                db.execute("INSERT INTO calls VALUES('next','queued')")
+            with self.assertRaisesRegex(ValueError, "unsettled"):
+                with fence_admission(core):
+                    self.fail("a queued call was discarded by maintenance")
+
     def test_unstopped_flow_writer_prevents_replacement(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
