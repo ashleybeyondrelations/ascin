@@ -34,6 +34,8 @@ def export(candidate, destination, *, signing_key, source, private_files=None):
     receipt = json.loads((candidate/"retirement.json").read_text())
     reference = source_reference(source)
     require(receipt["preview"]["mode"] == "runtime", "a recovery kit requires a runtime-only candidate")
+    require(not receipt["preview"].get("retained_noncancelled_jobs"),
+            "runtime-only recovery still contains noncancelled jobs; explicitly cancel unwanted jobs before retirement")
     require(reference["revision"] and not reference["dirty"], "commit the recovery source before exporting a kit")
     require(receipt["preview"]["source"] == reference, "candidate does not match committed recovery source")
     key = private(signing_key)

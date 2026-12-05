@@ -15,7 +15,11 @@ import subprocess
 import sys
 import time
 
-POLICY_VERSION = 1
+# Owner-local adapters live with their datasets. Only orchestration imports both.
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+POLICY_VERSION = 2
 TERMINAL = ("succeeded", "failed", "expired", "interrupted", "cancelled")
 # Classification is deliberate. New schema tables must be classified here before
 # a destructive mode runs. Runtime roots include authority, not case approvals.
@@ -43,11 +47,6 @@ batch_case_occurrences batch_member_manifests occurrences continuations occurren
 allowance_pauses assignment_usage allowance_extensions job_scratch grant_requests
 job_start_here job_source_commits rollout_gate retired_observations compact_flow_status""".split())
 WORK.add("receiver_attempts")
-FLOW_TABLES = set("""issues steps case_fact_inputs replies published_eligibility case_decisions
-originating_threads originating_thread_notices originating_thread_outbox
-active_allowance_pauses retired_replies compact_status_publications route_overrides
-owner_delivery_status owner_delivery_receipts handoff_rehearsals""".split())
-
 # These are source-owned reusable service scopes, not cases. Preserve their
 # original narrow authority so enrollment and owner callbacks work after reset.
 OPERATIONAL_JOBS = {"flow-registration": "ascin.development.v1",
@@ -129,7 +128,10 @@ def source_reference(root):
         return {"revision": None, "dirty": None}
     result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
     dirty = subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"], text=True)
-    return {"revision": result.stdout.strip(), "dirty": bool(dirty)}
+    # Private operational state is never a source input, including in a clean
+    # fixture checkout that has not installed the standard .ascin ignore rule.
+    changes = [line for line in dirty.splitlines() if not line.startswith("?? .ascin/")]
+    return {"revision": result.stdout.strip(), "dirty": bool(changes)}
 
 
 def fk_groups(db, table):
@@ -175,10 +177,12 @@ class Selection:
                             right = pk[0]
                         pairs.append("p." + ident(right) + "=c." + ident(left))
                     before = len(self.keep[parent])
-                    for rowid in self.keep[child]:
-                        self.keep[parent].update(r[0] for r in self.db.execute(
-                            "SELECT p.rowid FROM " + ident(parent) + " p JOIN " + ident(child)
-                            + " c ON " + " AND ".join(pairs) + " WHERE c.rowid=?", (rowid,)))
+                    # Scan each relationship once. Per-parent lookups become
+                    # quadratic when a child foreign-key column has no index.
+                    for row in self.db.execute("SELECT c.rowid,p.rowid FROM " + ident(child)
+                            + " c JOIN " + ident(parent) + " p ON " + " AND ".join(pairs)):
+                        if row[0] in self.keep[child]:
+                            self.keep[parent].add(row[1])
                     changed |= len(self.keep[parent]) != before
 
     def cancellation_fences(self):
@@ -219,25 +223,41 @@ def runtime_selection(db):
     if "retirement" in select.names:
         select.add("retirement", "rowid IN (SELECT rowid FROM retirement WHERE retain_until>unixepoch() ORDER BY retain_until DESC,rowid DESC LIMIT 1)")
     select.parent_closure()
+    # Membership and independent validation are child ledgers of a selected
+    # reusable publication. Preserve those exact proofs, not sibling case work.
+    changed = True
+    while changed:
+        before = sum(map(len, select.keep.values()))
+        for child, parent, column in (("composition_members", "compositions", "composition"),
+                ("tool_revision_validations", "tool_revisions", "revision"),
+                ("tool_set_validations", "tool_sets", "tool_set"),
+                ("composition_validations", "compositions", "composition")):
+            if {child, parent} <= select.names:
+                for row in db.execute("SELECT c.rowid,p.rowid FROM " + ident(child) + " c JOIN " + ident(parent) + " p ON p.id=c." + ident(column)):
+                    if row[1] in select.keep[parent]:
+                        select.keep[child].add(row[0])
+        select.parent_closure()
+        changed = sum(map(len, select.keep.values())) != before
     select.cancellation_fences()
     return select
 
 
 def _eligible(db, flow, mode, jobs, issues):
-    if mode == "status":
-        return set(), set(), []
-    if mode == "runtime":
-        from data_lifecycle import analyze
-        return {r[0] for r in db.execute("SELECT id FROM jobs")} - operational_jobs(db), set(), analyze(db, flow)["jobs"]
-    # A caller cannot bypass the lifecycle policy by supplying a settled-looking
-    # job name. The parent policy owns checkpoints and shared-consumer decisions.
     from data_lifecycle import analyze
     analysis = analyze(db, flow)
-    eligible = {r["job"] for r in analysis["jobs"] if r.get("retire") and not r.get("holds")} - operational_jobs(db)
+    cancelled = {r[0] for r in db.execute("SELECT job FROM cancelled_jobs")} if "cancelled_jobs" in tables(db) else set()
+    cancelled -= operational_jobs(db)
+    # Acceptance/completion is never cancellation. Status snapshots, immutable
+    # receipts and history for every noncancelled job remain exactly available.
+    eligible = cancelled if mode == "status" else {
+        r["job"] for r in analysis["jobs"] if r["job"] in cancelled and not r.get("holds")}
     requested = set(jobs) if jobs else eligible
-    require(requested <= eligible, "requested jobs have not cleared lifecycle consumer holds")
+    require(requested <= cancelled, "job data can retire only after explicit cancellation")
+    require(requested <= eligible, "cancelled jobs have not cleared effect/consumer holds")
     allowed_issues = {i for r in analysis["jobs"] if r["job"] in requested for i in r.get("issues", [])}
-    require(not issues or set(issues) <= allowed_issues, "requested issues have not cleared lifecycle holds")
+    require(not issues or set(issues) <= allowed_issues, "requested issues do not belong to eligible cancelled jobs")
+    require(not issues or set(issues) == allowed_issues,
+            "job-scoped cancellation retirement must include every owned issue")
     return requested, set(issues) if issues else allowed_issues, analysis.get("jobs", [])
 
 
@@ -256,6 +276,10 @@ def lifecycle_selection(db, retire_jobs):
         for row in db.execute("SELECT rowid,request FROM production_batches"):
             if json.loads(row[1]).get("batch_job") in retire_jobs:
                 removed["production_batches"].add(row[0])
+    if "grant_requests" in result.names:
+        for row in db.execute("SELECT rowid,spec FROM grant_requests"):
+            if json.loads(row[1]).get("job") in retire_jobs:
+                removed["grant_requests"].add(row[0])
     # Ownership follows child references into retired work, never into retained
     # runtime definitions. This removes case/stage/retry/packet history together.
     changed = True
@@ -267,11 +291,19 @@ def lifecycle_selection(db, retire_jobs):
                 if not removed.get(parent):
                     continue
                 pairs = ["c." + ident(left) + "=p." + ident(right) for left, right in fk["columns"]]
+                # A shared child with its own noncancelled owner is retained; its
+                # parents then remain as exact consumer provenance.
+                owner_guard = ""
+                owner_args = ()
+                if "job" in columns(db, child):
+                    owner_guard = " AND c.job IN (" + ",".join("?" for _ in retire_jobs) + ")" if retire_jobs else " AND 0"
+                    owner_args = tuple(sorted(retire_jobs))
                 before = len(removed[child])
-                for rowid in removed[parent]:
-                    removed[child].update(r[0] for r in db.execute("SELECT c.rowid FROM "
-                        + ident(child) + " c JOIN " + ident(parent) + " p ON "
-                        + " AND ".join(pairs) + " WHERE p.rowid=?", (rowid,)))
+                for row in db.execute("SELECT c.rowid,p.rowid FROM " + ident(child)
+                        + " c JOIN " + ident(parent) + " p ON " + " AND ".join(pairs)
+                        + " WHERE 1" + owner_guard, owner_args):
+                    if row[1] in removed[parent]:
+                        removed[child].add(row[0])
                 changed |= before != len(removed[child])
     roots = runtime_selection(db)
     for table in result.names:
@@ -337,8 +369,8 @@ def active_holds(db, flow, jobs, mode):
     if mode == "status":
         return holds
     args = tuple(sorted(jobs))
-    clause = "1" if mode == "runtime" else "job IN (" + ",".join("?" for _ in args) + ")" if args else "0"
-    params = () if mode == "runtime" else args
+    clause = "job IN (" + ",".join("?" for _ in args) + ")" if args else "0"
+    params = args
     settled = tuple(s for s in TERMINAL if s != "interrupted")
     terminal = ",".join("?" for _ in settled)
     for row in db.execute("SELECT id,tool,state FROM calls WHERE " + clause
@@ -352,24 +384,20 @@ def active_holds(db, flow, jobs, mode):
                           "release": "reconcile receiver target before retirement"})
     if flow is not None and "issues" in tables(flow):
         for row in flow.execute("SELECT id,job,state FROM issues"):
-            if (mode == "runtime" or row[1] in jobs) and row[2] not in ("accepted", "eligible", "completed", "cancelled", "succeeded", "failed", "done"):
+            if row[1] in jobs and row[2] not in ("accepted", "eligible", "completed", "cancelled", "succeeded", "failed", "done"):
                 # Core's cancellation record is authoritative; Flow can lag it.
                 cancelled = "cancelled_jobs" in tables(db) and db.execute("SELECT 1 FROM cancelled_jobs WHERE job=?", (row[1],)).fetchone()
                 if not cancelled:
                     holds.append({"consumer": row[0], "reason": "unfinished Flow issue: " + row[2],
                                   "release": "settle Flow or explicitly cancel its job"})
-        if "originating_thread_outbox" in tables(flow):
-            for row in flow.execute("SELECT packet,issue,job FROM originating_thread_outbox WHERE sent=0"):
-                if mode == "runtime" or row[2] in jobs:
-                    holds.append({"consumer": row[0], "reason": "owner callback delivery pending",
-                                  "release": "settle or explicitly reconcile callback delivery"})
     return holds
 
 
-def status_ids(db):
+def status_ids(db, cancelled_jobs):
     names = tables(db)
     terminal = ",".join("?" for _ in TERMINAL)
     query = "SELECT id FROM calls WHERE tool='flow.status.v1' AND state IN (" + terminal + ") AND result IS NOT NULL"
+    query += " AND job IN (" + ",".join("?" for _ in cancelled_jobs) + ")" if cancelled_jobs else " AND 0"
     # A pending subscriber may still need the exact immutable snapshot. A completed
     # observation may be retired; an uncertain external write may never be rewritten.
     if {"deliveries", "packets"} <= names:
@@ -378,7 +406,9 @@ def status_ids(db):
         query += " AND NOT EXISTS(SELECT 1 FROM retired_observations r WHERE r.invocation=calls.id)"
     if "receiver_attempts" in names:
         query += " AND EXISTS(SELECT 1 FROM receiver_attempts a WHERE a.invocation=calls.id AND a.outcome IS NOT NULL)"
-    observations = {r[0] for r in db.execute(query, TERMINAL)}
+    observations = {r[0] for r in db.execute(query, TERMINAL+tuple(sorted(cancelled_jobs)))}
+    if not observations:
+        return observations
     # A pinned legacy caller can consume its latest answer after maintenance.
     # Keep one exact response per lookup/owner until that caller advances.
     if "input" in columns(db, "calls"):
@@ -392,6 +422,8 @@ def status_ids(db):
 def protect_referenced_observations(core, flow, selected, flow_selected, observations):
     """Explicit receipt references remain usable; snapshots are not evidence roots."""
     protected = set()
+    if not observations:
+        return observations
     def examine(raw):
         if not raw:
             return
@@ -419,61 +451,51 @@ def protect_referenced_observations(core, flow, selected, flow_selected, observa
                 if row[0] in selected.keep[table]:
                     for raw in list(row)[1:]:
                         examine(raw)
-    if flow and "steps" in tables(flow):
-        for row in flow.execute("SELECT rowid,input,result FROM steps"):
-            if row[0] in flow_selected.keep["steps"]:
-                examine(row[1])
-                examine(row[2])
+    if flow:
+        for raw in flow_adapter_type().reference_payloads(flow, flow_selected):
+            examine(raw)
     return observations - protected
 
 
 def _flow_selection(db, core, mode, retired_jobs, retired_issues):
-    result = Selection(db)
-    result.all()
-    if mode == "status":
-        return result
-    if "issues" in result.names:
-        remove = {r[0] for r in db.execute("SELECT id,job FROM issues") if mode == "runtime" or r[1] in retired_jobs or r[0] in retired_issues}
-        for table in result.names:
-            cols = columns(db, table)
-            owner = "id" if table == "issues" else "issue" if "issue" in cols else None
-            if owner:
-                result.keep[table] = {r[0] for r in db.execute("SELECT rowid," + ident(owner) + " FROM " + ident(table)) if r[1] not in remove}
-    if "replies" in result.names:
-        retained = {r[1] for r in core.db.execute("SELECT rowid,id FROM calls") if r[0] in core.keep["calls"]}
-        result.keep["replies"] = {r[0] for r in db.execute("SELECT rowid,id FROM replies") if r[1] in retained}
-    if "originating_thread_outbox" in result.names:
-        retained_packets = {r[1] for r in db.execute("SELECT rowid,packet FROM originating_thread_outbox")
-                            if r[0] in result.keep["originating_thread_outbox"]}
-        for table in ("owner_delivery_status", "owner_delivery_receipts"):
-            if table in result.names:
-                result.keep[table] = {r[0] for r in db.execute("SELECT rowid,packet FROM " + ident(table)) if r[1] in retained_packets}
-    return result
+    FlowRetirementAdapter = flow_adapter_type()
+    retired_invocations = {r[1] for r in core.db.execute("SELECT rowid,id FROM calls") if r[0] not in core.keep["calls"]}
+    return FlowRetirementAdapter.plan(db, mode=mode, cancelled_jobs=retired_jobs,
+        retained_invocations={"retired": retired_invocations}, observations=set()).selection
+
+
+def flow_adapter_type():
+    # Tests have a historical flow.py entry point, so a namespace-package import
+    # can select the unrelated script. Load the owning Flow utility explicitly.
+    import importlib.util
+    name = "ascin_flow_data_retirement"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1]/"flow/data_retirement.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name].FlowRetirementAdapter
 
 
 def _plan(core, flow, mode, jobs=(), issues=(), source=None):
     require(mode in ("status", "runtime", "lifecycle"), "unknown cleanup mode")
     unknown = tables(core) - RUNTIME - SELECTED - WORK
     require(not unknown, "unclassified Core tables: " + ", ".join(sorted(unknown)))
-    if flow is not None:
-        require(not tables(flow) - FLOW_TABLES, "unclassified Flow tables: " + ", ".join(sorted(tables(flow) - FLOW_TABLES)))
     retired_jobs, retired_issues, analysis = _eligible(core, flow, mode, jobs, issues)
     holds = active_holds(core, flow, retired_jobs, mode)
-    if mode == "runtime":
-        for job in analysis:
-            holds.extend({"consumer": item["consumer"], "reason": item["reason"],
-                          "release": item.get("release_event", "consumer reconciled")} for item in job.get("holds", []))
-    if mode == "runtime":
-        kept = runtime_selection(core)
-    elif mode == "lifecycle":
+    if flow and mode != "status":
+        holds.extend(flow_adapter_type().holds(flow, retired_jobs))
+    if mode in ("runtime", "lifecycle"):
         kept = lifecycle_selection(core, retired_jobs)
     else:
         kept = Selection(core)
         kept.all()
-    observations = status_ids(core)
+    observations = status_ids(core, retired_jobs)
     flow_kept = _flow_selection(flow, kept, mode, retired_jobs, retired_issues) if flow else None
     observations = protect_referenced_observations(core, flow, kept, flow_kept, observations)
     removed_calls = core.execute("SELECT count(*) FROM calls").fetchone()[0] - len(kept.keep["calls"])
+    prior_fences = {r[0] for r in core.execute("SELECT id FROM retired_job_identities")} if "retired_job_identities" in tables(core) else set()
+    new_fences = retired_jobs - prior_fences
     inventory = {}
     for label, db, selection in (("core", core, kept), ("flow", flow, flow_kept)):
         if db is None:
@@ -492,7 +514,7 @@ def _plan(core, flow, mode, jobs=(), issues=(), source=None):
         free = page * db.execute("PRAGMA freelist_count").fetchone()[0]
         reclaimable = 0
         mapping = (("calls", "result", "id"), ("receiver_attempts", "outcome", "invocation"), ("packets", "body", "cause")) if label == "core" else (("replies", "outcome", "id"),)
-        for table, column, key in mapping:
+        for table, column, key in mapping if observations else ():
             if table not in selection.names:
                 continue
             for row in db.execute("SELECT " + ident(key) + ",length(CAST(" + ident(column) + " AS BLOB)) FROM " + ident(table)):
@@ -511,10 +533,13 @@ def _plan(core, flow, mode, jobs=(), issues=(), source=None):
                 "source": source_reference(source), "retire_jobs": sorted(retired_jobs), "retire_issues": sorted(retired_issues),
                 "holds": holds, "runtime_roots": roots, "tables": inventory, "sizes": sizes,
                 "operational_jobs": sorted(operational_jobs(core)),
+                "cancellation_only": True,
+                "retained_noncancelled_jobs": sorted({r[0] for r in core.execute("SELECT id FROM jobs")}
+                    - {r[0] for r in core.execute("SELECT job FROM cancelled_jobs")} - operational_jobs(core)),
                 "retire_status_observations": len(observations), "lifecycle": analysis,
-                "retirement_provider_required": bool(observations or removed_calls),
+                "retirement_provider_required": bool(observations or removed_calls or new_fences),
                 "retirement_provider_ready": core.execute("PRAGMA user_version").fetchone()[0] >= 48,
-                "work_changes": bool(observations or any(row["remove"] for items in inventory.values() for row in items.values())),
+                "work_changes": bool(observations or new_fences or any(row["remove"] for items in inventory.values() for row in items.values())),
                 "replay": "retired observations return an explicit tombstone; exact original duplicate reports are digest-acknowledged",
                 "recovery": {"source": ["Cargo.lock", "tools.json", "src/*.sql", "flow/enroll.py", "flow/roles", "host/launcher_bootstrap.py"],
                              "private": ["host.json", "service.token", "approval.key", "approval.pub", "runtime settings", "Flow enrollment/receiver credentials"],
@@ -522,7 +547,11 @@ def _plan(core, flow, mode, jobs=(), issues=(), source=None):
     return manifest, kept, flow_kept, observations
 
 
-def preview(core_path, flow_path=None, *, mode="status", retire_jobs=(), retire_issues=(), source=None):
+def backup_root_for(core_path, source=None, backup_root=None):
+    return Path(backup_root).resolve() if backup_root else (Path(source).resolve()/".ascin/job-backups" if source else Path(core_path).resolve().parent/"job-backups")
+
+
+def preview(core_path, flow_path=None, *, mode="status", retire_jobs=(), retire_issues=(), source=None, backup_root=None):
     from contextlib import ExitStack
     initial = {"core": {"path": str(Path(core_path).resolve()), "stamp": stamp(core_path)}}
     if flow_path:
@@ -535,6 +564,10 @@ def preview(core_path, flow_path=None, *, mode="status", retire_jobs=(), retire_
             require(stamp(item["path"]) == item["stamp"], label + " changed during preview; retry while idle")
         result["inputs"] = initial
         result["temporary_peak_additional_bytes"] = sum(v["candidate_upper_bound_bytes"] for v in result["sizes"].values())
+        result["backup"] = {"required_before_candidate": result["work_changes"],
+            "root": str(backup_root_for(core_path, source, backup_root)), "format": "private gzip JSONL with exact typed SQL rows",
+            "verification": "compressed SHA256, decompressed SHA256/counts and exact source row round trip",
+            "retention": "preserve; never automatically remove", "coverage": ["sqlite:"+name for name in result["tables"]]}
         result["preview_sha256"] = digest(result)
         return result
 
@@ -547,7 +580,8 @@ def tombstone(invocation, original=None):
     return result
 
 
-def _clone(db, destination, selection, observations, label, now, outcome_digests):
+def _clone(adapter, destination, now, outcome_digests, retired_jobs):
+    db, selection = adapter.db, adapter.selection
     definitions = schema(db)
     out = sqlite3.connect(destination)
     retired = []
@@ -567,40 +601,11 @@ def _clone(db, destination, selection, observations, label, now, outcome_digests
             for raw in db.execute("SELECT rowid,* FROM " + ident(table)):
                 if raw[0] not in selection.keep[table]:
                     continue
-                row = dict(raw)
-                key = row.get("id") if table in ("calls", "replies") else row.get("invocation") if table == "receiver_attempts" else row.get("cause") if table == "packets" else None
-                if key in observations:
-                    if table == "calls" and row.get("tool") == "flow.status.v1":
-                        row["result"] = encode(tombstone(key, json.loads(row["result"])))
-                    elif table in ("receiver_attempts", "replies") and row.get("outcome") is not None:
-                        original = json.loads(row["outcome"])
-                        expected_attempt, expected_digest, semantic_digest = outcome_digests[key]
-                        require(expected_attempt == row["attempt"], "Core/Flow receiver attempts disagree; reconcile before retiring")
-                        require(label == "core" or digest(original) == semantic_digest,
-                                "Core/Flow receiver outcomes disagree; reconcile before retiring")
-                        retired.append((key, row["attempt"], expected_digest, now))
-                        row["outcome"] = encode(tombstone(key, original))
-                    elif table == "packets" and row.get("topic") == "result.flow.status.v1":
-                        body = json.loads(row["body"])
-                        body["result"] = tombstone(key, body.get("result"))
-                        row["body"] = encode(body)
+                row, retired_row = adapter.rewrite(table, dict(raw), outcome_digests, now)
+                if retired_row is not None:
+                    retired.append(retired_row)
                 out.execute(query, [row[c] for c in cols])
-        retired_table, key = ("retired_observations", "invocation") if label == "core" else ("retired_replies", "id")
-        out.execute("CREATE TABLE IF NOT EXISTS " + retired_table + "(" + key + " TEXT PRIMARY KEY,attempt TEXT NOT NULL,outcome_sha256 TEXT NOT NULL,retired_ms INTEGER NOT NULL)")
-        out.executemany("INSERT OR IGNORE INTO " + retired_table + " VALUES(?,?,?,?)", retired)
-        if label == "core":
-            out.execute("""CREATE TABLE IF NOT EXISTS retired_call_identities(
-                id TEXT PRIMARY KEY,tool TEXT NOT NULL,job TEXT,caller TEXT,
-                input_sha256 TEXT NOT NULL,state TEXT NOT NULL,retired_ms INTEGER NOT NULL)""")
-            cols = set(columns(db, "calls"))
-            for raw in db.execute("SELECT rowid,* FROM calls"):
-                if raw[0] in selection.keep["calls"]:
-                    continue
-                row = dict(raw)
-                original = json.loads(row["input"]) if "input" in cols and row["input"] else None
-                out.execute("INSERT OR IGNORE INTO retired_call_identities VALUES(?,?,?,?,?,?,?)",
-                    (row["id"], row["tool"], row.get("job"), row.get("caller"), digest(original), row["state"], now))
-            out.execute("CREATE TABLE IF NOT EXISTS retired_job_identities(id TEXT PRIMARY KEY,retired_ms INTEGER NOT NULL)")
+        adapter.finish_candidate(out, retired, now, retired_jobs)
         for row in definitions:
             if row["type"] != "table":
                 out.execute(row["sql"])
@@ -615,17 +620,25 @@ def _clone(db, destination, selection, observations, label, now, outcome_digests
     destination.chmod(0o600)
 
 
-def build(core_path, flow_path, destination, *, expected_preview, mode="status", retire_jobs=(), retire_issues=(), source=None):
+def build(core_path, flow_path, destination, *, expected_preview, mode="status", retire_jobs=(), retire_issues=(), source=None, backup_root=None, reserve_bytes=0):
     from contextlib import ExitStack
+    from core_retirement import CoreRetirementAdapter
+    FlowRetirementAdapter = flow_adapter_type()
+    from retirement_archive import backup_directory, export_dataset, verify_bundle
+    from host_journal import durable_json
     destination = Path(destination)
+    require(type(reserve_bytes) is int and reserve_bytes >= 0, "free-space reserve must be a nonnegative byte count")
     require(not destination.exists(), "candidate destination already exists")
-    before = preview(core_path, flow_path, mode=mode, retire_jobs=retire_jobs, retire_issues=retire_issues, source=source)
+    archive_root = backup_root_for(core_path, source, backup_root)
+    require(not destination.resolve().is_relative_to(archive_root) and not archive_root.is_relative_to(destination.resolve()),
+            "candidate and retained job-backup directories must be separate")
+    before = preview(core_path, flow_path, mode=mode, retire_jobs=retire_jobs, retire_issues=retire_issues, source=source, backup_root=backup_root)
     require(before["preview_sha256"] == expected_preview, "source, schema or holds changed; preview again")
     require(not before["holds"], "retirement has unresolved consumer/effect holds")
     require(not before["retirement_provider_required"] or before["retirement_provider_ready"],
             "deploy schema48 retired-replay providers before retiring any data")
-    require(shutil.disk_usage(destination.parent).free >= before["temporary_peak_additional_bytes"], "insufficient free space for compact candidate")
-    destination.mkdir(mode=0o700)
+    require(shutil.disk_usage(destination.parent).free >= before["temporary_peak_additional_bytes"]+reserve_bytes, "insufficient free space for compact candidate and configured reserve")
+    created = False
     try:
         with ExitStack() as stack:
             core = stack.enter_context(readonly(core_path))
@@ -633,35 +646,67 @@ def build(core_path, flow_path, destination, *, expected_preview, mode="status",
             planned, selected, flow_selected, observations = _plan(core, flow, mode, retire_jobs, retire_issues, source)
             require(planned == {k: before[k] for k in planned}, "source, schema or holds changed during candidate build")
             now = int(time.time()*1000)
+            adapters = [CoreRetirementAdapter(core, selected, observations)]
+            if flow:
+                adapters.append(FlowRetirementAdapter(flow, flow_selected, observations))
+            directory = backup_directory(archive_root, before["preview_sha256"], reserve_bytes=reserve_bytes)
+            reserve = reserve_bytes+(before["temporary_peak_additional_bytes"] if directory.stat().st_dev == destination.parent.stat().st_dev else 0)
+            backups = {"version": 1, "policy_version": POLICY_VERSION, "preview_sha256": before["preview_sha256"],
+                "jobs": before["retire_jobs"], "coverage": ["sqlite:"+adapter.label for adapter in adapters],
+                "verified": False, "datasets": {}}
+            durable_json(directory/"backup.json", backups)
+            cancellation_proofs = {row["job"]: digest(dict(row)) for row in core.execute("SELECT * FROM cancelled_jobs")
+                                   if row["job"] in before["retire_jobs"]}
+            for adapter in adapters:
+                descriptor = export_dataset(adapter, directory,
+                    preview_sha256=before["preview_sha256"], jobs=before["retire_jobs"],
+                    reserve_bytes=reserve)
+                backups["datasets"][adapter.label] = descriptor
+                adapter.bind_backup(descriptor, cancellation_proofs)
+                durable_json(directory/"backup.json", backups)
+            backups["verified"] = True
+            verify_bundle(backups, expected_preview=before["preview_sha256"])
+            durable_json(directory/"backup.json", backups)
+            require(shutil.disk_usage(destination.parent).free >= before["temporary_peak_additional_bytes"]+reserve_bytes,
+                    "insufficient free space for compact candidate and configured reserve after verified backup")
+            # No candidate file can exist until every owning dataset has exported
+            # and independently round-tripped every original row it will remove.
+            destination.mkdir(mode=0o700)
+            created = True
             outcome_digests = {r[0]: (r[1], hashlib.sha256(r[2].encode()).hexdigest(), digest(json.loads(r[2]))) for r in core.execute(
                 "SELECT invocation,attempt,outcome FROM receiver_attempts WHERE outcome IS NOT NULL") if r[0] in observations}
-            _clone(core, destination/"coordination.sqlite", selected, observations, "core", now, outcome_digests)
-            with sqlite3.connect(destination/"coordination.sqlite") as out:
-                out.executemany("INSERT OR IGNORE INTO retired_job_identities VALUES(?,?)", [(job, now) for job in planned["retire_jobs"]])
-            if flow:
-                _clone(flow, destination/"flow.sqlite", flow_selected, observations, "flow", now, outcome_digests)
+            for adapter in adapters:
+                _clone(adapter, destination/("coordination.sqlite" if adapter.label == "core" else "flow.sqlite"),
+                       now, outcome_digests, planned["retire_jobs"])
+            require(shutil.disk_usage(destination.parent).free >= reserve_bytes,
+                    "compact candidate exceeded the configured free-space reserve")
         for label, item in before["inputs"].items():
             require(stamp(item["path"]) == item["stamp"], label + " changed during build; no candidate published")
-        receipt = {"version": 1, "preview": before, "created_ms": now, "candidates": {}}
+        receipt = {"version": 1, "preview": before, "created_ms": now, "candidates": {}, "backup": backups,
+                   "reserved_free_bytes": reserve_bytes}
         for label, name in (("core", "coordination.sqlite"), ("flow", "flow.sqlite")):
             path = destination/name
             if path.exists():
                 receipt["candidates"][label] = {"name": name, "sha256": file_digest(path), "bytes": path.stat().st_size}
         receipt["candidate_sha256"] = digest(receipt)
-        (destination/"retirement.json").write_text(encode(receipt)+"\n")
-        (destination/"retirement.json").chmod(0o600)
+        durable_json(destination/"retirement.json", receipt)
         return receipt
     except BaseException:
-        shutil.rmtree(destination)
+        if created:
+            shutil.rmtree(destination)
         raise
 
 
 def validate(destination):
+    from retirement_archive import verify_bundle
     destination = Path(destination)
     receipt = json.loads((destination/"retirement.json").read_text())
     claimed = receipt.pop("candidate_sha256")
     require(digest(receipt) == claimed, "retirement receipt changed")
     receipt["candidate_sha256"] = claimed
+    require(receipt["preview"].get("policy_version") == POLICY_VERSION and receipt["preview"].get("cancellation_only") is True,
+            "candidate predates the cancellation-only backup policy")
+    verify_bundle(receipt["backup"], expected_preview=receipt["preview"]["preview_sha256"])
     for label, item in receipt["candidates"].items():
         require(item["name"] in ("coordination.sqlite", "flow.sqlite"), "unsafe candidate name")
         path = destination/item["name"]
@@ -681,7 +726,7 @@ def validate(destination):
                     rows.sort(key=encode)
                     if table not in ("retired_call_identities", "retired_job_identities"):
                         require(len(rows) == expected["rows"] and digest(rows) == expected["sha256"], "runtime root authority changed: " + table)
-    return {"candidate_sha256": claimed, "integrity": "ok", "foreign_keys": "ok", "runtime_counts": "ok",
+    return {"candidate_sha256": claimed, "integrity": "ok", "foreign_keys": "ok", "runtime_counts": "ok", "backup_verified": True,
             "installed_acceptance": "pending maintenance health/restart and callback checks"}
 
 
@@ -693,6 +738,8 @@ def main():
     cli.add_argument("--retire-job", action="append", default=[])
     cli.add_argument("--retire-issue", action="append", default=[])
     cli.add_argument("--source", type=Path)
+    cli.add_argument("--backup-root", type=Path)
+    cli.add_argument("--reserve-bytes", type=int, default=0)
     cli.add_argument("--build", type=Path)
     cli.add_argument("--expected-preview")
     cli.add_argument("--validate", type=Path)
@@ -702,10 +749,10 @@ def main():
         result = validate(args.validate)
     else:
         require(args.core is not None, "Core database is required")
-        options = dict(mode=args.mode, retire_jobs=args.retire_job, retire_issues=args.retire_issue, source=args.source)
+        options = dict(mode=args.mode, retire_jobs=args.retire_job, retire_issues=args.retire_issue, source=args.source, backup_root=args.backup_root)
         if args.build:
             require(args.expected_preview, "building requires the exact preview SHA-256")
-            result = build(args.core, args.flow, args.build, expected_preview=args.expected_preview, **options)
+            result = build(args.core, args.flow, args.build, expected_preview=args.expected_preview, reserve_bytes=args.reserve_bytes, **options)
         else:
             result = preview(args.core, args.flow, **options)
     print(json.dumps(result, indent=2))

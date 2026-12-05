@@ -23,6 +23,7 @@ import migration_package as migrations
 import originating_thread as thread
 import route_overrides as routes
 import notice_delivery
+import job_retirement
 
 
 SCRATCH_CLEANUP_ISSUE = "cleanup-disposable-scratch-live-v2"
@@ -395,6 +396,10 @@ class Flow:
         self.utility_enrollment = None
         self.batch_uses_disposable = False
         self.db, self.core, self.receiver, self.definition = db, core, receiver, definition
+        database = db.execute("PRAGMA database_list").fetchone()[2]
+        policy = Path(database).parent / "job-retirement-policy.json" if database else None
+        self.retirement_policy = policy if policy and policy.is_file() else None
+        self._retirement_wake_at = 0
 
     def case_decisions(self, issue):
         return [dict(row) for row in self.db.execute(
@@ -932,6 +937,11 @@ class Flow:
                         outcome = {"error":"issue outside caller job"}
                 elif work["tool"] == "monitor.health.v1":
                     outcome = {"site_id":"ascin-flow"}
+                elif work["tool"] == job_retirement.TOOL:
+                    try:
+                        outcome = job_retirement.enqueue(work, self.retirement_policy)
+                    except ValueError as error:
+                        outcome = {"error": str(error)}
                 else:
                     outcome = {"error":"operation outside enrolled Flow contract"}
                 self.db.execute("INSERT INTO replies VALUES(?,?,?)",(work["id"],work["attempt"],encode(outcome)))
@@ -2930,6 +2940,12 @@ def main():
                 flow.receive()
                 flow.tick()
                 flow.publish_compact_status()
+                if time.monotonic() >= flow._retirement_wake_at:
+                    try:
+                        job_retirement.wake(flow.retirement_policy)
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        print(f"Job retirement wake pending: {error}", file=sys.stderr, flush=True)
+                    flow._retirement_wake_at = time.monotonic() + 30
             except (URLError, TimeoutError, ConnectionError) as e:
                 if args.once: raise
                 print(f"Core communication: {e}",file=sys.stderr,flush=True)

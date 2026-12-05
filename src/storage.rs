@@ -335,6 +335,7 @@ pub(crate) fn reclaim(
             "SELECT content FROM case_record_revisions",
         ),
         ("logical_cases", "SELECT initial_request FROM logical_cases"),
+        ("instances", "SELECT fields FROM instances"),
         (
             "production_batches",
             "SELECT members FROM production_batches UNION ALL SELECT proof FROM production_batches",
@@ -404,20 +405,9 @@ pub(crate) fn reclaim(
         {
             continue;
         }
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if result.logical_bytes.saturating_add(metadata.len()) > settings.reclaim_max_bytes {
-            continue;
-        }
-        // Verification prevents a filename or malformed cache from authorizing deletion.
-        if !abandoned_stage && verify_regular(&entry.path(), digest).is_err() {
-            continue;
-        }
-        fs::remove_file(entry.path())?;
-        result.files += 1;
-        result.logical_bytes += metadata.len();
-    }
-    if result.files > 0 {
-        File::open(&dir)?.sync_all()?;
+        // An unreferenced filename cannot prove that canceled job data was
+        // backed up. Flow must ask this data owner to export/verify it first.
+        result.hold = Some("Flow must run owner backup/cleanup for explicitly canceled job data".into());
     }
     result.returned_bytes = fs2::available_space(state)?.saturating_sub(before);
     if let Some(after) = after {
@@ -428,10 +418,10 @@ pub(crate) fn reclaim(
             &serde_json::json!({"version":1,"after":after}),
         )?;
     }
-    if result.files > 0 {
-        let receipt = serde_json::json!({"version":1,"policy":"immutable-orphans-v1",
+    if result.hold.is_some() {
+        let receipt = serde_json::json!({"version":1,"policy":"cancel-and-backup-v2",
             "schema":db.query_row("PRAGMA user_version", [], |row| row.get::<_,i64>(0))?,
-            "outcome":"bounded-reclamation","result":result});
+            "outcome":"owner-cleanup-required","result":result});
         record(state, "storage-cleanup.json", &receipt)?;
     }
     Ok(result)
@@ -593,15 +583,32 @@ mod tests {
         db.execute("DELETE FROM calls WHERE id='writer'", [])?;
         assert_eq!(reclaim(&db, &root, &settings, None)?.files, 0);
         settings.reclaim_max_bytes = 6;
-        assert_eq!(reclaim(&db, &root, &settings, None)?.files, 1);
+        assert_eq!(reclaim(&db, &root, &settings, None)?.files, 0);
+        assert!(reclaim(&db, &root, &settings, None)?.hold.unwrap().contains("backup"));
         assert!(root.join("artifacts").join(live).exists());
-        assert!(!root.join("artifacts").join(orphan).exists());
+        assert!(root.join("artifacts").join(orphan).exists());
         assert_eq!(reclaim(&db, &root, &settings, None)?.files, 0);
         settings.free_space_reserve_bytes = u64::MAX - 1;
         assert!(admit(&db, &root, &settings, 1, None)
             .unwrap_err()
             .to_string()
             .contains("storage admission held"));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registered_baseline_bytes_are_runtime_data_not_orphan_history() -> Result<()> {
+        let root = fixture()?;
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(id TEXT,state TEXT,artifact_sha256 TEXT); CREATE TABLE instances(fields TEXT);")?;
+        let digest = format!("{:x}", Sha256::digest(b"baseline"));
+        install(&root.join("artifacts"), &digest, &mut &b"baseline"[..], &digest, false)?;
+        db.execute("INSERT INTO instances VALUES(?1)", [serde_json::json!({"record":{"manifest":{"artifact_sha256":digest}}}).to_string()])?;
+        let result = reclaim(&db, &root, &StorageSettings::default(), None)?;
+        assert_eq!(result.files, 0);
+        assert!(result.hold.is_none());
+        assert!(root.join("artifacts").join(digest).exists());
         fs::remove_dir_all(root)?;
         Ok(())
     }

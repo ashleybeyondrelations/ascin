@@ -1,5 +1,6 @@
 """Bounded fixtures for inactive retirement, authority retention and clean recovery."""
 from contextlib import closing
+import gzip
 import json
 import os
 from pathlib import Path
@@ -8,11 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT/"src"))
 import runtime_data as data
 import runtime_recovery as recovery
+import retirement_archive as archive
 
 
 def fixture(root):
@@ -84,7 +87,13 @@ class RetirementTests(unittest.TestCase):
         receipt = data.build(self.core, self.flow, dest, mode=mode, expected_preview=preview["preview_sha256"], **options)
         return dest, receipt
 
+    def cancel(self, job="active"):
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("INSERT OR IGNORE INTO cancelled_jobs VALUES(?,'participant:owner')", (job,))
+            db.commit()
+
     def test_status_retires_four_copies_preserves_pins_and_retry_digest(self):
+        self.cancel()
         before = data.file_digest(self.core), data.file_digest(self.flow)
         dest, receipt = self.build()
         self.assertEqual(receipt["preview"]["retire_status_observations"], 2)
@@ -103,8 +112,23 @@ class RetirementTests(unittest.TestCase):
             self.assertTrue(json.loads(db.execute("SELECT outcome FROM replies WHERE id='status-1'").fetchone()[0])["retired"])
         self.assertEqual(data.validate(dest)["integrity"], "ok")
         self.assertLess(sum(v["bytes"] for v in receipt["candidates"].values()), self.core.stat().st_size+self.flow.stat().st_size)
+        self.assertTrue(archive.verify_bundle(receipt["backup"])["verified"])
+        originals = {}
+        for label, descriptor in receipt["backup"]["datasets"].items():
+            with gzip.open(descriptor["archive_path"], "rt") as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    if row["record"] == "row" and row["table"] in ("calls", "packets", "receiver_attempts", "replies"):
+                        values = dict(zip(row["columns"], map(archive.from_sql_value, row["values"])))
+                        key = values.get("id") if row["table"] in ("calls", "replies") else values.get("invocation") if row["table"] == "receiver_attempts" else values.get("cause")
+                        if key == "status-1":
+                            originals[(label, row["table"])] = values
+        self.assertEqual(len(originals), 4)
+        self.assertGreater(len(originals[("core", "calls")]["result"]), 100000)
+        self.assertEqual(originals[("core", "calls")]["result"], originals[("flow", "replies")]["outcome"])
 
     def test_runtime_keeps_binding_provenance_without_case_graph(self):
+        self.cancel()
         dest, receipt = self.build("runtime")
         with closing(sqlite3.connect(dest/"coordination.sqlite")) as db:
             self.assertEqual({r[0] for r in db.execute("SELECT id FROM calls")}, {"selected-revision", "source-candidate"})
@@ -130,6 +154,7 @@ class RetirementTests(unittest.TestCase):
         data.validate(dest)
 
     def test_float_replay_digest_uses_original_core_wire_bytes(self):
+        self.cancel()
         core_wire, flow_wire = '{"value":0.00001}', '{"value":1e-05}'
         with closing(sqlite3.connect(self.core)) as db:
             db.execute("UPDATE receiver_attempts SET outcome=? WHERE invocation='status-1'", (core_wire,))
@@ -164,13 +189,13 @@ class RetirementTests(unittest.TestCase):
             db.commit()
         with self.assertRaisesRegex(ValueError, "changed"):
             data.build(self.core, self.flow, self.root/"stale", expected_preview=first["preview_sha256"])
-        preview = data.preview(self.core, self.flow, mode="runtime")
-        self.assertTrue(preview["holds"])
+        self.cancel()
         with self.assertRaisesRegex(ValueError, "holds"):
-            data.build(self.core, self.flow, self.root/"held", mode="runtime", expected_preview=preview["preview_sha256"])
+            data.preview(self.core, self.flow, mode="runtime", retire_jobs=["active"])
         self.assertFalse((self.root/"held").exists())
 
     def test_unknown_schema_and_pending_delivery_require_classification(self):
+        self.cancel()
         with closing(sqlite3.connect(self.core)) as db:
             db.execute("INSERT INTO deliveries VALUES(2,NULL)")
             db.commit()
@@ -181,6 +206,7 @@ class RetirementTests(unittest.TestCase):
             data.preview(self.core, self.flow)
 
     def test_signed_private_recovery_rejects_projection_or_tampered_authority(self):
+        self.cancel()
         source = self.root/"source"
         subprocess.run(["git", "init", "-q", str(source)], check=True)
         subprocess.run(["git", "-C", str(source), "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "Source", "--allow-empty"], check=True)
@@ -204,6 +230,149 @@ class RetirementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             recovery.restore(kit, self.root/"forged", trusted_public_key=public, source=source)
         self.assertFalse((self.root/"forged").exists())
+
+    def test_every_mode_preserves_noncancelled_jobs_and_status_payloads(self):
+        original = {}
+        for label, path in (("core", self.core), ("flow", self.flow)):
+            with closing(sqlite3.connect(path)) as db:
+                original[label] = {table: list(db.execute("SELECT * FROM " + table)) for table in
+                    (("calls", "receiver_attempts", "packets") if label == "core" else ("issues", "steps", "replies", "originating_threads"))}
+        for mode in ("status", "lifecycle", "runtime"):
+            with self.subTest(mode=mode):
+                preview = data.preview(self.core, self.flow, mode=mode)
+                self.assertEqual(preview["retire_status_observations"], 0)
+                self.assertIn("active", preview["retained_noncancelled_jobs"])
+                dest = self.root/("noncancelled-"+mode)
+                data.build(self.core, self.flow, dest, mode=mode, expected_preview=preview["preview_sha256"])
+                for label, name in (("core", "coordination.sqlite"), ("flow", "flow.sqlite")):
+                    with closing(sqlite3.connect(dest/name)) as db:
+                        for table, rows in original[label].items():
+                            for row in rows:
+                                # Only records owned by the separately canceled
+                                # old job may disappear in lifecycle/runtime mode.
+                                if table == "calls" and row[2] != "active":
+                                    continue
+                                if table in ("issues", "steps") and row[0] == "old-case":
+                                    continue
+                                self.assertIn(row, list(db.execute("SELECT * FROM " + table)))
+                data.validate(dest)
+        with self.assertRaisesRegex(ValueError, "explicit cancellation"):
+            data.preview(self.core, self.flow, mode="runtime", retire_jobs=["active"])
+
+    def test_backup_failure_never_creates_candidate_or_modifies_source(self):
+        self.cancel()
+        preview = data.preview(self.core, self.flow)
+        original = data.file_digest(self.core), data.file_digest(self.flow)
+        with mock.patch.object(archive, "verify_dataset_archive", side_effect=ValueError("fixture backup verification failure")):
+            with self.assertRaisesRegex(ValueError, "backup verification"):
+                data.build(self.core, self.flow, self.root/"failed-candidate", expected_preview=preview["preview_sha256"])
+        self.assertFalse((self.root/"failed-candidate").exists())
+        self.assertEqual(original, (data.file_digest(self.core), data.file_digest(self.flow)))
+        self.assertTrue(list((self.root/"job-backups").glob("*/core.jsonl.gz")))
+
+    def test_configured_disk_floor_is_additional_to_candidate_budget(self):
+        self.cancel()
+        preview = data.preview(self.core, self.flow)
+        original = data.file_digest(self.core), data.file_digest(self.flow)
+        floor = 2*1024**3
+        usage = type("Usage", (), {"free": preview["temporary_peak_additional_bytes"]+floor-1})()
+        with mock.patch.object(data.shutil, "disk_usage", return_value=usage):
+            with self.assertRaisesRegex(ValueError, "configured reserve"):
+                data.build(self.core, self.flow, self.root/"budget-held", expected_preview=preview["preview_sha256"], reserve_bytes=floor)
+        self.assertFalse((self.root/"budget-held").exists())
+        self.assertEqual(original, (data.file_digest(self.core), data.file_digest(self.flow)))
+
+    def test_verified_backup_is_required_again_before_cutover(self):
+        self.cancel()
+        dest, receipt = self.build()
+        path = Path(receipt["backup"]["datasets"]["core"]["archive_path"])
+        path.write_bytes(path.read_bytes()[:-8])
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            data.validate(dest)
+        self.assertTrue(path.exists())
+
+    def test_archive_round_trip_preserves_sql_types_and_full_removed_rows(self):
+        with closing(sqlite3.connect(self.core)) as db:
+            db.execute("ALTER TABLE calls ADD COLUMN binary_note BLOB")
+            db.execute("ALTER TABLE calls ADD COLUMN real_note REAL")
+            db.execute("UPDATE calls SET binary_note=?,real_note=? WHERE id='unneeded-old'", (b'\x00\xfffixture', 0.00001))
+            db.commit()
+        dest, receipt = self.build("lifecycle")
+        descriptor = receipt["backup"]["datasets"]["core"]
+        found = None
+        with gzip.open(descriptor["archive_path"], "rt") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row.get("record") == "row" and row["table"] == "calls":
+                    values = dict(zip(row["columns"], map(archive.from_sql_value, row["values"])))
+                    if values["id"] == "unneeded-old":
+                        found = values
+        self.assertEqual(found["binary_note"], b'\x00\xfffixture')
+        self.assertEqual(found["real_note"], 0.00001)
+        self.assertEqual(found["result"], '{}')
+        self.assertEqual(Path(descriptor["archive_path"]).stat().st_mode & 0o077, 0)
+        data.validate(dest)
+
+    def test_reusable_worker_and_publication_ledgers_survive_cancelled_history(self):
+        with closing(sqlite3.connect(self.core)) as db:
+            db.executescript("""
+                CREATE TABLE worker_pools(receiver TEXT,tool TEXT REFERENCES tools(id),PRIMARY KEY(receiver,tool));
+                CREATE TABLE workers(id TEXT PRIMARY KEY,receiver TEXT,tool TEXT,token_sha256 TEXT,slots INTEGER,
+                    FOREIGN KEY(receiver,tool) REFERENCES worker_pools(receiver,tool));
+                CREATE TABLE worker_ready(worker TEXT REFERENCES workers(id),revision TEXT REFERENCES tool_revisions(id));
+                CREATE TABLE worker_claims(worker TEXT REFERENCES workers(id),invocation TEXT REFERENCES calls(id),ended INTEGER);
+                CREATE TABLE tool_revision_validations(invocation TEXT PRIMARY KEY REFERENCES calls(id),revision TEXT REFERENCES tool_revisions(id));
+                CREATE TABLE compositions(id TEXT PRIMARY KEY REFERENCES calls(id));
+                CREATE TABLE composition_members(composition TEXT REFERENCES compositions(id),revision TEXT REFERENCES tool_revisions(id));
+                CREATE TABLE composition_bindings(receiver TEXT,composition TEXT REFERENCES compositions(id),activation TEXT REFERENCES calls(id));
+                CREATE TABLE composition_validations(invocation TEXT PRIMARY KEY REFERENCES calls(id),composition TEXT REFERENCES compositions(id));
+                INSERT INTO worker_pools VALUES('reusable','probe.echo.v1');
+                INSERT INTO workers VALUES('original-worker','reusable','probe.echo.v1','original-credential-sha',2);
+                INSERT INTO worker_ready VALUES('original-worker','selected-revision');
+                INSERT INTO worker_claims VALUES('original-worker','unneeded-old',1);
+                INSERT INTO calls VALUES('revision-check','probe.echo.v1','old','participant:owner','succeeded','{}','{"validated":true}');
+                INSERT INTO tool_revision_validations VALUES('revision-check','selected-revision');
+                INSERT INTO calls VALUES('selected-composition','probe.echo.v1','old','participant:owner','succeeded','{}','{}');
+                INSERT INTO compositions VALUES('selected-composition');
+                INSERT INTO composition_members VALUES('selected-composition','selected-revision');
+                INSERT INTO composition_bindings VALUES('reusable','selected-composition','selected-composition');
+                INSERT INTO calls VALUES('composition-check','probe.echo.v1','old','participant:owner','succeeded','{}','{"validated":true}');
+                INSERT INTO composition_validations VALUES('composition-check','selected-composition');
+            """)
+        dest, _ = self.build("runtime")
+        with closing(sqlite3.connect(dest/"coordination.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT token_sha256,slots FROM workers").fetchone(), ('original-credential-sha',2))
+            self.assertEqual(list(db.execute("SELECT * FROM worker_ready")), [('original-worker','selected-revision')])
+            self.assertEqual(db.execute("SELECT count(*) FROM worker_claims").fetchone()[0], 0)
+            self.assertEqual(list(db.execute("SELECT * FROM composition_members")), [('selected-composition','selected-revision')])
+            self.assertEqual(list(db.execute("SELECT * FROM tool_revision_validations")), [('revision-check','selected-revision')])
+            self.assertEqual(list(db.execute("SELECT * FROM composition_validations")), [('composition-check','selected-composition')])
+        data.validate(dest)
+
+    def test_cancel_withdraws_old_uncertain_question_after_exact_backup(self):
+        original = data.encode({"question": "old owner question "*4000, "delivery": "queued-resume-unconfirmed"})
+        with closing(sqlite3.connect(self.flow)) as db:
+            db.execute("ALTER TABLE originating_thread_outbox ADD COLUMN body TEXT")
+            db.execute("CREATE TABLE owner_delivery_status(packet TEXT PRIMARY KEY,state TEXT,detail TEXT,invocation TEXT,generation INTEGER,next_poll REAL)")
+            db.execute("INSERT INTO originating_thread_outbox VALUES('old-notice','old-case','flow-originating-thread',1,?)", (original,))
+            db.execute("INSERT INTO owner_delivery_status VALUES('old-notice','uncertain',?,'old-notice-attempt',0,0)", (original,))
+            db.commit()
+        dest, receipt = self.build("lifecycle")
+        with closing(sqlite3.connect(dest/"flow.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM originating_thread_outbox").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM owner_delivery_status").fetchone()[0], 0)
+            packet, issue, job, state, backup = db.execute("SELECT packet,issue,job,state,backup FROM flow_retired_notices").fetchone()
+            self.assertEqual((packet,issue,job,state), ('old-notice','old-case','old','expired-on-job-cancel'))
+            self.assertEqual(json.loads(backup), receipt["backup"]["datasets"]["flow"])
+        archived = []
+        with gzip.open(receipt["backup"]["datasets"]["flow"]["archive_path"], "rt") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row.get("record") == "row" and row["table"] == "owner_delivery_status":
+                    archived.append(dict(zip(row["columns"], map(archive.from_sql_value,row["values"]))))
+        self.assertEqual(archived[0]["state"], 'uncertain')
+        self.assertEqual(archived[0]["detail"], original)
+        data.validate(dest)
 
 
 if __name__ == "__main__":

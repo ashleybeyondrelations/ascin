@@ -15,11 +15,17 @@ from utility_enrollment_integration import utility_fixture, PROJECT, Flow, Enrol
 from ascin_flow import open_store
 
 
+def cycle(scheduler):
+    """Run the same receive/advance/publish cycle as the installed Flow loop."""
+    scheduler.receive()
+    scheduler.tick()
+    scheduler.publish_compact_status()
+
+
 def drive(scheduler, child, settled):
     deadline=time.monotonic()+30
     while time.monotonic()<deadline:
-        scheduler.receive()
-        scheduler.tick()
+        cycle(scheduler)
         row=scheduler.db.execute('SELECT state,detail FROM issues WHERE id=?',(child,)).fetchone()
         if settled(row):
             return dict(row)
@@ -45,7 +51,7 @@ class UtilityFailure(unittest.TestCase):
             deadline=time.monotonic()+5
             while time.monotonic()<deadline:
                 parent=fixture.flow.call('PUT','/production-batch-queue',{})
-                scheduler.receive()
+                cycle(scheduler)
                 if parent['stage']=='rejected':break
                 time.sleep(.02)
             self.assertEqual(parent['stage'],'rejected',parent)
@@ -81,7 +87,7 @@ class UtilityFailure(unittest.TestCase):
                         parent=fixture.flow.call('PUT','/production-batch-queue',{})
                         self.assertEqual(parent['stage'],'queued',parent)
                         self.assertEqual(parent['proof']['utility_requests'][fixture.tool]['case'],fixture.child)
-                        scheduler.receive()
+                        cycle(scheduler)
                     self.assertEqual(self.count(fixture,"tool='tool.activate.v1'"),0)
                     offline.rename(fixture.private)
                     row=drive(scheduler,fixture.child,lambda row:row['state']=='accepted')

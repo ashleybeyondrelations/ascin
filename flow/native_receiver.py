@@ -1703,6 +1703,18 @@ def cycle(db, receiver, targets, after=None):
     work=receiver.call("POST",path)
     if not work or work["id"] == after:
         return None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='retired_deliveries'").fetchone():
+        retired = db.execute("SELECT attempt FROM retired_deliveries WHERE id=?", [work["id"]]).fetchone()
+        if retired:
+            if retired[0] != work["attempt"]:
+                raise ValueError("retired native delivery identity cannot be reused")
+            try:
+                receiver.call("PUT", "/outcomes/" + work["id"], {"attempt": work["attempt"],
+                    "outcome": {"retired": True, "invocation": work["id"], "error": "native delivery expired after explicit job cancellation"}})
+            except HTTPError as error:
+                if error.code != 410:
+                    raise
+            return work["id"]
     if isinstance(targets, NativeTargets):
         targets.delivery_db = db
         db.execute("CREATE TABLE IF NOT EXISTS case_deliveries(id TEXT PRIMARY KEY,issue TEXT NOT NULL)")
@@ -1756,6 +1768,12 @@ def cycle(db, receiver, targets, after=None):
                 targets.batch.observations.retire(work["id"])
     receiver.call("PUT","/outcomes/"+work["id"],{"attempt":attempt,"outcome":json.loads(outcome)})
     return after
+
+
+def job_data_operation(operation, dataset, core, jobs, **options):
+    """Flow calls this owner-local backup/removal provider with fenced writers."""
+    from job_data_adapters import operate
+    return operate("native-receiver", operation, dataset, core, jobs, **options)
 
 
 @contextmanager

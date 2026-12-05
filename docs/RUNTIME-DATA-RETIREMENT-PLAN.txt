@@ -1,162 +1,84 @@
-Ascin runtime recovery and data retirement plan — 2026-12-05
+Ascin cancellation, backup and runtime database policy — December5
 
-Purpose
-Rebuild a clean working Ascin installation from committed source and a small
-private configuration/key kit. Old cases, stage histories, binaries and full
-receipt archives must not be prerequisites for recovery. The owner authorized implementation, obsolete snapshot retirement and rollout on
-December5. Source utilities implement this plan; installed results are recorded
-in the host maintenance receipt and rollout checkpoint.
+Current owner decision
+Database job removal and compaction require explicit job cancellation first.
+The owning utility exports job data into a verified compressed backup outside
+SQLite before it removes any of that data. Accepted or completed work remains
+available until cancellation. Cancellation never represents a passing test.
 
-Measured problem
-Repeated status polling accounts for about24.16GB across calls.result, result
-packets, receiver-attempt outcomes and Flow replies, before counting rollback
-copies. Actual case records, configuration and authorization are small. Fix this
-growth source before resuming indefinite polling or reclaimed space will refill.
+Flow coordinates removal through flow.job-retire.v1 and the host Flow retirement
+utility. Core authenticates the caller's authority over the canceled target.
+A separate control job carries the request; an agent cannot authorize removal by
+putting a claim in handoff text. Flow acknowledges the durable request before
+waking independent maintenance, so stopping its receiver cannot lose the request.
 
-Two operations
-1. Runtime-only reset: retain only operational configuration and deliberately
-   selected reusable capabilities. Retire all disposable case/batch history.
-   Preview must identify unfinished work; reconcile or explicitly cancel it
-   before proceeding. Never forget an unresolved external write to make a reset pass.
-2. Lifecycle cleanup: retire finished/canceled work while retaining exactly the
-   inputs and state still needed by active cases, batches, deployment or recovery.
-   A hold names its consumer, reason and release event; it is not indefinite
-   evidence retention. Both operations share the same classification and validation.
+Dataset ownership
+Core owns jobs, assignments, provisioning/session records, case records and
+invocation evidence. Flow owns its issue/step records, replies and notices.
+Native receivers own delivery and test-observation ledgers. The thread relay owns
+notification delivery records. The callback inbox owns its received notices.
+Each owner supplies preview, export, verification and removal. The coordinator
+never guesses how to delete another utility's private tables. Unknown schemas,
+shared consumers and unresolved substantive effects produce explicit holds.
 
-Runtime keep set
-- Source-backed schema, tool/role definitions, bootstrap/enrollment and acquisition
-  recipes; source, test and helper definitions needed to reproduce the installation.
-- Hub/host identity and minimal settings; credential and signing-key references.
-  Plain secrets remain in the protected host-local recovery kit, never Git/logs.
-- Current permissions, connector/source bindings, selected reusable tool definitions
-  and their necessary validation/authority provenance; standard entries are replayed
-  from source. Export nonstandard entries into self-contained replay descriptions.
-- Explicitly remembered owner policies and revocations, with authenticated origin.
-  A projection file alone must never recreate authority. Ordinary case-specific
-  approvals expire with their case and do not become standing permissions.
-- Current signed release, launcher/Flow selection and required baseline metadata;
-  one bounded rollback option, not every previous dataset or build.
-- In lifecycle mode only, declared active work, pending effects and current consumers.
+Core data that remains between jobs
+- Hub identity and source/workspace bindings, settings references, registered
+  roles/profiles, worker/API registrations and credential hashes.
+- Connected API operations, selected connector revisions, scope/permission grants,
+  revocations, grant managers and reusable source/query/chain definitions.
+- Selected utility versions, tool-set/composition members, independent validation
+  records and the minimal identity/source provenance those operational records need.
+- Current release/baseline metadata and referenced binaries; remembered owner
+  policies with their authenticated origin and revocation records.
+- Minimal cancellation, expired identity and replay guards, current global budget
+  counters and pending reconciliation state needed to prevent duplicate effects.
+Plaintext credentials, signing keys and host settings stay in protected private
+configuration. Retiring a job must never turn its scoped permissions into global
+permissions or make an old identity executable again.
 
-Everything else is a retirement candidate: old status snapshots, completed
-case/stage data, consumed route overrides, obsolete lanes, old replies/packets,
-unused registrations, test inbox results, build outputs, disposable environments,
-duplicate binaries, caches and rehearsal copies. Preserve a small source/result
-summary only; larger diagnostic traces are opt-in, bounded and configurable.
-Do not preserve a whole historical case graph merely to keep one runtime binding.
+Backup and removal sequence
+1. Require explicit cancellation, reconciled effects and released shared consumers.
+   Preserve noncanceled work byte-exactly; do not silently cancel accepted members.
+2. Fence new admission before stopping Core/Flow and every nominated dataset writer.
+   Verify the process locks before opening an inactive replacement.
+3. Each owner exports its exact removed or rewritten rows and required job files
+   into private gzip JSONL backups under .ascin/job-backups by default. Verify typed
+   values, counts, archive/content digests and a source roundtrip before deletion.
+4. Build and validate inactive Core/Flow databases. Verify schema, foreign keys,
+   identities, permissions, selected tools and their validation/member ledgers.
+   The signed maintenance decision binds the preview, candidate and owner backups.
+5. Start Core in read-only validation mode with all workers disabled. A failed
+   check restores both original databases. After the verified commit boundary,
+   each owner clears its dataset from the already verified cancellation backup
+   while its writer remains stopped. Retired receipt/notice guards prevent replay.
+6. Release full database copies after verification. Resume normal services and
+   record actual returned filesystem bytes plus the external backup locations.
+   Resume unfinished owner cleanup after restart. No complete job archive is
+   automatically deleted by routine cache or low-space cleanup.
 
-Utility process
-1. Preview by default: classify every table/resource for the current source/schema;
-   report keep/remove counts and bytes, runtime roots, active holds, source recovery
-   references, pending effects and expected temporary disk peak. Unknown classes
-   require a classification, not silent deletion or permanent retain-everything.
-2. Verify source recovery: completed intended changes must be recoverable from the
-   approved durable Git/SourceSet path; after integration verify remote Git contains
-   them. Keep only the small source input package until pending batch work consumes it.
-   Explicit cancellation may discard unwanted case-owned changes; protect unrelated
-   work and any source the owner asked to carry forward.
-3. Reconcile effects and fence retired workers before removing their data. Reject
-   new admission to work being retired. Preserve active retries' exact response
-   semantics. Retired observations have explicit expired/tombstone behavior, not
-   fake successful empty results. Repeated cleanup/restart is idempotent.
-4. Build a compact inactive database from the declared runtime configuration and
-   permitted work set. Keep the live database untouched until validation succeeds;
-   avoid another full-size evidence backup. Coordinate Core, Flow, receiver/relay
-   replay state and external files; pruning only one of the four copies is insufficient.
-5. Validate schema, integrity and foreign keys; authenticated owner/role permissions,
-   selected tools, baseline lookup, new-case admission, callback enrollment, restart
-   and duplicate-delivery behavior. Verify active cases remain usable in lifecycle
-   mode and old retired cases cannot replay. Test the clean source bootstrap too.
-6. Use the supported maintenance/cutover path, with an explicit approval bound to
-   the preview and source/schema. Recheck holds before switching. Preserve a bounded
-   rollback until the compact installation passes, then release obsolete data.
-   Each cutover is bound to a signed preview and candidate; automatic maintenance
-   is controlled by the central storage settings and waits for an idle boundary.
-7. Confirm actual filesystem bytes returned. SQLite row deletion alone does not
-   shrink the file. Keep one small cleanup receipt with source, policy version,
-   counts, bytes, outcome and unresolved holds; do not archive all removed history.
+Cancellation semantics
+Unfinished substantive effects remain held until reconciled. Cancellation withdraws
+future owner questions. An old unconfirmed notice is archived with its original
+state and recorded as expired-on-job-cancel, never delivered. Already admitted
+external sends retain their real disposition and replay guard.
 
-Lifecycle checkpoints
-Individual Test Acceptance passed:
-  Release settled pre-batch workers, individual test environment, scratch, build
-  caches and redundant individual binaries. Keep the small reviewed source/test
-  input package, exact acceptance disposition and references that Batcher or the
-  pending combined run actually requires. Do not delete batch-required inputs.
-  A later Batcher worker is released after its own handoff settles.
+File and cache policy
+Job logs and artifact bytes require their owner's cancellation and verified
+exact-byte file backup before removal. Released reproducible build/test caches
+can be reclaimed independently within central budgets. Backup roots are protected
+from all automatic cleanup. A cache-only pass never compacts an uncanceled job.
+Rootless Podman stays the normal test environment and builds stay native.
 
-Individual case canceled:
-  Reconcile admitted effects, fence/settle its workers and release its resources.
-  Retire case data/replies/notices and temporary registrations when no live consumer
-  remains. Remove it through the existing batch revision/cancellation contract if
-  placed; never silently alter a frozen batch. Preserve only explicitly carried
-  source or a concrete remaining consumer hold.
+Implementation entry points
+- flow/job_retirement.py owns orchestration and the private durable request queue.
+- src/runtime_data.py and Core/Flow adapters build inactive candidates and archives.
+- src/retirement_archive.py verifies exact typed compressed backups.
+- src/runtime_maintenance.py supplies writer/admission fences and signed cutover.
+- src/job_data_adapters.py is called by native/relay/inbox owning utilities.
+- src/file_retirement.py owns exact file coverage; storage_cleanup applies budgets.
+- host/install_data_maintenance.py enrolls the Flow utility's periodic service.
 
-Batch Test Acceptance passed:
-  Release batch test workers, environment and scratch. Keep the one exact chosen
-  deployment artifact and the small publication/install/recovery inputs while those
-  steps remain outstanding. Passing this checkpoint is not completed deployment.
-
-Batch fully delivered/accepted and intended source pushed:
-  Walk every member, not just the parent batch. Release batch/member holds and
-  retire their remaining case/stage/reply/test-inbox data, temporary registrations,
-  unused environments and binaries. Protect only another live declared consumer
-  and the current/bounded rollback release. Expired evidence is not a failed test;
-  cleanup also must not turn an unproven/owner-assumed check into a pass.
-
-Batch canceled:
-  Reconcile partial effects and fence batch-owned work. Walk every member and
-  release this batch's holds. Retire each member not explicitly kept for another
-  batch or rework; show any remaining hold and next owner. A shared utility/source
-  job is not canceled merely to clear one child while another consumer still needs it.
-
-Failed/superseded attempts and restart:
-  Release replaced build/test copies as soon as their current consumer is settled.
-  Keep necessary pending reconciliation and source, not all failed binaries.
-  Restart/periodic reconciliation picks up missed lifecycle events. Default bulk
-  history retention for settled work is zero after holds release; optional tracing
-  has explicit time/byte limits in central settings.
-
-Storage rules
-Use verified immutable content-addressed artifacts, with safe same-filesystem hard
-links where appropriate and copy fallback across filesystems/trust boundaries.
-Do not link writable databases, workspaces or VM overlays. Releasing one reference
-must neither retain an unreferenced cache forever nor break another live consumer.
-Central settings own cleanup enablement, diagnostic retention, byte limits, rollback
-window and free-space reserve. Low space runs cleanup before admitting new costly
-work; a remaining shortage produces an actionable hold rather than filling the disk.
-
-Small implementation sequence
-R01: runtime keep manifest and clean source/bootstrap recovery.
-R02: compact versioned status, bounded/event-driven waiting and outcome storage.
-R03: inactive runtime/lifecycle trimming builder with explicit retirement semantics.
-R04: compacted-database validation and controlled maintenance cutover.
-R05: automatic per-case and per-batch lifecycle cleanup, including each member.
-R06: immutable artifact sharing, orphan cleanup and storage admission/settings.
-Land compatible providers before switching callers or removing their old data.
-Suggested groups: R01+R02; R03 then dependent R04; R05+R06 after those are deployed.
-
-Scope of this plan
-The current phase does not require off-drive archives of every job as a condition
-of cleanup. Broader archival/long-term trace policy remains separate optional
-Phase5 work. Source, private operational identity and a reproducible working system
-are the recovery targets. No Flow cases are submitted by this document.
-
-Implemented entry points
-- src/runtime_data.py previews/builds/validates inactive status, lifecycle or
-  runtime candidates, classifying every table and preserving active consumers.
-- src/runtime_recovery.py exports/restores a signed minimal private runtime kit.
-- src/runtime_maintenance.py coordinates a signed Core/Flow replacement under
-  the launcher maintenance lock with all nominated writers fenced. Validation
-  Core rejects writes and starts no workers. An interrupted pre-validation
-  replacement restores both original files; after verification the new data wins.
-- host/install_data_maintenance.py installs the nominated host timer. It checks
-  every five minutes and applies central enablement and cleanup budgets.
-- src/data_lifecycle.py identifies checkpoint eligibility and concrete holds;
-  src/storage_cleanup.py rechecks exact resource ownership before bounded cleanup.
-- Routine status uses GET /flow-status/{issue}; explicit legacy full status
-  stays callable. Expired receipts and jobs have small replay-blocking identities.
-
-Automatic compaction waits while work is unsettled. Large released directories
-are reclaimed in bounded chunks. A single file larger than the configured byte
-cap is reported as held until its cap is raised. Diagnostic tracing defaults to
-zero retention. The active release and configured bounded rollback remain roots.
+R01–R06 remain the small implementation slices. This policy supersedes earlier
+zero-history/no-backup retention proposals. Source and the protected operational
+configuration still reproduce a working installation; external job backups retain
+the job-specific data requested by the owner.

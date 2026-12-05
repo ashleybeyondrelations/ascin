@@ -12,6 +12,56 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+pub(crate) fn owner_notice(tool: &str) -> bool {
+    matches!(tool, "flow.owner-scope-notice.v1" | "flow.owner-scope-inbox.v1" | "flow.owner-acceptance-inbox.v1")
+}
+
+fn owner_notice_origin(db: &Connection, tool: &str, input: &Value) -> rusqlite::Result<Option<String>> {
+    if !owner_notice(tool) { return Ok(None); }
+    let Some(binding) = input["enrollment"].as_object() else { return Ok(None); };
+    if !["app_user","host","issue","job","owner","signature","thread"].iter().all(|key|
+        binding.get(*key).and_then(Value::as_str).is_some_and(|value| !value.is_empty())) {
+        return Ok(None);
+    }
+    let (Some(issue), Some(job)) = (input["issue"].as_str(), binding["job"].as_str()) else { return Ok(None); };
+    if binding["issue"] != issue { return Ok(None); }
+    let original: Option<String> = db.query_row(
+        "SELECT job FROM calls WHERE id=? AND tool='flow.start.v1'", [issue], |row| row.get(0)).optional()?;
+    match original {
+        Some(original) if original == job => Ok(Some(original)),
+        Some(_) => Ok(None),
+        None => {
+            // A delayed service-scope callback can outlive the case row. Its
+            // signed binding still points to a permanently retired origin.
+            let retired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM retired_job_identities WHERE id=?)",
+                [job], |row| row.get(0))?;
+            Ok(retired.then(|| job.to_owned()))
+        }
+    }
+}
+
+pub(crate) fn owner_notice_cancelled(db: &Connection, tool: &str, input: &Value) -> rusqlite::Result<bool> {
+    let Some(job) = owner_notice_origin(db, tool, input)? else { return Ok(false); };
+    db.query_row("SELECT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?1
+        UNION ALL SELECT 1 FROM retired_job_identities WHERE id=?1)", [job], |row| row.get(0))
+}
+
+fn withdraw_owner_notices(db: &Connection, job: &str) -> store::Result<()> {
+    let mut query = db.prepare("SELECT id,tool,input FROM calls WHERE state IN ('queued','remote-queued')
+        AND tool IN ('flow.owner-scope-notice.v1','flow.owner-scope-inbox.v1','flow.owner-acceptance-inbox.v1')")?;
+    let notices = query.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, tool, raw) in notices {
+        let input: Value = serde_json::from_str(&raw)?;
+        if owner_notice_origin(db, &tool, &input)?.as_deref() == Some(job) {
+            db.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation=?", [&id])?;
+            db.execute("UPDATE calls SET state='cancelled',detail='Originating job cancelled before owner notice dispatch'
+                WHERE id=? AND state IN ('queued','remote-queued')", [&id])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn expire(db: &Connection) -> rusqlite::Result<()> {
     db.execute("UPDATE calls SET state='expired',detail='Start deadline elapsed' WHERE state IN ('queued','remote-queued') AND id IN
         (SELECT invocation FROM call_lifetimes WHERE deadline_ms IS NOT NULL AND deadline_ms<=unixepoch('subsec')*1000 AND started_ms IS NULL)",[])?;
@@ -173,6 +223,7 @@ pub async fn cancel_job(
     tx.execute("UPDATE invocation_waits SET state='cancelled' WHERE job=? AND state IN ('held','released')",[&id]).map_err(internal)?;
     tx.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation IN(SELECT id FROM calls WHERE job=?)",[&id]).map_err(internal)?;
     tx.execute("UPDATE calls SET state='cancelled',detail='Job cancelled before dispatch' WHERE job=? AND state IN('queued','remote-queued')",[&id]).map_err(internal)?;
+    withdraw_owner_notices(&tx, &id).map_err(internal)?;
     crate::provision_wake::settled(&tx, &id, None);
     tx.commit().map_err(internal)?;
     Ok(Json(json!({"job":id,"cancelled":true})))

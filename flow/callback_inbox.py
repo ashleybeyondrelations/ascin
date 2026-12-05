@@ -24,6 +24,15 @@ ACCEPTANCE_SUBSCRIPTION = "flow-disposable-acceptance-notices"
 ALLOWANCE_SUBSCRIPTION = "flow-disposable-allowance-notices"
 
 
+class RetiredCallback(ValueError):
+    pass
+
+
+def job_data_operation(operation, dataset, core, jobs, **options):
+    from job_data_adapters import operate
+    return operate("callback-inbox", operation, dataset, core, jobs, **options)
+
+
 class Inbox:
     def __init__(self, db, config):
         self.db = db
@@ -33,6 +42,9 @@ class Inbox:
             reference TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL)""")
 
     def store(self, job, tool, payload):
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='retired_inbox_notices'").fetchone() and self.db.execute(
+                "SELECT 1 FROM retired_inbox_notices WHERE id=?", [payload.get("notice")]).fetchone():
+            raise RetiredCallback("callback notice expired after explicit job cancellation")
         if (job, tool) == (SCOPE_JOB, SCOPE_TOOL):
             if "allowance" in payload:
                 kind, ref = "allowance", thread.allowance_notice(payload)["id"]
@@ -71,7 +83,12 @@ class Inbox:
         if not work:
             return
         try:
-            result = self.store(work["job"], work["tool"], work["input"])
+            if work.get("retirement_origin_cancelled") is True:
+                result = {"retired": True, "withdrawn": True, "error": "callback withdrawn after explicit originating job cancellation"}
+            else:
+                result = self.store(work["job"], work["tool"], work["input"])
+        except RetiredCallback as error:
+            result = {"retired": True, "error": str(error)}
         except (KeyError, TypeError, ValueError) as error:
             result = {"error":str(error)}
         receiver.call("PUT", "/outcomes/"+work["id"], {"attempt":work["attempt"], "outcome":result})

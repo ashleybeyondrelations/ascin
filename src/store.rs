@@ -328,6 +328,11 @@ pub fn admit_as(
     {
         return Ok(Admission::Draining);
     }
+    if prior.is_none() && tool == crate::job_retirement::TOOL
+        && !crate::job_retirement::permitted(db, actor, job, input)?
+    {
+        return Ok(Admission::Forbidden);
+    }
     let outcome = admit_linked(db, id, tool, job, input, None)?;
     if let Admission::Accepted(mut receipt) = outcome {
         if prior.is_none() {

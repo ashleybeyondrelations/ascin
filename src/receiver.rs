@@ -162,6 +162,9 @@ pub async fn claim(
     };
     let input: Value = serde_json::from_str(&input).map_err(internal)?;
     let mut payload = json!({"id":id,"job":job,"tool":tool,"input":input});
+    if crate::lifetime::owner_notice(&tool) {
+        payload["retirement_origin_cancelled"] = json!(crate::lifetime::owner_notice_cancelled(&tx,&tool,&input).map_err(internal)?);
+    }
     if receiver == "flow" && tool == "flow.start.v1" && input.get("originating_thread").is_some() {
         let (caller, owner): (Option<String>, Option<String>) = tx
             .query_row(
@@ -181,6 +184,9 @@ pub async fn claim(
         payload["batch_status"] = crate::batch_jobs::flow_status(
             &tx, input["issue"].as_str(), caller.as_deref(),
         )?;
+    }
+    if receiver == "flow" && tool == crate::job_retirement::TOOL {
+        payload["retirement_request"] = crate::job_retirement::claim(&tx, &id)?;
     }
     if let Some(binding) = crate::connectors::binding(&tx, &id).map_err(internal)? {
         payload["binding"] = binding;

@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 
 from host_journal import durable_json, maintenance_lock, read_json
 import runtime_data as data
+from storage_cleanup import policy as storage_policy
 
 
 def service(action, name):
@@ -60,7 +61,7 @@ def fence_admission(core):
             db.rollback()
 
 
-def release_resources(core, flow, state, settings, preview=False):
+def release_resources(core, flow, state, settings, preview=False, backups=(), backup_roots=()):
     """Release exact owned paths and orphans under a fresh consumer barrier."""
     from data_lifecycle import analyze
     from storage_cleanup import cleanup, discover_resources, bounded_rollback, discover_host_datasets
@@ -96,7 +97,7 @@ def release_resources(core, flow, state, settings, preview=False):
                 for row in analysis["jobs"]:
                     row["holds"] = [hold for hold in row["holds"] if hold["reason"] in (
                         "invocation is unsettled", "provider turn needs reconciliation", "continuation is pending")]
-                found = discover_resources(db, state, analysis, protected=protected)
+                found = discover_resources(db, state, analysis, protected=protected, backups=backups)
                 found["candidates"].extend(obsolete["candidates"])
                 found["roots"].extend(obsolete["roots"])
                 found["holds"] = obsolete["holds"]
@@ -117,7 +118,8 @@ def release_resources(core, flow, state, settings, preview=False):
                 held.add(candidate["dataset_root"])
             return True
         result = cleanup(discovered["candidates"], discovered["protected"], settings,
-                         roots=discovered["roots"], preview=preview, fenced=not preview, recheck=recheck)
+                   roots=discovered["roots"], preview=preview, fenced=not preview, recheck=recheck,
+                   backups=backups, backup_roots=backup_roots)
         result["holds"].extend(discovered.get("holds", []))
         return result
 
@@ -179,7 +181,7 @@ def lock_sources(core, flow):
         raise
 
 
-def recover(host, control=service):
+def recover(host, control=service, owners=None):
     path = host / "data-maintenance.json"
     if not path.exists():
         return
@@ -197,6 +199,9 @@ def recover(host, control=service):
             restore(intent)
             intent["phase"] = "restored"
         else:
+            if intent.get("owner_plan"):
+                data.require(owners is not None, "Flow dataset owners are required to finish committed retirement")
+                intent["owner_cleanup"] = owners.apply(intent["owner_plan"])
             for entry in intent["files"]:
                 Path(entry["backup"]).unlink(missing_ok=True)
             intent["phase"] = "complete"
@@ -206,27 +211,41 @@ def recover(host, control=service):
 
 
 def maintain(host, source, writers=(), mode="lifecycle", automatic=False, control=service,
-             check_health=health):
+             check_health=health, backup_root=None, owners=None):
     host, source = Path(host).resolve(), Path(source).resolve()
     config = read_json(host / "host.json")
     units = list(dict.fromkeys([*writers, config["unit"]]))
     data.require(all(unit.endswith(".service") and not unit.startswith("-") for unit in units), "invalid writer unit")
     with maintenance_lock(host / "maintenance.lock"):
-        recover(host, control)
+        recover(host, control, owners)
         journal = read_json(host / "journal.json")
         data.require(journal["pending"] is None, "finish the pending host transaction first")
         selected = journal["selected"]
+        if selected.get("release_evidence_sha256"):
+            evidence = read_json(host / "releases" / (selected["release_evidence_sha256"] + ".json"))
+            reference = data.source_reference(source)
+            data.require(evidence["manifest_sha256"] == selected["manifest_sha256"] and
+                         evidence["manifest"]["source"]["commit"] == reference["revision"] and not reference["dirty"],
+                         "retirement runtime must match the selected clean source release")
         core = host / "datasets" / selected["dataset_id"] / "coordination.sqlite"
         flow = host / "flow" / "flow.sqlite"
         flow = flow if flow.exists() else None
         settings_path = host / "runtime-settings.json"
         settings = read_json(settings_path).get("storage", {}) if settings_path.exists() else {}
+        archive_root = data.backup_root_for(core, source, backup_root)
+        backup_roots = [archive_root]
+        owner_pending = owners is not None and owners.pending()
         if automatic and (not settings.get("cleanup_enabled", True) or not idle(core)):
             return {"state": "held", "reason": "cleanup disabled or work is unsettled"}
         if automatic:
-            anticipated = data.preview(core, flow, mode=mode, source=source)
-            resource_preview = release_resources(core, flow, core.parent, settings, preview=True)
-            if not anticipated["work_changes"] and resource_preview.get("files", 0) == 0:
+            # Only a cheap admission hint belongs before the writer fence.
+            # Core can update housekeeping while idle; a complete stamped
+            # preview here would repeatedly fail on that normal activity.
+            with data.readonly(core) as db:
+                retired = {r[0] for r in db.execute("SELECT id FROM retired_job_identities")} if "retired_job_identities" in data.tables(db) else set()
+                unretired = {r[0] for r in db.execute("SELECT job FROM cancelled_jobs")} - retired - data.operational_jobs(db)
+            resource_preview = release_resources(core, flow, core.parent, settings, preview=True, backup_roots=backup_roots)
+            if not owner_pending and not unretired and resource_preview.get("files", 0) == 0:
                 holds = resource_preview.get("holds", [])
                 return {"state": "held" if holds else "idle", "holds": holds[:16],
                         "reason": "resource ownership or cleanup budget hold" if holds else
@@ -254,24 +273,30 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
                 if path:
                     with sqlite3.connect(path) as db:
                         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            resources = release_resources(core, flow, core.parent, settings)
+            resumed = owners.resume() if owner_pending else []
+            resources = release_resources(core, flow, core.parent, settings, backup_roots=backup_roots)
             if candidate.exists():
                 shutil.rmtree(candidate)
-            preview = data.preview(core, flow, mode=mode, source=source)
+            preview = data.preview(core, flow, mode=mode, source=source, backup_root=archive_root)
             data.require(not preview["holds"], "retirement is held by active consumers")
-            if automatic and not preview["work_changes"]:
-                intent.update(phase="complete", resource_cleanup=resources)
+            if not preview["retire_jobs"] or not preview["work_changes"]:
+                intent.update(phase="complete", resource_cleanup=resources, resumed_owners=resumed)
                 durable_json(intent_path, intent)
                 core_locks.close()
                 flow_locks.close()
                 for unit in reversed(running):
                     control("start", unit)
-                return {"state": "complete", "resource_cleanup": resources, "database_changes": False}
-            built = data.build(core, flow, candidate, expected_preview=preview["preview_sha256"], mode=mode, source=source)
+                return {"state": "complete", "resource_cleanup": resources, "resumed_owners": resumed,
+                        "database_changes": False, "reason": "no canceled job data to remove"}
+            owner_plan = owners.prepare(core, flow, preview["retire_jobs"], preview["preview_sha256"], settings) if owners else None
+            built = data.build(core, flow, candidate, expected_preview=preview["preview_sha256"],
+                               mode=mode, source=source, backup_root=archive_root,
+                               reserve_bytes=storage_policy(settings)["free_space_reserve_bytes"])
             data.validate(candidate)
             approval = {"version": 1, "action": "retire-runtime-data", "host_id": config["host_id"],
                         "hub_id": config["hub_id"], "selected": selected,
-                        "preview_sha256": preview["preview_sha256"], "candidate_sha256": built["candidate_sha256"]}
+                        "preview_sha256": preview["preview_sha256"], "candidate_sha256": built["candidate_sha256"],
+                        "owner_plan_sha256": data.digest(owner_plan)}
             approval_path = candidate / "approval.json"
             durable_json(approval_path, approval)
             signature = candidate / "approval.sig"
@@ -280,7 +305,7 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", host / "approval.pub",
                             "-in", approval_path, "-sigfile", signature], check=True, capture_output=True)
             data.require(read_json(host / "journal.json") == journal, "host selection changed")
-            fresh = data.preview(core, flow, mode=mode, source=source)
+            fresh = data.preview(core, flow, mode=mode, source=source, backup_root=archive_root)
             data.require(fresh["preview_sha256"] == preview["preview_sha256"], "consumer holds changed")
             for label, original in (("core", core), ("flow", flow)):
                 if original:
@@ -288,7 +313,8 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
                     data.require(not backup.exists(), "unreconciled compact backup")
                     intent["files"].append({"path": str(original), "backup": str(backup),
                         "candidate": str(candidate / built["candidates"][label]["name"])})
-            intent.update(phase="prepared", approval=approval, signature=signature.read_bytes().hex())
+            intent.update(phase="prepared", approval=approval, signature=signature.read_bytes().hex(),
+                          backup=built["backup"], owner_plan=owner_plan)
             durable_json(intent_path, intent)
             for entry in intent["files"]:
                 original = Path(entry["path"])
@@ -299,7 +325,6 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
                 sync_directory(original.parent)
             intent["phase"] = "installed"
             durable_json(intent_path, intent)
-            released_resources = release_resources(core, flow, core.parent, settings)
             core_locks.close()
             control("start", config["unit"])
             check_health(host, selected)
@@ -310,6 +335,9 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             control("stop", config["unit"])
             intent["phase"] = "verified"
             durable_json(intent_path, intent)
+            intent["owner_cleanup"] = owners.apply(owner_plan) if owner_plan else None
+            durable_json(intent_path, intent)
+            released_resources = release_resources(core, flow, core.parent, settings, backup_roots=backup_roots)
             if config["unit"] in running:
                 control("start", config["unit"])
                 check_health(host, selected)
@@ -327,13 +355,14 @@ def maintain(host, source, writers=(), mode="lifecycle", automatic=False, contro
             shutil.rmtree(candidate)
             return {"state": "complete", "removed_file_bytes": released - intent["candidate_bytes"],
                     "available_bytes": shutil.disk_usage(host).free, "preview_sha256": preview["preview_sha256"],
-                    "resource_cleanup": [resources, released_resources]}
+                    "resource_cleanup": [resources, released_resources], "backup": built["backup"],
+                    "owner_cleanup": intent["owner_cleanup"]}
         except BaseException:
             # Recover from partial coordinated replacement before any writer resumes.
             core_locks.close()
             flow_locks.close()
             admission_fence.close()
-            recover(host, control)
+            recover(host, control, owners)
             raise
         finally:
             core_locks.close()

@@ -1,6 +1,6 @@
 # Ascin to-do list
 
-**Current maintenance priority (December 5).** The owner authorized implementing and rolling out [runtime recovery and retirement R01–R06](docs/ARCHITECTURE-ACTION-BRIEFS.md#runtime-recovery-and-retirement-current-maintenance-priority). The source includes bounded status, inactive database trimming, signed recovery and maintenance, lifecycle cleanup and central storage budgets. Follow the host maintenance receipts for measured reclamation and the rollout checkpoint for installed status. Source and a minimal private configuration kit are the recovery target.
+**Current maintenance priority (December 5).** The owner authorized implementing and rolling out [runtime recovery and retirement R01–R06](docs/ARCHITECTURE-ACTION-BRIEFS.md#runtime-recovery-and-retirement-current-maintenance-priority). The current revision adds cancellation-only removal, owner-managed verified external backups and Flow orchestration alongside bounded status and central storage budgets. Follow the host maintenance receipts for measured reclamation and the rollout checkpoint for installed status. Source and a minimal private configuration kit are the recovery target.
 
 
 ## Phase work

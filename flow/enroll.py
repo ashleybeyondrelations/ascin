@@ -237,13 +237,16 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
     serving=next(b["serving"] for b in bindings if b["revision"]==1)
     put("/connectors/flow/1/select",{"expected_serving":serving})
     enrollment_schema = object_schema({key: {"type":"string"} for key in thread.ENROLLMENT_FIELDS})
-    for tool,field in (("flow.start.v1","request"),("flow.status.v1","issue"),("flow.status.compact.v1","issue")):
+    for tool,field in (("flow.start.v1","request"),("flow.status.v1","issue"),("flow.status.compact.v1","issue"),
+                       ("flow.job-retire.v1","job")):
         properties = {field:{"type":"string"}}
         if tool == "flow.start.v1":
             properties["originating_thread"] = enrollment_schema
         if tool == "flow.status.compact.v1":
             properties["revision"] = {"type":"string"}
-        put("/connectors/flow/operations/"+tool,{"description":"Start a maintenance issue" if field=="request" else "Read this job's issue",
+        description = "Back up and retire the caller's cancelled job" if tool == "flow.job-retire.v1" else (
+            "Start a maintenance issue" if field=="request" else "Read this job's issue")
+        put("/connectors/flow/operations/"+tool,{"description":description,
             "input_schema":object_schema(properties, [field]), "output_schema":{"type":"object"}})
     if thread_relay_digest:
         enroll_thread_relay(url, keys, put, register, participant, enrollment_schema,
@@ -360,7 +363,8 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
     # Fallback security administration remains separate from both routing and signing.
     participant("flow-security-admin","monitor.v1","flow")
     for name,tool,role in (("flow-start","flow.start.v1","monitor.v1"),("flow-status","flow.status.v1","monitor.v1"),
-                           ("flow-status-compact","flow.status.compact.v1","monitor.v1")):
+                           ("flow-status-compact","flow.status.compact.v1","monitor.v1"),
+                           ("flow-job-retire","flow.job-retire.v1","monitor.v1")):
         put("/grant-managers/"+name,{"participant":"flow-security-admin","role":role,"receiver":"flow","tool":tool})
 
     if disposable_callback is not None:

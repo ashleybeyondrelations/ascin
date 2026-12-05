@@ -65,6 +65,7 @@ def check():
         keys = root/"keys"
         route = json.loads((PROJECT/"flow/maintenance.json").read_text())
         relay_token = "fixture-relay-receiver-credential-over-32-bytes"
+        worker_token = "fixture-existing-worker-private-credential"
         relay_digest = hashlib.sha256(relay_token.encode()).hexdigest()
         with core(repo, state) as api:
             assert not api("/hub")["validation_only"]
@@ -72,6 +73,11 @@ def check():
             enroll(api.url, keys, route, thread_relay_digest=relay_digest, provisioner_wake=True,
                    admin=Client(api.url, "fixture-owner-token"))
         with sqlite3.connect(state/"coordination.sqlite") as db:
+            # Seed an existing enrolled worker to isolate preservation/auth from
+            # publication setup. Presence is authenticated by the actual Core API.
+            db.execute("INSERT INTO worker_pools VALUES('ascin.coordination','coordination.check.v1')")
+            db.execute("INSERT INTO workers(id,receiver,tool,token_sha256,slots) VALUES('recovery-worker','ascin.coordination','coordination.check.v1',?,1)",
+                       (hashlib.sha256(worker_token.encode()).hexdigest(),))
             db.execute("INSERT INTO calls(id,tool,job,state,input) VALUES('queued-probe','coordination.check.v1','fixture','queued','null')")
             db.execute("INSERT INTO calls(id,tool,job,state,input) VALUES('running-probe','coordination.check.v1','fixture','running','null')")
             db.commit()
@@ -118,6 +124,13 @@ def check():
         with core(repo, restored) as api:
             assert not api("/hub")["validation_only"]
             assert api("/tools") and api("/registry")
+            api("/workers/recovery-worker/presence", {"revisions":[]}, token=worker_token)
+            try:
+                api("/workers/recovery-worker/presence", {"revisions":[]}, token="wrong-worker-token")
+            except HTTPError as error:
+                assert error.code == 403
+            else:
+                raise AssertionError("compaction weakened the existing worker credential scope")
             # Source-owned enrollment is idempotent after runtime reset, including
             # its content-addressed registration receipts and scoped credentials.
             enroll(api.url, restored, route, thread_relay_digest=relay_digest, provisioner_wake=True,

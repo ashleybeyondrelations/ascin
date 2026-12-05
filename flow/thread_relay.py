@@ -22,6 +22,16 @@ class AppError(RuntimeError):
     pass
 
 
+class RetiredNotice(ValueError):
+    pass
+
+
+def job_data_operation(operation, dataset, core, jobs, **options):
+    """Flow calls the relay's own classified replay-store retirement provider."""
+    from job_data_adapters import operate
+    return operate("thread-relay", operation, dataset, core, jobs, **options)
+
+
 def codex_environment():
     return {key: value for key, value in os.environ.items() if not key.startswith("ASCIN_")}
 
@@ -371,6 +381,9 @@ class ThreadRelay:
         return self.owner_post(notice_id, encode([binding, message]), message)
 
     def owner_post(self, notice, content, message):
+        if self.posts.execute("SELECT 1 FROM sqlite_master WHERE name='retired_owner_notices'").fetchone() and self.posts.execute(
+                "SELECT 1 FROM retired_owner_notices WHERE notice=?", [notice]).fetchone():
+            raise RetiredNotice("owner notice expired after explicit job cancellation")
         with self.posts:
             legacy = self.posts.execute("SELECT content,item FROM follow_ups WHERE notice=?", (notice,)).fetchone()
             if legacy and legacy[0] != content:
@@ -478,12 +491,16 @@ class ThreadRelay:
         if not work:
             return
         try:
-            if (work["tool"], work["job"]) == (thread.TOOL, thread.JOB) and self.app:
+            if work.get("retirement_origin_cancelled") is True:
+                outcome = {"retired": True, "withdrawn": True, "error": "owner question withdrawn after explicit originating job cancellation"}
+            elif (work["tool"], work["job"]) == (thread.TOOL, thread.JOB) and self.app:
                 outcome = self.post(work["input"])
             elif (work["tool"], work["job"]) == (provisioner.TOOL, provisioner.JOB) and self.provisioner:
                 outcome = self.wake(work["input"])
             else:
                 outcome = {"error": "operation outside the desktop relay contract"}
+        except RetiredNotice as error:
+            outcome = {"retired": True, "error": str(error)}
         except (AppError, OSError, subprocess.TimeoutExpired) as error:
             if (work["tool"], work["job"]) == (thread.TOOL, thread.JOB) and "allowance" in work["input"]:
                 # Keep the Core delivery attempt open for confirmation on replay.

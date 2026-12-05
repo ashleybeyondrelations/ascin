@@ -17,6 +17,7 @@ mod git;
 mod grants;
 mod inventory;
 mod jobs;
+mod job_retirement;
 mod lifetime;
 mod migration;
 mod native_tool;

@@ -11,7 +11,8 @@ import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from storage_cleanup import cleanup, policy, bounded_rollback, discover_resources, discover_host_datasets
+from storage_cleanup import cleanup, policy, bounded_rollback, discover_resources, discover_host_datasets, job_file_candidates
+from file_retirement import export_files, verify_files
 
 
 class StorageCleanup(unittest.TestCase):
@@ -23,11 +24,20 @@ class StorageCleanup(unittest.TestCase):
 
     def candidate(self, path, **extra):
         return {"path": str(path), "kind": "build-cache", "consumer": "case:finished",
-                "released": True, "release_event": "individual-test-accepted", **extra}
+                "released": True, "release_event": "individual-test-accepted", "reproducible": True, **extra}
 
     def apply(self, candidates, **kwargs):
         return cleanup(candidates, self.protected, roots=[self.root], preview=False,
                        fenced=True, recheck=lambda _: True, **kwargs)
+
+    def backup(self, path, job="finished"):
+        core = self.root / "backup-core.sqlite"
+        with sqlite3.connect(core) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS cancelled_jobs(job TEXT PRIMARY KEY)")
+            db.execute("INSERT OR IGNORE INTO cancelled_jobs VALUES(?)", [job])
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return export_files(core, job, [path], Path(temporary.name) / "backup", fenced=True)
 
     def test_live_consumer_and_recheck_prevent_removal(self):
         scratch = self.root / "build"
@@ -55,11 +65,12 @@ class StorageCleanup(unittest.TestCase):
         artifact.write_bytes(data)
         keep = self.root / "consumer-copy"
         os.link(artifact, keep)
-        candidate = self.candidate(artifact, kind="artifact", sha256=digest)
-        preview = cleanup([candidate], self.protected, {"reclaim_max_bytes": 3}, roots=[self.root])
+        candidate = self.candidate(artifact, kind="artifact", sha256=digest, job="finished", explicit_cancel=True)
+        backup = self.backup(artifact)
+        preview = cleanup([candidate], self.protected, {"reclaim_max_bytes": 3}, roots=[self.root], backups=[backup])
         self.assertEqual(preview["files"], 0)
         self.assertTrue(artifact.exists())
-        result = self.apply([candidate])
+        result = self.apply([candidate], backups=[backup])
         self.assertEqual(result["estimated_returned_bytes"], 0)
         self.assertEqual(keep.read_bytes(), data)
         self.assertFalse(artifact.exists())
@@ -76,7 +87,7 @@ class StorageCleanup(unittest.TestCase):
         with self.assertRaises(ValueError):
             cleanup([self.candidate(folder), self.candidate(child)], self.protected, roots=[self.root])
         with self.assertRaises(ValueError):
-            self.apply([self.candidate(child, kind="artifact", sha256="a" * 64)])
+            self.apply([self.candidate(child, kind="artifact", sha256="a" * 64, job="finished", explicit_cancel=True)], backups=[self.backup(child)])
         with self.assertRaises(ValueError):
             cleanup([self.candidate(folder)], self.protected, roots=[self.root], preview=False)
 
@@ -88,11 +99,12 @@ class StorageCleanup(unittest.TestCase):
                 policy(invalid)
         log = self.root / "last.log"
         log.write_bytes(b"trace")
-        candidate = self.candidate(log, kind="diagnostic")
-        retained = self.apply([candidate], settings={"diagnostic_seconds": 3600, "diagnostic_bytes": 5})
+        candidate = self.candidate(log, kind="diagnostic", job="finished", explicit_cancel=True)
+        backup = self.backup(log)
+        retained = self.apply([candidate], backups=[backup], settings={"diagnostic_seconds": 3600, "diagnostic_bytes": 5})
         self.assertEqual(retained["files"], 0)
         self.assertTrue(log.exists())
-        removed = self.apply([candidate], settings={"diagnostic_seconds": 3600, "diagnostic_bytes": 4})
+        removed = self.apply([candidate], backups=[backup], settings={"diagnostic_seconds": 3600, "diagnostic_bytes": 4})
         self.assertEqual(removed["files"], 1)
 
     def test_current_pending_and_one_rollback(self):
@@ -132,8 +144,11 @@ class StorageCleanup(unittest.TestCase):
         owned = self.root / "build/call-done"
         owned.mkdir(parents=True)
         (owned / "cache").write_bytes(b"cache")
-        analysis = {"jobs": [{"job": "job", "resource_cleanup": True, "holds": [], "checkpoint": "case-canceled"}]}
+        analysis = {"jobs": [{"job": "job", "cache_cleanup": True, "explicit_cancel": True, "retire": True, "holds": [], "checkpoint": "case-canceled"}]}
         found = discover_resources(core, self.root, analysis)
+        self.assertEqual({row["path"] for row in found["candidates"]}, {str(owned)})
+        backup = self.backup(artifacts / digests[2], job="job")
+        found = discover_resources(core, self.root, analysis, backups=[backup])
         self.assertEqual({row["path"] for row in found["candidates"]}, {str(owned), str(artifacts / digests[2])})
         core.execute("INSERT INTO calls VALUES('producer','active','running',NULL)")
         found = discover_resources(core, self.root, analysis)
@@ -166,6 +181,8 @@ class StorageCleanup(unittest.TestCase):
             (path / "dataset.json").write_text(json.dumps({"hub_id": "hub", "dataset_id": name}))
             (path / "coordination.sqlite").write_bytes(b"old-database")
             (path / "source-notes.txt").write_text("preserve source-owned metadata")
+            (path / "build").mkdir()
+            (path / "build/cache").write_bytes(b"reproducible")
         journal = {"hub_id": "hub", "selected": selections["current"], "pending": "next", "transactions": {
             "old": {"phase": "confirmed", "previous": None, "target": selections["old"]},
             "recent": {"phase": "confirmed", "confirmed_unix": 1000,
@@ -201,7 +218,8 @@ class StorageCleanup(unittest.TestCase):
                          fenced=True, recheck=lambda _: True)
         self.assertEqual(result["files"], 1)
         old = self.root / "datasets/old"
-        self.assertFalse((old / "coordination.sqlite").exists())
+        self.assertTrue((old / "coordination.sqlite").exists())
+        self.assertFalse((old / "build").exists())
         self.assertTrue((old / "dataset.json").exists())
         self.assertTrue((old / "source-notes.txt").exists())
 
@@ -237,11 +255,266 @@ class StorageCleanup(unittest.TestCase):
         self.assertEqual(held["files"], 0)
         self.assertTrue(any("byte budget" in row["reason"] for row in held["holds"]))
         actual = release_resources(core, None, core.parent, {"reclaim_max_bytes": 64})
-        self.assertEqual(actual["files"], 2)
-        self.assertFalse((old / "coordination.sqlite").exists())
-        self.assertFalse((old / "artifacts").exists())
+        self.assertEqual(actual["files"], 1)
+        self.assertTrue((old / "coordination.sqlite").exists())
+        self.assertFalse((old / "build").exists())
+        self.assertTrue((old / "artifacts").exists())
         self.assertTrue((old / "dataset.json").exists())
         self.assertTrue((self.root / "datasets/rollback/coordination.sqlite").exists())
+
+    def test_job_data_requires_cancellation_and_round_trip_file_backup(self):
+        log = self.root / "result.log"
+        log.write_bytes(b"job result")
+        candidate = self.candidate(log, kind="diagnostic", job="finished")
+        self.assertIn("explicit cancellation", self.apply([candidate])["holds"][0]["reason"])
+        candidate["explicit_cancel"] = True
+        self.assertIn("verified external", self.apply([candidate])["holds"][0]["reason"])
+        backup = self.backup(log)
+        verify_files(backup, job="finished", path=log)
+        log.write_bytes(b"changed result")
+        self.assertEqual(self.apply([candidate], backups=[backup])["files"], 0)
+        log.write_bytes(b"job result")
+        self.assertEqual(self.apply([candidate], backups=[backup])["files"], 1)
+        self.assertTrue(Path(backup["archive_path"]).exists())
+
+    def test_inventory_holds_operational_registry_and_covers_owned_logs_artifacts(self):
+        core = sqlite3.connect(":memory:")
+        self.addCleanup(core.close)
+        core.executescript("CREATE TABLE cancelled_jobs(job); CREATE TABLE calls(id,job,artifact_sha256); INSERT INTO cancelled_jobs VALUES('gone');")
+        digest = hashlib.sha256(b"artifact").hexdigest()
+        (self.root / "logs").mkdir()
+        (self.root / "artifacts").mkdir()
+        (self.root / "logs/call-owned.log").write_text("result")
+        (self.root / "artifacts" / digest).write_bytes(b"artifact")
+        (self.root / "runtime-settings.json").write_text("private operational configuration")
+        core.execute("INSERT INTO calls VALUES('owned','gone',?)", [digest])
+        found = job_file_candidates(core, ["gone"], self.root)
+        self.assertEqual(set(found["gone"]), {str(self.root / "logs/call-owned.log"), str(self.root / "artifacts" / digest)})
+        with self.assertRaises(ValueError):
+            job_file_candidates(core, ["accepted"], self.root)
+
+    def test_reusable_instance_baseline_is_not_an_orphan_after_job_backup(self):
+        core = sqlite3.connect(":memory:")
+        self.addCleanup(core.close)
+        core.executescript("CREATE TABLE calls(id,job,state,artifact_sha256); CREATE TABLE instances(fields);")
+        digest = hashlib.sha256(b"runtime-baseline").hexdigest()
+        (self.root / "artifacts").mkdir()
+        artifact = self.root / "artifacts" / digest
+        artifact.write_bytes(b"runtime-baseline")
+        backup = self.backup(artifact, job="gone")
+        analysis = {"jobs": [{"job": "gone", "explicit_cancel": True, "retire": True, "cache_cleanup": False, "holds": []}]}
+        self.assertEqual(len(discover_resources(core, self.root, analysis, backups=[backup])["candidates"]), 1)
+        core.execute("INSERT INTO instances VALUES(?)", [json.dumps({"record": {"manifest": {"artifact_sha256": digest}}})])
+        self.assertFalse(discover_resources(core, self.root, analysis, backups=[backup])["candidates"])
+
+    def test_automatic_cache_cleanup_never_removes_nested_job_archives(self):
+        cache = self.root / "disposable-source"
+        archive = cache / ".ascin/job-backups/export"
+        archive.mkdir(parents=True)
+        (archive / "core.manifest.json").write_text(json.dumps({"retention": "preserve; never automatically delete", "state": "incomplete"}))
+        (archive / "core.jsonl.gz").write_bytes(b"private incomplete archive")
+        result = self.apply([self.candidate(cache)])
+        self.assertEqual(result["files"], 0)
+        self.assertIn("durable job backups", result["holds"][0]["reason"])
+        self.assertTrue((archive / "core.jsonl.gz").exists())
+
+    def test_file_backup_preserves_configured_free_space_floor_and_bounds_retries(self):
+        import shutil
+        core = self.root / "reserve-core.sqlite"
+        with sqlite3.connect(core) as db:
+            db.executescript("CREATE TABLE cancelled_jobs(job); INSERT INTO cancelled_jobs VALUES('gone');")
+        source = self.root / "job.log"
+        source.write_bytes(b"original job bytes")
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        destination = Path(temporary.name) / "backup"
+        floor = 2 * 1024**3
+        usage = shutil.disk_usage(self.root)
+        low = usage._replace(free=floor + 512 * 1024)
+        ample = usage._replace(free=floor + 8 * 1024**2)
+        with patch("file_retirement.shutil.disk_usage", return_value=low):
+            with self.assertRaisesRegex(ValueError, "configured reserve"):
+                export_files(core, "gone", [source], destination, fenced=True, reserve_bytes=floor)
+        self.assertFalse(destination.exists())
+        # Another user consumes capacity after preflight. Streaming stops above
+        # the same floor, retaining incomplete evidence and original job bytes.
+        with patch("file_retirement.shutil.disk_usage", side_effect=[ample, ample, low]):
+            with self.assertRaisesRegex(ValueError, "insufficient free space"):
+                export_files(core, "gone", [source], destination, fenced=True, reserve_bytes=floor)
+        retained = {path.name: path.read_bytes() for path in destination.iterdir()}
+        self.assertTrue(retained)
+        with patch("file_retirement.shutil.disk_usage", return_value=ample):
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                export_files(core, "gone", [source], destination, fenced=True, reserve_bytes=floor)
+        self.assertEqual(retained, {path.name: path.read_bytes() for path in destination.iterdir()})
+        self.assertEqual(source.read_bytes(), b"original job bytes")
+
+    def test_file_backup_passes_reserve_to_streaming_export(self):
+        import retirement_archive
+        import shutil
+        core = self.root / "reserve-core.sqlite"
+        with sqlite3.connect(core) as db:
+            db.executescript("CREATE TABLE cancelled_jobs(job); INSERT INTO cancelled_jobs VALUES('gone');")
+        source = self.root / "job.log"
+        source.write_bytes(b"retained bytes")
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        floor = 2 * 1024**3
+        usage = shutil.disk_usage(self.root)._replace(free=floor + 8 * 1024**2)
+        with patch("file_retirement.shutil.disk_usage", return_value=usage), patch(
+                "file_retirement.export_dataset", wraps=retirement_archive.export_dataset) as exported:
+            descriptor = export_files(core, "gone", [source], Path(temporary.name) / "backup", fenced=True, reserve_bytes=floor)
+        self.assertEqual(exported.call_args.kwargs["reserve_bytes"], floor)
+        verify_files(descriptor, job="gone", path=source)
+
+
+class OwnerDatasets(unittest.TestCase):
+    def setUp(self):
+        from job_data_adapters import operate
+        self.operate = operate
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.backup_temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.backup_temp.cleanup)
+        self.backups = Path(self.backup_temp.name)
+        self.core = self.root / "core.sqlite"
+        with sqlite3.connect(self.core) as db:
+            db.executescript("CREATE TABLE cancelled_jobs(job TEXT,actor TEXT); CREATE TABLE calls(id,job,state,tool); "
+                "INSERT INTO cancelled_jobs VALUES('gone','owner'); "
+                "INSERT INTO calls VALUES('case','gone','succeeded','flow.start.v1'), "
+                "('native-old','gone','succeeded','maintenance.observe.v1'), "
+                "('accepted-call','accepted','succeeded','maintenance.observe.v1');")
+
+    def native(self):
+        dataset = self.root / "native.sqlite"
+        with sqlite3.connect(dataset) as db:
+            db.executescript("CREATE TABLE deliveries(id TEXT PRIMARY KEY,attempt TEXT,outcome TEXT); "
+                "CREATE TABLE case_deliveries(id TEXT PRIMARY KEY,issue TEXT); "
+                "INSERT INTO case_deliveries VALUES('native-old','case');")
+            db.executemany("INSERT INTO deliveries VALUES(?,?,?)", [
+                ('native-old', 'attempt-old', json.dumps({'result': 'original'})),
+                ('accepted-call', 'accepted-attempt', json.dumps({'result': 'keep'}))])
+        return dataset
+
+    def test_native_owner_exact_backup_post_core_gc_removal_and_replay(self):
+        dataset = self.native()
+        with self.assertRaises(ValueError):
+            self.operate('native-receiver', 'export', dataset, self.core, ['accepted'], directory=self.backups / 'bad', fenced=True)
+        receipt = self.operate('native-receiver', 'export', dataset, self.core, ['gone'], directory=self.backups / 'native', fenced=True)
+        with sqlite3.connect(dataset) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM deliveries').fetchone()[0], 2)
+        # The owning operation carries verified original cancellation proof and
+        # can finish after Core has committed its compact cancellation dataset.
+        with sqlite3.connect(self.core) as db:
+            db.execute('DELETE FROM cancelled_jobs')
+            db.execute('DELETE FROM calls')
+        result = self.operate('native-receiver', 'remove', dataset, self.core, ['gone'], descriptor=receipt, fenced=True)
+        self.assertEqual(result['removed_records'], 2)
+        self.assertEqual(self.operate('native-receiver', 'remove', dataset, self.core, ['gone'], descriptor=receipt, fenced=True)['removed_records'], 0)
+        with sqlite3.connect(dataset) as db:
+            self.assertEqual(db.execute('SELECT id FROM deliveries').fetchall(), [('accepted-call',)])
+            self.assertEqual(db.execute('SELECT id,attempt FROM retired_deliveries').fetchall(), [('native-old', 'attempt-old')])
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'flow'))
+        from native_receiver import cycle
+        class Receiver:
+            def call(self, method, path, payload=None):
+                if method == 'POST':
+                    return {'id': 'native-old', 'attempt': 'attempt-old'}
+                self.outcome = payload['outcome']
+        class Target:
+            def run(self, *args):
+                raise AssertionError('retired native delivery replayed an external operation')
+        receiver = Receiver()
+        with sqlite3.connect(dataset) as db:
+            self.assertEqual(cycle(db, receiver, Target()), 'native-old')
+        self.assertTrue(receiver.outcome['retired'])
+
+    def test_owner_corrupt_backup_and_pending_effect_preserve_rows(self):
+        dataset = self.native()
+        receipt = self.operate('native-receiver', 'export', dataset, self.core, ['gone'], directory=self.backups / 'native', fenced=True)
+        with Path(receipt['archive_path']).open('ab') as file:
+            file.write(b'corrupt')
+        with self.assertRaises(ValueError):
+            self.operate('native-receiver', 'remove', dataset, self.core, ['gone'], descriptor=receipt, fenced=True)
+        with sqlite3.connect(dataset) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM deliveries').fetchone()[0], 2)
+            db.execute("INSERT INTO case_deliveries VALUES('unresolved','case')")
+        with self.assertRaises(ValueError):
+            self.operate('native-receiver', 'export', dataset, self.core, ['gone'], directory=self.backups / 'pending', fenced=True)
+
+    def test_relay_owner_archives_pending_question_and_installs_expired_guard(self):
+        dataset = self.root / 'relay.sqlite'
+        content = json.dumps([{'job': 'gone', 'issue': 'case'}, 'message'])
+        with sqlite3.connect(dataset) as db:
+            db.executescript('CREATE TABLE follow_ups(notice TEXT PRIMARY KEY,content TEXT,item TEXT); '
+                'CREATE TABLE owner_deliveries(notice TEXT PRIMARY KEY,content TEXT,message TEXT,phase TEXT,queue_id TEXT,item TEXT,processing TEXT,diagnostic TEXT);')
+            db.execute('INSERT INTO owner_deliveries VALUES(?,?,?,?,?,?,?,?)', ['notice', content, 'message', 'uncertain', None, None, None, ''])
+        pending = self.operate('thread-relay', 'export', dataset, self.core, ['gone'], directory=self.backups / 'pending', fenced=True)
+        import gzip
+        self.assertIn(b'uncertain', gzip.decompress(Path(pending['archive_path']).read_bytes()))
+        with sqlite3.connect(dataset) as db:
+            self.assertEqual(db.execute('SELECT phase FROM owner_deliveries').fetchone()[0], 'uncertain')
+            db.execute("UPDATE owner_deliveries SET phase='confirmed',item='item'")
+            db.execute('INSERT INTO follow_ups VALUES(?,?,NULL)', ['notice', content])
+        receipt = self.operate('thread-relay', 'export', dataset, self.core, ['gone'], directory=self.backups / 'relay', fenced=True)
+        self.assertEqual(self.operate('thread-relay', 'remove', dataset, self.core, ['gone'], descriptor=receipt, fenced=True)['removed_records'], 2)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'flow'))
+        from thread_relay import ThreadRelay, RetiredNotice
+        with sqlite3.connect(dataset) as db:
+            relay = ThreadRelay(None, None, None, None, db, '')
+            with self.assertRaises(RetiredNotice):
+                relay.owner_post('notice', content, 'message')
+
+    def test_provisioning_uses_core_owner_and_unknown_owner_tables_stop_cleanup(self):
+        from job_data_adapters import contracts
+        contract = contracts()['owners']['provisioning']
+        self.assertEqual(contract['provider'], 'core_retirement.CoreRetirementAdapter')
+        self.assertIn('agent_roles', contract['keep_between_jobs'])
+        self.assertNotIn('assignments', contract['keep_between_jobs'])
+        dataset = self.native()
+        with sqlite3.connect(dataset) as db:
+            db.execute('CREATE TABLE future_unclassified(value)')
+        with self.assertRaises(ValueError):
+            self.operate('native-receiver', 'export', dataset, self.core, ['gone'], directory=self.backups / 'unknown', fenced=True)
+
+    def test_callback_inbox_owner_keeps_other_case_and_fences_old_notice(self):
+        dataset = self.root / 'inbox.sqlite'
+        with sqlite3.connect(dataset) as db:
+            db.executescript('CREATE TABLE notices(id TEXT PRIMARY KEY,issue TEXT,destination TEXT,reference TEXT,kind TEXT,payload TEXT);')
+            db.executemany('INSERT INTO notices VALUES(?,?,?,?,?,?)', [
+                ('old-notice', 'case', 'owner-thread', 'report', 'acceptance', '{}'),
+                ('kept-notice', 'other-case', 'owner-thread', 'report2', 'acceptance', '{}')])
+        descriptor = self.operate('callback-inbox', 'export', dataset, self.core, ['gone'], directory=self.backups / 'inbox', fenced=True)
+        self.assertEqual(self.operate('callback-inbox', 'remove', dataset, self.core, ['gone'], descriptor=descriptor, fenced=True)['removed_records'], 1)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'flow'))
+        from callback_inbox import Inbox, RetiredCallback
+        with sqlite3.connect(dataset) as db:
+            self.assertEqual(db.execute('SELECT id FROM notices').fetchall(), [('kept-notice',)])
+            inbox = Inbox(db, {})
+            with self.assertRaises(RetiredCallback):
+                inbox.store('anything', 'anything', {'notice': 'old-notice'})
+
+    def test_core_claim_withdrawal_skips_owner_post_and_callback_store(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'flow'))
+        from thread_relay import ThreadRelay
+        from callback_inbox import Inbox
+        class Receiver:
+            def call(self, method, path, payload=None):
+                if method == 'POST':
+                    return {'id': 'notice-call', 'attempt': 'attempt', 'retirement_origin_cancelled': True}
+                self.outcome = payload['outcome']
+        relay_receiver = Receiver()
+        relay = ThreadRelay(object(), None, None, None, None, '')
+        relay.receive(relay_receiver)
+        self.assertTrue(relay_receiver.outcome['retired'])
+        self.assertTrue(relay_receiver.outcome['withdrawn'])
+        self.assertNotIn('delivery', relay_receiver.outcome)
+        with sqlite3.connect(':memory:') as db:
+            callback_receiver = Receiver()
+            Inbox(db, {}).receive(callback_receiver)
+            self.assertTrue(callback_receiver.outcome['withdrawn'])
+            self.assertEqual(db.execute('SELECT count(*) FROM notices').fetchone()[0], 0)
 
 
 if __name__ == "__main__":

@@ -106,7 +106,21 @@ def _chunk(path, device, max_files, max_bytes):
     return selected, sorted(directories, key=lambda item: len(item.parts), reverse=True), used
 
 
-def cleanup(candidates, protected, settings=None, *, roots, preview=True, fenced=False, recheck=None):
+def _contains_backup(path):
+    manifests = path.rglob("*.manifest.json") if path.is_dir() else [path] if path.name.endswith(".manifest.json") else []
+    for manifest in manifests:
+        if manifest.is_symlink() or manifest.stat().st_size > 1024 * 1024:
+            continue
+        try:
+            value = json.loads(manifest.read_bytes())
+            if value.get("retention") == "preserve; never automatically delete":
+                return True
+        except (OSError, ValueError, AttributeError):
+            continue
+    return False
+
+
+def cleanup(candidates, protected, settings=None, *, roots, preview=True, fenced=False, recheck=None, backups=(), backup_roots=()):
     """Return one short receipt; apply only released resources under declared roots.
 
     Each candidate needs path/kind/consumer/released/release_event. Protected is a
@@ -121,6 +135,8 @@ def cleanup(candidates, protected, settings=None, *, roots, preview=True, fenced
     if not isinstance(protected, dict) or protected.get("version") != 1 or not isinstance(protected.get("consumers"), list):
         raise ValueError("versioned current consumer manifest required")
     consumers, paths, digests = set(), [], set()
+    archive_roots = [_absolute(path) for path in backup_roots]
+    archive_roots.extend(_absolute(Path(backup[key]).parent) for backup in backups for key in ("manifest_path", "archive_path"))
     for hold in protected["consumers"]:
         if any(not isinstance(hold.get(key), str) or not hold[key] for key in ("consumer", "reason", "release_event")):
             raise ValueError("each hold requires consumer, reason and release_event")
@@ -154,6 +170,15 @@ def cleanup(candidates, protected, settings=None, *, roots, preview=True, fenced
             reason = "live consumer protects immutable bytes"
         elif any(path == mount or path in mount.parents for mount in mounts):
             reason = "resource contains a mounted filesystem"
+        elif any(_intersects(path, root) for root in archive_roots) or _contains_backup(path):
+            reason = "durable job backups are excluded from automatic cleanup"
+        cache = candidate.get("kind") in {"build-cache", "rehearsal-cache", "environment"} and candidate.get("reproducible") is True
+        if reason is None and not cache:
+            from file_retirement import backup_covers
+            if candidate.get("explicit_cancel") is not True or not candidate.get("job"):
+                reason = "job data requires explicit cancellation before removal"
+            elif not backup_covers(backups, candidate["job"], path):
+                reason = "job data requires its owner's verified external file backup"
         if not path.exists():
             result["resources"].append({"path": str(path), "outcome": "already-absent"})
             continue
@@ -189,6 +214,8 @@ def cleanup(candidates, protected, settings=None, *, roots, preview=True, fenced
             if not recheck(candidate):
                 result["holds"].append({"path": str(path), "consumer": candidate["consumer"], "reason": "consumer changed before deletion"})
                 continue
+            if not cache and not backup_covers(backups, candidate["job"], path):
+                raise ValueError("job file backup changed before removal")
             if path.resolve() != path or path.lstat() != identity:
                 raise ValueError("resource changed during consumer recheck")
             _inventory(path, owner.stat().st_dev)
@@ -353,18 +380,21 @@ def discover_host_datasets(host, journal, settings=None, *, journal_mtime=None, 
             continue
         # Keep dataset.json, rollout metadata, settings and every unknown/source
         # entry. A partial byte-limited pass must preserve identity for its retry.
-        for name in ("coordination.sqlite", "coordination.sqlite-wal", "coordination.sqlite-shm",
-                     "artifacts", "logs", "build", "release-checks", "checkouts", "checks"):
+        for name in ("coordination.sqlite", "coordination.sqlite-wal", "coordination.sqlite-shm", "artifacts", "logs"):
+            if (dataset / name).exists():
+                result["holds"].append({"path": str(dataset / name), "consumer": consumer,
+                    "reason": "owning utility must back up explicitly canceled job data before database or file retirement"})
+        for name in ("build", "release-checks", "checkouts", "checks"):
             payload = dataset / name
             if payload.exists():
-                result["candidates"].append({"path": str(payload), "kind": "retired-dataset",
+                result["candidates"].append({"path": str(payload), "kind": "build-cache", "reproducible": True,
                     "consumer": consumer, "released": True,
                     "release_event": "confirmed host selection and rollback window released dataset",
                     "dataset_root": str(dataset)})
     return result
 
 
-def discover_resources(core, state, lifecycle, *, protected=None):
+def discover_resources(core, state, lifecycle, *, protected=None, backups=()):
     """Map proven lifecycle decisions to exact Core-owned paths, never siblings.
 
     Artifact references remain live until the database retirement actually drops
@@ -375,7 +405,7 @@ def discover_resources(core, state, lifecycle, *, protected=None):
     protected = protected or {"version": 1, "consumers": []}
     candidates = []
     jobs = {item["job"]: item for item in lifecycle.get("jobs", [])
-            if item.get("resource_cleanup") and not item.get("holds")}
+            if item.get("cache_cleanup") or (item.get("explicit_cancel") and item.get("retire") and not item.get("holds"))}
     settled = {"succeeded", "failed", "interrupted", "cancelled", "expired"}
     for invocation, job, call_state in core.execute("SELECT id,job,state FROM calls"):
         if job not in jobs or call_state not in settled:
@@ -389,8 +419,16 @@ def discover_resources(core, state, lifecycle, *, protected=None):
                                (f"logs/call-{invocation}.log", "diagnostic")]:
             path = state / relative
             if path.exists():
+                if kind == "diagnostic":
+                    from file_retirement import backup_covers
+                    if not jobs[job].get("explicit_cancel") or not jobs[job].get("retire") or not backup_covers(backups, job, path):
+                        continue
+                elif not jobs[job].get("cache_cleanup"):
+                    continue
                 candidates.append({"path": str(path), "kind": kind, "consumer": job,
-                                   "released": True, "release_event": event, "invocation": invocation})
+                                   "released": True, "release_event": event, "invocation": invocation,
+                                   "reproducible": kind != "diagnostic", "job": job,
+                                   "explicit_cancel": jobs[job].get("explicit_cancel", False)})
     tables = {row[0] for row in core.execute("SELECT name FROM sqlite_master UNION SELECT name FROM sqlite_temp_master")}
     digests = set()
     for table, query in [("calls", "SELECT artifact_sha256 FROM calls WHERE artifact_sha256 IS NOT NULL"),
@@ -410,6 +448,7 @@ def discover_resources(core, state, lifecycle, *, protected=None):
                 protect_value(child)
     for table, query in [("case_record_revisions", "SELECT content FROM case_record_revisions"),
                          ("logical_cases", "SELECT initial_request FROM logical_cases"),
+                         ("instances", "SELECT fields FROM instances"),
                          ("production_batches", "SELECT members FROM production_batches UNION ALL SELECT proof FROM production_batches")]:
         if table in tables:
             for row in core.execute(query):
@@ -424,9 +463,39 @@ def discover_resources(core, state, lifecycle, *, protected=None):
         for path in artifacts.iterdir():
             digest = path.name.removeprefix("import-")
             if re.fullmatch("[0-9a-f]{64}", digest) and digest not in digests:
-                candidates.append({"path": str(path), "kind": "artifact", "sha256": digest,
-                                   "consumer": "orphan:" + digest, "released": True,
-                                   "release_event": "no-Core-or-declared-consumer-reference"})
+                from file_retirement import backup_covers
+                for job, entry in jobs.items():
+                    if entry.get("explicit_cancel") and entry.get("retire") and backup_covers(backups, job, path):
+                        candidates.append({"path": str(path), "kind": "artifact", "sha256": digest,
+                                           "consumer": job, "job": job, "explicit_cancel": True, "released": True,
+                                           "release_event": "canceled job backed up; no remaining artifact consumer"})
+                        break
     roots = [str(state / name) for name in ("build", "release-checks", "checkouts", "logs", "artifacts")
              if (state / name).is_dir()]
     return {"candidates": candidates, "protected": protected, "roots": roots}
+
+
+def job_file_candidates(core, jobs, state):
+    """Inventory cancellation-owned file bytes before Core removes producer maps.
+
+    Export may include shared bytes; deletion must separately recheck current
+    consumers. Operational registry/configuration/identity files are never here.
+    """
+    state = _absolute(state)
+    cancelled = {row[0] for row in core.execute("SELECT job FROM cancelled_jobs")}
+    if not set(jobs) <= cancelled:
+        raise ValueError("file inventory requires explicit cancellation for each job")
+    result = {job: set() for job in jobs}
+    for invocation, job, artifact in core.execute("SELECT id,job,artifact_sha256 FROM calls"):
+        if job not in result:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", invocation):
+            raise ValueError("invalid owned invocation path")
+        log = state / "logs" / ("call-" + invocation + ".log")
+        if log.exists():
+            result[job].add(str(_absolute(log)))
+        if artifact and re.fullmatch("[0-9a-f]{64}", artifact):
+            path = state / "artifacts" / artifact
+            if path.exists():
+                result[job].add(str(_absolute(path)))
+    return {job: sorted(paths) for job, paths in result.items()}

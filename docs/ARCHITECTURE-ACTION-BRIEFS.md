@@ -10,7 +10,7 @@ The original reviews are preserved unchanged: [support programs](archive/archite
 
 ## Direction and refinements
 
-**Current maintenance priority, December 5.** The owner paused rollout to address storage. The runtime-only trimming utility and lifecycle cleanup are split into [R01–R06](#runtime-recovery-and-retirement-current-maintenance-priority), with the operating boundary and event rules in the [runtime data retirement plan](RUNTIME-DATA-RETIREMENT-PLAN.txt). R01–R06 have been implemented directly for the authorized storage maintenance rollout; no separate Flow cases were submitted. Preserve compatibility while replacing repeated status storage and retiring old case data. Committed source and a small private operational configuration kit are the recovery target; full historical job archives are not a prerequisite for cleanup in this phase.
+**Current maintenance priority, December 5.** The owner paused rollout to address storage. The runtime-only trimming utility and lifecycle cleanup are split into [R01–R06](#runtime-recovery-and-retirement-current-maintenance-priority), with the operating boundary and event rules in the [runtime data retirement plan](RUNTIME-DATA-RETIREMENT-PLAN.txt). R01–R06 have been implemented directly for the authorized storage maintenance rollout; no separate Flow cases were submitted. Preserve compatibility while replacing repeated status storage and retiring canceled job data. Committed source and a small private operational configuration kit reproduce the runtime. Each utility must verify an external backup of its job data before removing it.
 
 **B14 source status.** [Owner-signed responsibility for a specific unsupported test](#b14--apply-owner-signed-responsibility-for-a-specific-unsupported-test) and the imported batch features are in pushed source. Production Core completed the prior cutover before the pause. The owner has now authorized the storage maintenance rollout and retired the obsolete integrated batch jobs. B14 keeps an excluded test unproven. This status does not mark the old blocked managed batch accepted.
 
@@ -50,6 +50,8 @@ Verification for this reconciliation: source inspection; isolated receipt-reuse 
 
 ## Runtime recovery and retirement: current maintenance priority
 
+**Current cancellation and backup rule.** The owner requires explicit job cancellation before database compaction/removal. Flow coordinates each owning utility's verified external backup and cleanup. Accepted jobs remain intact until canceled. The [current policy](RUNTIME-DATA-RETIREMENT-PLAN.txt) supersedes the earlier draft event timing and no-backup proposal below. Reusable API/utility registrations, permissions, validation/member ledgers and minimal replay/reconciliation state remain operational data.
+
 Each submission below is a small problem statement. The linked plan supplies operator sequencing and retention rules; agents still develop their own test plans. The owner authorized implementation and rollout. Install compatible providers before retiring old payloads; use the signed maintenance path for live data.
 
 ### R01 — Recover a clean runtime without old case history
@@ -78,7 +80,7 @@ Each submission below is a small problem statement. The linked plan supplies ope
 
 ### R05 — Retire case and batch data at lifecycle checkpoints
 
-**Submission.** Automatically release work data when its case or batch no longer needs it. Individual Test Acceptance releases its worker/test resources while retaining only inputs the pending batch needs. Cancellation reconciles effects and clears the case's remaining resources. Batch Test Acceptance releases test resources; completed delivery or batch cancellation releases remaining batch holds for every member and clears unneeded member data. Keep a concrete hold only for a real remaining consumer, and reconcile missed cleanup after restart.
+**Submission.** Automatically release reproducible worker/build/test caches when their consumers finish. Job data stays until explicit cancellation. After cancellation and effect reconciliation, Flow asks each owning utility to export and verify its job data outside SQLite, then remove only that backed-up data. A canceled batch does not implicitly cancel its members. Preserve runtime registrations, permissions, reusable baselines and replay guards, and resume unfinished owner cleanup after restart.
 
 **Dependency.** Deploy the retirement and compatibility support from R01–R04 first. The [plan's lifecycle checkpoints](RUNTIME-DATA-RETIREMENT-PLAN.txt) distinguish combined test acceptance from outstanding publication/deployment and define shared-member cancellation behavior. Cleanup must never delete another consumer's source or claim an unproven test passed.
 
