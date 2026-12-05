@@ -203,5 +203,6 @@ if __name__ == "__main__":
     request = json.load(sys.stdin)
     # Bound rehearsal time while allowing retained databases larger than tiny fixtures.
     snapshot_bytes = Path(request["snapshot"]).stat().st_size
-    signal.alarm(min(1800, 75 + snapshot_bytes // (64 * 1024 * 1024)))
+    # Migration, pre-write rollback and acknowledged-write recovery each copy it.
+    signal.alarm(min(1800, 75 + 3 * snapshot_bytes // (64 * 1024 * 1024)))
     print(json.dumps(rehearse(request)))
