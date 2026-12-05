@@ -1,4 +1,9 @@
-"""Execute a case-authored test through a bounded disposable fixture broker."""
+"""Execute a case-authored test through a bounded disposable fixture broker.
+
+Generated programs may import evidence_verification.verify_context_read. The
+runner exposes that packaged helper alone; programs supply independently
+admitted expected bindings and consume authorized public receipt observations.
+"""
 import json
 import os
 from pathlib import Path
@@ -442,7 +447,7 @@ def limits():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def run(source, binding, assertions, *, execute, retain, directory, utility=None, output_fields=None):
+def run(source, binding, assertions, *, execute, retain, directory, utility=None, output_fields=None, capabilities=None):
     """The program sees a private protocol, never the target token or host filesystem."""
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as files:
@@ -451,19 +456,24 @@ def run(source, binding, assertions, *, execute, retain, directory, utility=None
         args = ["/usr/bin/bwrap","--unshare-user","--unshare-all","--disable-userns",
                 "--die-with-parent","--new-session","--clearenv","--cap-drop","ALL",
                 "--ro-bind","/usr","/usr","--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64",
-                "--ro-bind",entry,"/recipe.py","--size",str(16 << 20),"--tmpfs","/tmp",
-                "--chdir","/","--","/usr/bin/python3","-ISBu","/recipe.py"]
+                "--ro-bind",entry,"/recipe.py",
+                "--dir","/ascin_helpers","--ro-bind",Path(__file__).with_name("evidence_verification.py"),
+                "/ascin_helpers/evidence_verification.py",
+                "--size",str(16 << 20),"--tmpfs","/tmp",
+                "--chdir","/","--","/usr/bin/python3","-ISBu","-c",
+                "import runpy,sys; sys.path.insert(0,'/ascin_helpers'); "
+                "sys.argv=['/recipe.py']; runpy.run_path('/recipe.py',run_name='__main__')"]
         with tempfile.TemporaryFile() as errors, subprocess.Popen(
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                 preexec_fn=limits) as process:
             try:
-                return exchange(process, binding, assertions, execute, retain, directory, utility, output_fields)
+                return exchange(process, binding, assertions, execute, retain, directory, utility, output_fields, capabilities)
             finally:
                 if process.poll() is None:
                     process.kill()
 
 
-def exchange(process, binding, assertions, execute, retain, directory, utility=None, output_fields=None):
+def exchange(process, binding, assertions, execute, retain, directory, utility=None, output_fields=None, capabilities=None):
     deadline = time.monotonic() + 50
     completed = {}
     buffer = b""
@@ -490,7 +500,10 @@ def exchange(process, binding, assertions, execute, retain, directory, utility=N
         line, buffer = buffer.split(b"\n",1)
         return json.loads(line)
 
-    reply({"binding":binding, "assertions":assertions})
+    start = {"binding":binding, "assertions":assertions}
+    if capabilities is not None:
+        start["capabilities"] = capabilities
+    reply(start)
     for _ in range(MAX_OPERATIONS+1):
         request = message()
         if not isinstance(request, dict):

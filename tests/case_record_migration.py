@@ -1,4 +1,4 @@
-"""Exact schema44→48 seed migration and durable case-record continuity."""
+"""Exact schema44→49 seed migration and durable case-record continuity."""
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -58,7 +58,14 @@ class CaseRecordMigration(unittest.TestCase):
             db.executescript(scripts[version])
             after = snapshot_inventory(path)
             verify_continuity(before, after)
-        self.assertEqual(after['schema_version'], 48)
+        db.executescript(scripts[49])
+        audited = snapshot_inventory(path)
+        verify_continuity(after, audited)
+        self.assertEqual(audited['schema_version'], 49)
+        self.assertEqual(audited['records']['mediator_log_events'], [])
+        self.assertEqual(before['records']['calls'], audited['records']['calls'])
+        self.assertEqual(after['records'], audited['records'])
+        after = audited
         self.assertEqual(before['records']['calls'], after['records']['calls'])
         self.assertEqual(before['artifact_sha256s'], after['artifact_sha256s'])
         migrated = json.loads(db.execute("SELECT definition FROM tools WHERE id='source.read.v1'").fetchone()[0])
@@ -144,7 +151,7 @@ class CaseRecordMigration(unittest.TestCase):
         with ZipFile(archive) as package:
             files = {name: package.read(name) for name in package.namelist()}
         manifest = verified_files(files)
-        self.assertEqual(manifest['coordinator_schemas'], list(range(5, 49)))
+        self.assertEqual(manifest['coordinator_schemas'], list(range(5, 50)))
         self.assertEqual(files['migration_snapshot.py'], (ROOT / 'src/migration_snapshot.py').read_bytes())
 
     def test_custom_registration_is_not_normalized_into_seed(self):

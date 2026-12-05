@@ -23,6 +23,7 @@ mod migration;
 mod native_tool;
 mod objects;
 mod occurrences;
+mod opportunities;
 mod owner_test_scope;
 mod participants;
 mod provision;
@@ -42,6 +43,7 @@ mod role_briefs;
 mod revisions;
 mod rollout;
 mod runtime_settings;
+mod mediator_log;
 mod storage;
 mod schema;
 mod scratch_probe;
@@ -619,6 +621,19 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         authorization: Arc::from(format!("Bearer {token}")),
     };
     if !validation {
+    // The diagnostic journal never holds up a worker, Flow, or startup.
+    let opportunity_project = source.clone();
+    std::thread::spawn(move || opportunities::run(opportunity_project));
+    let log_hub = hub.clone();
+    let log_root = host_root.clone().unwrap_or_else(|| {
+        if state.file_name().is_some_and(|name| name == "state") {
+            state.parent().unwrap_or(&state).to_path_buf()
+        } else {
+            state.clone()
+        }
+    });
+    mediator_log::initialize();
+    std::thread::spawn(move || mediator_log::run(log_hub, log_root.join("logs")));
     let event_hub = hub.clone();
     std::thread::spawn(move || {
         if let Err(e) = events::run(event_hub) {
@@ -696,6 +711,8 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
             put(occurrences::start).get(occurrences::get),
         )
         .route("/occurrences/{id}/continue", put(occurrences::resume))
+        .route("/mediator-log-settings", get(mediator_log::settings))
+        .route("/mediator-log-events/{id}", put(mediator_log::flow_event))
         .route("/occurrences/{id}/case-fact", put(case_facts::attest))
         .route("/jobs/{job}/messages/{id}", put(events::send))
         .route("/jobs/{job}/messages", get(events::history))

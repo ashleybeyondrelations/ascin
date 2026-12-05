@@ -11,7 +11,7 @@ from retirement_archive import row_record
 TABLES = set("""issues steps case_fact_inputs replies published_eligibility case_decisions
 originating_threads originating_thread_notices originating_thread_outbox active_allowance_pauses
 retired_replies compact_status_publications route_overrides owner_delivery_status
-owner_delivery_receipts handoff_rehearsals flow_retired_notices""".split())
+owner_delivery_receipts handoff_rehearsals flow_retired_notices mediator_log_outbox""".split())
 
 
 class FlowRetirementAdapter:

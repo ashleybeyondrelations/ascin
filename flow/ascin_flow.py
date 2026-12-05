@@ -137,6 +137,9 @@ def open_store(path):
             sent INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS active_allowance_pauses(
             issue TEXT PRIMARY KEY REFERENCES issues(id), body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS mediator_log_outbox(
+            assignment TEXT NOT NULL, phase TEXT NOT NULL, body TEXT NOT NULL,
+            PRIMARY KEY(assignment,phase));
         -- Older Flow versions recorded a Core-approved decision only in its first handoff.
         INSERT OR IGNORE INTO case_decisions
             SELECT issue,json_extract(input,'$.parent'),position,
@@ -400,6 +403,61 @@ class Flow:
         policy = Path(database).parent / "job-retirement-policy.json" if database else None
         self.retirement_policy = policy if policy and policy.is_file() else None
         self._retirement_wake_at = 0
+        self.mediator_logging = False
+        self.mediator_logging_managed = False
+        self._mediator_retry_at = 0
+
+    def refresh_mediator_logging(self):
+        try:
+            settings = self.core.call("GET", "/mediator-log-settings")
+            self.mediator_logging = settings.get("enabled") is True
+            self.mediator_logging_managed = True
+        except HTTPError as error:
+            if error.code in (403, 404):
+                # Older Core / unqualified Flow; keep the existing route callable.
+                self.mediator_logging = False
+                self.mediator_logging_managed = False
+            else:
+                print("Mediator log settings observation pending", file=sys.stderr, flush=True)
+        except (URLError, TimeoutError, ConnectionError, ValueError, AttributeError):
+            print("Mediator log settings observation pending", file=sys.stderr, flush=True)
+
+    def mediation_observation(self, assignment, phase, status, *, stage_before=None,
+                              stage_after=None, state_after=None, diagnostic=None,
+                              blocked_stage=None, blocked_reason=None):
+        if not self.mediator_logging or not assignment:
+            return
+        # Called inside the state transition's existing transaction. Only the
+        # facts decided by Flow are transferred; the Core adds receipt metadata.
+        event = {"phase":phase, "status":status, "stage_before":stage_before,
+                 "stage_after":stage_after, "state_after":state_after,
+                 "diagnostic":diagnostic, "blocked_stage":blocked_stage,
+                 "blocked_reason":blocked_reason, "utc_ms":time.time_ns()//1_000_000}
+        for key in ("stage_before", "stage_after", "state_after", "diagnostic",
+                    "blocked_stage", "blocked_reason"):
+            if event[key] is not None:
+                event[key] = str(event[key])[:8192]
+        try:
+            self.db.execute("INSERT OR IGNORE INTO mediator_log_outbox VALUES(?,?,?)",
+                            (assignment, phase, encode(event)))
+        except sqlite3.Error as error:
+            print(f"Mediator log observation pending: {error}", file=sys.stderr, flush=True)
+
+    def flush_mediator_log(self):
+        # Drain accepted observations even after disablement; no worker is involved.
+        if time.monotonic() < self._mediator_retry_at:
+            return
+        try:
+            pending = self.db.execute("SELECT * FROM mediator_log_outbox ORDER BY rowid LIMIT 1").fetchall()
+            for row in pending:
+                self.core.call("PUT", "/mediator-log-events/" + row["assignment"], json.loads(row["body"]))
+                with self.db:
+                    self.db.execute("DELETE FROM mediator_log_outbox WHERE assignment=? AND phase=?",
+                                    (row["assignment"], row["phase"]))
+        except (HTTPError, URLError, TimeoutError, ConnectionError, sqlite3.Error) as error:
+            # A failure is diagnostic, not a replacement for the actual transition.
+            self._mediator_retry_at = time.monotonic() + 5
+            print(f"Mediator log delivery pending: {type(error).__name__}", file=sys.stderr, flush=True)
 
     def case_decisions(self, issue):
         return [dict(row) for row in self.db.execute(
@@ -672,6 +730,9 @@ class Flow:
                 return
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
                             (encode(result), issue["id"], issue["position"]))
+            self.mediation_observation(result["id"], "flow-owner-pending", "owner-pending",
+                                       stage_before=issue["stage"], state_after="waiting",
+                                       diagnostic="Scope proposal requires owner approval")
             if self.thread_delivery:
                 choices = [encode({**binding, "choice": choice}) for choice in gate["choices"]]
                 fields = {
@@ -1112,13 +1173,16 @@ class Flow:
                             "isolated disposable, report blocked with this JSON detail shape: "
                             '{"utility":"utility.compare-observation.v1","issue":"member issue",'
                             '"assertion":"approved assertion ID","purpose":"inputs and expected comparison"}. '
+                            "For a broken enrolled utility, use a fresh versioned utility ID and add repairs with the original ID. "
+                            "The repair edits its existing utilities/<original ID>/ directory, preserves its scalar contract "
+                            "and enrolls the new ID beside the old one. "
                             "Use the activated revisions in batch_evidence.utility_requests for dependencies "
                             "already declared by Tester. "
-                            "Use exactly one request and cite the composition inspection and any partial "
+                            "Keep purpose within 1024 UTF-8 bytes and longer details in the case record. Use exactly one request and cite the composition inspection and any partial "
                             "recipe artifact. Flow will open the utility case and resume this plan after "
                             "enrollment. The utility child can author a disposable program and reviewed API requirements using "
                             "utilities/README.md. The generic guest transport supplies scoped identities and "
-                            "executes those operations. Request a tool for missing setup or data collection as well.")
+                            "executes those operations. For log evidence use exact event, role or assignment filters and follow next_cursor with a fresh call ID on each page. The log receipt lists the page and operation budgets.")
                     elif decision["step"] == "review":
                         context["instruction"] += " Check the deferred plans and enrolled scenario actions against the exact combined recipe."
                     elif decision["step"] == "accept_combined":
@@ -1127,7 +1191,8 @@ class Flow:
                             " Require the reviewed recipe and exact installed target for each."
                             " If an approved assertion needs a new test tool for disposable setup, data collection or computation,"
                             " report blocked with JSON utility_requests"
-                            " containing exactly one object with utility, issue, assertion and purpose."
+                            " containing exactly one object with utility, issue, assertion and purpose (at most 1024 UTF-8 bytes)."
+                            " For a broken enrolled utility, choose a fresh utility ID and add repairs with the original ID."
                             " Name the exact approved assertion and inspect the verification receipt."
                             " Flow retains this batch and evidence and returns through planning and independent review"
                             " after the linked utility is reviewed, signed, registered and activated."
@@ -1238,6 +1303,8 @@ class Flow:
         if not spec.get("mediate") or not held.get("occurrence"):
             return
         node=spec["steps"][spec["mediate"]]
+        if self.mediator_logging_managed:
+            self.refresh_mediator_logging()
         parent=self.core.call("GET","/occurrences/"+held["occurrence"])
         if parent.get("awaiting_owner"):
             return
@@ -1251,7 +1318,15 @@ class Flow:
         result=self.core.call("PUT","/occurrences/"+key,body)
         report=result.get("report") or {}
         if report.get("outcome")=="passed":
-            self.delivery.call("PUT",f"/production-batches/{batch['id']}/acceptance/{issue['id']}/{key}",{"parent":key})
+            try:
+                self.delivery.call("PUT",f"/production-batches/{batch['id']}/acceptance/{issue['id']}/{key}",{"parent":key})
+            except HTTPError as error:
+                if 400 <= error.code < 500:
+                    with self.db:
+                        self.mediation_observation(key, "flow-terminal", "rejected",
+                                                   stage_before=spec["mediate"], state_after="held",
+                                                   diagnostic=f"Production acceptance retry declined (HTTP {error.code})")
+                raise
         elif result.get("awaiting_owner"):
             with self.db:
                 self.queue_scope_notice(issue["id"], result)
@@ -1366,6 +1441,8 @@ class Flow:
         managed_migration = checks_enabled and spec.get("migration_packages") and not spec.get("rehearsal_case")
         scratch_case = issue["id"] == SCRATCH_CLEANUP_ISSUE and not checks_enabled
         mediator = spec.get("mediate")
+        if stage == mediator and self.mediator_logging_managed:
+            self.refresh_mediator_logging()
         mediate_blocked = spec.get("mediate_blocked") and mediator and stage != mediator
         if node.get("operation") == "maintenance.promote.v1":
             saved = self.db.execute("SELECT 1 FROM steps WHERE issue=? AND position=?",
@@ -1892,6 +1969,12 @@ class Flow:
             parent=issue["parent"]
         else:
             receipt=self.core.call("PUT","/occurrences/"+ident,body)
+            if stage == mediator:
+                with self.db:
+                    self.mediation_observation(ident, "entry-context", "observed",
+                                               stage_before=stage, blocked_stage=waiting.get("stage"),
+                                               blocked_reason=waiting.get("handoff_failure") or
+                                                   waiting.get("report", {}).get("detail"))
             if receipt.get("case_handoff"):
                 with self.db:
                     self.db.execute("UPDATE case_fact_inputs SET manifest=coalesce(manifest,?) WHERE issue=? AND position=?",
@@ -1920,7 +2003,12 @@ class Flow:
                         self.settle_step(issue, result, mediator if stage != mediator else None,
                                          "running" if stage != mediator else "blocked", reason, ident)
                 else:
-                    self.block(issue, reason)
+                    with self.db:
+                        if stage == mediator:
+                            self.mediation_observation(ident, "flow-terminal",
+                                                       "cancelled" if receipt["state"] == "cancelled" else "unresolved",
+                                                       stage_before=stage, state_after=receipt["state"], diagnostic=reason)
+                        self.block(issue, reason)
                 return
             result={**receipt,"stage":stage}
             parent=ident
@@ -2257,6 +2345,23 @@ class Flow:
         if updated.rowcount:
             self.db.execute("UPDATE steps SET result=? WHERE issue=? AND position=?",
                             (encode(result), issue["id"], issue["position"]))
+            if issue["stage"] == json.loads(issue["definition"]).get("mediate"):
+                choice = result.get("scope_change_decision", {}).get("choice")
+                if state == "cancelled":
+                    status = "cancelled"
+                elif choice == "request_revision" or result.get("handoff_failure") or result.get("mediation_route_error"):
+                    status = "rejected"
+                elif state == "waiting" or (result.get("awaiting_owner") and not choice):
+                    status = "owner-pending"
+                elif result.get("report", {}).get("outcome") == "passed":
+                    status = "applied"
+                else:
+                    status = "unresolved"
+                self.mediation_observation(result.get("id"),
+                    "flow-owner-settled" if choice else "flow-settled", status,
+                    stage_before=issue["stage"], stage_after=successor, state_after=state,
+                    diagnostic=result.get("mediation_route_error") or result.get("handoff_failure")
+                        or ("Owner scope decision: " + choice if choice else None))
         return bool(updated.rowcount)
 
     @staticmethod
@@ -2933,12 +3038,14 @@ def main():
                         token = (rehearsal.keys/"flow-disposable-approver").read_text().strip()
                         flow.disposable_approver = Client(args.core, token)
                     flow.health()
+                    flow.refresh_mediator_logging()
                     if runtime_status:
                         from runtime_install import health
                         health(__file__, Path(runtime_status), core.call("GET","/hub"), digest(definition))
                     health_at=time.monotonic()+25
                 flow.receive()
                 flow.tick()
+                flow.flush_mediator_log()
                 flow.publish_compact_status()
                 if time.monotonic() >= flow._retirement_wake_at:
                     try:

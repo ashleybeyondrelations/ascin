@@ -26,6 +26,15 @@ class UtilityReturn(unittest.TestCase):
         self.assertEqual(enrollment.advance("child")["revision"], revision)
         self.assertEqual(enrollment.manager.call.call_args.args[0], "GET")
 
+    def test_utility_repair_request_retains_original_and_new_identity(self):
+        from installed_checks import utility_requests
+        request = {"utility":"utility.compare.v2", "repairs":"utility.compare.v1",
+                   "issue":"case", "assertion":"same", "purpose":"Repair missing field comparison"}
+        self.assertEqual(utility_requests([request], "case", ["same"]), [request])
+        for original in (None, "utility.compare.v2", "../outside", "utility.invalid"):
+            with self.subTest(original=original), self.assertRaises(ValueError):
+                utility_requests([{**request, "repairs":original}], "case", ["same"])
+
     def test_tester_retains_request_under_approved_obligation(self):
         request = {"utility":"utility.compare.v1", "issue":"case", "assertion":"same",
                    "purpose":"Compare broker supplied values"}

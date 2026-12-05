@@ -424,6 +424,18 @@ pub(crate) fn open_with_batch_source(
                 AND json_type(b.request,'$.batch_job')='text' AND json_type(b.proof,'$.source')='text'",
                 [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         }
+        if found.is_none() && (authorized_batch_source || (owner.is_none() && request.job_type == "ascin.case.v1")) {
+            found = tx.query_row("SELECT 'ascin.coordination',r.repository,r.commit_id
+                FROM production_batches b,json_each(b.proof,'$.utility_requests') u
+                JOIN tool_revisions r ON r.id=json_extract(u.value,'$.previous_implementation.revision')
+                  AND r.tool=json_extract(u.value,'$.repairs')
+                  AND r.commit_id=json_extract(u.value,'$.previous_implementation.commit')
+                JOIN calls a ON a.id=json_extract(u.value,'$.previous_implementation.activation')
+                  AND a.tool='tool.activate.v1' AND a.state='succeeded'
+                  AND json_extract(a.input,'$.revision')=r.id
+                WHERE r.candidate=? AND b.stage NOT IN ('rejected','recovered')",
+                [call], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        }
         if found.is_none() && authorized_batch_source {
             found = tx.query_row("SELECT 'ascin.coordination',w.path,coalesce(json_extract(b.proof,'$.repair_conflict.result.checkpoint'),json_extract(b.request,'$.expected_main'))
                 FROM production_batches b CROSS JOIN workspace w

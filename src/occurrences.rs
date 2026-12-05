@@ -518,6 +518,10 @@ pub async fn start(
             })
             .map_err(internal)?;
         return if original == raw.to_string() {
+            if h.settings.mediator_decision_logging {
+                crate::mediator_log::observe_admission(&tx, &id, "observed");
+                tx.commit().map_err(internal)?;
+            }
             Ok(Json(prior))
         } else {
             Err(conflict("occurrence ID already has a different request"))
@@ -619,6 +623,10 @@ pub async fn start(
         tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id, req.issue])
             .map_err(internal)?;
         source
+    } else if let Some(source) = crate::production_batch::utility_repair_source(&tx,&req.issue).map_err(internal)? {
+        tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id,source])
+            .map_err(internal)?;
+        Some(source)
     } else if let Some((source,references))=crate::production_batch::repair_case_context(&tx,&req.issue,
         &control_instructions)? {
         for reference in references {
@@ -817,6 +825,9 @@ pub async fn start(
         ).map_err(internal)?;
     }
     let response = status(&tx, &id).map_err(internal)?.unwrap();
+    if h.settings.mediator_decision_logging {
+        crate::mediator_log::observe_admission(&tx, &id, "admitted");
+    }
     tx.commit().map_err(internal)?;
     let _ = h.provision_wake.try_send(());
     Ok(Json(response))
@@ -1162,6 +1173,9 @@ pub fn report(db: &Mutex<Connection>, work: &store::Work) -> store::Result<()> {
     if let Some(saved) = review_approval.filter(|_| body.outcome == "passed") {
         let contract: ReviewApproval = serde_json::from_str(&saved)?;
         contract.validate(&tx, &assignment, &job, &body.detail, &body.evidence)?;
+    }
+    if body.outcome == "blocked" {
+        crate::production_batch::validate_utility_report(&tx, &assignment, &body.detail, &body.evidence)?;
     }
     validate_report_evidence(&tx, &job, &body.evidence)?;
     if tx.execute(

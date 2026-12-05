@@ -10,6 +10,10 @@ use std::{
 
 const FILE_NAME: &str = "runtime-settings.json";
 
+fn default_source_test_file_bytes() -> u64 {
+    16 * 1024 * 1024
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RuntimeSettings {
@@ -19,7 +23,13 @@ pub(crate) struct RuntimeSettings {
     pub issue_tokens: i64,
     pub office_tokens_per_utc_day: i64,
     #[serde(default)]
+    pub shared_test_tool_opportunities: bool,
+    #[serde(default)]
+    pub mediator_decision_logging: bool,
+    #[serde(default)]
     pub storage: StorageSettings,
+    #[serde(default = "default_source_test_file_bytes")]
+    pub source_test_file_bytes: u64,
 }
 
 /// Bounded cleanup policy. Missing storage settings preserve existing operator files.
@@ -61,7 +71,10 @@ impl Default for RuntimeSettings {
             issue_seconds: 86_400,
             issue_tokens: 8_000_000,
             office_tokens_per_utc_day: 120_000_000,
+            shared_test_tool_opportunities: false,
+            mediator_decision_logging: false,
             storage: StorageSettings::default(),
+            source_test_file_bytes: default_source_test_file_bytes(),
         }
     }
 }
@@ -122,6 +135,15 @@ impl RuntimeSettings {
             .is_none()
         {
             return Err("storage reserve plus admission budget overflows".into());
+        }
+        if !(1..=16 * 1024 * 1024).contains(&settings.source_test_file_bytes) {
+            return Err(
+                "source_test_file_bytes must be between 1 and 16777216 (32 MiB scratch budget)"
+                    .into(),
+            );
+        }
+        if settings.source_test_file_bytes > settings.storage.admission_bytes {
+            return Err("source_test_file_bytes exceeds storage.admission_bytes; operator budget correction required".into());
         }
         Ok(settings)
     }
@@ -206,9 +228,91 @@ mod tests {
     }
 
     #[test]
+    fn opportunity_switch_is_optional_strict_and_serialized() -> Result<()> {
+        let mut input = serde_json::to_value(RuntimeSettings::default())?;
+        input.as_object_mut().unwrap().remove("storage");
+        input
+            .as_object_mut()
+            .unwrap()
+            .remove("shared_test_tool_opportunities");
+        assert!(
+            !RuntimeSettings::parse(&serde_json::to_vec(&input)?)?.shared_test_tool_opportunities
+        );
+        input["shared_test_tool_opportunities"] = json!(true);
+        let active = RuntimeSettings::parse(&serde_json::to_vec(&input)?)?;
+        assert_eq!(
+            serde_json::to_value(active)?["shared_test_tool_opportunities"],
+            true
+        );
+        for invalid in [json!("operator-secret"), json!(1), json!(null)] {
+            input["shared_test_tool_opportunities"] = invalid;
+            let error = RuntimeSettings::parse(&serde_json::to_vec(&input)?)
+                .err()
+                .ok_or("accepted invalid switch")?;
+            assert!(!error.to_string().contains("operator-secret"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_source_test_budget_and_legacy_default() -> Result<()> {
+        let mut input = serde_json::to_value(RuntimeSettings::default())?;
+        input
+            .as_object_mut()
+            .unwrap()
+            .remove("source_test_file_bytes");
+        assert_eq!(
+            RuntimeSettings::parse(&serde_json::to_vec(&input)?)?.source_test_file_bytes,
+            16 * 1024 * 1024
+        );
+        for budget in [1, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024] {
+            input["source_test_file_bytes"] = json!(budget);
+            assert_eq!(
+                RuntimeSettings::parse(&serde_json::to_vec(&input)?)?.source_test_file_bytes,
+                budget
+            );
+        }
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(16 * 1024 * 1024 + 1),
+            json!(1.5),
+            json!(true),
+            json!("operator-secret"),
+        ] {
+            input["source_test_file_bytes"] = invalid;
+            let error = RuntimeSettings::parse(&serde_json::to_vec(&input)?)
+                .err()
+                .ok_or("invalid budget accepted")?;
+            assert!(!error.to_string().contains("operator-secret"));
+        }
+        input["source_test_file_bytes"] = json!(4 * 1024 * 1024);
+        input["storage"]["admission_bytes"] = json!(1024 * 1024);
+        assert!(RuntimeSettings::parse(&serde_json::to_vec(&input)?)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("storage.admission_bytes"));
+        Ok(())
+    }
+
+    #[test]
     fn accepts_legacy_files_and_validates_storage_policy() -> Result<()> {
         let mut input = serde_json::to_value(RuntimeSettings::default())?;
         input.as_object_mut().unwrap().remove("storage");
+        input
+            .as_object_mut()
+            .unwrap()
+            .remove("mediator_decision_logging");
+        assert!(!RuntimeSettings::parse(&serde_json::to_vec(&input)?)?.mediator_decision_logging);
+        input["mediator_decision_logging"] = json!(true);
+        assert!(RuntimeSettings::parse(&serde_json::to_vec(&input)?)?.mediator_decision_logging);
+        input["mediator_decision_logging"] = json!("true");
+        assert!(RuntimeSettings::parse(&serde_json::to_vec(&input)?).is_err());
+        input
+            .as_object_mut()
+            .unwrap()
+            .remove("mediator_decision_logging");
         assert_eq!(
             RuntimeSettings::parse(&serde_json::to_vec(&input)?)?
                 .storage

@@ -18,7 +18,7 @@ from job_retirement import DatasetOwners
 
 
 class FlowRetirement(unittest.TestCase):
-    def exercise(self, fail_validation, automatic=False):
+    def exercise(self, fail_validation, automatic=False, migration_authority=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source, host = root / "source", root / "host"
@@ -65,6 +65,27 @@ class FlowRetirement(unittest.TestCase):
             durable_json(host / "journal.json", {"hub_id": "fixture", "selected": selected, "pending": None, "transactions": {}})
             durable_json(host / "host.json", {"host_id": "fixture", "hub_id": "fixture", "repository": str(source),
                                              "unit": "core.service", "port": 1})
+            policies = {}
+            if migration_authority:
+                for name in ("disposable-policy.json", "native-receiver/batch-policy.json",
+                             "native-receiver/production-batches/batch-policy.json"):
+                    path = host / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    durable_json(path, {"allow_reviewed_migrations": True, "allow_authored_migration": True})
+                    policies[path] = path.read_bytes()
+                with sqlite3.connect(core) as db:
+                    db.execute("ALTER TABLE jobs ADD COLUMN job_type TEXT DEFAULT 'ascin.case.v1'")
+                    db.execute("INSERT INTO jobs VALUES('flow-deployment','owner','ascin.monitor.v1')")
+                    db.execute("INSERT INTO participants VALUES('flow-native-delivery','delivery-role','fixture-hash')")
+                    db.execute("""CREATE TABLE grants(id TEXT PRIMARY KEY,job TEXT REFERENCES jobs(id),
+                        recipient TEXT REFERENCES participants(id),tool TEXT REFERENCES tools(id),
+                        single_use INTEGER NOT NULL,revoked_by TEXT)""")
+                    for operation in ("inspect-migration", "rehearse-migration"):
+                        tool = "maintenance." + operation + ".v1"
+                        db.execute("INSERT INTO tools VALUES(?,?)", (tool, json.dumps({"id": tool})))
+                        db.execute("INSERT INTO grants VALUES(?,'flow-deployment','flow-native-delivery',?,0,NULL)",
+                                   ("standing-" + operation, tool))
+                    standing_grants = db.execute("SELECT * FROM grants ORDER BY id").fetchall()
             backups = root / "outside-backups"
             owners = DatasetOwners(host, source, backups)
             running = {"core.service", "flow.service", "native.service"}
@@ -111,6 +132,23 @@ class FlowRetirement(unittest.TestCase):
                 self.assertFalse(owners.pending())
             self.assertTrue(list(backups.rglob("*.json")))
             self.assertEqual(running, {"core.service", "flow.service", "native.service"})
+            if migration_authority:
+                for path, expected in policies.items():
+                    self.assertEqual(path.read_bytes(), expected)
+                with sqlite3.connect(core) as db:
+                    self.assertEqual(db.execute("SELECT * FROM grants ORDER BY id").fetchall(), standing_grants)
+                    self.assertEqual(db.execute("SELECT job_type FROM jobs WHERE id='flow-deployment'").fetchone(),
+                                     ("ascin.monitor.v1",))
+                compact = root / "runtime-candidate"
+                preview = runtime_maintenance.data.preview(core, flow, mode="runtime", source=source,
+                                                            backup_root=backups)
+                runtime_maintenance.data.build(core, flow, compact, mode="runtime", source=source,
+                                               backup_root=backups, expected_preview=preview["preview_sha256"])
+                runtime_maintenance.data.validate(compact)
+                with sqlite3.connect(compact / "coordination.sqlite") as db:
+                    self.assertEqual(db.execute("SELECT * FROM grants ORDER BY id").fetchall(), standing_grants)
+                for path, expected in policies.items():
+                    self.assertEqual(path.read_bytes(), expected)
 
     def test_flow_coordinates_each_owner_after_verified_external_backup(self):
         self.exercise(False)
@@ -120,6 +158,9 @@ class FlowRetirement(unittest.TestCase):
 
     def test_automatic_cleanup_previews_only_after_idle_core_is_fenced(self):
         self.exercise(False, automatic=True)
+
+    def test_job_retirement_preserves_standing_migration_authority_and_receiver_policies(self):
+        self.exercise(False, migration_authority=True)
 
 
 if __name__ == "__main__":

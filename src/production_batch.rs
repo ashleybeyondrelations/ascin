@@ -149,6 +149,10 @@ fn utility_catalog(db: &Connection) -> Result<Map<String, Value>, HttpError> {
             "description":contract["description"],"purpose":purpose,
             "required":contract["input_schema"]["required"].as_array().cloned().unwrap_or_default(),
             "implementation":{"tool":tool,"revision":revision,"commit":commit,"activation":activation}}));
+        // Preserve existing catalog/recipe serialization for ordinary utilities.
+        if contract["args"][1] != format!("utilities/{tool}/entry.py") {
+            catalog.get_mut(&tool).unwrap()["entry"] = contract["args"][1].clone();
+        }
     }
     Ok(catalog)
 }
@@ -164,9 +168,34 @@ pub async fn utilities(
     utility_catalog(&db).map(Json)
 }
 
+pub(crate) fn utility_repair_source(db: &Connection, case: &str) -> store::Result<Option<String>> {
+    Ok(db.query_row("SELECT r.candidate FROM production_batches b,
+        json_each(b.proof,'$.utility_requests') u
+        JOIN tool_revisions r ON r.id=json_extract(u.value,'$.previous_implementation.revision')
+          AND r.tool=json_extract(u.value,'$.repairs')
+          AND r.commit_id=json_extract(u.value,'$.previous_implementation.commit')
+        JOIN calls a ON a.id=json_extract(u.value,'$.previous_implementation.activation')
+          AND a.tool='tool.activate.v1' AND a.state='succeeded'
+          AND json_extract(a.input,'$.revision')=r.id
+        WHERE json_extract(u.value,'$.case')=? AND b.stage NOT IN ('rejected','recovered')",
+        [case], |row| row.get(0)).optional()?)
+}
+
+// Repairs may themselves be repaired: use the enrolled entry directory, not
+// the new registry ID, which deliberately remains separate from source layout.
+fn enrolled_utility_directory(db: &Connection, tool: &str) -> store::Result<String> {
+    let registered: String = db.query_row("SELECT definition FROM tools WHERE id=?",
+        [tool], |row| row.get(0))?;
+    let registered: Value = serde_json::from_str(&registered)?;
+    let entry = registered["args"][1].as_str().ok_or("utility has no enrolled entry")?;
+    let source_tool = entry.strip_prefix("utilities/").and_then(|v| v.strip_suffix("/entry.py"))
+        .filter(|v| utility_name(v)).ok_or("utility entry is outside an approved directory")?;
+    Ok(format!("utilities/{source_tool}/"))
+}
+
 pub(crate) fn reviewed_utility(db: &Connection, case: &str) -> store::Result<Option<Value>> {
-    let review: Option<(String, String, String, String, String)> = db.query_row(
-        "SELECT u.key,checked.id,checked.result,s.path,b.id
+    let review: Option<(String, String, String, String, String, Option<String>)> = db.query_row(
+        "SELECT u.key,checked.id,checked.result,s.path,b.id,json_extract(u.value,'$.repairs')
          FROM production_batches b, json_each(b.proof,'$.utility_requests') u
          JOIN occurrences review ON review.issue=json_extract(u.value,'$.case')
          JOIN calls report ON report.id=review.report AND report.state='succeeded'
@@ -185,16 +214,27 @@ pub(crate) fn reviewed_utility(db: &Connection, case: &str) -> store::Result<Opt
            AND json_extract(report.result,'$.outcome')='passed'
            AND json_extract(checked.result,'$.passed')=1
          ORDER BY checked.rowid DESC LIMIT 1",
-        [case], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        [case], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
     ).optional()?;
-    let Some((tool, review, result, repository, batch)) = review else { return Ok(None); };
+    let Some((tool, review, result, repository, batch, repairs)) = review else { return Ok(None); };
     let result: Value = serde_json::from_str(&result)?;
     let commit = result["commit"].as_str().ok_or("utility review has no checked commit")?;
     let base = result["base"].as_str().ok_or("utility review has no source base")?;
     if !hex(&result["commit"], &[40, 64]) || !hex(&result["base"], &[40, 64]) {
         return Err("invalid utility source revision".into());
     }
-    let directory = format!("utilities/{tool}/");
+    let directory = if let Some(original) = repairs.as_deref() {
+        if !utility_name(original) || original == tool {
+            return Err("utility repair must publish a distinct versioned ID".into());
+        }
+        let expected: String = db.query_row("SELECT json_extract(u.value,'$.previous_implementation.commit')
+            FROM production_batches b,json_each(b.proof,'$.utility_requests') u
+            WHERE b.id=? AND u.key=?", params![batch,tool], |row| row.get(0))?;
+        if base != expected {
+            return Err("utility repair must be checked against its exact enrolled source commit".into());
+        }
+        enrolled_utility_directory(db, original)?
+    } else { format!("utilities/{tool}/") };
     let source = std::path::Path::new(&repository);
     let changed = crate::git::run(source, &["diff", "--no-renames", "--name-only", base, commit])?;
     if changed.is_empty() || changed.lines().any(|path| !path.starts_with(&directory)) {
@@ -216,6 +256,18 @@ pub(crate) fn reviewed_utility(db: &Connection, case: &str) -> store::Result<Opt
             || !check.contains_key("input") || !check.contains_key("expected"))
     {
         return Err("utility definition must name its own entry, scalar contract and reviewed check".into());
+    }
+    if let Some(original) = repairs.as_deref() {
+        let registered: String = db.query_row("SELECT definition FROM tools WHERE id=?",
+            [original], |row| row.get(0))?;
+        let registered: Value = serde_json::from_str(&registered)?;
+        for field in ["input_schema", "output_schema"] {
+            let before: crate::schema::Schema = serde_json::from_value(registered[field].clone())?;
+            let after: crate::schema::Schema = serde_json::from_value(definition[field].clone())?;
+            if serde_json::to_value(before)? != serde_json::to_value(after)? {
+                return Err("utility repair must preserve the enrolled scalar contract".into());
+            }
+        }
     }
     if let Some(program) = manifest.get("disposable") {
         if program.as_object().is_none_or(|v| v.len() != 2)
@@ -736,32 +788,85 @@ struct MissingUtility {
     issue: String,
     assertion: String,
     purpose: String,
+    #[serde(default)]
+    repairs: Option<String>,
 }
 
 impl MissingUtility {
-    fn covers(&self, member: &Value) -> bool {
-        member["issue"] == self.issue && utility_name(&self.utility)
-            && !self.purpose.trim().is_empty() && self.purpose.len() <= 1024
-            && member["batch_acceptance"]["plan"]["assertions"].as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == &self.assertion))
+    fn validate(&self) -> crate::store::Result<()> {
+        const MAX_PURPOSE_BYTES: usize = 1024;
+        if self.purpose.len() > MAX_PURPOSE_BYTES {
+            return Err(format!("utility request purpose is {} UTF-8 bytes; maximum is {MAX_PURPOSE_BYTES}. Shorten the purpose and resubmit this report.", self.purpose.len()).into());
+        }
+        if self.purpose.trim().is_empty() { return Err("utility request purpose is required".into()); }
+        if !utility_name(&self.utility) { return Err("utility must be a versioned utility ID".into()); }
+        if self.repairs.as_deref().is_some_and(|old| !utility_name(old) || old == self.utility) {
+            return Err("repairs must name a different versioned utility ID".into());
+        }
+        Ok(())
     }
+
+    fn covers(&self, member: &Value) -> bool {
+        member["issue"] == self.issue && member["batch_acceptance"]["plan"]["assertions"].as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == &self.assertion))
+    }
+}
+
+fn parse_utility_request(batch: &Value, detail: &Value) -> crate::store::Result<MissingUtility> {
+    let value = match detail.get("utility_requests") {
+        Some(Value::Array(list)) if list.len() == 1 => &list[0],
+        Some(_) => return Err("utility_requests must contain exactly one request".into()),
+        None => detail,
+    };
+    let request: MissingUtility = serde_json::from_value(value.clone())
+        .map_err(|e| format!("utility request: {e}"))?;
+    request.validate()?;
+    if !batch["members"].as_array().is_some_and(|members| members.iter().any(|member| request.covers(member))) {
+        return Err("utility request must name a frozen member issue and one of its approved assertions".into());
+    }
+    if !batch["proof"]["utility_requests"][&request.utility].is_null() {
+        return Err("this batch already requested that utility ID; use the saved dependency".into());
+    }
+    Ok(request)
 }
 
 fn requested_utility(batch: &Value, outcome: &Value) -> Option<MissingUtility> {
     let detail: Value = serde_json::from_str(outcome["detail"].as_str()?).ok()?;
-    let request = match detail.get("utility_requests") {
-        Some(requests) => {
-            let [request] = requests.as_array()?.as_slice() else { return None };
-            serde_json::from_value::<MissingUtility>(request.clone()).ok()?
-        }
-        None => serde_json::from_value::<MissingUtility>(detail).ok()?,
-    };
-    if !batch["members"].as_array()?.iter().any(|member| request.covers(member))
-        || !batch["proof"]["utility_requests"][&request.utility].is_null()
-    {
-        return None;
+    parse_utility_request(batch, &detail).ok()
+}
+
+// Report settlement closes the worker's turn. Validate recoverable input while the
+// worker can still change it. Ordinary blocked reports retain their normal routing.
+pub(crate) fn validate_utility_report(db: &Connection, assignment: &str, detail: &str,
+    evidence: &[String]) -> crate::store::Result<()>
+{
+    let Ok(detail) = serde_json::from_str::<Value>(detail) else { return Ok(()) };
+    if detail.get("utility").is_none() && detail.get("utility_requests").is_none() { return Ok(()); }
+    let row: Option<(String, String, String)> = db.query_row(
+        "SELECT json_extract(request,'$.role'),issue,json_extract(request,'$.instructions')
+         FROM occurrences WHERE id=? AND json_extract(request,'$.role') IN
+         ('batch-implementer.flow.v2','batch-test-acceptor.flow.v1','batch-test-acceptor.flow.v2')",
+        [assignment], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    let Some((role,issue,instructions)) = row else { return Ok(()) };
+    let context: Value = serde_json::from_str(&instructions)?;
+    let batch_id = context["batch"].as_str().ok_or("batch ID missing from assignment")?;
+    let batch = get_in(db, batch_id).map_err(|e| e.1)?.ok_or("batch missing")?;
+    let Some((step, expected_role, prior)) = decision_role(&batch) else { return Ok(()) };
+    if !matches!(step,"plan_checks"|"accept_combined") { return Ok(()); }
+    if role != expected_role || batch["proof"][prior]["id"] != issue || decision_id(&batch,step,&issue) != assignment {
+        return Err("utility request is outside this batch assignment".into());
     }
-    Some(request)
+    let request = parse_utility_request(&batch, &detail)?;
+    if let Some(old) = request.repairs {
+        let catalog = utility_catalog(db).map_err(|e| e.1)?;
+        if !catalog.contains_key(&old) || catalog.contains_key(&request.utility) {
+            return Err("utility repair requires an enrolled original and a fresh versioned utility ID".into());
+        }
+    }
+    if !inspected(db, assignment, &json!({"evidence":evidence}), &issue).map_err(|e| e.1)? {
+        return Err(format!("utility request must cite this assignment's successful inspection of {issue}").into());
+    }
+    Ok(())
 }
 
 fn available_utility(db: &Connection, batch: &Value, tool: &str) -> Result<Option<Value>, HttpError> {
@@ -787,7 +892,13 @@ fn available_utility(db: &Connection, batch: &Value, tool: &str) -> Result<Optio
 fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>, report: &str, utility: MissingUtility,
     recipe: Option<Value>) -> Result<(), HttpError>
 {
-    let prior = utility_catalog(db)?.remove(&utility.utility);
+    let catalog = utility_catalog(db)?;
+    let prior = catalog.get(&utility.utility).cloned();
+    let repaired = utility.repairs.as_deref().map(|old| catalog.get(old).cloned()
+        .ok_or_else(|| conflict("utility repair requires an enrolled original implementation"))).transpose()?;
+    if utility.repairs.is_some() && prior.is_some() {
+        return Err(conflict("utility repair requires a fresh versioned utility ID"));
+    }
     let mut dependency = json!({"report":report,"occurrence":occurrence,"issue":utility.issue,"assertion":utility.assertion,
         "purpose":utility.purpose,"recipe":recipe});
     if let Some(prior) = prior {
@@ -797,6 +908,14 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>,
                                  "utility", &utility.utility).replace("batch-op-", "batch-utility-case-");
         let job: String = db.query_row("SELECT job FROM calls WHERE id=? AND tool='flow.start.v1'",
             [&utility.issue], |row| row.get(0)).map_err(internal)?;
+        if let Some(repaired) = repaired {
+            dependency["repairs"] = json!(utility.repairs);
+            dependency["previous_implementation"] = repaired["implementation"].clone();
+        }
+        let directory = if let Some(original) = utility.repairs.as_deref() {
+            enrolled_utility_directory(db, original).map_err(internal)?
+        } else { format!("utilities/{}/", utility.utility) };
+        let source_tool = directory.strip_prefix("utilities/").unwrap().trim_end_matches('/');
         let brief = format!(
             "Build the reusable Ascin utility {} for the batch assertion {} on case {}. {}\n\n\
              Use the format in utilities/README.md. Keep all changes in utilities/{}/. It runs in \
@@ -804,7 +923,10 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>,
              disposable program with reviewed requirements as documented in that format. The Tester \
              should specify the independent check and Reviewer should verify it against the entry. \
              Flow publishes and validates the reviewed utility separately from a Core release.",
-            utility.utility, utility.assertion, utility.issue, utility.purpose, utility.utility);
+            utility.utility, utility.assertion, utility.issue, utility.purpose, source_tool);
+        let brief = if let Some(old) = utility.repairs.as_deref() {
+            format!("{brief}\n\nRepair the existing utility {old} in {directory}. Publish the manifest under the new immutable ID {} while retaining that directory entry path. Preserve its existing contract; retain the original utility binding and all other jobs’ exact pins. The new ID must pass the normal independent review, check, signing and activation lifecycle. Resume the normal combined planner and Batch Test Acceptor with the new ID.", utility.utility)
+        } else { brief };
         match store::admit_as(db, &Actor::Operator, &child, "flow.start.v1", Some(&job),
             &json!({"request":brief})).map_err(internal)?
         {
@@ -839,7 +961,7 @@ fn dispatch_member_utility(db: &Connection, batch: &mut Value) -> Result<bool, H
         };
         for value in requests {
             let request = match serde_json::from_value::<MissingUtility>(value.clone()) {
-                Ok(request) if request.covers(member) => request,
+                Ok(request) if request.validate().is_ok() && request.covers(member) => request,
                 _ => {
                     set(db, batch, "rejected", "utility request differs from its member or approved assertion")?;
                     return Ok(true);
@@ -1208,7 +1330,8 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         }
         if let Some(requests) = batch["proof"]["utility_requests"].as_object() {
             evidence["utility_requests"] = json!(requests.iter().map(|(tool, request)| (
-                tool.clone(), json!({"recipe":request["recipe"],"implementation":request["implementation"]})
+                tool.clone(), json!({"recipe":request["recipe"],"implementation":request["implementation"],
+                    "repairs":request["repairs"],"previous_implementation":request["previous_implementation"]})
             )).collect::<Map<_, _>>());
         }
     }
@@ -2081,8 +2204,16 @@ pub async fn advance(
         return Ok(Json(Value::Null));
     };
     let mut batch = get_in(&tx, &id)?.ok_or_else(missing)?;
+    let mediation = if hub.settings.mediator_decision_logging {
+        decision_role(&batch).filter(|(key, _, _)| *key == "migration_mediation")
+            .and_then(|(key, _, prior)| batch["proof"][prior]["id"].as_str()
+                .map(|reference| decision_id(&batch, key, reference)))
+    } else { None };
     progress(&tx, &hub.state, &mut batch)?;
     let mut updated = get_in(&tx, &id)?.ok_or_else(missing)?;
+    if let Some(assignment) = mediation {
+        crate::mediator_log::batch_progress(&tx, &assignment, &updated);
+    }
     if dispatch_member_utility(&tx, &mut updated)? {
         updated = get_in(&tx, &id)?.ok_or_else(missing)?;
     }
@@ -2161,7 +2292,8 @@ pub async fn retry_acceptance(
     Json(input): Json<AcceptanceRetry>,
 ) -> Result<Json<Value>,HttpError> {
     validate_id(&request)?;
-    let db=hub.db.lock().unwrap();
+    let mut connection=hub.db.lock().unwrap();
+    let db=connection.transaction().map_err(internal)?;
     writable(&db)?;
     if !matches!(actor,Actor::Operator) {
         flow(&db,&actor)?;
@@ -2208,7 +2340,12 @@ pub async fn retry_acceptance(
         "occurrence":operation_id(&id,"acceptance-retry",&format!("{issue}:{request}"))
     });
     set(&db,&batch,"accepting","production acceptance retry admitted")?;
-    get_in(&db,&id)?.map(Json).ok_or_else(missing)
+    if hub.settings.mediator_decision_logging {
+        crate::mediator_log::member_retry(&db, &input.parent, &batch, &issue, &request);
+    }
+    let updated = get_in(&db,&id)?.map(Json).ok_or_else(missing)?;
+    db.commit().map_err(internal)?;
+    Ok(updated)
 }
 
 pub async fn retry_cleanup(
@@ -2502,6 +2639,38 @@ mod tests {
     }
 
     #[test]
+    fn utility_repairs_follow_the_enrolled_source_directory_across_versions() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE tools(id TEXT PRIMARY KEY, definition TEXT NOT NULL)").unwrap();
+        let definition = json!({"args":["worker", "utilities/utility.compare.v1/entry.py"]});
+        db.execute("INSERT INTO tools VALUES('utility.compare.v2',?)", [definition.to_string()]).unwrap();
+        assert_eq!(enrolled_utility_directory(&db,"utility.compare.v2").unwrap(),
+            "utilities/utility.compare.v1/");
+        for path in ["utilities/../entry.py", "utilities/utility.compare.v1/../entry.py", "src/entry.py"] {
+            db.execute("UPDATE tools SET definition=?", [json!({"args":["worker",path]}).to_string()]).unwrap();
+            assert!(enrolled_utility_directory(&db,"utility.compare.v2").is_err());
+        }
+    }
+
+    #[test]
+    fn utility_repair_request_requires_a_distinct_version_and_approved_assertion() {
+        let batch = json!({"members":[{"issue":"case",
+            "batch_acceptance":{"plan":{"assertions":["compare"]}}}]});
+        let mut request = json!({"utility":"utility.compare.v2", "repairs":"utility.compare.v1",
+            "issue":"case", "assertion":"compare", "purpose":"Repair comparison of missing fields"});
+        let outcome = |request: &Value| json!({"detail":request.to_string()});
+        let parsed = requested_utility(&batch, &outcome(&request)).unwrap();
+        assert_eq!(parsed.repairs.as_deref(), Some("utility.compare.v1"));
+        request["repairs"] = request["utility"].clone();
+        assert!(requested_utility(&batch, &outcome(&request)).is_none());
+        request["repairs"] = json!("outside/path");
+        assert!(requested_utility(&batch, &outcome(&request)).is_none());
+        request["repairs"] = json!("utility.compare.v1");
+        request["assertion"] = json!("unapproved");
+        assert!(requested_utility(&batch, &outcome(&request)).is_none());
+    }
+
+    #[test]
     fn planner_utility_request_survives_batched_diagnostic_details() {
         let batch = json!({"members":[{
             "issue":"status",
@@ -2520,6 +2689,49 @@ mod tests {
         invalid["utility_requests"] = json!([request]);
         invalid["utility_requests"][0]["assertion"] = json!("not-approved");
         assert!(requested_utility(&batch,&blocked(invalid)).is_none());
+    }
+
+    #[test]
+    fn oversized_utility_request_can_be_corrected_on_the_same_assignment() {
+        let mut db = Connection::open_in_memory().unwrap();
+        store::initialize(&mut db, "/workspace").unwrap();
+        // The fixture begins at the report gate of an already dispatched assignment.
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let member = json!({"issue":"case","batch_acceptance":{"plan":{"assertions":["compare"]}}});
+        let compose = "compose-receipt";
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,stage,proof)
+                    VALUES('batch','{}',?1,1,1,'planning-checks',?2)",
+            params![json!([member]).to_string(), json!({"compose":{"id":compose}}).to_string()]).unwrap();
+        let batch = get_in(&db, "batch").unwrap().unwrap();
+        let assignment = decision_id(&batch, "plan_checks", compose);
+        db.execute("INSERT INTO occurrences(id,issue,definition,dispatcher,worker,request)
+            VALUES(?1,?2,'fixture','flow','planner',?3)",params![assignment,compose,
+            json!({"role":"batch-implementer.flow.v2","instructions":"{\"batch\":\"batch\"}"}).to_string()]).unwrap();
+        for id in ["oversized","corrected","inspect"] {
+            let (tool,state) = if id == "inspect" { ("receipt.inspect.v1","succeeded") } else { ("case.report.v1","running") };
+            db.execute("INSERT INTO calls(id,tool,state,job,input) VALUES(?1,?2,?3,'batch-job',?4)",
+                params![id,tool,state,json!({"invocation":compose}).to_string()]).unwrap();
+            db.execute("INSERT INTO assignment_calls(assignment,invocation) VALUES(?1,?2)",params![assignment,id]).unwrap();
+        }
+        let db = std::sync::Mutex::new(db);
+        let report = |id:&str, purpose:&str| {
+            let detail = json!({"utility":"utility.compare.v1","issue":"case","assertion":"compare","purpose":purpose});
+            let work = store::Work { participant:true, id:id.into(),
+                tool:serde_json::from_value(json!({"id":"case.report.v1","description":"","program":"","args":[]})).unwrap(),
+                source:Default::default(), commit:None,
+                input:json!({"outcome":"blocked","detail":detail.to_string(),"evidence":["inspect"]}) };
+            crate::occurrences::report(&db,&work)
+        };
+        let settled = || db.lock().unwrap().query_row("SELECT report FROM occurrences WHERE id=?",
+            [&assignment],|row| row.get::<_,Option<String>>(0)).unwrap();
+        let error = report("oversized",&"é".repeat(1179)).unwrap_err().to_string();
+        assert!(error.contains("2358 UTF-8 bytes") && error.contains("1024"));
+        assert_eq!(settled(),None);
+        report("corrected","Compare the two scoped observations.").unwrap();
+        assert_eq!(settled().as_deref(),Some("corrected"));
+        let db = db.lock().unwrap();
+        let outcome = db.query_row("SELECT result FROM calls WHERE id='corrected'",[],|r|r.get::<_,String>(0)).unwrap();
+        assert_eq!(requested_utility(&batch,&serde_json::from_str(&outcome).unwrap()).unwrap().assertion,"compare");
     }
 
     fn eligible_issue(db: &Connection, issue: &str, publication: &str) {

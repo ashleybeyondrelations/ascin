@@ -19,6 +19,7 @@ from enroll import enroll, enroll_native_delivery, enroll_disposable_approver
 from native_release import invoke, reviewed_candidate
 from native_batch import BatchTargets, CanonicalGit
 from native_receiver import receiver_heartbeat
+from evidence_verification import verify_context_read
 from role_briefs import check_new_case
 import originating_thread as thread
 from thread_relay import CodexApp, ThreadRelay, codex_proxy, open_posts
@@ -710,6 +711,18 @@ def exercise(root, automatic=False, patch_only=False, batching=False, legacy_bat
                         call["result"].get("occurrence"), call["result"].get("receipt")) ==
                        (inline["context"]["section"], inline["context"]["revision"], step["id"], step["id"])
                        for call in reads), reads
+            # Bind public receipts to the separately admitted job/assignment,
+            # rather than inferring expected provenance from the read itself.
+            pinned_job = admin.call("GET", "/jobs/" + assignment["job"])
+            expected = {"assignment":step["id"], "job":assignment["job"], "case":issue,
+                        "section":inline["context"]["section"], "revision":inline["context"]["revision"],
+                        "occurrence":step["id"], "receipt":step["id"], "writer":"core:assignment-context",
+                        "source_pin":json.dumps(pinned_job["source_commits"], separators=(",", ":"))}
+            context_reads = [call for call in reads if call["result"].get("section") == expected["section"]]
+            assert context_reads, "the provider did not retrieve its admitted pinned context"
+            for call in context_reads:
+                assert call["id"] in assignment["calls"]
+                verify_context_read(call, {**expected, "invocation":call["id"]})
             assert not any(call["tool"] == "receipt.inspect.v1" and
                            (call.get("result") or {}).get("id") == step["id"] for call in calls), calls
             print(json.dumps({"individual_handoff":{"stage":step["stage"],"initial_bytes":len(raw.encode()),

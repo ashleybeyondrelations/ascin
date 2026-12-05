@@ -17,7 +17,13 @@ from native_batch import BatchTargets, write_once
 from vm_slot_guest import dispatch
 
 PROGRAM = '''import json,sys
-b=json.loads(sys.stdin.readline())['binding']
+start=json.loads(sys.stdin.readline())
+b=start['binding']
+log_limits=start['capabilities']['log_read']
+print(json.dumps({'id':'guest-log','operation':'log','root':'project','name':'novel-check-observations','offset':0,'limit':log_limits['output_bytes']}),flush=True)
+log=json.loads(sys.stdin.readline())
+assert log['limits']==log_limits
+assert 'member-log' in log['text'] and 'other-member' not in log['text']
 def call(id,identity,method,path,body=None):
  r={'id':id,'operation':'request','identity':identity,'method':method,'path':path}
  if body is not None:r['body']=body
@@ -36,6 +42,7 @@ assert call('read-after-denial','operator','GET','/jobs/'+name+'/messages')['bod
 print(json.dumps({'fields':{'matches':read['body'][0]['body']['value']==b['arguments']['right']}}),flush=True)
 '''
 REQUIREMENTS = [
+    {'operation':'log','root':'project','name':'novel-check-observations'},
     {'operation':'identity','name':'reader','receiver':'ascin.coordination','role':'tester.v1'},
     {'operation':'request','identity':'operator','method':'PUT','route':'/jobs/{id}'},
     {'operation':'request','identity':'operator','method':'PUT','route':'/jobs/{id}/messages/{id}'},
@@ -62,10 +69,15 @@ def exercise(root):
         # Use the actual guest dispatch, with a separate isolated Core binding. No fixture action is added.
         from git_pin import hub
         guest=root/'test-slot';guest.mkdir()
+        guest_repo=guest/'repository'
+        (guest_repo/'.ascin/logs').mkdir(parents=True)
+        (guest_repo/'.ascin/logs/novel-check-observations.jsonl').write_text(
+            json.dumps({'issue':'new-runtime-test','batch':'two-member-batch','message':'member-log'})+'\n'+
+            json.dumps({'issue':'another-case','message':'other-member'})+'\n')
         operator=secrets.token_hex(32)
         with hub(root/'repo',guest/'state',operator_token=operator) as api:
             (guest/'service.token').write_text(operator)
-            (guest/'host.json').write_text(json.dumps({'port':int(api.url.rsplit(':',1)[1])}))
+            (guest/'host.json').write_text(json.dumps({'port':int(api.url.rsplit(':',1)[1]),'repository':str(guest_repo)}))
             binding={'issue':'new-runtime-test','batch':'two-member-batch','hub':api('/hub')['hub'],
                      'target':{'fresh_target':guest.name,'release':'combined-candidate'},'recipe':{'sha256':'frozen'}}
             request={'id':'generated','operation':'utility','tool':f.tool,'arguments':{'left':'written-by-generated-tool','right':'written-by-generated-tool'}}
@@ -79,8 +91,8 @@ def exercise(root):
             result=run_tool()
             assert result['fields']=={'matches':True},result
             assert len(json.dumps(result).encode())>acceptance_program.MAX_MESSAGE
-            assert len(result['receipts'])==6
-            assert result['receipts'][4]['result']['status']==403
+            assert len(result['receipts'])==7
+            assert result['receipts'][5]['result']['status']==403
             assert run_tool()==result # Stable retry uses actual operation receipts.
             assert api('/jobs/generated-'+call[-24:]+'/messages')[0]['body']['value']=='written-by-generated-tool'
             other={**tool_binding,'hub':'wrong-hub'}

@@ -21,6 +21,20 @@ struct Check {
 }
 
 pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
+    run_with_budget(
+        db,
+        state,
+        work,
+        crate::runtime_settings::RuntimeSettings::default().source_test_file_bytes,
+    )
+}
+
+pub(crate) fn run_with_budget(
+    db: &Mutex<Connection>,
+    state: &Path,
+    work: &Work,
+    file_bytes: u64,
+) -> Result<()> {
     if work.tool.id == "case.publish.v1" {
         return publish(db, work);
     }
@@ -57,6 +71,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
                 .args(["-IB", "-c", include_str!("case_worker.py")])
                 .arg(tree)
                 .arg(&script)
+                .arg(file_bytes.to_string())
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .stdin(Stdio::null())
@@ -70,7 +85,8 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
             }
             let evidence: Value = serde_json::from_slice(&output.stdout)?;
             let mut result = json!({"passed":evidence["passed"],"output":evidence["output"],"base":base,"tree":tree_id,
-            "regression":req.regression,"patch":req.patch});
+            "regression":req.regression,"patch":req.patch,
+            "resources":{"source_test_file_bytes":file_bytes,"scratch_bytes":33554432,"diagnostic_bytes":8192}});
             if req.patch.is_some() && result["passed"] == true {
                 let commit = git::run(
                     tree,

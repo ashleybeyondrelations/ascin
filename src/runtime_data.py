@@ -31,6 +31,8 @@ kinds kind_defaults kind_readiness chains chain_access participants grant_manage
 dispatch_grants dispatch_origins scoped_roles removed_bindings office_usage
 worker_pools workers worker_ready retired_call_identities""".split())
 RUNTIME.add("retired_job_identities")
+# Project log outbox (including unexported events) is independent of job lifetime.
+RUNTIME.add("mediator_log_events")
 SELECTED = set("""tool_bindings tool_set_bindings composition_bindings composition_intents
 grants bridges instances""".split())
 WORK = set("""calls jobs assignments assignment_calls tool_revisions tool_revision_validations

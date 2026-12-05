@@ -323,7 +323,11 @@ fn number_new_role_thread(
 }
 
 fn claim(db: &mut Connection, state: &Path, storage: &crate::runtime_settings::StorageSettings) -> Result<Option<Assignment>> {
-    let tx = db.transaction()?;
+    // Claim reads the rollout gate and then writes lifetimes and assignments.
+    // Reserve the writer before taking a snapshot: an independent writer
+    // (including the isolated release fixture) can otherwise make the
+    // deferred read-to-write upgrade fail with SQLITE_BUSY, even with a timeout.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if crate::rollout::paused(&tx)? {
         return Ok(None);
     }
@@ -700,9 +704,13 @@ fn execute(
         } else { Value::Null };
         let reconcile = reconciling.then(|| json!({"session":previous,"turn":worker["turn"]}));
         let expected = previous.as_deref().or(worker["reuse"].as_str()).or(a.settings["role_thread_reuse"].as_str());
+        // Advertise the optional broker diagnostic only in this provider request.
+        // Never mutate the durable role or assignment contract.
+        let mut provider_settings = a.settings.clone();
+        crate::opportunities::advertise(&mut provider_settings, settings.shared_test_tool_opportunities);
         send(
             &mut output,
-            &json!({"settings":a.settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,
+            &json!({"settings":provider_settings,"instructions":a.instructions,"restore_session":restore,"recovery":recovery,
                 "continuation":continuation,"limits":limits,"role_thread_number":role_thread_number,
                 "checkpoint":checkpoint,"reconcile":reconcile}),
         )?;
@@ -820,15 +828,27 @@ fn execute(
                         let tool = event["tool"].as_str().ok_or("missing tool")?;
                         (
                             tool.to_owned(),
-                            invoke(
-                                db,
-                                wake,
-                                revision_wake,
-                                a,
-                                tool,
-                                &event["input"],
-                                event["call_id"].as_str(),
-                            ),
+                            if tool == crate::opportunities::TOOL {
+                                crate::opportunities::capture(db, settings.shared_test_tool_opportunities,
+                                    &a.id, a.attempt, &event["input"])
+                            } else if tool == "case.record.update.v1"
+                                && event["input"]["section"] == crate::opportunities::COMPAT_SECTION
+                                && a.settings["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == tool))
+                            {
+                                crate::opportunities::compatibility_input(&event["input"]).and_then(|input|
+                                    crate::opportunities::capture(db, settings.shared_test_tool_opportunities,
+                                        &a.id, a.attempt, input))
+                            } else {
+                                invoke(
+                                    db,
+                                    wake,
+                                    revision_wake,
+                                    a,
+                                    tool,
+                                    &event["input"],
+                                    event["call_id"].as_str(),
+                                )
+                            },
                         )
                     };
                     let reply = match work {
@@ -1117,6 +1137,46 @@ pub fn run(hub: Hub, rx: Arc<Mutex<mpsc::Receiver<()>>>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_waits_for_an_independent_writer() -> Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "ascin-provision-claim-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        let path = root.join("coordination.sqlite");
+        let mut db = Connection::open(&path)?;
+        store::initialize(&mut db, "claim-fixture")?;
+        db.busy_timeout(Duration::from_secs(5))?;
+
+        // The release integration writes isolated fixture records via a separate
+        // connection while the provisioner polls. Hold a WAL writer reservation
+        // long enough for the claim to contend with it.
+        let mut writer = Connection::open(&path)?;
+        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let observed = std::thread::scope(|scope| -> Result<_> {
+            let (ready, waiting) = mpsc::channel();
+            let connection = &mut db;
+            let state = &root;
+            let worker = scope.spawn(move || {
+                ready.send(()).unwrap();
+                claim(connection, state, &crate::runtime_settings::StorageSettings::default())
+            });
+            waiting.recv()?;
+            std::thread::sleep(Duration::from_millis(200));
+            tx.commit()?;
+            worker.join().expect("claim worker panicked")
+        });
+        drop(writer);
+        drop(db);
+        fs::remove_dir_all(root)?;
+        assert!(observed?.is_none());
+        Ok(())
+    }
 
     fn role_thread_db() -> rusqlite::Result<Connection> {
         let db = Connection::open_in_memory()?;

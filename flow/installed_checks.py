@@ -176,12 +176,15 @@ def program_requirements(value):
         fields = ({"operation", "identity", "method", "route" if "route" in item else "path"} if operation == "request" else
                   {"operation", "name", "receiver", "role"} if operation == "identity" else
                   {"operation"} if operation == "restart" else
-                  {"operation", "tool"} if operation == "utility" else {"operation", "action"})
+                  {"operation", "tool"} if operation == "utility" else
+                  {"operation", "name"} if operation in ("log", "diagnostics") else {"operation", "action"})
+        if operation == "log" and "root" in item:
+            fields.add("root")
         if operation == "fixture" and item.get("action") == "flow-stage" and "stage" in item:
             fields.add("stage")
         if operation == "fixture" and item.get("action") == "owner-notice" and "kind" in item:
             fields.add("kind")
-        if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture", "identity"):
+        if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture", "identity", "log", "diagnostics"):
             raise HandoffError("Tester", "Invalid program operation declaration.")
         if any(not isinstance(v, str) or not v or len(v) > 256 for v in item.values()):
             raise HandoffError("Tester", "Program declarations need bounded string values.")
@@ -212,15 +215,21 @@ def utility_requests(value, issue, assertions):
         raise HandoffError("Tester", "List one request per missing utility, up to 16 per case.")
     tools = set()
     for request in value:
-        if (not isinstance(request, dict) or set(request) != {"utility", "issue", "assertion", "purpose"}
+        if (not isinstance(request, dict) or set(request) not in ({"utility", "issue", "assertion", "purpose"},
+                    {"utility", "issue", "assertion", "purpose", "repairs"})
                 or not issue or request["issue"] != issue or request["assertion"] not in assertions):
             raise HandoffError("Tester", "Tie each utility request to this case's approved assertion.")
         tool, purpose = request["utility"], request["purpose"]
         if (not isinstance(tool, str) or len(tool) > 80 or
                 not re.fullmatch(r"utility\.[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.v[0-9]+", tool)):
             raise HandoffError("Tester", "Use a versioned utility ID for each requested tool.")
+        if "repairs" in request:
+            original = request["repairs"]
+            if (not isinstance(original, str) or len(original) > 80 or original == tool or
+                    not re.fullmatch(r"utility\.[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.v[0-9]+", original)):
+                raise HandoffError("Tester", "Repair an enrolled utility using a distinct versioned ID.")
         if tool in tools or not isinstance(purpose, str) or not purpose.strip() or len(purpose.encode()) > 1024:
-            raise HandoffError("Tester", "Give each distinct utility one bounded purpose.")
+            raise HandoffError("Tester", "Give each distinct utility one purpose of 1 to 1024 UTF-8 bytes. Keep longer design details in the case record.")
         tools.add(tool)
     return value
 

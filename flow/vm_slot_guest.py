@@ -1,5 +1,6 @@
 """Invoke the installed receiver's target-side operations inside one isolated VM."""
 import hashlib
+import fcntl
 import hmac
 import json
 import os
@@ -50,6 +51,38 @@ def container_activate(host, request, signature):
     sys.path.insert(0, str(package))
     from host_launcher import Launcher
     Launcher(host, container_service(host, "core")).submit(request, signature)
+
+
+def enable_diagnostic(host, api, name, restart):
+    """Enable one reviewed switch only in an isolated guest's private settings."""
+    if name not in ("shared_test_tool_opportunities", "mediator_decision_logging"):
+        raise ValueError("unknown guest diagnostic switch")
+    path = host/"runtime-settings.json"
+    if host.resolve(strict=True) != host or path.is_symlink():
+        raise ValueError("guest settings require private real paths")
+    # Every target has a private filesystem destroyed by normal slot reset.
+    # Keep exact initial values for audit without introducing a production write.
+    from native_batch import write_once
+    active = api.call("GET", "/runtime-settings")["settings"]
+    before = host/"diagnostic-settings-before.json"
+    if before.is_symlink():
+        raise ValueError("guest diagnostic history must be private")
+    if not before.exists():
+        write_once(before, {"settings_file_existed":path.exists(),
+                            "settings":read(path) if path.exists() else active})
+    if path.exists():
+        settings = read(path)
+    else:
+        settings = api.call("GET", "/runtime-settings")["settings"]
+    if not isinstance(settings, dict):
+        raise ValueError("guest runtime settings are invalid")
+    if settings.get(name) is not True or active.get(name) is not True:
+        atomic_record(path, {**settings, name:True}, private=True)
+        restart()
+    # Retryable even if the service is still starting after a settled restart.
+    if api.call("GET", "/runtime-settings")["settings"].get(name) is not True:
+        raise ValueError("guest diagnostic switch was not loaded")
+    return {"name":name, "enabled":True, "scope":"disposable-guest"}
 
 
 def dispatch(host, operation, args):
@@ -159,21 +192,39 @@ def dispatch(host, operation, args):
         write_once(host/"batch-callback.json",{"callback":callback})
         return SlotRuntime(host,host.name).stage(Path(config["repository"]),commit)
     if operation == "batch-tool-step":
-        from disposable_tools import Broker
+        from disposable_tools import Broker, declarations
         from acceptance_program import FixtureBroker, RetryableRead, UncertainWrite
         from native_batch import write_once
         binding, requirements, ident, request = args
         if (binding["hub"] != api.call("GET", "/hub")["hub"]
                 or binding["target"]["fresh_target"] != host.name):
             raise ValueError("registered test tool has a different disposable binding")
+        logs = {
+            **({"shared-test-tool-opportunities":(Path(config["repository"]), ".ascin/logs/shared-test-tool-opportunities.jsonl")} if "repository" in config else {}),
+            "mediator-decisions":(host,"logs/mediator-decisions.jsonl"),
+        }
+        roots = {"launcher":host}
+        if "repository" in config:
+            roots["project"] = Path(config["repository"])/".ascin"
+        for declaration in declarations(requirements):
+            if declaration["operation"] == "log" and "root" in declaration:
+                logs[(declaration["root"],declaration["name"])] = (
+                    roots[declaration["root"]], "logs/"+declaration["name"]+".jsonl")
         def restart(operation_id):
             service = container_service(host,"flow") if container else None
             unit = None if container else SlotRuntime(host,host.name).service.unit
             restarter = FixtureBroker(api,{"restart":True},binding,host,write_once,
                                       restart_unit=unit,restart_service=service)
             return restarter.restart(operation_id)
+        def diagnostics(name):
+            from runtime_install import Service
+            service = container_service(host,"core") if container else Service(config["unit"])
+            lock_fd = os.open(host/"diagnostic-settings.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(lock_fd, "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return enable_diagnostic(host, api, name, service.restart)
         try:
-            return {"result":Broker(api,host,binding,requirements,restart).execute(ident,request)}
+            return {"result":Broker(api,host,binding,requirements,restart,diagnostics=diagnostics,logs=logs).execute(ident,request)}
         except RetryableRead as error:
             return {"retry_read":str(error)}
         except UncertainWrite as error:

@@ -230,7 +230,7 @@ Keep expected bindings separate from the evidence under examination. Make the su
 
 **Evidence of completion.** H05's context-read consumer and a distinct case with different record references use the same helper. Missing/failed receipts, wrong operation, cross-case or unlinked evidence, stale revision and forged provenance receive specific failures. Existing public receipt shapes and authorized callers remain compatible. Tester chooses the concrete regressions and acceptance plan.
 
-Parent: P3-08.8.5e/H05 and the existing registered evidence/case-read tooling. Retain H05's exact source and receipts. Deploy any required additive provider or packaging support before consumers depend on it; preserve the existing verification until extraction is qualified. Drafted December 5; not submitted.
+Parent: P3-08.8.5e/H05 and the existing registered evidence/case-read tooling. Retain H05's exact source and receipts. Deploy any required additive provider or packaging support before consumers depend on it; preserve the existing verification until extraction is qualified. Submitted December 5 as `b11-contract-aware-evidence-verification` with this thread's signed callback opt-in. First confirmed stage: Scoper. The owner requested including the accepted result with B12/B13 in the planned batch; preserve the existing independent checks until the helper is deployed and qualified.
 
 ### B12 — Log shared-test-tool opportunities during review and deployment
 
@@ -246,7 +246,7 @@ Persist accepted records as versioned JSON Lines in `.ascin/logs/shared-test-too
 
 **Evidence of completion.** Enabled Reviewer and Deployer observations produce attributable, compact records in the same durable log. Disabled reporting and an older settings file preserve the existing workflow. Duplicate delivery, concurrent writers and restart do not lose or multiply accepted notes; logging failure leaves the normal review/deployment decision usable. Report the same generic capability from different cases without introducing case-specific log actions. Tester chooses the concrete checks.
 
-Parent: Phase 3 diagnostic follow-up to B11 and existing central settings/worker reporting. Independent of B11's helper implementation and B10's admission hold. This brief collects opportunities only; later human review decides which shared tools to build. Add compatible settings and persistence before instructing workers to use them. Drafted December 5; not submitted.
+Parent: Phase 3 diagnostic follow-up to B11 and existing central settings/worker reporting. Independent of B11's helper implementation and B10's admission hold. This brief collects opportunities only; later human review decides which shared tools to build. Add compatible settings and persistence before instructing workers to use them. Submitted December 5 as `b12-shared-test-tool-opportunities` with this thread's signed callback opt-in. Flow accepted intake on deployed source `611d4b7`; first confirmed stage: Scoper.
 
 ### B13 — Keep a reviewable log of Mediator actions and decisions
 
@@ -264,7 +264,41 @@ Persist the canonical versioned records in `.ascin/logs/mediator-decisions.jsonl
 
 **Evidence of completion.** A normal correction, rejected routing proposal, owner escalation and unsuccessful Mediator attempt are all reviewable with their true outcomes. Replay and restart retain one record per event; disabling recording and loading older settings preserve normal workflow. Individual and batch mediation appear in the same review surface with correct attribution. Tester chooses the checks. Historical activity before enablement must not be presented as completely captured.
 
-Parent: P3-08.7 mediation and existing central settings/durable execution records. Separate from B12's opportunistic test-tool suggestions. Reuse a qualified logging foundation where available; if shared persistence is required, deploy it before enabling this consumer, while keeping each brief independently compatible. Drafted December 5; not submitted.
+Parent: P3-08.7 mediation and existing central settings/durable execution records. Separate from B12's opportunistic test-tool suggestions. Reuse a qualified logging foundation where available; if shared persistence is required, deploy it before enabling this consumer, while keeping each brief independently compatible. Submitted December 5 as `b13-mediator-decision-log` with this thread's signed callback opt-in. On the owner's instruction, its reviewed source and case snapshot were saved and the case canceled before the B11/B12 batch attempt. Reviewed commit `e0b344b8b8bab106ce110e4089468719e93c9bd2`, exact patch and original regression are retained under `.ascin/retained/deferred/b13-mediator-decision-log/`, with a verified copy at `/media/microworx-deliveries/data/bey/agents/ascin/deferred-code/b13-mediator-decision-log/`. Integrate after the batch attempt. Migration continuity and individual/combined acceptance remain unproven; B16 covers the runner resource limit that stopped fixture setup.
+
+### B15 — Let Mediator revise the remaining case plan across agents and operations
+
+**Submission.** Let Mediator repair a case's remaining execution plan through validated durable job data. It should be able to select, insert, reorder or retry supported agent stages and registered operations, reuse still-valid evidence, and resume normal processing at an appropriate stage. A successful matching operation receipt should be usable without rerunning unrelated agents. Preserve the case, its history, existing tools, required proof, permissions and owner-approved scope.
+
+**Problem.** The routing queue permits agent destinations but cannot directly retry a deterministic operation or consume an independently verified operation receipt as stage evidence. Ordinary recovery therefore requires an operator handoff or repeats unrelated coding, review and compilation.
+
+**Case example — planning context only.** B13's reviewed migration was initially blocked by receiver policy. After the operator enabled persistent migration authority, inspection succeeded, but Mediator's routing contract still offered only agent destinations. Deployer lacked an inspection-dispatch tool, and Flow could not consume the operator's successful receipt as its own migration-stage evidence. This illustrates the general problem; it is not a supplied test plan or a requirement to reproduce B13. Tester chooses the regression and acceptance plan without depending on historical B13 data or receipts.
+
+**Outcome.** Extend the existing case-owned routing queue to cover both agent work and registered deterministic operations. Mediator controls the remaining plan for this case through a validated action, with an explicit return to normal processing. Resolve operation inputs and authority from the admitted case and registered contracts. Keep routing state and evidence bindings in durable job data; handoffs carry only the current task and authorized references. Preserve existing single-target routes and admitted assignments during migration.
+
+Support a fresh attempt of a settled failed operation and adoption of an existing successful receipt. Before reuse or adoption, validate its actual operation, inputs, case authority, source/candidate/artifact, target and starting-state bindings as applicable. Retain the original failure and append the new attempt or adoption with provenance; an agent's summary cannot satisfy a machine gate. Stale, unrelated or inaccessible proof gives a precise recoverable diagnostic. Source or input changes invalidate only affected downstream proof. Reconcile uncertain external effects before retrying an operation that could repeat them.
+
+Version and audit plan changes. Core validates permissions, evidence prerequisites and dispatch; Flow executes the accepted plan once and advances or clears its pending queue only after the appropriate acknowledgments. Restart, worker replacement and lost replies must preserve the same progress. Case-local planning must not rewrite shared routes, past receipts or other cases. Owner-approved criteria, independent review and target-specific deployment approvals remain enforced; scope changes use the existing owner decision path.
+
+**Evidence of completion.** A case recovers from a failed registered operation through a validated Mediator plan and continues its required gates without unrelated reauthoring. Mixed agent/operation plans and adoption of matching proof work through the normal contracts. Replay and restart preserve progress, mismatched evidence is rejected, and independent review and acceptance remain enforced. Existing single-target and legacy workers stay usable. These are observable outcomes; Tester determines the concrete checks.
+
+Parent: P3-08.7.2 case-owned routing and managed migration recovery. Reuse current case records, operation contracts and receipt custody. Add compatible operation planning before consumers rely on it. Mediator logging may observe the result when deployed but is not a prerequisite for execution. Drafted December 5; not submitted. The owner-authorized single-target Coder return obtained a fresh successful Flow inspection for B13. A later runner resource limit stopped its fixture, and the owner deferred its saved source and canceled the case before the B11/B12 batch attempt. This workaround does not complete B15.
+
+### B16 — Configure source-test file budgets in central settings
+
+**Submission.** Put the source-test runner's per-file size budget in the existing central runtime settings. Give legitimate generated tests enough bounded space for their fixtures, apply the configured limit in the trusted runner, and report resource exhaustion clearly so Flow can arrange correction. Preserve existing tool contracts, isolation and required assertions.
+
+**Problem.** `case.check.v1` embeds a runner that hard-codes a 1 MiB per-file ceiling. Tests cannot raise that hard limit themselves. A fixture can therefore fail before reaching the behavior it is meant to test, while a retry in the same environment repeats the failure.
+
+**Outcome.** Add a validated operator-owned setting with a documented bounded default and the established settings application boundary. Older settings files remain valid. Expose the active budget and bind the applied value to the check's execution evidence. Treat fixture-file allowance separately from diagnostic-output truncation; keep memory, CPU, wall-time, scratch and storage safeguards enforced and make incompatible budgets diagnosable. Agents do not grant themselves higher limits by changing a regression or patch.
+
+An exhausted budget identifies the actual resource and limit as an execution-environment prerequisite. It must not masquerade as proof of the product's failing baseline or cause an assertion to be waived. After an authorized settings change, the same case can rerun its exact saved test and patch through normal tool and evidence contracts.
+
+**Case example — context only.** B13's historical SQLite fixture reached exactly 1 MiB and failed before its new migration ran. Raising the limit inside the test was prohibited by the inherited hard ceiling. This illustrates the resource problem; Tester designs the checks without depending on B13's historical data or receipts.
+
+**Evidence of completion.** Configured budgets reach the real runner, valid older settings still work, and invalid or exhausted budgets produce useful diagnostics. A previously constrained fixture can run under a sufficient authorized budget while its original assertions, isolation and other resource bounds remain enforced. Tester chooses the concrete regression and acceptance plan.
+
+Parent: shared runtime settings and `case.check.v1`. Deploy the settings provider and runner together before any case relies on the new field; retain existing callers throughout. Drafted December 5; not submitted. Scheduled after the B11/B12 batch attempt, alongside integration of B13's deferred source.
 
 ## Component boundaries: Phase 4 integration steps
 

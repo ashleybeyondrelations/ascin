@@ -217,7 +217,8 @@ pub fn run(
     revisable: bool,
 ) -> Result<()> {
     let settings_root = std::env::var_os("ASCIN_HOST_ROOT").map(PathBuf::from).unwrap_or_else(|| state_dir.clone());
-    let settings = crate::runtime_settings::RuntimeSettings::load(&settings_root)?.storage;
+    let runtime_settings = crate::runtime_settings::RuntimeSettings::load(&settings_root)?;
+    let settings = runtime_settings.storage;
     let mut storage_retry = std::time::Instant::now() - std::time::Duration::from_secs(30);
     loop {
         if storage_retry.elapsed() >= std::time::Duration::from_secs(30) {
@@ -251,7 +252,11 @@ pub fn run(
             }
             let managed = match work.tool.protocol.as_deref() {
                 Some(crate::revisions::MANAGEMENT) => {
-                    Some(crate::revisions::run(&db, &state_dir, &work))
+                    Some(if work.tool.id == "case.check.v1" {
+                        crate::case_check::run_with_budget(&db, &state_dir, &work, runtime_settings.source_test_file_bytes)
+                    } else {
+                        crate::revisions::run(&db, &state_dir, &work)
+                    })
                 }
                 Some(crate::tool_sets::MANAGEMENT) => {
                     Some(crate::tool_sets::run(&db, &state_dir, &work))

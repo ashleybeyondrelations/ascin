@@ -14,6 +14,7 @@ import sqlite3
 # Queries and identities are fixed; none comes from a database or caller.
 # The version is when a category first became part of the coordination schema.
 _CATEGORIES = (
+    ("mediator_log_events", "SELECT * FROM mediator_log_events ORDER BY id", ("id",), 49),
     ("compact_flow_status", "SELECT * FROM compact_flow_status ORDER BY issue", ("issue",), 48),
     ("retired_observations", "SELECT * FROM retired_observations ORDER BY invocation", ("invocation",), 48),
     ("retired_call_identities", "SELECT * FROM retired_call_identities ORDER BY id", ("id",), 48),
