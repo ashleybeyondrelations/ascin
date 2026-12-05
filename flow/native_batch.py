@@ -299,7 +299,9 @@ class BatchTargets:
         return installed_selection(self.native,host,deployment)
 
     def guest_pool(self):
-        pool = getattr(self.native.disposable, "pool", None)
+        native = getattr(self, "native", None)
+        disposable = getattr(native, "disposable", None)
+        pool = getattr(disposable, "pool", None)
         return pool if isinstance(pool,Pool) and (pool.vm_config or pool.container_config) else None
 
     @staticmethod

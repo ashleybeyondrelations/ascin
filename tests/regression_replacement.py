@@ -129,9 +129,18 @@ class Replacement(unittest.TestCase):
             elif stage=='Coder' and count==1:
                 retained_patch = fixture.candidate_patch
             elif stage=='Coder' and count==2:
-                self.assertEqual(context['installed_baseline']['regression'], proposed)
-                self.assertEqual(context['installed_baseline']['historical']['regression'], historical)
-                self.assertEqual(context['retained_candidate_patch'],retained_patch)
+                if 'evidence_lookup' in context:
+                    admitted = body['test_evidence']
+                    self.assertEqual(admitted['baseline'], 'corrected-baseline')
+                    self.assertEqual(admitted['patch'], retained_patch['invocation'])
+                    self.assertIn('report-' + owner_id, admitted['approval_chain'])
+                    self.assertEqual(fixture.receipts['corrected-baseline']['result']['regression'], proposed)
+                    self.assertEqual(fixture.receipts['baseline-failure']['result']['regression'], historical)
+                    self.assertNotIn('installed_baseline', context)
+                else:
+                    self.assertEqual(context['installed_baseline']['regression'], proposed)
+                    self.assertEqual(context['installed_baseline']['historical']['regression'], historical)
+                    self.assertEqual(context['retained_candidate_patch'],retained_patch)
                 fixture.regression = proposed
                 fixture.checked = {**fixture.checked,'regression':proposed}
                 result['exports'] = [fixture.save('work-'+ident,'read-retained','artifact.read.v1',
