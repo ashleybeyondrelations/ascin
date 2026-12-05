@@ -1,0 +1,291 @@
+ASCIN BATCH ROLLOUT REVIEW
+December 2, 2026 — America/Chicago
+Repository: https://github.com/ashleybeyondrelations/ascin
+Reviewed main: 2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c
+Comparison baseline from December 1 review: 8d27acf
+Scope: source review, requirements comparison, isolated checks and fault reproductions
+
+ASSESSMENT
+
+The new implementation makes substantial progress toward the two-flow design. Durable Batcher placement, a named and frozen Batch Deploy Request, combined source/build preparation, disposable acceptance, guarded publication of the exact tested commit, signed installation, separate member results and recovery records now have executable code.
+
+I would not yet treat the batch rollout as ready for unattended production delivery. Four correctness gaps affect publication certainty, cancellation, source reconciliation after rollback, and production behavioral acceptance. Mediator routing, deferral resolution, migration authoring and active batching also remain incomplete.
+
+This review concerns the retrieved source. It does not confirm which version is currently installed on the project host. No repository source changes, remote commits or live deployments were made.
+
+Seven commits separate the comparison baseline from the reviewed head. The diff covers 41 files, with 4,554 insertions and 258 deletions. The large new batch implementation is in commit 29be1a5; the reviewed head also includes the subsequent role-lane reuse change.
+
+
+1. THE REQUIREMENTS USED FOR COMPARISON
+
+The final December 1 discussion established these handoffs:
+
+Flow 1: Scoper, Tester, Coder, Reviewer, automatic build with Repairer only on build failure, disposable deployment and Test Acceptor, then Batcher. Flow 1 finishes only after all required placements are durably acknowledged.
+
+Batcher: manage multiple compatible batches, actively place accepted work, and split suitable work into independently validated, tracked units when appropriate.
+
+Flow 2: an explicit Batch Deploy Request naming an existing batch job and revision; Implementer composes and resolves conflicts or removes members; Migrator supplies a consumable migration package; Test Deployer prepares the shared build; Test Acceptor accepts the combined installed bundle; the exact tested commit is published to canonical main; installation and independent production verification follow.
+
+Exceptions: blockers and scope questions go to Mediator first, then to the owner if unresolved or outside authority. Removed work returns to Batcher, coding/review or Mediator. Changed membership requires renewed evidence. Individual acceptance, batch membership, production results and the currently serving release remain distinct. Rollback preserves prior evidence.
+
+The repository's detailed briefs preserve these requirements, including the explicit two-member installed release gate. [S1]
+
+
+2. CORRECTNESS FINDINGS — FIX BEFORE RELYING ON THE RELEASE PATH
+
+P1-1. A successful Git publication can be permanently recorded as failed after a lost reply
+
+Trigger: the remote accepts the push, but the acknowledgement is lost and the immediate remote-head read also fails.
+
+CanonicalGit converts a nonzero Git result, including a transport failure, into ValueError. Its publication routine attempts a readback, but a second transport failure escapes. The receiver treats that ValueError as a settled outcome and saves an error in its durable deliveries table. Core rejects the batch at the publication stage. After connectivity returns, replay sends the cached error without running the remote-head reconciliation again.
+
+The consequence is a published candidate on main paired with a rejected batch and no successful publication receipt. Retrying the delivery cannot repair that inconsistency.
+
+Verification: reproduced with the actual CanonicalGit.publish and native_receiver.cycle code against a temporary bare Git remote. A real local push succeeded before injected acknowledgement/readback failures.
+
+Observed:
+- remote_head_is_candidate: True
+- stored_outcome: {"error":"canonical Git operation failed: ls-remote"}
+- target_executions_after_network_recovery: 1
+- The next delivery resent the same cached error.
+
+Correction: represent an unknown publication effect as pending reconciliation. Distinguish a positively observed stale head from an unavailable readback. Resume the original operation ID, inspect the remote, and settle success if it equals the exact tested candidate. Do not cache an ambiguous network outcome as a terminal failure. [S2, S3, S4]
+
+
+P1-2. Removing a failed member after rollback does not remove its already-published code
+
+Trigger: a batch containing good and bad changes reaches main, installs, then fails production acceptance. Recovery restores the previous installed release. A successor revision excludes the bad member, or a later batch contains unrelated work.
+
+Recovery changes the installed target but does not compensate for the published source changes or gate their reuse. Composition starts from current canonical main. If the restored production commit is an ancestor of main, the composer treats that history as covered. Removing a member from batch membership does not subtract its code from main.
+
+A later unrelated batch can therefore inherit the rolled-back change while omitting that member's acceptance criteria and probes. Reapplying a retained good member can instead fail because its patch is already present.
+
+Verification: reproduced the Git operations used by the Rust composition algorithm in an isolated repository. This was an algorithm reproduction, not execution of the unavailable compiled helper.
+
+Observed:
+- Recovered production base remained an ancestor of published main.
+- Reapplying the retained good patch failed because the patch did not apply.
+- Composing unrelated next work succeeded with bad.txt still in the resulting tree.
+
+Correction: retain a durable published-but-rolled-back disposition. Require explicit reconciliation of failed or excluded published deltas before another release proceeds. A reviewed compensating commit can preserve fast-forward history. The candidate's actual changes, member mapping and required tests must agree. Do not automatically reset main or silently infer that an exclusion removed source. [S5, S6, S7]
+
+
+P1-3. Production acceptance can pass without exercising the delivered behavior on production
+
+The batch's production observation confirms the launcher selection and running release identity. Member and combined behavioral probes execute on disposable. The generic receiver has an API-probe implementation, but batch dispatch bypasses it.
+
+Production-Acceptor receives source, artifact and receipt reads plus reporting. It has no enrolled behavioral-probe or job-execution action. Core enforces only that a passing report inspected the exact serving observation receipt. The scripted provider demonstrates this accepted path: inspect the production observation, compare the artifact digest and report passed.
+
+A fresh internal assignment job is opened for the Acceptor. That does not exercise each delivered change or provide the requested evidence from a fresh job using the new behavior.
+
+Consequence: the correct executable can be running while a production-specific behavior is broken, yet the existing gate can accept the member without observing that behavior.
+
+Correction: add a registered production probe or acceptance operation with authority scoped to the target. Produce separate member results tied to batch, release, generation and artifact. Exercise a fresh consumer/job when the criterion requires it. Require the Acceptor to inspect those results, and reject a passing report when its behavioral evidence is absent or failing. [S8, S9, S10, S11]
+
+
+P1-4. Cancellation can release a batch while an external effect is still in flight
+
+Trigger: cancel an original member after batch preparation or Git publication has been admitted, but before the receiver result settles.
+
+The cancellation guard makes a special reconciliation exception for an existing promote operation only. During prepare or publish, it can immediately mark the batch rejected before reading the existing remote-running receipt. Cancelling the original job does not cancel the shared deployment job that owns the batch operation. The receiver also does not require the batch to remain in the corresponding active stage before executing the claimed operation.
+
+Consequence: publication can still advance main after the batch is terminally rejected. Preparation can still install disposable after the batch has released its reservation. Subsequent work may proceed while the earlier effect is unresolved.
+
+Verification level: cross-function source trace. A compiled runtime cancellation test was not run.
+
+Correction: hold the batch and its target reservation until every admitted operation with external effects has settled and been observed. Treat cancellation after publication as an explicit published-but-not-installed or compensating disposition. Extend reconciliation beyond promote to prepare, publish and any other admitted effect. [S12, S13, S14]
+
+
+3. ROUTING AND ROLE GAPS
+
+P2-1. Batch-stage blockers bypass Mediator
+
+Implementer, Migrator and combined Test Acceptor advance only on a passing report with the required inspected receipt. Every other settled outcome, including blocked, mediate and clarification, rejects the batch. These assignments lack the ordinary predecessor/mediation route. A Mediator path exists later for held per-member production acceptance, but does not cover these earlier batch stages.
+
+Consequence: missing prerequisites and scope questions become terminal rejected attempts, requiring manual inspection and resubmission. Installer's unresolved recovery report similarly holds for owner review without a complete batch mediation continuation.
+
+Correction: persist the blocked stage, evidence, Mediator decision, owner wait when necessary, and exact resume target. Distinguish source defects from missing prerequisites. Preserve the batch revision unless the decision actually changes source or membership. [S15, S16]
+
+
+P2-2. Deferral names the next owner without handing off the work
+
+The revise endpoint records Batcher, Coder or Mediator as next_owner, but there is no Flow consumer that dispatches the recorded work. Placement refuses an accepted version whenever its latest deferral names Coder or Mediator, and no exposed operation resolves that hold.
+
+Concrete case: an unchanged accepted version is deferred to Mediator for a scope decision. Mediator determines it may enter another batch. Placement still rejects it. The removed member cannot simply be deferred again because revision updates require a current placement.
+
+Correction: add a deferral-resolution receipt and a real continuation to the named role. An authorized resolution should return a still-valid version to Batcher; a source change should require a newly accepted version. [S17]
+
+
+P2-3. Implementer and Migrator are narrower than the agreed working roles
+
+The enrolled batch roles can read, inspect and report. They cannot author a conflict-resolution patch, invoke composition themselves, or produce a missing migration bridge within their role assignment. The receiver mechanically composes accepted deltas after Implementer approval.
+
+Migrator emits schema_version, paths and intent. Preparation requires the schema/path fields to match pre-enrolled policy, and release publication uses compiled migration IDs. The repository contains prepare_package/check_package helpers, but no runtime callers connect them to this batch route. Native batch release publication does not supply a migration_patch package.
+
+Existing compiled schema migrations can still be rehearsed; the finding is that the general consumable migration package and authoring handoff are incomplete.
+
+Correction: provide scoped preparation tools or explicit author/review handoffs, freeze new scripts and resolution patches before combined testing, and bind the resulting migration package to the accepted release. Keep independent acceptance and production signing under separate authority. [S9, S18, S19]
+
+
+4. BATCHER AND SPLIT COMPLETENESS
+
+Compatibility selection is partial. Batcher receives the current accepted member, but existing-batch choices contain only batch ID, revision and member IDs. They do not supply the content, dependency or migration summaries needed to judge whether existing members are compatible. The current implementation's single Ascin job type and fixed targets narrow the problem but do not resolve content compatibility. Supply recipient-scoped summaries and accepted evidence references. [S20]
+
+Split tracking exists. The operator can register already independently accepted child issues, dependency order is checked, and parent partial/full delivery status is computed. However, Batcher's normal route places one whole issue at a time. It does not orchestrate split creation, child review/acceptance, several allocations and parent Flow 1 completion. This is unfinished automation rather than missing split storage. [S21]
+
+
+5. PROGRESS AGAINST THE PLAN
+
+Implemented in the reviewed source:
+- Opt-in batch delivery changes passing Acceptor to Batcher.
+- Durable placement is saved before Flow 1 marks completion/eligibility.
+- Placement is transactional and checks expected revision; replay retains the placement.
+- Named Batch Deploy Requests validate existing open membership and freeze a revision.
+- The combined candidate is built before testing and publication.
+- Each original regression is rerun against the combined source.
+- One executable build is retained for disposable and production.
+- Each target release manifest names its actual predecessor and binds that executable.
+- Ordinary guarded publication rejects stale/non-fast-forward updates and confirms the exact candidate.
+- Production installation requires the publication receipt, tested artifact and expected generation.
+- Signed operation inputs and preparation plans are retained for replay.
+- Member production results are recorded separately; held members do not erase saved passes.
+- Cleanup failure has its own retry path.
+- Split lineage and dependency/delivery tracking are present.
+
+Partially implemented or not established:
+- Active compatibility selection and end-to-end splitting.
+- Mediator-first handling across all batch stages.
+- Actual return of deferred work and resolution of holds.
+- Conflict and migration-package authoring by the intended roles.
+- Production behavior verification.
+- Reconciliation after unknown publication effects, cancellation and rollback.
+- An installed two-member batch joining every stage into one retained evidence trail.
+
+These distinctions matter: the normal-path components are substantial progress, but source presence and isolated checks do not establish the installed milestone. [S1, S22, S23]
+
+
+6. VERIFICATION PERFORMED
+
+A. Five isolated tests in tests/production_batch_flow.py passed:
+   automatic disposable package signing, eligibility/waiting status, late-job and restart handoff, native cleanup evidence requirements, and scratch Acceptor evidence reads.
+
+B. Two native batch helper tests passed:
+   test_one_build_and_both_installed_acceptance_checks;
+   test_staging_plan_and_promotion_are_pinned_to_one_result.
+   These use mocked native operations for host execution.
+
+C. Direct Git checks against a temporary bare remote passed:
+   exact fast-forward; same old/new replay; refusal of backwards publication; refusal of a different candidate with a stale expected head.
+
+D. Focused fault reproductions:
+   lost acknowledgement plus unavailable readback demonstrated permanent cached false rejection;
+   rollback followed by recomposition demonstrated retention of excluded, already-published code.
+
+E. Source-only findings:
+   cancellation race, production behavioral evidence gap, batch mediation bypass, deferral dead end and incomplete working-role capabilities.
+
+Not run: the full Rust/Cargo suite, the Rust compose-batch helper, the complete Core/Flow batch integration test, or a live installed two-job batch. Cargo and rustc were not available in this workspace. No installed production service was exercised.
+
+The repository's full Flow fixture uses one tracked batch member and supplies receiver observations. The two-member native preparation helper is mocked. The detailed brief explicitly keeps the joined installed two-member proof as the remaining gate. These tests are valuable but do not substitute for that proof. [S24, S25, S26]
+
+
+7. RECOMMENDED NEXT WORK ORDER
+
+First, fix the four correctness findings with focused failure demonstrations: lost Git replies, cancellation during admitted effects, rollback followed by revised/later composition, and production acceptance without behavior evidence.
+
+Next, complete the shared exception/continuation model: batch Mediator routing, actionable deferrals, owner decisions and exact resumption. Route missing migration/conflict work to the proper authoring/review stage and retain revised candidate evidence.
+
+Then finish the planned role capabilities and compatibility/split handoffs. Keep explicitly marked manual preparation steps visible until they are automated.
+
+Finally, run the agreed two-job gate on isolated targets before the separately authorized installed rollout. It should link the two original acceptance receipts, both Batcher placements, one frozen revision, combined regressions/build/rehearsal/acceptance, exact main publication, signed production installation, observed identity, separate behavioral results, fresh-job use and cleanup. Include lost-reply, cancellation and rollback recovery cases before expanding concurrent authoring.
+
+
+SOURCE REFERENCES — ALL CODE LINKS PINNED TO THE REVIEWED COMMIT
+
+[S1] Detailed batch requirements and installed gate:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/docs/BATCH-ROLLOUT-BRIEFS.md
+
+[S2] Canonical Git error handling and publish/readback:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/native_batch.py#L60-L104
+
+[S3] Receiver durable outcome caching:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/native_receiver.py#L478-L500
+
+[S4] Core publication gate and rejection:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L748-L754
+
+[S5] Installed recovery:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/native_batch.py#L435-L455
+
+[S6] Composition tree and source-history handling:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/git.rs#L188-L299
+
+[S7] Recovered state and membership revision:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L656-L666
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/batch_jobs.rs#L268-L303
+
+[S8] Batch production observation and disposable verification:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/native_batch.py#L158-L168
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/native_batch.py#L314-L342
+
+[S9] Enrolled role capabilities:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/enroll.py#L16-L25
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/enroll.py#L190-L218
+
+[S10] Production acceptance evidence enforcement:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L449-L488
+
+[S11] Scripted production acceptance:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/tests/flow_provider.py#L94-L98
+
+[S12] Cancellation and promotion-only reconciliation:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L514-L542
+
+[S13] Original-job cancellation scope:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/lifetime.rs#L112-L119
+
+[S14] Batch operation jobs, receiver execution and reservation:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L31-L34
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L401-L417
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/native_batch.py#L127-L140
+
+[S15] Batch role outcome handling:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L544-L579
+
+[S16] Batch dispatch and later member mediation:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/ascin_flow.py#L294-L369
+
+[S17] Deferral hold and owner records:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/batch_jobs.rs#L97-L108
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/batch_jobs.rs#L274-L303
+
+[S18] Enrolled migration policy and release preparation:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/native_batch.py#L218-L289
+
+[S19] Migration package helpers:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/migration_path.py#L163-L257
+
+[S20] Batcher choices and input:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/batch_jobs.rs#L63-L84
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/ascin_flow.py#L503-L505
+
+[S21] Splits, dependencies and delivery status:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/batch_jobs.rs#L323-L474
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L352-L356
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/ascin_flow.py#L628-L646
+
+[S22] Durable Batcher completion:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/flow/ascin_flow.py#L598-L626
+
+[S23] Explicit named batch admission:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/src/production_batch.rs#L242-L313
+
+[S24] Isolated Flow tests:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/tests/production_batch_flow.py
+
+[S25] Native helper tests:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/tests/native_batch.py
+
+[S26] Full Flow fixture:
+https://github.com/ashleybeyondrelations/ascin/blob/2d1f1881ffb103f3254bc4acba4e6c8b0ec11c5c/tests/flow.py#L434-L528
+

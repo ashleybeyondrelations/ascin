@@ -174,7 +174,9 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
         }
     }
     tx.execute(
-        "INSERT OR IGNORE INTO job_actions VALUES ('ascin.case.v1','case.route.v1','','')",
+        "INSERT OR IGNORE INTO job_actions VALUES
+         ('ascin.case.v1','case.route.v1','',''),
+         ('ascin.case.v1','case.assignment-context.read.v1','','')",
         [],
     )?;
     for (tool, definition) in definitions {
@@ -282,7 +284,9 @@ pub fn admit_as(
     job: Option<&str>,
     input: &serde_json::Value,
 ) -> Result<Admission> {
-    if tool == "case.route.v1" && !actor.action(db, job.unwrap_or(""), tool, input)? {
+    if matches!(tool, "case.route.v1" | crate::case_records::ASSIGNMENT_CONTEXT)
+        && !actor.action(db, job.unwrap_or(""), tool, input)?
+    {
         return Ok(Admission::Forbidden);
     }
     let prior = receipt(db, id)?;

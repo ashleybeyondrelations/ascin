@@ -1,6 +1,6 @@
 //! Versioned logical-case data. Narrative records never confer routing authority.
 use crate::{
-    artifacts, revisions,
+    artifacts, participants::Actor, revisions,
     store::{Result, Work},
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
+
+pub(crate) const ASSIGNMENT_CONTEXT: &str = "case.assignment-context.read.v1";
 
 /// Idempotent admission binding, retaining the original intake and source pins once.
 pub fn ensure_case(db: &Connection, issue: &str) -> Result<()> {
@@ -18,7 +20,7 @@ pub fn ensure_case(db: &Connection, issue: &str) -> Result<()> {
 }
 
 pub fn attach(db: &Connection, assignment: &str) -> Result<()> {
-    for tool in ["case.record.read.v1", "case.record.update.v1"] {
+    for tool in ["case.record.read.v1", "case.record.update.v1", ASSIGNMENT_CONTEXT] {
         db.execute("UPDATE assignments SET settings=json_insert(settings,'$.tools[#]',json((SELECT definition FROM tools WHERE id=?2)))
           WHERE invocation=?1 AND NOT EXISTS(SELECT 1 FROM json_each(settings,'$.tools') WHERE json_extract(value,'$.id')=?2)",params![assignment,tool])?;
     }
@@ -119,8 +121,12 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     let mut guard = db.lock().unwrap();
     let tx = guard.transaction()?;
     let (case, occurrence, role, writer) = identity(&tx, &work.id)?;
-    ensure_case(&tx, &case)?;
-    let result = if work.tool.id == "case.record.read.v1" {
+    if work.tool.id != ASSIGNMENT_CONTEXT {
+        ensure_case(&tx, &case)?;
+    }
+    let result = if work.tool.id == ASSIGNMENT_CONTEXT {
+        assignment_context(&tx, work, &case, &occurrence)?
+    } else if work.tool.id == "case.record.read.v1" {
         let req: Read = serde_json::from_value(work.input.clone())?;
         let (namespace, _) = section(&req.section)?;
         if namespace == "restricted" {
@@ -172,6 +178,49 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     revisions::completed(&tx, &work.id, &result)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Project the admission request and the manifest pinned by bind_handoff in the same transaction.
+fn assignment_context(db: &Connection, work: &Work, case: &str, occurrence: &str) -> Result<Value> {
+    if work.input.as_object().is_none_or(|input| !input.is_empty()) {
+        return Err("assignment context takes no arguments".into());
+    }
+    let (job, request, purpose): (String, String, String) = db.query_row(
+        "SELECT c.job,o.request,json_extract(a.settings,'$.purpose')
+         FROM calls c JOIN occurrences o ON o.id=?2 JOIN assignments a ON a.invocation=o.id
+         WHERE c.id=?1 AND c.caller='assignment:'||o.id",
+        params![work.id, occurrence],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if !Actor::Assignment(occurrence.into()).action(db, &job, ASSIGNMENT_CONTEXT, &work.input)? {
+        return Err("assignment context outside caller authority".into());
+    }
+
+    let request: Value = serde_json::from_str(&request)?;
+    let instructions = request["instructions"]
+        .as_str()
+        .ok_or("missing admitted instructions")?;
+    let inline = serde_json::from_str::<Value>(instructions).unwrap_or_else(|_| json!(instructions));
+    let context = request.get("handoff_overflow")
+        .filter(|overflow| inline["handoff_overflow"] == occurrence && overflow.is_object())
+        .unwrap_or(&inline);
+    let objective = ["objective", "request", "instruction"]
+        .into_iter()
+        .find_map(|field| context[field].as_str().filter(|text| !text.trim().is_empty()))
+        .or_else(|| inline.as_str())
+        .unwrap_or(&purpose);
+
+    let section = format!("reviewed/handoff-{occurrence}");
+    let handoff = read(db, case, &section, Some(1))?.ok_or("admitted handoff unavailable")?;
+    let manifest = &handoff["content"]["manifest"];
+    Ok(json!({
+        "objective": objective,
+        "views": {
+            "intake": {"section":"reviewed/intake","revision":1},
+            "manifest": manifest,
+            "scope": {"section":section,"revision":1},
+        },
+    }))
 }
 
 fn validate_content(content: &Value) -> Result<()> {
@@ -273,6 +322,92 @@ mod tests {
             input,
         }
     }
+    #[test]
+    fn assignment_context_uses_admitted_manifest_and_worker() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        fixture(&db);
+        db.execute_batch(
+            "ALTER TABLE calls ADD COLUMN caller TEXT;
+             ALTER TABLE occurrences ADD COLUMN request TEXT;
+             ALTER TABLE occurrences ADD COLUMN worker TEXT;
+             CREATE TABLE jobs(id TEXT PRIMARY KEY,owner TEXT,receiver TEXT,job_type TEXT,source_set TEXT);
+             CREATE TABLE participants(id TEXT PRIMARY KEY,role TEXT,receiver TEXT);
+             CREATE TABLE agent_roles(id TEXT PRIMARY KEY,job_type TEXT,source_set TEXT);
+             CREATE TABLE receiver_bindings(receiver TEXT,job_type TEXT,source_set TEXT);
+             CREATE TABLE assignment_context(assignment TEXT PRIMARY KEY,job TEXT);
+             INSERT INTO jobs VALUES('jt','tester-worker','core','ascin.case.v1','source'),
+                 ('jr','reviewer-worker','core','ascin.case.v1','source');
+             INSERT INTO participants VALUES('tester-worker','tester.flow.v1','core'),
+                 ('reviewer-worker','reviewer.flow.v1','core');
+             INSERT INTO agent_roles VALUES('tester.flow.v1','ascin.case.v1','source'),
+                 ('reviewer.flow.v1','ascin.case.v1','source');
+             INSERT INTO receiver_bindings VALUES('core','ascin.case.v1','source');
+             UPDATE occurrences SET worker=id||'-worker';
+             UPDATE assignments SET settings=json_insert(settings,'$.purpose','Role objective',
+                 '$.tools[#]',json_object('id','case.assignment-context.read.v1'));
+             INSERT INTO calls(id,job,input,state,tool,caller) VALUES
+                 ('before','jt','{}','running','case.assignment-context.read.v1','assignment:tester'),
+                 ('after','jt','{}','running','case.assignment-context.read.v1','assignment:tester'),
+                 ('forged','jt','{}','running','case.assignment-context.read.v1','participant:tester-worker'),
+                 ('selector','jt','{}','running','case.assignment-context.read.v1','assignment:tester'),
+                 ('fresh','jr','{}','running','case.assignment-context.read.v1','assignment:reviewer');
+             INSERT INTO assignment_calls VALUES('before','tester'),('after','tester'),
+                 ('forged','tester'),('selector','tester'),('fresh','reviewer');",
+        )?;
+        let tester = Actor::Assignment("tester".into());
+        assert!(tester.action(&db, "jt", ASSIGNMENT_CONTEXT, &json!({}))?);
+        assert!(!tester.action(&db, "jr", ASSIGNMENT_CONTEXT, &json!({}))?);
+        let participant = Actor::Participant("tester-worker".into());
+        assert!(participant.job(&db, "jt")?);
+        assert!(!participant.action(&db, "jt", ASSIGNMENT_CONTEXT, &json!({}))?);
+
+        let db = Mutex::new(db);
+        let retain = |occurrence: &str, request: Value, revision: u64| -> Result<()> {
+            let db = db.lock().unwrap();
+            db.execute("UPDATE occurrences SET request=? WHERE id=?",
+                params![request.to_string(), occurrence])?;
+            put_validated(&db, "case", "reviewed/manifest", revision - 1,
+                &json!({"revision_test":revision}), "core:manifest", None, "", "case")?;
+            put_validated(&db, "case", &format!("reviewed/handoff-{occurrence}"), 0,
+                &json!({"manifest":{"section":"reviewed/manifest","revision":revision}}),
+                "core:handoff", Some(occurrence), "", occurrence)?;
+            Ok(())
+        };
+        let lookup = |id| -> Result<Value> {
+            run(&db, Path::new("."), &work(id, ASSIGNMENT_CONTEXT, json!({})))?;
+            let db = db.lock().unwrap();
+            let raw: String = db.query_row("SELECT result FROM calls WHERE id=?", [id], |r| r.get(0))?;
+            Ok(serde_json::from_str(&raw)?)
+        };
+
+        retain("tester", json!({
+            "instructions": json!({"handoff_overflow":"tester","instruction":"Read the handoff"}).to_string(),
+            "handoff_overflow": {"request":"Original objective","history":{"prior":"retained"}},
+        }), 1)?;
+        let original = lookup("before")?;
+        assert_eq!(original, json!({
+            "objective":"Original objective",
+            "views":{
+                "intake":{"section":"reviewed/intake","revision":1},
+                "manifest":{"section":"reviewed/manifest","revision":1},
+                "scope":{"section":"reviewed/handoff-tester","revision":1},
+            },
+        }));
+        retain("reviewer", json!({"instructions":"Revised objective"}), 2)?;
+        assert_eq!(lookup("after")?, original);
+        let fresh = lookup("fresh")?;
+        assert_eq!(fresh["objective"], "Revised objective");
+        assert_eq!(fresh["views"]["manifest"]["revision"], 2);
+        assert!(lookup("forged").is_err());
+        let error = run(
+            &db,
+            Path::new("."),
+            &work("selector", ASSIGNMENT_CONTEXT, json!({"job":"jr"})),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "assignment context takes no arguments");
+        Ok(())
+    }
+
     #[test]
     fn durable_cas_history_and_immutable_binding() {
         let path =

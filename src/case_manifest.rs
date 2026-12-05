@@ -17,7 +17,8 @@ pub fn project(db: &Connection, case: &str) -> Result<Value> {
          FROM occurrences o JOIN assignment_calls a ON a.assignment=o.id
          JOIN calls c ON c.id=a.invocation
          WHERE COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=o.id),o.issue)=? AND c.state='succeeded'
-         AND c.tool NOT IN ('case.record.read.v1','receipt.inspect.v1','artifact.read.v1','source.read.v1','scratch.read.v1','scratch.clear.v1') ORDER BY c.rowid")?;
+         AND c.tool NOT IN ('case.record.read.v1','case.assignment-context.read.v1','receipt.inspect.v1',
+             'artifact.read.v1','source.read.v1','scratch.read.v1','scratch.clear.v1') ORDER BY c.rowid")?;
     let rows = query.query_map([case], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -530,6 +531,78 @@ mod tests {
         .unwrap();
         db.execute("INSERT INTO assignment_calls VALUES(?,'tester')", [id])
             .unwrap();
+    }
+
+    fn accepted_native_proof() -> (Connection, Value, Value) {
+        let db=Connection::open_in_memory().unwrap();
+        fixture(&db);
+        db.execute_batch("ALTER TABLE calls ADD COLUMN caller TEXT;
+            ALTER TABLE occurrences ADD COLUMN report TEXT;
+            CREATE TABLE production_eligibility(issue TEXT PRIMARY KEY,member TEXT);
+            UPDATE occurrences SET request='{\"role\":\"acceptor.flow.v1\"}',report='acceptance' WHERE id='reviewer';
+            UPDATE calls SET state='succeeded' WHERE id='reviewer';").unwrap();
+        let proof=json!({"invocation":"native-proof","sha256":"a".repeat(64),"size":42});
+        let checks=json!({"issue":"case","definition":"d".repeat(64)});
+        let deployed=json!({"commit":"c".repeat(40),"artifact_sha256":"b".repeat(64),"installed_checks":checks});
+        let mut verified=deployed.clone(); verified["passed"]=json!(true);verified["probe_result"]=proof.clone();
+        for (id,tool,job,input,result,sha) in [
+            ("native-proof","artifact.put.v1","native-proof-job",json!({}),proof.clone(),Some("a".repeat(64))),
+            ("deploy","maintenance.deploy.v1","flow-deployment",json!({"publication_receipt":"build"}),deployed,None),
+            ("verify","maintenance.observe.v1","flow-deployment",json!({"deployment_receipt":"deploy"}),verified,None),
+            ("proof-read","artifact.read.v1","jr",json!({}),json!({"reference":proof,"content":"retained proof"}),None),
+            ("acceptance","case.report.v1","jr",json!({}),json!({"outcome":"passed","detail":"accepted","evidence":["proof-read"]}),None),
+        ] {
+            db.execute("INSERT INTO calls(id,tool,job,state,input,result,artifact_sha256,caller)
+                VALUES(?,?,?,'succeeded',?,?,?,'participant:flow-route')",
+                params![id,tool,job,input.to_string(),result.to_string(),sha]).unwrap();
+        }
+        db.execute_batch("INSERT INTO assignment_calls VALUES('proof-read','reviewer'),('acceptance','reviewer');").unwrap();
+        let accepted=json!({"issue":"case","definition":"d".repeat(64),"publication_receipt":"build",
+            "publication":{"commit":"c".repeat(40)},"artifact_sha256":"b".repeat(64),
+            "disposable_deployment":"deploy","disposable_verification":"verify",
+            "disposable_occurrence":"reviewer","disposable_acceptance":"acceptance"});
+        db.execute("INSERT INTO production_eligibility VALUES('case',?)",[accepted.to_string()]).unwrap();
+        (db,accepted,proof)
+    }
+
+    #[test]
+    fn native_verify_proof_is_retained_and_frozen_without_assignment_origin() {
+        let (db,_,proof)=accepted_native_proof();
+        assert!(!project(&db,"case").unwrap()["entries"].as_array().unwrap().iter()
+            .any(|entry| entry["reference"]==proof));
+        crate::batch_case_records::freeze(&db,"batch",1,"case").unwrap();
+        let read_frozen=|revision| {
+            let raw:String=db.query_row("SELECT manifest FROM batch_member_manifests WHERE placement_revision=?",
+                [revision],|r|r.get(0)).unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
+        };
+        let original=read_frozen(1);
+        assert!(original["entries"].as_array().unwrap().iter()
+            .any(|entry| entry["reference"]==proof && entry["purpose"]=="installed_verification"));
+        crate::batch_case_records::freeze(&db,"batch",2,"case").unwrap();
+        assert_eq!(original,read_frozen(2));
+        assert_eq!(db.query_row("SELECT count(*) FROM case_record_revisions
+            WHERE section='reviewed/disposable-verification-proof-verify'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert!(!readable_artifact(&db,"jo",&proof).unwrap());
+    }
+
+    #[test]
+    fn native_verify_proof_rejects_substitution_and_missing_acceptor_inspection() {
+        for variant in ["case","definition","source","binary","proof","failed","uncited","unread","link"] {
+            let (db,_,_)=accepted_native_proof();
+            match variant {
+                "uncited"=>{db.execute("UPDATE calls SET result=json_set(result,'$.evidence',json('[]')) WHERE id='acceptance'",[]).unwrap();},
+                "unread"=>{db.execute("DELETE FROM assignment_calls WHERE invocation='proof-read'",[]).unwrap();},
+                "link"=>{db.execute("UPDATE calls SET input='{}' WHERE id='verify'",[]).unwrap();},
+                _=>{
+                    let path=match variant {"case"=>"$.installed_checks.issue","definition"=>"$.installed_checks.definition",
+                        "source"=>"$.commit","binary"=>"$.artifact_sha256","proof"=>"$.probe_result.sha256",_=>"$.passed"};
+                    db.execute("UPDATE calls SET result=json_set(result,?,?) WHERE id='verify'",params![path,"substituted"]).unwrap();
+                }
+            }
+            assert!(crate::batch_case_records::freeze(&db,"batch",1,"case").is_err(),"{variant}");
+            assert_eq!(db.query_row("SELECT count(*) FROM batch_member_manifests",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
     }
     #[test]
     fn settled_role_can_project_established_case_custody_without_legacy_job_grant() {

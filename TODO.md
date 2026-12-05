@@ -7,6 +7,29 @@
 - [ ] **Phase 4.** Integrate Workflow tools into Ascin Flow with scoped access and attributable evidence. [Phase 4 plan](DEPLOYMENT-PLAN.md#phase-4-integrate-workflow-tools-with-scoped-access)
 - [ ] **Phase 5.** General stability and improvements. [Phase 5 plan](DEPLOYMENT-PLAN.md#phase-5-stability-and-general-improvements)
 
+## December 4 review action queue
+
+The [architecture action briefs](docs/ARCHITECTURE-ACTION-BRIEFS.md) contain small problem/outcome descriptions and a current-source reconciliation of the three uploaded reviews. They extend the existing brief owners. B01 was submitted on December 4 as `b01-exact-batch-receipt-reuse` with this thread's signed callback opt-in; intake succeeded and the first confirmed stage is Scoper. No delivery batch has been requested from this queue. Intake and status evidence are retained under `.ascin/retained/case-intakes/b01-exact-batch-receipt-reuse/`.
+
+- [ ] Phase 3 correctness extensions B01–B09: exact receipt reuse, uncertain publication, cancellation, published source after rollback, and the remaining mediation/deferral gaps.
+- [ ] Phase 4 component boundaries C01–C14: explicit packages, independently deployed clients, shared helpers and narrow Flow extractions.
+- [ ] Phase 4 reusable execution W01–W11: native build profiles, direct/manual-chain proof, gradual route ownership, compatible delivery families, target identity and language fixtures.
+- [ ] Phase 5 efficiency S01–S06: scheduling, presence writes, migration reads, Git lock duration and a legacy helper audit.
+
+**Active dual-lane check:** [H01/H02, selective lookup and shared role guidance](docs/HANDOFF-LOOKUP-BRIEFS.md), cases `h01-assignment-context-lookup` and `h02-pinned-role-context`, were admitted with signed callback opt-ins. Both were confirmed running concurrently at Scoper in distinct headless sessions. B01 passed individual Test Acceptance and is with Batcher. Evidence is retained under `.ascin/retained/case-intakes/handoff-lookup-dual/`.
+
+**Verify-to-placement repair integrated for rollout.** The schema-47 placement failure was `accepted member artifact absent from retained manifest`: the index omitted deterministic Verify proof artifacts. The repair retains only the exact accepted deployment/verification proof after checking its source, artifact identity, receipt links and Acceptor's cited read, then freezes it through the normal manifest. Original failure evidence is in `.ascin/retained/diagnostics/batcher-admission-20261204/`. All three actual accepted cases now place and replay identically on an isolated database copy, including Flow's stale-draft recovery. Seventy Rust unit tests pass, including proof-substitution and missing-inspection refusals. Retained patches, import identities and replay evidence are under `.ascin/retained/implementation/verify-placement-20261204/`. Full release qualification and the signed production rollout follow this implementation checkpoint; no live placement was manually inserted.
+
+**Accepted source retained and imported.** B01 (`de29464`), H01 (`14ea336`) and H02 (`016e904`) passed individual acceptance. Their exact reviewed deltas are integrated with the placement repair; original commits and patch digests are retained. Preserve their case histories and outstanding combined criteria. Source integration does not mark those deferred criteria passed.
+
+**Following the additive H01/H02 preparation:** accept and deploy those prerequisites, then run H03/H04 for evidence and scope views, deploy those, then H05 for individual prompts and H06 for batch prompts. Each is a separate case. These groups supersede the original B01/B02 first-batch suggestion; B02 remains next in the architecture backlog after the prioritized handoff sequence. H03–H06 have not been submitted.
+
+**Dependency-first rule.** Keep tool invocation available throughout every in-progress case. Deploy and verify an additive provider before a consumer needs it; preserve old callers and formats. Prove old/fresh workers can invoke tools and retrieve evidence across restart. No release may rely on a later brief to restore the currently working route.
+
+**Simpler future intake.** Send the problem, desired behavior and essential compatibility constraints. Use the short **Submission** paragraphs for H03–H06; leave evidence examples, testing/routing schedules and generic stage reminders out of the request. The system authors and routes its own plan. Keep prerequisite deployment checks in this queue. H01/H02 retain their admitted scope.
+
+Follow the [remaining architecture batch order and dependencies](docs/ARCHITECTURE-ACTION-BRIEFS.md#recommended-delivery-batches); a new tooling dependency must be deployed before a later case relies on it. Reuse the existing managed two-member and isolated-overlap proof checkpoints rather than reimplementing the worker pool, schema-47 case records or shipped callback paths.
+
 ## Next end-to-end batch
 
 - [x] Count settled failed corrections toward same-blocker recurrence and queue passing Test Acceptor notices for opted-in cases without a prior owner gate. Both source changes are on local main in `34dd260`.

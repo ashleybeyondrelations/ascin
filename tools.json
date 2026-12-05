@@ -1281,6 +1281,18 @@
     }
   },
   {
+    "id": "case.assignment-context.read.v1",
+    "description": "Read your admitted assignment's objective and pinned case views. Takes no arguments. Pass a view's section and revision to case.record.read.v1.",
+    "program": "@ascin",
+    "args": [],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  {
     "id": "case.record.read.v1",
     "description": "Read a versioned logical-case section.",
     "program": "@ascin",

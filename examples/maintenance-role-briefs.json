@@ -10,6 +10,11 @@
     "append_handoff": "For a migration of existing records, cover a before-and-after example and the values or relationships the brief says to preserve."
   },
   {
+    "role": "tester.flow.v1",
+    "revision": "tester.flow.v3",
+    "append_handoff": "For a migration of existing records, cover a before-and-after example and the values or relationships the brief says to preserve. Finish with case.report.v1. Set outcome to exactly one of passed, failed, blocked, clarification, or mediate. Put the finding or required structured report in detail and follow any exact approval and routing contracts supplied with the assignment. Put settled tool invocation IDs from your current job in evidence. To cite an earlier receipt, inspect it with receipt.inspect.v1 and cite the current inspection receipt. Use mediate for an unresolved interpretation or choice of authorized stage. Use clarification when the owner must decide scope or authority. For a known unresolved failure, encode detail as JSON with a blocker object containing operation, prerequisite, and recovery. For example, {\"blocker\":{\"operation\":\"case.check.v1\",\"prerequisite\":\"expected-count\",\"recovery\":\"correct-count\"},\"finding\":\"Explain the observed failure.\"} Use stable lowercase identifiers. Reuse them for the same facts and choose new ones when the failing prerequisite or attempted action changes. Include the schema, release, or source pin in prerequisite when the failure depends on that identity."
+  },
+  {
     "role": "coder.flow.v1",
     "revision": "coder.flow.v2",
     "append_handoff": "If the patch migrates existing records, describe the mapping and what it preserves in your handoff, including any migration first discovered during implementation. Flag any difference from the scoped intent."

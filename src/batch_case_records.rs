@@ -11,11 +11,79 @@ fn artifact_references(value: &Value, out: &mut Vec<Value>) {
     match value { Value::Object(items)=>for child in items.values(){artifact_references(child,out)}, Value::Array(items)=>for child in items{artifact_references(child,out)}, _=>{} }
 }
 
+/// Deterministic Verify artifacts do not occur in assignment_calls. Retain only
+/// the proof bound to accepted deployment/verification and independently read by
+/// its Acceptor; a free-form reference must never extend case custody.
+fn retain_verification_proof(db: &Connection, issue: &str, accepted: &Value) -> Result<()> {
+    let Some(verification) = accepted["disposable_verification"].as_str() else { return Ok(()) };
+    let raw: String = db.query_row(
+        "SELECT result FROM calls WHERE id=? AND tool='maintenance.observe.v1' AND state='succeeded'",
+        [verification], |r| r.get(0))?;
+    let observed: Value = serde_json::from_str(&raw)?;
+    let proof = &observed["probe_result"];
+    if proof.is_null() { return Ok(()) } // Older routes may have no artifact proof.
+    let (Some(proof_id), Some(sha), Some(size)) =
+        (proof["invocation"].as_str(), proof["sha256"].as_str(), proof["size"].as_u64()) else {
+        return Err("invalid accepted verification proof reference".into());
+    };
+    let linked: Option<(String,String)> = db.query_row(
+        "SELECT d.result,p.result FROM calls v JOIN calls d ON d.id=?2
+         JOIN occurrences a ON a.id=?3 AND a.issue=?4 AND a.report=?5
+         JOIN calls ac ON ac.id=a.id AND ac.state='succeeded'
+         JOIN calls report ON report.id=a.report AND report.tool='case.report.v1'
+           AND report.state='succeeded' AND json_extract(report.result,'$.outcome')='passed'
+         JOIN calls p ON p.id=?6 AND p.tool='artifact.put.v1' AND p.state='succeeded' AND p.artifact_sha256=?7
+         WHERE v.id=?1 AND v.job='flow-deployment' AND d.job=v.job AND d.caller=v.caller
+           AND d.tool='maintenance.deploy.v1' AND d.state='succeeded'
+           AND json_extract(v.input,'$.deployment_receipt')=d.id
+           AND json_extract(d.input,'$.publication_receipt')=?8
+           AND json_extract(a.request,'$.role')='acceptor.flow.v1'
+           AND EXISTS(SELECT 1 FROM assignment_calls link JOIN calls r ON r.id=link.invocation
+             JOIN json_each(report.result,'$.evidence') e ON e.value=r.id
+             WHERE link.assignment=a.id AND r.tool='artifact.read.v1' AND r.state='succeeded'
+               AND json_extract(r.result,'$.reference.invocation')=p.id
+               AND json_extract(r.result,'$.reference.sha256')=?7
+               AND json_extract(r.result,'$.reference.size')=?9)",
+        params![verification,accepted["disposable_deployment"].as_str(),
+            accepted["disposable_occurrence"].as_str(),issue,accepted["disposable_acceptance"].as_str(),
+            proof_id,sha,accepted["publication_receipt"].as_str(),size],
+        |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let (deployment, artifact) = linked.ok_or("verification proof lacks accepted receipt custody")?;
+    let deployment: Value = serde_json::from_str(&deployment)?;
+    if accepted["issue"] != issue || observed["passed"] != true
+        || serde_json::from_str::<Value>(&artifact)? != *proof
+        || observed["commit"] != accepted["publication"]["commit"]
+        || observed["artifact_sha256"] != accepted["artifact_sha256"]
+        || deployment["commit"] != observed["commit"]
+        || deployment["artifact_sha256"] != observed["artifact_sha256"]
+        || (observed["installed_checks"].is_object()
+            && (observed["installed_checks"]["issue"] != issue
+                || observed["installed_checks"]["definition"] != accepted["definition"]
+                || observed["installed_checks"] != deployment["installed_checks"]))
+    {
+        return Err("verification proof differs from accepted member bindings".into());
+    }
+    let section = format!("reviewed/disposable-verification-proof-{verification}");
+    let content = json!({"purpose":"installed_verification","artifact":proof,
+        "verification":verification,"deployment":accepted["disposable_deployment"],
+        "acceptance":accepted["disposable_acceptance"],"definition":accepted["definition"],
+        "commit":observed["commit"],"artifact_sha256":observed["artifact_sha256"]});
+    if let Some(previous) = case_records::read(db,issue,&section,Some(1))? {
+        if previous["content"] != content { return Err("retained verification proof changed".into()) }
+    } else {
+        case_records::ensure_case(db,issue)?;
+        case_records::put_validated(db,issue,&section,0,&content,"core:verification",
+            accepted["disposable_occurrence"].as_str(),observed["commit"].as_str().unwrap_or(""),verification)?;
+    }
+    Ok(())
+}
+
 /// Called by placement only after eligibility, ownership and membership checks.
 pub fn freeze(db: &Connection, job: &str, placement: u64, issue: &str) -> Result<()> {
     let accepted: String = db.query_row("SELECT member FROM production_eligibility WHERE issue=?", [issue], |r|r.get(0))?;
     let accepted: Value = serde_json::from_str(&accepted)?;
     let receipt = accepted["disposable_acceptance"].as_str().ok_or("missing acceptance")?;
+    retain_verification_proof(db,issue,&accepted)?;
     let mut selected = Vec::new();
     artifact_references(&accepted,&mut selected);
     if let Some(id) = accepted["disposable_verification"].as_str() {

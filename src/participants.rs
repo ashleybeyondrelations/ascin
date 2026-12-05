@@ -91,7 +91,10 @@ impl Actor {
         if !self.job(db, job)? {
             return Ok(false);
         }
-        if matches!(tool, "case.record.read.v1" | "case.record.update.v1") {
+        if matches!(
+            tool,
+            "case.record.read.v1" | "case.record.update.v1" | crate::case_records::ASSIGNMENT_CONTEXT
+        ) {
             let Self::Assignment(id) = self else { return Ok(false); };
             return db.query_row("SELECT EXISTS(SELECT 1 FROM assignments a
                 JOIN occurrences o ON o.id=a.invocation JOIN calls c ON c.id=a.invocation

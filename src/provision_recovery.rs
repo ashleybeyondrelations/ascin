@@ -83,7 +83,8 @@ pub(crate) fn safe_checkpoint(db: &Connection, id: &str) -> Result<bool> {
          WHERE a.assignment=?1 AND c.tool<>'case.record.update.v1' AND (
             c.state NOT IN ('succeeded','failed','cancelled','expired')
             OR c.tool NOT IN ('source.read.v1','source.query.v1','artifact.read.v1','artifact.put.v1',
-                'case.check.v1','receipt.inspect.v1','scratch.read.v1','case.report.v1','case.record.read.v1')))",
+                'case.check.v1','receipt.inspect.v1','scratch.read.v1','case.report.v1',
+                'case.record.read.v1','case.assignment-context.read.v1')))",
         [id], |r| r.get(0),
     )?;
     if !ordinary_safe {

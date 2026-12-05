@@ -696,16 +696,7 @@ class BatchTargets:
         return folder/"plan.json"
 
     def reusable(self, ident, job, tool, inputs=None):
-        try:
-            prior = self.core.call("GET","/invocations/"+ident)
-        except HTTPError as error:
-            if error.code not in (403,404):
-                raise
-        else:
-            if prior["state"] == "succeeded":
-                if prior["job"]["id"] != job or prior["tool"] != tool:
-                    raise ValueError("batch receipt reused for a different job or operation")
-                return prior
+        # Admission checks the retained input even for a succeeded invocation.
         try:
             return invoke(self.core,ident,job,tool,inputs)
         except RuntimeError as error:
