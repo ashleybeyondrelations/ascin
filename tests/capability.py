@@ -259,6 +259,8 @@ def exercise(root, managed, live_restore=False):
         session=invoke(reader,"reader-session","agent.provision.v1","read",{"role":"reader.v1","instructions":json.dumps([[TOOL,args]])})
         child=reader("/invocations/"+session["result"]["invocation"])
         assert child["result"]==3 and child["caller"]=="assignment:reader-session"
+        # Corrupt the owned fixture deliberately after immutable publication.
+        (state/"artifacts"/digest).chmod(0o600)
         (state/"artifacts"/digest).write_bytes(b"X"*len(text))
         assert "digest mismatch" in invoke(reader,"corrupt",TOOL,"read",args,"failed")["detail"]
         (state/"artifacts"/digest).write_text(text)

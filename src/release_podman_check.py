@@ -87,10 +87,12 @@ def nested_container_tests(profile, archive, bindings, groups, timeout):
             def run(argv, **kwargs):
                 return control(["exec", "--workdir", SOURCE, container, "/usr/bin/env", "-i",
                                 "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LC_ALL=C",
+                                "TMPDIR=" + WORK + "/tmp",
                                 "ASCIN_CARGO_PROCLESS=1", "CARGO_HOME=/tmp/release-cargo", "CARGO_MANIFEST_DIR=" + SOURCE,
                                 "CARGO_TARGET_DIR=/tmp/release-fixture-target", "CARGO_NET_OFFLINE=true",
                                 *argv], **kwargs)
 
+            run(["mkdir", "-p", WORK + "/tmp"], check=True)
             preflight("nested-userns-unavailable", verify_nested_container, run, timeout, SOURCE)
             verify_runtime(run, bindings, timeout)
             run(["sh", "-ec", 'mkdir -p "$CARGO_HOME"; if test -d /opt/ascin-toolchain/cargo/registry; then '
