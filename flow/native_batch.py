@@ -1796,6 +1796,88 @@ class BatchTargets:
         return {"original":original,"base":base,"candidate":candidate,
                 "main":observed,"no_effect":no_effect}
 
+
+    def require_source_reconciliation(self, input, batch):
+        # Core owns the historical dispositions and the independently reviewed
+        # reconciliation. No local ledger mutation or operator note alone can
+        # release an unresolved delta.
+        history = self.core.call("GET", "/production-batches")
+        if not isinstance(history, list):
+            raise ValueError("published source history is unavailable")
+        pending, completed = {}, set()
+        for record in history:
+            proof = record["proof"]
+            if record["stage"] == "accepted":
+                accepted = proof.get("source_reconciliation") or {}
+                published = proof.get("publish", {}).get("result", {})
+                serving = proof.get("production", {})
+                if (accepted.get("commit") and accepted["commit"] == published.get("new") == serving.get("commit")
+                        and accepted.get("artifact_sha256")
+                        and accepted["artifact_sha256"] == published.get("artifact_sha256") == serving.get("artifact_sha256")
+                        and accepted.get("verification") == published.get("disposable_verification")
+                        and accepted.get("combined_acceptance") == published.get("combined_acceptance")):
+                    for delta, resolution in accepted.get("deltas", {}).items():
+                        result = proof.get("acceptances", {}).get(resolution["issue"], {})
+                        if (result.get("report", {}).get("outcome") == "passed"
+                                and result.get("artifact_sha256") == accepted["artifact_sha256"]
+                                and result.get("generation") == serving.get("generation")):
+                            completed.add(delta)
+                continue
+            if record["stage"] != "recovered":
+                continue
+            disposition = proof.get("source_disposition")
+            if not isinstance(disposition, dict) or not isinstance(disposition.get("deltas"), dict):
+                raise ValueError("recovered publication lacks retained deltas")
+            if len(disposition["deltas"]) != len(record["members"]):
+                raise ValueError("recovered publication lacks complete member dispositions")
+            for delta, member in disposition["deltas"].items():
+                if (delta in pending or member.get("id") != delta
+                        or member.get("status") not in ("unresolved", "resolved")):
+                    raise ValueError("invalid historical source delta")
+                pending[delta] = (record["id"], member)
+        pending = {delta: member for delta, member in pending.items() if delta not in completed}
+        if not pending:
+            return
+        proof = batch["proof"]
+        reconciliation = proof.get("source_reconciliation") or {}
+        verified = proof.get("verify", {}).get("result", {})
+        resolutions = reconciliation.get("deltas", {})
+        if (not isinstance(resolutions, dict) or set(resolutions) != set(pending)
+                or reconciliation.get("commit") != input["source"]
+                or reconciliation.get("artifact_sha256") != input["artifact_sha256"]
+                or reconciliation.get("verification") != input["disposable_verification"]
+                or reconciliation.get("combined_acceptance") != input["combined_acceptance"]
+                or proof.get("review", {}).get("outcome", {}).get("outcome") != "passed"):
+            raise ValueError("unaccounted recovered published source deltas; recompose and review every affected member")
+        members = {member["issue"]: member for member in batch["members"]}
+        try:
+            reviewed_links = json.loads(proof["review"]["outcome"].get("detail", "{}")).get("source_compensations", {})
+        except (TypeError, ValueError, AttributeError):
+            reviewed_links = {}
+        if not isinstance(reviewed_links, dict):
+            reviewed_links = {}
+        for delta, (prior, original) in pending.items():
+            resolution = resolutions[delta]
+            issue = resolution["issue"]
+            member = members.get(issue, {})
+            result = verified.get("member_results", {}).get(issue, {})
+            if (resolution["batch"] != prior or resolution.get("review") != proof["review"]["report"]
+                    or resolution["commit"] != member.get("publication", {}).get("commit")
+                    or resolution["mode"] not in ("retain", "compensate")
+                    or (resolution["mode"] == "retain"
+                        and (issue != original["issue"] or resolution["commit"] != original["commit"]))
+                    or result.get("passed") is not True or not result.get("regression")):
+                raise ValueError("source reconciliation does not match the tested member")
+            if resolution["mode"] == "compensate":
+                if reviewed_links.get(delta) != {"issue":issue, "commit":resolution["commit"],
+                                                   "candidate":input["source"]}:
+                    raise ValueError("source compensation lacks its exact independent review link")
+            if result.get("deferred") is True:
+                program = proof.get("program_results", {}).get(issue, {})
+                if (program.get("state") != "succeeded"
+                        or program.get("verification") != input["disposable_verification"]):
+                    raise ValueError("source reconciliation requires the member program on this candidate")
+
     def publish(self, ident, input, batch, *, attempt=None):
         verified=batch["proof"]["verify"]
         if (batch["proof"]["accept_combined"]["report"]!=input["combined_acceptance"]
@@ -1817,6 +1899,8 @@ class BatchTargets:
         reconcile = record is not None and record.exists()
         if reconcile:
             write_once(record, binding)
+        else:
+            self.require_source_reconciliation(input, batch)
         if not reconcile and batch.get("request", {}).get("workflow_version") in (2,3,4):
             readiness = batch["proof"]["publication-readiness"]["result"]
             if (readiness["disposable_verification"] != verified["id"]
@@ -1851,6 +1935,14 @@ class BatchTargets:
         if not existing:
             if self.git.head()!=input["source"]:
                 raise ValueError("canonical main moved before production installation")
+            # A publisher from an older runtime may have settled before the
+            # new reconciliation gate was installed. Hold a new activation,
+            # but let the existing signed transaction reconcile normally.
+            self.require_source_reconciliation({
+                "source":input["source"], "artifact_sha256":input["artifact_sha256"],
+                "disposable_verification":input["disposable_verification"],
+                "combined_acceptance":published["result"].get("combined_acceptance"),
+            }, batch)
             if batch.get("request", {}).get("workflow_version") == 4:
                 self.require_runtime_baseline(plan, target["baseline"])
             if "launchers" in plan and self.launcher_for(self.host, target["baseline"]["schema_version"],

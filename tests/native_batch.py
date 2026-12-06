@@ -485,6 +485,8 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             stage={"release_id":"production-release","manifest_sha256":"a"*64}
             receiver=object.__new__(BatchTargets)
             receiver.git=canonical
+            receiver.core = Mock()
+            receiver.core.call.return_value = []
             batch={"request":{"expected_main":base},"proof":{
                 "verify":{"id":"verify","result":{"commit":candidate,"artifact_sha256":"b"*64,"release":stage}},
                 "accept_combined":{"report":"accept","outcome":{"outcome":"passed"}},
@@ -1267,6 +1269,8 @@ print(json.dumps({"assertions":[{"id":"receipts-agree","passed":True,"evidence":
             runtime=object.__new__(BatchTargets)
             runtime.ledger=runtime.host=Path(directory)
             runtime.git=Mock()
+            runtime.core=Mock()
+            runtime.core.call.return_value=[]
             runtime.install=Mock(return_value={"generation":12})
             source="a"*40
             artifact="b"*64

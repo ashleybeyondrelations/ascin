@@ -420,6 +420,20 @@ fn compose_with_installed(
             if patch.stdout.is_empty() {
                 continue;
             }
+            // An equivalent reviewed patch may already be present under a
+            // different commit (e.g. an earlier composition). Check against
+            // the actual alternate index, including preceding member deltas.
+            // Reverse-check is read-only and requires the exact patch context;
+            // ambiguous or divergent edits remain subject to normal repair.
+            if managed_repairs.is_some() && !production_only {
+                let mut reverse = context()
+                    .args(["apply", "--cached", "--reverse", "--check", "--whitespace=nowarn", "-"])
+                    .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+                let sent = reverse.stdin.take().ok_or("missing git reverse-check input")?.write_all(&patch.stdout);
+                if reverse.wait()?.success() && sent.is_ok() {
+                    continue;
+                }
+            }
             // Do not let Git silently skip an overlapping change that has already landed.
             let mut apply = context()
                 .args(["apply", "--cached", "--3way", "--whitespace=nowarn", "-"])

@@ -174,6 +174,27 @@ pub fn batch_progress(db: &Connection, assignment: &str, batch: &Value) {
         let Some(mut base) = entry(db, assignment)? else { return Ok(()); };
         base["batch"] = batch["id"].clone();
         let detail = batch["detail"].as_str().unwrap_or("");
+        let planning = batch["proof"]["planning_history"].as_array().and_then(|history|
+            history.iter().find(|entry| entry["mediation"]["occurrence"] == assignment));
+        if let Some(entry) = planning {
+            return insert(db,&base,"applied",json!({"status":"applied","batch_revision":batch["request"]["revision"],
+                "stage_before":entry["hold"]["binding"]["stage"],"stage_after":batch["stage"],
+                "blocked_receipt":entry["hold"]["prior"],"blocked_report":entry["hold"]["report"],
+                "blocked_stage":entry["hold"]["binding"]["stage"],
+                "owner_receipt":if entry["mediation"]["owner_decision"].is_string() {json!(assignment)} else {Value::Null},
+                "diagnostic":excerpt(&batch["detail"])}));
+        }
+        if batch["proof"]["planning_hold"].is_object() {
+            let hold=&batch["proof"]["planning_hold"];
+            if detail == "Planning mediation requires an owner decision" {
+                return insert(db,&base,"owner-pending",json!({"status":"owner-pending",
+                    "batch_revision":batch["request"]["revision"],"stage_before":hold["binding"]["stage"],
+                    "stage_after":batch["stage"],"blocked_receipt":hold["prior"],
+                    "blocked_report":hold["report"],"blocked_stage":hold["binding"]["stage"],
+                    "diagnostic":excerpt(&batch["detail"])}));
+            }
+            if batch["stage"] != "rejected" { return Ok(()); }
+        }
         let status = if batch["proof"]["migration_mediation"]["occurrence"] == assignment {
             "applied"
         } else if batch["stage"] == "rejected" {

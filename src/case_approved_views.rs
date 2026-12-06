@@ -161,8 +161,16 @@ fn batch_snapshot(snapshot: &Snapshot<'_>, job: &str, request: &Value,
         "batch_evidence":evidence, "purpose":"Read each member's approved batch_acceptance and its scoped results; no pending criterion is waived."}), receipt)?;
     let decision = snapshot.retain("decision", &json!({"prior":inputs["prior"],
         "batch_evidence":evidence}), receipt)?;
+    let instruction = if request["role"] == crate::production_batch::MIGRATION_MEDIATOR
+        && context["batch_evidence"]["planning_hold"].is_object()
+    {
+        json!("Resolve the scoped source/check-planning hold, not a migration or composition conflict. Read the planning_hold field through batch_evidence. Inspect the exact prior receipt, blocked report and every evidence receipt listed in its outcome; cite your own receipt.inspect.v1 invocations in the case.report evidence. If an in-scope correction is authorized, report passed with JSON detail containing exactly action (retry-planning), binding (copy the held binding verbatim), blocked_report (the held report receipt), and correction (bounded nonempty instructions for the same planner). Do not alter frozen membership, revision, source pin or acceptance requirements; for unresolved or out-of-authority decisions report clarification with the reason. Never approve delivery or waive acceptance.")
+    } else if context["batch_evidence"]["planning_retry"].is_object() {
+        json!(format!("{}\nRead the planning_retry field of batch_evidence and inspect the exact mediation report. Apply its bounded correction within the same planning stage and pinned scope; return the normal planning report and required evidence, including your inspection of the mediation receipt. Do not waive any later gate.",
+            context["instruction"].as_str().unwrap_or_default()))
+    } else { context["instruction"].clone() };
     let task = snapshot.retain("task", &json!({"stage":context["stage"],
-        "instruction":context["instruction"], "inputs":inputs,
+        "instruction":instruction, "inputs":inputs,
         "lookup":"Read only the named input references needed for the task. batch_evidence is a catalog of references by field name. Its members view lists individual member evidence references; programs and program_results give references by member issue. Read the exact receipt or artifact with the existing tools. A paged view gives the format and immutable page references."}), receipt)?;
     let bound = crate::jobs::lookup(snapshot.db, job)?.ok_or("admitted batch context job unavailable")?;
     let worker: String = snapshot.db.query_row("SELECT worker FROM occurrences WHERE id=?", [receipt],

@@ -56,3 +56,44 @@ remain responsibilities of the integrated release rehearsal. No deployment is ma
 
 Validation: the regression passed against the integrated Core including custody
 `0b01cf4` and repair/enrollment `0e5160f`; no runtime change was required.
+
+## Reconciliation after published-source rollback
+
+An installed rollback does not reset main. On the next generation observation,
+Core records all outstanding published member delta IDs in the batch proof and
+gives them to the independent roles as `source_reconciliation_required`. Use the
+current workflow with the original immutable member obligations or a separate,
+individually reviewed and accepted compensation member in the frozen selection.
+Do not remove a required check through an owner-test exception.
+
+For every changed/removed original behavior, the independent Batch Reviewer
+must inspect the historical publication, member's reviewed check and production
+acceptance (where present), and record the explicit link in the passed report's
+JSON detail:
+
+```json
+{"source_compensations":{"delta-<id>":{"issue":"compensation-issue","commit":"<reviewed-member-commit>","candidate":"<exact-combined-source>"}}}
+```
+
+The retained originals need no compensation entry; their exact publication,
+frozen manifest, accepted installed obligations and reviewed regressions are
+carried as members. Core verifies all required combined member checks and the
+exact artifact before admitting publication. The receiver also checks the
+authoritative recovered-source history before the first push, not during
+observation-only replay of an already attempted publication.
+
+Historical disposition records (including operator status/decision and recovery
+receipts) are immutable in this path. Older recovered records with a confirmed
+publication but no source disposition are mapped on read to the same stable
+delta ID derived from batch ID, publication invocation, issue, and commit.
+An operator's disposition alone is not proof of a later tested delivery. Only a
+later batch's fully accepted reconciliation proof closes an obligation; a failed
+or recovered attempt leaves it open. The accepted proof retains the member
+mapping, review, verification, candidate source and artifact without erasing
+the original failure.
+
+Core must provide the operator-only `GET /production-batches` history read
+before the new Flow publisher is enabled. The new receiver fails closed if
+history is unavailable; already journaled publication reconciliation remains
+observation-only. This is bounded to the unresolved published deltas, not a
+semantic guarantee about arbitrary future changes after an accepted resolution.

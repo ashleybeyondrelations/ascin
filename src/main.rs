@@ -765,6 +765,7 @@ async fn serve(args: Vec<std::ffi::OsString>) -> store::Result<()> {
         .route("/production-batches/{id}/test-scope/{issue}/{criterion}", get(owner_test_scope::inspect))
         .route("/production-batches/{id}/test-scope/{decision}", put(owner_test_scope::approve))
         .route("/owner-test-policies/{issue}/{policy}/revoke", put(owner_test_scope::revoke))
+        .route("/production-batches", get(production_batch::source_history))
         .route("/production-batches/{id}", put(production_batch::admit).get(production_batch::get))
         .route("/production-batches/{id}/utility-dependencies/{tool}", put(production_batch::update_utility_dependencies))
         .route("/production-batches/{id}/recovery/{request}", put(production_batch::retry_recovery))

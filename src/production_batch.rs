@@ -354,7 +354,31 @@ fn requires_program_acceptance(batch: &Value) -> bool {
         member["batch_acceptance"]["program"].is_object()))
 }
 
+// Planning mediation reuses the enrolled batch Mediator but keeps planning
+// stage and recovery lineage separate from migration recovery.
+fn planning_prior(stage: &str) -> Option<&'static str> {
+    match stage {
+        "planning-source" => Some("generation"),
+        "planning-checks" => Some("compose"),
+        _ => None,
+    }
+}
+
+fn planning_blocked(report: &Value) -> bool {
+    matches!(report["outcome"].as_str(), Some("blocked"|"clarification"|"mediate"))
+        || (report["outcome"] == "failed" && report["detail"].as_str()
+            .and_then(|detail| decode(detail).ok()).is_some_and(|detail| {
+                ["operation","prerequisite","recovery"].iter().all(|key|
+                    detail["blocker"][*key].as_str().is_some_and(|s| !s.trim().is_empty()))
+            }))
+}
+
 fn decision_role(batch: &Value) -> Option<(&'static str,&'static str,&'static str)> {
+    if batch["proof"]["planning_hold"].is_object() {
+        if let Some(prior) = planning_prior(batch["stage"].as_str()?) {
+            return Some(("migration_mediation", MIGRATION_MEDIATOR, prior));
+        }
+    }
     match batch["stage"].as_str()? {
         "planning-migration-support" => Some(("migration_mediation", MIGRATION_MEDIATOR,
             if matches!(batch["proof"]["migration_hold"]["step"].as_str(), Some("repair"|"compose")) { "repair_conflict" } else { "migration-baselines" })),
@@ -650,6 +674,214 @@ fn admit_in(db: &Connection, actor: &Actor, id: &str, input: Trigger) -> Result<
     get_in(db, id)?.ok_or_else(missing)
 }
 
+
+/// Return only the historical delivery records needed to reconcile published
+/// source. Read raw frozen members (not today's owner-test overlay).
+fn source_history_in(db: &Connection) -> Result<Vec<Value>, HttpError> {
+    let mut query = db.prepare("SELECT id,stage,members,proof FROM production_batches
+        WHERE (stage='recovered' AND (json_type(proof,'$.source_disposition')='object'
+                OR json_extract(proof,'$.publish.state')='succeeded'))
+           OR (stage='accepted' AND json_type(proof,'$.source_reconciliation')='object')
+        ORDER BY rowid").map_err(internal)?;
+    let rows = query.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,
+        row.get::<_,String>(2)?, row.get::<_,String>(3)?))).map_err(internal)?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+    let mut history = Vec::new();
+    for (id,stage,members,proof) in rows {
+        let members = decode(&members)?;
+        let mut proof = decode(&proof)?;
+        if stage == "recovered" && proof["source_disposition"].is_null() {
+            // Pre-disposition records still have the original confirmed
+            // publication and frozen members. Derive the same delta identities
+            // for this read; do not rewrite the historical recovery receipt.
+            let publication = &proof["publish"];
+            let invocation = publication["id"].as_str().ok_or_else(missing)?;
+            if !hex(&publication["result"]["new"], &[40,64]) {
+                return Err(conflict("recovered publication has no exact source identity"));
+            }
+            let mut deltas = Map::new();
+            for member in members.as_array().ok_or_else(missing)? {
+                let issue = member["issue"].as_str().ok_or_else(missing)?;
+                let commit = member["publication"]["commit"].as_str().ok_or_else(missing)?;
+                let hash = format!("{:x}", Sha256::digest(json!([id,invocation,issue,commit]).to_string()));
+                let delta = format!("delta-{}", &hash[..58]);
+                deltas.insert(delta.clone(), json!({"id":delta,"issue":issue,"commit":commit,"status":"unresolved"}));
+            }
+            proof["source_disposition"] = json!({"derived":true,"deltas":deltas});
+        }
+        history.push(json!({"id":id,"stage":stage,"members":members,"proof":{
+            "source_disposition":proof["source_disposition"],"publish":proof["publish"],
+            "production":proof["production"],"acceptances":proof["acceptances"],
+            "source_reconciliation":proof["source_reconciliation"]}}));
+    }
+    Ok(history)
+}
+
+/// An operator's historical disposition is not evidence of a tested release.
+/// Retire obligations only through a later fully accepted delivery, without
+/// mutating the original publication, disposition or failed acceptance.
+fn source_obligations(history: &[Value]) -> Result<Map<String, Value>, HttpError> {
+    let mut pending = Map::new();
+    let mut completed = std::collections::HashSet::new();
+    for record in history {
+        let proof = &record["proof"];
+        if record["stage"] == "accepted" {
+            let reconciliation = &proof["source_reconciliation"];
+            if hex(&reconciliation["commit"], &[40,64]) && hex(&reconciliation["artifact_sha256"], &[64])
+                && reconciliation["commit"] == proof["publish"]["result"]["new"]
+                && reconciliation["commit"] == proof["production"]["commit"]
+                && reconciliation["artifact_sha256"] == proof["publish"]["result"]["artifact_sha256"]
+                && reconciliation["artifact_sha256"] == proof["production"]["artifact_sha256"]
+                && reconciliation["verification"] == proof["publish"]["result"]["disposable_verification"]
+                && reconciliation["combined_acceptance"] == proof["publish"]["result"]["combined_acceptance"]
+            {
+                if let Some(deltas) = reconciliation["deltas"].as_object() {
+                    for (id, resolution) in deltas {
+                        let issue = resolution["issue"].as_str().ok_or_else(missing)?;
+                        let acceptance = &proof["acceptances"][issue];
+                        if acceptance["report"]["outcome"] == "passed"
+                            && acceptance["artifact_sha256"] == reconciliation["artifact_sha256"]
+                            && acceptance["generation"] == proof["production"]["generation"]
+                        {
+                            completed.insert(id.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            let deltas = proof["source_disposition"]["deltas"].as_object()
+                .ok_or_else(|| conflict("recovered publication lacks retained deltas"))?;
+            let members = record["members"].as_array().ok_or_else(missing)?;
+            if deltas.len() != members.len() || deltas.is_empty() {
+                return Err(conflict("recovered publication lacks complete member dispositions"));
+            }
+            for (id, delta) in deltas {
+                validate_id(id)?;
+                let member = members.iter().find(|member| member["issue"] == delta["issue"]
+                    && member["publication"]["commit"] == delta["commit"]).ok_or_else(missing)?;
+                if delta["id"].as_str() != Some(id.as_str()) || !matches!(delta["status"].as_str(), Some("resolved"|"unresolved")) {
+                    return Err(conflict("invalid historical source delta"));
+                }
+                let issue = delta["issue"].as_str().ok_or_else(missing)?;
+                let acceptance = &proof["acceptances"][issue];
+                // A synthetic terminal assignment finding (interrupted,
+                // cancelled, expired) is retained but is not an inspectable
+                // case.report receipt. Require inspection only for real reports.
+                let report = if acceptance["report"]["evidence"].is_array() {
+                    acceptance["id"].clone()
+                } else { Value::Null };
+                if pending.insert(id.clone(), json!({"batch":record["id"],"delta":delta,
+                    "member":member,"publication":proof["publish"]["id"],
+                    "acceptance":report,"prior_acceptance":acceptance})).is_some()
+                {
+                    return Err(conflict("duplicate historical source delta"));
+                }
+            }
+        }
+    }
+    pending.retain(|id,_| !completed.contains(id));
+    Ok(pending)
+}
+
+pub async fn source_history(
+    State(hub): State<Hub>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Vec<Value>>, HttpError> {
+    operator(&actor)?;
+    let db = hub.db.lock().unwrap();
+    Ok(Json(source_history_in(&db)?))
+}
+
+fn retained_source_member(original: &Value, current: &Value) -> bool {
+    // Ignore placement and production occurrence, which belong to a new batch.
+    // Keep the exact accepted publication, manifest and obligations. Additional
+    // independently reviewed regressions may be carried, never fewer.
+    ["issue","definition","dispatcher","publication","publication_receipt",
+        "disposable_verification","disposable_acceptance","artifact_sha256",
+        "case_manifest","batch_acceptance"].iter().all(|key| original[*key] == current[*key])
+        && original["source_regressions"].as_array().is_none_or(|old|
+            current["source_regressions"].as_array().is_some_and(|new|
+                old.iter().all(|entry| new.contains(entry))))
+}
+
+fn exact_member_regression(db: &Connection, batch: &Value, member: &Value) -> bool {
+    let Some(issue) = member["issue"].as_str() else { return false; };
+    let result = &batch["proof"]["verify"]["result"]["member_results"][issue];
+    let Some(approved) = member["publication"]["check"].as_str()
+        .and_then(|id| settled(db,id,"case.check.v1").ok()) else { return false; };
+    let Some(rerun) = result["regression"].as_str()
+        .and_then(|id| settled(db,id,"case.check.v1").ok()) else { return false; };
+    approved["passed"] == true && result["passed"] == true && rerun["passed"] == true
+        && approved["regression"].is_object() && rerun["regression"] == approved["regression"]
+        && rerun["base"] == batch["proof"]["source"] && rerun["patch"].is_null()
+}
+
+/// Construct a publication authorization only after the normal reviewed combined
+/// verification/acceptance (including deferred programs) has succeeded.
+fn reconcile_source_before_publish(db: &Connection, batch: &Value, pending: &Map<String,Value>)
+    -> Result<Value, HttpError>
+{
+    if pending.is_empty() { return Ok(Value::Null); }
+    let proof = &batch["proof"];
+    let verified = &proof["verify"]["result"];
+    if batch["request"]["workflow_version"] != 4
+        || proof["source_reconciliation_required"] != json!(pending)
+        || proof["verify"]["state"] != "succeeded" || verified["commit"] != proof["source"]
+        || verified["artifact_sha256"] != proof["prepare"]["result"]["artifact_sha256"]
+        || !hex(&verified["artifact_sha256"], &[64])
+        || proof["review"]["outcome"]["outcome"] != "passed"
+        || proof["accept_combined"]["outcome"]["outcome"] != "passed"
+        || !verified_member_checks(db,batch,verified)
+    {
+        return Err(conflict("published source reconciliation requires the same reviewed obligations and exact combined acceptance"));
+    }
+    let review_detail = proof["review"]["outcome"]["detail"].as_str()
+        .and_then(|detail| decode(detail).ok()).unwrap_or(Value::Null);
+    let links = &review_detail["source_compensations"];
+    let members = batch["members"].as_array().ok_or_else(missing)?;
+    let mut resolutions = Map::new();
+    for (id, obligation) in pending {
+        let original = &obligation["member"];
+        let retained = members.iter().find(|member| retained_source_member(original,member));
+        let link = &links[id];
+        let (member, mode) = if let Some(member) = retained {
+            if !link.is_null() { return Err(conflict("one source delta cannot be both retained and compensated")); }
+            (member, "retain")
+        } else {
+            // A separate, individually accepted member must implement the
+            // compensation. The independent Batch Reviewer explicitly links
+            // it to this delta and to the exact assembled candidate.
+            let member = members.iter().find(|member| member["issue"] == link["issue"]
+                && member["publication"]["commit"] == link["commit"]
+                && member["publication_receipt"] != original["publication_receipt"])
+                .filter(|_| link["candidate"] == proof["source"]
+                    && link.as_object().is_some_and(|fields| fields.len() == 3))
+                .ok_or_else(|| conflict("unaccounted published source delta; retain its frozen member or review an explicit compensation"))?;
+            (member, "compensate")
+        };
+        if !exact_member_regression(db,batch,member)
+            || !member["batch_acceptance"]["owner_assumed"].is_null()
+        {
+            return Err(conflict("source reconciliation member lacks complete exact-candidate checks"));
+        }
+        let issue = member["issue"].as_str().ok_or_else(missing)?;
+        if verified["member_results"][issue]["deferred"] == true
+            && (proof["program_results"][issue]["state"] != "succeeded"
+                || proof["program_results"][issue]["verification"] != proof["verify"]["id"])
+        {
+            return Err(conflict("source reconciliation member program has not passed on this candidate"));
+        }
+        resolutions.insert(id.clone(), json!({"batch":obligation["batch"],"issue":issue,"mode":mode,
+            "commit":member["publication"]["commit"],"review":proof["review"]["report"]}));
+    }
+    if links.as_object().is_some_and(|entries| entries.keys().any(|id| !pending.contains_key(id))) {
+        return Err(conflict("source compensation references an unknown or already accepted delta"));
+    }
+    Ok(json!({"commit":proof["source"],"artifact_sha256":verified["artifact_sha256"],
+        "verification":proof["verify"]["id"],"combined_acceptance":proof["accept_combined"]["report"],
+        "deltas":resolutions}))
+}
+
 pub async fn get(
     State(hub): State<Hub>,
     Extension(actor): Extension<Actor>,
@@ -801,8 +1033,36 @@ fn check_plan_parent(batch: &Value) -> &Value {
     batch["proof"]["check_plan_replan"].get("parent").unwrap_or(&batch["proof"]["utility_parent"])
 }
 
+fn planning_base_id(batch: &Value, step: &str, prior: &str) -> String {
+    let id = batch["id"].as_str().expect("stored batch ID");
+    if step == "plan_checks" {
+        if let Some(report) = batch["proof"]["check_plan_replan"]["epoch"].as_str()
+            .or(batch["proof"]["utility_replan"].as_str())
+        {
+            return operation_id(id, step, &format!("{prior}:{report}"));
+        }
+    }
+    operation_id(id, step, prior)
+}
+
+fn active_planning_retry<'a>(batch: &'a Value, step: &str, prior: &str) -> Option<&'a Value> {
+    if !matches!(step, "implementer"|"plan_checks") { return None; }
+    let retry = &batch["proof"]["planning_retries"][step];
+    (retry["base"] == planning_base_id(batch,step,prior)).then_some(retry)
+}
+
 fn decision_id(batch: &Value, step: &str, prior: &str) -> String {
     let id = batch["id"].as_str().expect("stored batch ID");
+    if step == "migration_mediation" {
+        if let Some(report) = batch["proof"]["planning_hold"]["report"].as_str() {
+            return operation_id(id, "planning-mediation", report);
+        }
+    }
+    if let Some(retry) = active_planning_retry(batch,step,prior) {
+        if let Some(report) = retry["mediation"]["report"].as_str() {
+            return operation_id(id, step, &format!("{}:{report}",planning_base_id(batch,step,prior)));
+        }
+    }
     if step == "plan_checks" {
         if let Some(report) = batch["proof"]["check_plan_replan"]["epoch"].as_str()
             .or(batch["proof"]["utility_replan"].as_str())
@@ -1283,7 +1543,8 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>,
 // Each frozen member carries the plan already approved at individual acceptance.
 // Consume outstanding dependencies before dispatching the first combined planner.
 fn dispatch_member_utility(db: &Connection, batch: &mut Value) -> Result<bool, HttpError> {
-    if batch["stage"] != "planning-checks" || !versioned(batch) {
+    if batch["stage"] != "planning-checks" || !versioned(batch)
+        || batch["proof"]["planning_hold"].is_object() {
         return Ok(false);
     }
     let compose = batch["proof"]["compose"]["id"].as_str().ok_or_else(missing)?;
@@ -1691,6 +1952,109 @@ fn reported_artifact(db: &Connection, assignment: &str, report: &Value, limit: i
     }
 }
 
+fn assignment_source_pin(db: &Connection, assignment: &str) -> Result<Value,HttpError> {
+    let mut query = db.prepare("SELECT p.role,p.commit_id FROM job_source_commits p
+        JOIN calls a ON a.job=p.job WHERE a.id=? ORDER BY p.role").map_err(internal)?;
+    let pins = query.query_map([assignment], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))
+        .map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+    Ok(Value::Object(pins.into_iter().map(|(role,commit)| (role,json!(commit))).collect()))
+}
+
+fn planning_binding(batch: &Value, stage: &str, source_pin: Value) -> Value {
+    json!({"batch":batch["id"],"revision":batch["request"]["revision"],"stage":stage,
+        "source_pin":source_pin,"source":if stage == "planning-source" {
+            &batch["request"]["expected_main"]
+        } else { &batch["proof"]["source"] }})
+}
+
+// The report and its evidence pointers remain immutable; only the batch's
+// active hold and append-only retry lineage change.
+fn planning_hold(db: &Connection, batch: &mut Value, stage: &str, step: &str,
+    prior: &str, occurrence: &str, report: &str, outcome: &Value) -> Result<(),HttpError>
+{
+    let pin = assignment_source_pin(db,occurrence)?;
+    batch["proof"]["planning_hold"] = json!({
+        "binding":planning_binding(batch,stage,pin),"step":step,"prior":prior,
+        "occurrence":occurrence,"report":report,"outcome":outcome,
+        "base":planning_base_id(batch,step,prior)
+    });
+    set(db,batch,stage,"Planning report held for scoped mediation")
+}
+
+fn correction_matches(hold: &Value, correction: &Value) -> bool {
+    correction.as_object().is_some_and(|fields| fields.len()==4)
+        && correction["action"] == "retry-planning"
+        && correction["binding"] == hold["binding"]
+        && correction["blocked_report"] == hold["report"]
+        && correction["correction"].as_str().is_some_and(|s| !s.trim().is_empty() && s.len()<=4096)
+}
+
+fn owned_planning_evidence(db: &Connection, hold: &Value) -> Result<Option<Vec<String>>,HttpError> {
+    let Some(evidence) = hold["outcome"]["evidence"].as_array() else { return Ok(None); };
+    let mut ids = Vec::new();
+    for value in evidence {
+        let Some(id) = value.as_str() else { return Ok(None); };
+        let owned: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM assignment_calls a
+            JOIN calls c ON c.id=a.invocation WHERE a.assignment=?1 AND c.id=?2
+            AND c.state IN ('succeeded','failed'))",
+            params![hold["occurrence"].as_str(),id], |row| row.get(0)).map_err(internal)?;
+        if !owned { return Ok(None); }
+        ids.push(id.to_owned());
+    }
+    Ok(Some(ids))
+}
+
+fn apply_planning_mediation(db: &Connection, batch: &mut Value, stage: &str, prior: &str,
+    occurrence: &str, report: &str, outcome: &Value) -> Result<(),HttpError>
+{
+    let hold = batch["proof"]["planning_hold"].clone();
+    let pin = assignment_source_pin(db,occurrence)?;
+    if pin.as_object().is_none_or(|pins| pins.is_empty())
+        || hold["binding"] != planning_binding(batch,stage,pin)
+        || hold["prior"] != prior
+        || hold["base"] != planning_base_id(batch,hold["step"].as_str().ok_or_else(missing)?,prior)
+    {
+        return set(db,batch,stage,"Planning mediation binding differs from the held stage or source pin");
+    }
+    let Some(mut required) = owned_planning_evidence(db,&hold)? else {
+        return set(db,batch,stage,"Planning mediation cannot validate the held evidence");
+    };
+    required.extend([prior.to_owned(),hold["report"].as_str().ok_or_else(missing)?.to_owned()]);
+    for id in required {
+        if !inspected(db,occurrence,outcome,&id)? {
+            return set(db,batch,stage,"Planning mediation did not inspect the exact held evidence");
+        }
+    }
+    let owner_decision: Option<String> = db.query_row(
+        "SELECT answer FROM continuations WHERE parent=?", [occurrence], |row| row.get(0)
+    ).optional().map_err(internal)?;
+    let correction = outcome["detail"].as_str().and_then(|s|decode(s).ok());
+    let mediator_approved = outcome["outcome"] == "passed"
+        && correction.as_ref().is_some_and(|c| correction_matches(&hold,c));
+    let (correction, owner) = if mediator_approved {
+        (correction.unwrap(),None)
+    } else if let Some(answer) = owner_decision {
+        let correction = decode(&answer).unwrap_or(Value::Null);
+        if !correction_matches(&hold,&correction) {
+            return set(db,batch,stage,"Owner correction does not match the held planning binding");
+        }
+        (correction,Some(answer))
+    } else {
+        return set(db,batch,stage,"Planning mediation requires an owner decision");
+    };
+    let step = hold["step"].as_str().ok_or_else(missing)?.to_owned();
+    let mediation = json!({"occurrence":occurrence,"report":report,"outcome":outcome,
+        "correction":correction,"owner_decision":owner});
+    let retry = json!({"base":hold["base"],"hold":hold,"mediation":mediation});
+    if !batch["proof"]["planning_history"].is_array() {
+        batch["proof"]["planning_history"] = json!([]);
+    }
+    batch["proof"]["planning_history"].as_array_mut().unwrap().push(retry.clone());
+    batch["proof"]["planning_retries"][&step] = retry;
+    batch["proof"]["planning_hold"] = Value::Null;
+    set(db,batch,stage,"Mediator recorded the scoped planning correction")
+}
+
 fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
     let mut members = Vec::new();
     for member in batch["members"].as_array().ok_or_else(missing)? {
@@ -1720,9 +2084,24 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         "repairs":batch["proof"]["repairs"],"recipe":batch["proof"]["plan_checks"]["recipe"],
         "migration":batch["proof"]["migrator"]["report"],"migration_source":batch["proof"]["migration-source"]["id"],
         "migration_artifact":batch["proof"]["migrator"]["artifact"]});
-    for key in ["migration_hold", "migration_mediation", "composition_recoveries", "owner_test_exceptions"] {
+    for key in ["migration_hold", "migration_mediation", "composition_recoveries", "owner_test_exceptions",
+                "planning_hold"] {
         if batch["proof"][key].is_object() || batch["proof"][key].is_array() {
             evidence[key] = batch["proof"][key].clone();
+        }
+    }
+    if batch["proof"]["source_reconciliation_required"].is_object() {
+        evidence["source_reconciliation_required"] = batch["proof"]["source_reconciliation_required"].clone();
+        evidence["source_reconciliation_review"] = json!({
+            "candidate":batch["proof"]["source"],
+            "contract":"Retain each original frozen member with all checks, or independently review a selected, individually accepted compensation member. For compensation the Batch Reviewer must return JSON detail with source_compensations mapping each delta ID to {issue,commit,candidate}; candidate is the exact combined source. Do not defer these checks."
+        });
+    }
+    if let Some((step,_,prior)) = decision_role(batch) {
+        if let Some(reference) = batch["proof"][prior]["id"].as_str() {
+            if let Some(retry) = active_planning_retry(batch,step,reference) {
+                evidence["planning_retry"] = retry.clone();
+            }
         }
     }
     if batch["stage"] == "planning-disposable-repair" {
@@ -1773,10 +2152,20 @@ fn required_inspections(batch: &Value, step: &str) -> Vec<String> {
         {
             required.push(&batch["proof"]["program_readiness_failure"]["id"]);
         }
+        "migration_mediation" if batch["proof"]["planning_hold"].is_object() =>
+            required.push(&batch["proof"]["planning_hold"]["report"]),
         "migration_mediation" => required.push(&batch["proof"]["migration_hold"]["report"]),
         "migrator" => required.push(&batch["proof"]["compose"]["id"]),
-        "review" => required.extend([&batch["proof"]["compose"]["id"], &batch["proof"]["migrator"]["report"],
-                                      &batch["proof"]["migration-source"]["id"]]),
+        "review" => {
+            required.extend([&batch["proof"]["compose"]["id"], &batch["proof"]["migrator"]["report"],
+                            &batch["proof"]["migration-source"]["id"]]);
+            if let Some(deltas) = batch["proof"]["source_reconciliation_required"].as_object() {
+                for obligation in deltas.values() {
+                    required.extend([&obligation["publication"], &obligation["acceptance"],
+                        &obligation["member"]["publication"]["check"]]);
+                }
+            }
+        }
         "accept_combined" => {
             let results = &batch["proof"]["verify"]["result"]["member_results"];
             for member in members {
@@ -2291,6 +2680,9 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
         match checked {
             Some((state,Some(report),Some(raw))) if state=="succeeded" => {
                 let outcome=decode(&raw)?;
+                if key == "migration_mediation" && batch["proof"]["planning_hold"].is_object() {
+                    return apply_planning_mediation(db,batch,&stage,&reference,&occurrence,&report,&outcome);
+                }
                 if key == "migration_mediation" {
                     let owner_decision: Option<String> = db.query_row(
                         "SELECT answer FROM continuations WHERE parent=?", [&occurrence], |row| row.get(0)
@@ -2323,6 +2715,11 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     return set(db,batch,"planning-migration-support","Migrator requires a decision about the retained path");
                 }
                 let mut passed=outcome["outcome"]=="passed" && inspected(db,&occurrence,&outcome,&reference)?;
+                if let Some(retry) = active_planning_retry(batch,key,&reference) {
+                    if let Some(correction_report) = retry["mediation"]["report"].as_str() {
+                        passed &= inspected(db,&occurrence,&outcome,correction_report)?;
+                    }
+                }
                 if key == "accept_combined" && role == "batch-test-acceptor.flow.v2" {
                     if outcome["outcome"] == "blocked" && inspected(db,&occurrence,&outcome,&reference)? {
                         if let Some((member, recipe)) = requested_program(db,batch,&occurrence,&outcome)? {
@@ -2444,9 +2841,15 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                     };
                     return set(db,batch,next,"");
                 }
-                return set(db,batch,"rejected","batch role did not approve this revision; inspect the saved decision");
+                if planning_prior(&stage).is_none() || !planning_blocked(&outcome) {
+                    return set(db,batch,"rejected","batch role did not approve this revision; inspect the saved decision");
+                }
+                return planning_hold(db,batch,&stage,key,&reference,&occurrence,&report,&outcome);
             }
             Some((state,_,_)) if !matches!(state.as_str(),"queued"|"running"|"allowance-paused") => {
+                if key == "migration_mediation" && batch["proof"]["planning_hold"].is_object() {
+                    return set(db,batch,&stage,"Planning Mediator did not settle; retained planning hold requires reconciliation");
+                }
                 if key == "repair" && batch["proof"]["migration_hold"].is_null() {
                     batch["proof"]["migration_hold"] = json!({"composition":true,"occurrence":occurrence,"step":"repair","prior":reference,
                         "diagnostic":format!("repair assignment settled as {state} without a resolution report")});
@@ -2535,6 +2938,19 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
             args["git_publication"]=batch["proof"]["publish"]["id"].clone();
         }
     }
+    if stage == "publish" && store::receipt(db, &invocation_for(batch, &stage)?).map_err(internal)?.is_none() {
+        let pending = source_obligations(&source_history_in(db)?)?;
+        match reconcile_source_before_publish(db,batch,&pending) {
+            Ok(reconciliation) if reconciliation.is_object() => {
+                batch["proof"]["source_reconciliation"] = reconciliation;
+                // Persist authorization atomically with admission of the publisher.
+                set(db,batch,"publish","")?;
+            }
+            Ok(_) => {}
+            Err((StatusCode::CONFLICT, detail)) => return set(db,batch,"rejected",&detail),
+            Err(error) => return Err(error),
+        }
+    }
     let Some(receipt) = call(db, batch, &stage, tool, args)? else {
         return Ok(());
     };
@@ -2584,6 +3000,13 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
                 return set(db, batch, "rejected", "production baseline changed; approve the current release");
             }
             batch["proof"]["previous"] = selection.clone();
+            let pending = source_obligations(&source_history_in(db)?)?;
+            if !pending.is_empty() {
+                batch["proof"]["source_reconciliation_required"] = json!(pending);
+                if batch["request"]["workflow_version"] != 4 {
+                    return set(db,batch,"rejected","recovered published source requires the current reviewed batch workflow");
+                }
+            }
             let members = batch["members"].as_array().ok_or_else(missing)?.iter().map(|m| {
                 Ok((m["publication"]["base"].as_str().ok_or_else(missing)?.to_owned(),
                     m["publication"]["commit"].as_str().ok_or_else(missing)?.to_owned()))
@@ -2859,7 +3282,10 @@ pub async fn advance(
         let reference=updated["proof"][prior]["id"].as_str().ok_or_else(missing)?.to_owned();
         updated["decision"]=json!({"step":key,"prior":updated["proof"][prior],
             "occurrence":decision_id(&updated,key,&reference)});
-        if key == "migration_mediation" && updated["proof"]["migration_hold"]["occurrence"].is_string() {
+        if key == "migration_mediation" && updated["proof"]["planning_hold"].is_object() {
+            updated["decision"]["parent"] = updated["proof"]["planning_hold"]["occurrence"].clone();
+            updated["decision"]["planning"] = updated["proof"]["planning_hold"].clone();
+        } else if key == "migration_mediation" && updated["proof"]["migration_hold"]["occurrence"].is_string() {
             updated["decision"]["parent"] = updated["proof"]["migration_hold"]["occurrence"].clone();
         }
         if matches!(key,"migrator"|"repair") && updated["proof"]["migration_mediation"].is_object()
@@ -2871,6 +3297,10 @@ pub async fn advance(
         }
         if key == "plan_checks" && check_plan_parent(&updated).is_string() {
             updated["decision"]["parent"] = check_plan_parent(&updated).clone();
+        }
+        if let Some(retry) = active_planning_retry(&updated,key,&reference).cloned() {
+            updated["decision"]["parent"] = retry["mediation"]["occurrence"].clone();
+            updated["decision"]["planning"] = retry;
         }
         if key == "accept_combined" && updated["proof"]["verify"]["result"]["deferred_programs"].is_object() {
             updated["decision"]["programs"] = true.into();
@@ -3059,6 +3489,21 @@ pub async fn retry_cleanup(
     get_in(&db,&id)?.map(Json).ok_or_else(missing)
 }
 
+pub(crate) fn validate_planning_parent(db: &Connection, context: &Value, issue: &str,
+    parent: Option<&str>) -> Result<(),HttpError>
+{
+    let id = context["batch"].as_str().ok_or_else(forbidden)?;
+    let batch = get_in(db,id)?.ok_or_else(forbidden)?;
+    let (step,_,_) = decision_role(&batch).ok_or_else(forbidden)?;
+    let expected = if step == "migration_mediation" && batch["proof"]["planning_hold"].is_object() {
+        batch["proof"]["planning_hold"]["occurrence"].as_str()
+    } else {
+        active_planning_retry(&batch,step,issue).and_then(|retry| retry["mediation"]["occurrence"].as_str())
+    };
+    if expected.is_some() && parent != expected { return Err(forbidden()); }
+    Ok(())
+}
+
 pub(crate) fn decision_context(
     db: &Connection,
     occurrence: &str,
@@ -3091,6 +3536,22 @@ pub(crate) fn decision_context(
             .map(|member| json!({"issue":member["issue"],"publication":member["publication_receipt"],
                 "disposable_acceptance":member["disposable_acceptance"]})).collect();
         if members != &expected { return Err(forbidden()); }
+    }
+    // Only the active held report and its own settled references are handed
+    // to this Mediator/retry. Never resolve additional IDs from correction text.
+    let planning = if key == "migration_mediation" && batch["proof"]["planning_hold"].is_object() {
+        Some((&batch["proof"]["planning_hold"], None))
+    } else {
+        active_planning_retry(&batch,key,issue).map(|retry| (&retry["hold"],Some(&retry["mediation"])))
+    };
+    if let Some((hold,mediation)) = planning {
+        let mut references = owned_planning_evidence(db,hold)?.unwrap_or_default();
+        if let Some(report) = hold["report"].as_str() { references.push(report.to_owned()); }
+        if let Some(report) = mediation.and_then(|m|m["report"].as_str()) { references.push(report.to_owned()); }
+        for id in references {
+            db.execute("INSERT OR IGNORE INTO occurrence_handoffs SELECT ?2,id FROM calls
+                WHERE id=?1 AND state IN ('succeeded','failed')",params![id,occurrence]).map_err(internal)?;
+        }
     }
     if !versioned(&batch) {
         return Ok(None);
@@ -3179,9 +3640,82 @@ pub(crate) fn decision_context(
     Ok(source.map(str::to_owned))
 }
 
+// Return only the live planner or planning Mediator binding. Historical
+// occurrences cannot create a new owner gate or authorize a different batch.
+pub(crate) fn planning_gate(db: &Connection, occurrence: &Value) -> Result<Option<Value>,HttpError> {
+    let role = occurrence["role"].as_str().unwrap_or("");
+    if !matches!(role,MIGRATION_MEDIATOR|"batch-implementer.flow.v1"|"batch-implementer.flow.v2")
+        || occurrence["state"] != "succeeded" || occurrence["report"].is_null()
+    { return Ok(None); }
+    let mut query = db.prepare("SELECT id FROM production_batches WHERE
+        (stage='planning-source' AND json_extract(proof,'$.generation.id')=?1)
+        OR (stage='planning-checks' AND json_extract(proof,'$.compose.id')=?1)").map_err(internal)?;
+    let ids = query.query_map([occurrence["issue"].as_str()], |row| row.get::<_,String>(0))
+        .map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+    for id in ids {
+        let batch = get_in(db,&id)?.ok_or_else(missing)?;
+        let hold = &batch["proof"]["planning_hold"];
+        let stage = batch["stage"].as_str().ok_or_else(missing)?;
+        let prior = planning_prior(stage).ok_or_else(missing)?;
+        let reference = batch["proof"][prior]["id"].as_str().ok_or_else(missing)?;
+        if role == MIGRATION_MEDIATOR && hold.is_object()
+            && occurrence["id"] == decision_id(&batch,"migration_mediation",reference)
+        {
+            let correction = occurrence["report"]["detail"].as_str().and_then(|s|decode(s).ok());
+            let valid = occurrence["report"]["outcome"] == "passed"
+                && correction.as_ref().is_some_and(|c|correction_matches(hold,c));
+            let mut verified = false;
+            if let Some(mut required) = owned_planning_evidence(db,hold)? {
+                required.extend([reference.to_owned(),hold["report"].as_str().ok_or_else(missing)?.to_owned()]);
+                let assignment = occurrence["id"].as_str().ok_or_else(missing)?;
+                verified = hold["binding"] == planning_binding(&batch,stage,assignment_source_pin(db,assignment)?);
+                for id in required {
+                    verified &= inspected(db,assignment,&occurrence["report"],&id)?;
+                }
+            }
+            return Ok(Some(json!({"mediator":true,"owner":!valid && verified,"binding":hold["binding"],
+                "blocked_report":hold["report"]})));
+        }
+        let step = if stage == "planning-source" { "implementer" } else { "plan_checks" };
+        // Keep the existing utility request path ahead of general mediation.
+        if role != MIGRATION_MEDIATOR && hold.is_null() && step == "plan_checks"
+            && occurrence["report"]["outcome"] == "blocked"
+            && requested_utility(&batch,&occurrence["report"]).is_some()
+            && inspected(db,occurrence["id"].as_str().ok_or_else(missing)?,&occurrence["report"],reference)?
+        { continue; }
+        if role != MIGRATION_MEDIATOR && planning_blocked(&occurrence["report"])
+            && (hold["occurrence"] == occurrence["id"] || (hold.is_null()
+                && occurrence["id"] == decision_id(&batch,step,reference)))
+        {
+            return Ok(Some(json!({"mediator":false,"owner":false})));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn authorized_planning_answer(gate: &Value, answer: &str) -> bool {
+    gate["mediator"] == true && gate["owner"] == true
+        && decode(answer).ok().is_some_and(|correction|
+            correction_matches(&json!({"binding":gate["binding"],"report":gate["blocked_report"]}),&correction))
+}
+
 pub(crate) fn authorized_utility_replan(db: &Connection, occurrence: &str, issue: &str,
     role: &str, parent: &str, instructions: &str) -> Result<bool, HttpError>
 {
+    // A clarification/blocked planner may have been admitted under a legacy
+    // owner-gate policy. Only the exact held planner may dispatch its Mediator.
+    if role == MIGRATION_MEDIATOR {
+        let context: Value = decode(instructions)?;
+        let Some(id) = context["batch"].as_str() else { return Ok(false); };
+        let Some(batch) = get_in(db,id)? else { return Ok(false); };
+        if let Some((key,expected,prior)) = decision_role(&batch) {
+            return Ok(key=="migration_mediation" && expected==role
+                && batch["proof"]["planning_hold"]["occurrence"] == parent
+                && batch["proof"][prior]["id"] == issue
+                && decision_id(&batch,key,issue)==occurrence);
+        }
+        return Ok(false);
+    }
     if !matches!(role,"batch-implementer.flow.v2"|"batch-test-acceptor.flow.v2") {
         return Ok(false);
     }
@@ -3270,6 +3804,58 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_history_retires_only_exact_accepted_delta() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("production_batch.sql")).unwrap();
+        let commit = "a".repeat(40);
+        let artifact = "b".repeat(64);
+        let members = json!([
+            {"issue":"first","publication":{"commit":"c".repeat(40)},"batch_acceptance":{"plan":{"assertions":["one"]}}},
+            {"issue":"second","publication":{"commit":"d".repeat(40)}}]);
+        let recovered = json!({"publish":{"id":"publish-old","state":"succeeded",
+            "result":{"new":commit,"artifact_sha256":artifact}}});
+        db.execute("INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,stage,proof)
+            VALUES('old','{}',?1,1,1,'recovered',?2)",
+            params![members.to_string(),recovered.to_string()]).unwrap();
+        let history = source_history_in(&db).unwrap();
+        assert_eq!(history[0]["proof"]["source_disposition"]["derived"], true);
+        let required = source_obligations(&history).unwrap();
+        assert_eq!(required.len(), 2);
+        let first = required.iter().find(|(_, obligation)| obligation["delta"]["issue"] == "first").unwrap().0;
+        let second = required.iter().find(|(_, obligation)| obligation["delta"]["issue"] == "second").unwrap().0;
+        let original = &required[first]["member"];
+        assert!(retained_source_member(original,original));
+        let mut changed = original.clone();
+        changed["batch_acceptance"]["plan"]["assertions"] = json!([]);
+        assert!(!retained_source_member(original,&changed));
+
+        let mut old = history[0].clone();
+        old["proof"]["source_disposition"]["deltas"][first.as_str()]["status"] = json!("resolved");
+        let mut later = json!({"id":"later","stage":"recovered","proof":{
+            "publish":{"result":{"new":commit,"artifact_sha256":artifact,
+                "disposable_verification":"verify","combined_acceptance":"combined"}},
+            "production":{"commit":commit,"artifact_sha256":artifact,"generation":12},
+            "source_reconciliation":{"commit":commit,"artifact_sha256":artifact,
+                "verification":"verify","combined_acceptance":"combined",
+                "deltas":{(first):{"issue":"compensation","mode":"compensate"}}},
+            "acceptances":{"compensation":{"artifact_sha256":artifact,"generation":12,
+                "report":{"outcome":"failed"}}}}});
+        // Neither a historical operator note nor a failing member closes an obligation.
+        later["stage"] = json!("accepted");
+        assert_eq!(source_obligations(&[old.clone(),later.clone()]).unwrap().len(),2);
+        later["proof"]["acceptances"]["compensation"]["report"]["outcome"] = json!("passed");
+        later["proof"]["production"]["commit"] = json!("e".repeat(40));
+        assert_eq!(source_obligations(&[old.clone(),later.clone()]).unwrap().len(),2);
+        later["proof"]["production"]["commit"] = json!(commit);
+        let pending = source_obligations(&[old.clone(),later]).unwrap();
+        assert_eq!(pending.len(),1);
+        assert!(pending.contains_key(second));
+        // The historical row and its pre-B05 proof are never updated by reads.
+        let stored: String = db.query_row("SELECT proof FROM production_batches WHERE id='old'",[],|r|r.get(0)).unwrap();
+        assert_eq!(decode(&stored).unwrap(),recovered);
+    }
+
+    #[test]
     fn batch_verification_requires_the_original_guest_identity() {
         let composition = json!("composed");
         let membership = "a".repeat(64);
@@ -3300,6 +3886,107 @@ mod tests {
         let batch = json!({"members":[{"issue":"member"}],"proof":{"verify":{"result":{"member_results":{
             "member":{"regression":"original","source_regressions":[{"rerun":"supplemental"}]}}}}}});
         assert_eq!(required_inspections(&batch,"accept_combined"),vec!["original","supplemental"]);
+    }
+
+    #[test]
+    fn planning_hold_keeps_stage_and_retries_only_the_bound_epoch() {
+        for (stage,step,prior) in [("planning-source","implementer","generation"),
+            ("planning-checks","plan_checks","compose")] {
+            let mut batch = json!({"id":"batch","stage":stage,
+                "request":{"workflow_version":4,"revision":7,"expected_main":"main"},
+                "proof":{"source":"combined","generation":{"id":"prior"},"compose":{"id":"prior"},
+                    "migration_hold":{"report":"migration-history"}}});
+            let initial = decision_id(&batch,step,"prior");
+            let binding = planning_binding(&batch,stage,json!({"coordination-source":"pin"}));
+            let hold = json!({"binding":binding,"report":"blocked-report","occurrence":initial,
+                "step":step,"base":initial,"prior":"prior","outcome":{"outcome":"blocked","evidence":["proof"]}});
+            batch["proof"]["planning_hold"] = hold.clone();
+            assert_eq!(batch["stage"],stage);
+            assert_eq!(decision_role(&batch),Some(("migration_mediation",MIGRATION_MEDIATOR,prior)));
+            let mediator = decision_id(&batch,"migration_mediation","prior");
+            assert_ne!(mediator,initial);
+            assert_eq!(mediator,decision_id(&batch,"migration_mediation","prior"));
+            let correction = json!({"action":"retry-planning","binding":binding,
+                "blocked_report":"blocked-report","correction":"read retained receipt"});
+            assert!(correction_matches(&hold,&correction));
+            for (key,value) in [("revision",json!(8)),("stage",json!("compose")),
+                ("source_pin",json!({"coordination-source":"other"})),("batch",json!("other"))] {
+                let mut wrong=correction.clone();
+                wrong["binding"][key]=value;
+                assert!(!correction_matches(&hold,&wrong));
+            }
+            batch["proof"]["planning_hold"]=Value::Null;
+            batch["proof"]["planning_retries"][step] = json!({"base":initial,"hold":hold,
+                "mediation":{"report":"correction","occurrence":mediator,"correction":correction}});
+            assert_eq!(decision_role(&batch).unwrap().0,step);
+            let retry=decision_id(&batch,step,"prior");
+            assert_ne!(retry,initial);
+            assert_eq!(retry,decision_id(&batch,step,"prior"));
+            assert_eq!(batch["proof"]["planning_retries"][step]["hold"]["outcome"]["evidence"][0],"proof");
+            assert_eq!(batch["proof"]["migration_hold"]["report"],"migration-history");
+            if stage=="planning-checks" {
+                batch["proof"]["check_plan_replan"] = json!({"epoch":"utility"});
+                assert!(active_planning_retry(&batch,step,"prior").is_none());
+                assert_ne!(retry,decision_id(&batch,step,"prior"));
+            }
+        }
+        for outcome in ["blocked","clarification","mediate"] {
+            assert!(planning_blocked(&json!({"outcome":outcome})));
+        }
+        assert!(planning_blocked(&json!({"outcome":"failed","detail":
+            "{\"blocker\":{\"operation\":\"read\",\"prerequisite\":\"receipt\",\"recovery\":\"inspect\"}}"})));
+        assert!(!planning_blocked(&json!({"outcome":"failed","detail":"negative result"})));
+    }
+
+    #[test]
+    fn planning_correction_preserves_hold_until_exact_evidence_and_binding() {
+        let db = test_db();
+        db.execute_batch("ALTER TABLE calls ADD COLUMN tool TEXT; ALTER TABLE calls ADD COLUMN input TEXT;
+            CREATE TABLE job_source_commits(job TEXT, role TEXT, commit_id TEXT);
+            CREATE TABLE assignment_calls(assignment TEXT, invocation TEXT);
+            CREATE TABLE continuations(parent TEXT, answer TEXT);
+            INSERT INTO calls(id,job,state) VALUES ('planner','planner-job','succeeded'),
+                ('mediator','mediator-job','succeeded'),('old-evidence','planner-job','succeeded');
+            INSERT INTO job_source_commits VALUES ('planner-job','coordination-source','pin'),
+                ('mediator-job','coordination-source','pin');
+            INSERT INTO assignment_calls VALUES ('planner','old-evidence');").unwrap();
+        let request=json!({"workflow_version":4,"revision":7});
+        let proof=json!({"compose":{"id":"compose"},"source":"source","migration_hold":{"report":"old-migration"}});
+        db.execute("INSERT INTO production_batches VALUES('batch',?1,'[]',1,1,'planning-checks',?2,'')",
+            params![request.to_string(),proof.to_string()]).unwrap();
+        let mut batch=get_in(&db,"batch").unwrap().unwrap();
+        let outcome=json!({"outcome":"clarification","detail":"interpretation","evidence":["old-evidence"]});
+        planning_hold(&db,&mut batch,"planning-checks","plan_checks","compose","planner","blocked-report",&outcome).unwrap();
+        let mut batch=get_in(&db,"batch").unwrap().unwrap();
+        let hold=batch["proof"]["planning_hold"].clone();
+        assert_eq!(batch["stage"],"planning-checks");
+        assert_eq!(hold["outcome"],outcome);
+        let correction=json!({"action":"retry-planning","binding":hold["binding"],"blocked_report":"blocked-report",
+            "correction":"Use the retained interpretation"});
+        let mut report=json!({"outcome":"passed","detail":correction.to_string(),"evidence":[]});
+        apply_planning_mediation(&db,&mut batch,"planning-checks","compose","mediator","decision",&report).unwrap();
+        assert_eq!(get_in(&db,"batch").unwrap().unwrap()["proof"]["planning_hold"],hold);
+        for (id,target) in [("read-prior","compose"),("read-report","blocked-report"),("read-evidence","old-evidence")] {
+            db.execute("INSERT INTO calls(id,job,state,tool,input) VALUES(?1,'mediator-job','succeeded','receipt.inspect.v1',?2)",
+                params![id,json!({"invocation":target}).to_string()]).unwrap();
+            db.execute("INSERT INTO assignment_calls VALUES('mediator',?1)",[id]).unwrap();
+            report["evidence"].as_array_mut().unwrap().push(json!(id));
+        }
+        let mut wrong=correction.clone();
+        wrong["binding"]["revision"]=json!(8);
+        report["detail"]=json!(wrong.to_string());
+        apply_planning_mediation(&db,&mut batch,"planning-checks","compose","mediator","decision",&report).unwrap();
+        assert_eq!(get_in(&db,"batch").unwrap().unwrap()["proof"]["planning_hold"],hold);
+        report["detail"]=json!(correction.to_string());
+        apply_planning_mediation(&db,&mut batch,"planning-checks","compose","mediator","decision",&report).unwrap();
+        let resumed=get_in(&db,"batch").unwrap().unwrap();
+        assert_eq!(resumed["stage"],"planning-checks");
+        assert!(resumed["proof"]["planning_hold"].is_null());
+        assert_eq!(resumed["proof"]["planning_history"][0]["hold"],hold);
+        assert_eq!(resumed["proof"]["planning_history"][0]["mediation"]["report"],"decision");
+        assert_eq!(resumed["proof"]["migration_hold"]["report"],"old-migration");
+        assert_eq!(decision_role(&resumed).unwrap().0,"plan_checks");
+        assert_ne!(decision_id(&resumed,"plan_checks","compose"),planning_base_id(&resumed,"plan_checks","compose"));
     }
 
     #[test]

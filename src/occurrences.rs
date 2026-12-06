@@ -323,8 +323,8 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     } else {
         None
     };
-    let awaiting_mediator = mediate_blocked && outcome == Some("blocked") && repeat.is_none();
-    let awaiting_owner = value["case_cancelled"] != true && value["continuation"].is_null()
+    let mut awaiting_mediator = mediate_blocked && outcome == Some("blocked") && repeat.is_none();
+    let mut awaiting_owner = value["case_cancelled"] != true && value["continuation"].is_null()
         && (repeat.is_some() || (matches!(outcome, Some("clarification" | "blocked")) && !awaiting_mediator)
             || ((outcome == Some("failed") || compile_failed) && failures >= 2));
     if let Some(repeat) = repeat {
@@ -344,6 +344,21 @@ fn status(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
             "role": role,
             "decisions": [{"type":"string","non_blank":true,"max_bytes":OWNER_ANSWER_MAX_BYTES}],
         });
+    }
+    if let Some(gate) = crate::production_batch::planning_gate(db,&value)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(format!("planning gate: {}",e.1)))?
+    {
+        awaiting_mediator = gate["mediator"] != true && value["case_cancelled"] != true;
+        awaiting_owner = gate["owner"] == true && value["case_cancelled"] != true
+            && value["continuation"].is_null();
+        value.as_object_mut().unwrap().remove("scope_gate");
+        value.as_object_mut().unwrap().remove("repeated_blocker");
+        value["planning_gate"] = gate.clone();
+        if awaiting_owner {
+            value["scope_gate"] = json!({"question":"Resolve the retained batch planning interpretation or authority limit. Submit the exact binding, blocked_report, action retry-planning, and bounded correction.",
+                "role":value["role"],"binding":gate["binding"],"blocked_report":gate["blocked_report"],
+                "decisions":[{"type":"string","non_blank":true,"max_bytes":OWNER_ANSWER_MAX_BYTES}]});
+        }
     }
     value["awaiting_owner"] = json!(awaiting_owner);
     value["awaiting_mediator"] = json!(awaiting_mediator);
@@ -390,6 +405,12 @@ pub async fn resume(
         return Err(forbidden());
     }
     let current = status(&db, &id).map_err(internal)?.ok_or_else(forbidden)?;
+    if current["planning_gate"]["mediator"] == true
+        && !crate::production_batch::authorized_planning_answer(&current["planning_gate"],&answer)
+        && current["continuation"] != answer
+    {
+        return Err(conflict("owner correction must match the retained planning binding"));
+    }
     if let Some(binding) = scope_change_binding(&current) {
         if !matches!(&actor, Actor::Participant(_)) {
             return Err(forbidden());
@@ -624,6 +645,7 @@ pub async fn start(
         let source = crate::production_batch::decision_context(
             &tx,&id,&req.issue,&req.role,&req.definition,
             &req.instructions,req.handoff_overflow.as_ref(), req.individual_context.as_ref())?;
+        crate::production_batch::validate_planning_parent(&tx,req.individual_context.as_ref().unwrap_or(&inline),&req.issue,req.parent.as_deref())?;
         tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id, req.issue])
             .map_err(internal)?;
         source

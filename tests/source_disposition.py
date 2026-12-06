@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT / "flow"))
@@ -13,6 +14,80 @@ from native_batch import BatchTargets
 
 
 class SourceDisposition(unittest.TestCase):
+    def test_later_delivery_accounts_for_each_delta_and_exact_member(self):
+        receiver = object.__new__(BatchTargets)
+        receiver.core = Mock()
+        commit, artifact = "a" * 40, "b" * 64
+        history = {"id": "old", "stage": "recovered", "members": [
+            {"issue": "one"}, {"issue": "two"}], "proof": {
+            "source_disposition": {"deltas": {
+                "delta-one": {"id": "delta-one", "status": "unresolved",
+                              "issue": "one", "commit": "1" * 40},
+                "delta-two": {"id": "delta-two", "status": "resolved",
+                              "issue": "two", "commit": "2" * 40}}}}}
+        receiver.core.call.return_value = [copy.deepcopy(history)]
+        inputs = {"source": commit, "artifact_sha256": artifact,
+                  "disposable_verification": "verify", "combined_acceptance": "accept"}
+        batch = {"id": "later", "members": [
+            {"issue": "one", "publication": {"commit": "1" * 40}},
+            {"issue": "fix-two", "publication": {"commit": "3" * 40}}],
+            "proof": {"verify": {"result": {"member_results": {
+                "one": {"passed": True, "regression": "rerun-one"},
+                "fix-two": {"passed": True, "regression": "rerun-fix", "deferred": True}}}},
+                "review": {"report": "independent-review", "outcome": {"outcome": "passed",
+                    "detail": json.dumps({"source_compensations":{"delta-two":{
+                        "issue":"fix-two","commit":"3" * 40,"candidate":commit}}})}},
+                "program_results": {"fix-two": {"state": "succeeded", "verification": "verify"}}}}
+        plan = {"commit": commit, "artifact_sha256": artifact,
+                "verification": "verify", "combined_acceptance": "accept",
+                "deltas": {
+                    "delta-one": {"batch": "old", "issue": "one", "mode": "retain",
+                                  "commit": "1" * 40, "review": "independent-review"},
+                    "delta-two": {"batch": "old", "issue": "fix-two", "mode": "compensate",
+                                  "commit": "3" * 40, "review": "independent-review"}}}
+        for change in ("unaccounted", "missing-delta", "other-candidate", "other-verification",
+                       "wrong-member", "missing-review", "missing-link", "failed-regression", "missing-program"):
+            candidate = copy.deepcopy(batch)
+            candidate["proof"]["source_reconciliation"] = copy.deepcopy(plan)
+            reconciliation = candidate["proof"]["source_reconciliation"]
+            if change == "unaccounted":
+                candidate["proof"].pop("source_reconciliation")
+            elif change == "missing-delta":
+                reconciliation["deltas"].pop("delta-two")
+            elif change == "other-candidate":
+                reconciliation["commit"] = "4" * 40
+            elif change == "other-verification":
+                reconciliation["verification"] = "unrelated"
+            elif change == "wrong-member":
+                reconciliation["deltas"]["delta-one"]["issue"] = "fix-two"
+            elif change == "missing-review":
+                candidate["proof"]["review"]["outcome"]["outcome"] = "failed"
+            elif change == "missing-link":
+                candidate["proof"]["review"]["outcome"]["detail"] = "{}"
+            elif change == "failed-regression":
+                candidate["proof"]["verify"]["result"]["member_results"]["one"]["passed"] = False
+            else:
+                candidate["proof"]["program_results"]["fix-two"]["verification"] = "unrelated"
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                receiver.require_source_reconciliation(inputs, candidate)
+        batch["proof"]["source_reconciliation"] = plan
+        receiver.require_source_reconciliation(inputs, batch)
+        self.assertEqual(receiver.core.call.return_value, [history])
+
+        # Only subsequent exact accepted production evidence closes obligations.
+        accepted = {"id": "later", "stage": "accepted", "proof": {
+            "source_reconciliation": plan, "publish": {"result": {
+                "new": commit, "artifact_sha256": artifact, "disposable_verification": "verify",
+                "combined_acceptance": "accept"}},
+            "production": {"commit": commit, "artifact_sha256": artifact, "generation": 20},
+            "acceptances": {issue: {"report": {"outcome": "passed"}, "generation": 20,
+                                    "artifact_sha256": artifact} for issue in ("one", "fix-two")}}}
+        receiver.core.call.return_value = [history, accepted]
+        receiver.require_source_reconciliation(inputs, {"proof": {}})
+        accepted["proof"]["acceptances"]["one"]["generation"] = 19
+        with self.assertRaises(ValueError):
+            receiver.require_source_reconciliation(inputs, {"proof": {"verify": {"result": {}}}})
+
     def test_individual_delta_resolution_and_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -59,6 +59,27 @@ class CompositionRepair(unittest.TestCase):
         return subprocess.run([HUB,"source-tool","read"],cwd=repo,input=json.dumps(payload),
             text=True,capture_output=True)
 
+    def test_equivalent_member_patch_is_not_reapplied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, inputs, _ = self.fixture(Path(directory), size=80, paths=("large.txt",))
+            base, reviewed = inputs["members"][0]
+            # The same delta was already published in a composition commit,
+            # but the original reviewed commit is not in canonical ancestry.
+            (repo/"large.txt").write_text(git(repo, "show", reviewed + ":large.txt") + "\n")
+            (repo/"unrelated").write_text("unrelated\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "earlier combined publication")
+            head = git(repo, "rev-parse", "HEAD")
+            git(repo, "update-ref", "refs/ascin/pins/" + head, head)
+            inputs = {"head":head,"serving":base,"members":[[base,reviewed]]}
+            result = self.compose(repo,inputs)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            composed = json.loads(result.stdout)
+            self.assertEqual(composed["kind"], "complete")
+            self.assertEqual(git(repo,"rev-parse",composed["commit"]+"^{tree}"),
+                             git(repo,"rev-parse",head+"^{tree}"))
+            self.assertEqual(git(repo,"rev-parse","HEAD"),head)
+
     def test_large_multifile_compact_repair_receiver_and_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
