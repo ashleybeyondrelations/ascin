@@ -388,6 +388,8 @@ Use `native` for compatible tests, `docker` for service checks that use a restri
 
 ## Run the Linux acceptance tests
 
+For a data-contract change, audit its test consumers before the full rehearsal: regression fixtures, scripted providers, setup/enrollment code and the worker scripts copied into guests. Update them with the producer and reader, verify the actual registered-tool protocol, and retain legacy-call coverage. Refresh staged worker copies used by private rehearsal profiles; existing guests retain their pinned script bytes. See [project change guidance](AGENTS.md). A passing source regression does not establish installed acceptance.
+
 Enroll the shared check lane in the release runtime profile using `"shared_disposable": {"host": "/absolute/private/disposable", "host_id": "<enrolled host ID>", "hub_id": "<enrolled launcher hub ID>"}`. The check waits on the launcher's existing maintenance lock, verifies the enrolled baseline before and after execution, and records the release, generation, launcher digest and wait time. The harness runs in the offline native sandbox. The selected host's datasets, keys and service sockets stay outside the sandbox. Qualify the requested harnesses under that sandbox as part of enrollment. A missing capability holds the release check. Use the signed disposable install and Verify for checks that need the installed services themselves.
 
 Run the repository suite with `cargo test --locked --offline` after preparing the local Rust toolchain. The additional rollout tests use disposable datasets under `.ascin/scratch`.

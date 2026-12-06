@@ -10,6 +10,65 @@ import unittest
 PROVIDER = Path(__file__).with_name('flow_provider.py')
 
 class DeployerDenial(unittest.TestCase):
+    def test_disposable_and_batch_profiles_read_the_current_context_contract(self):
+        for stage in ('Scoper','plan_checks'):
+            with self.subTest(stage=stage),tempfile.TemporaryDirectory() as folder:
+                root=Path(folder);work=root/'session';work.mkdir();inputs=root/'inputs';inputs.mkdir()
+                env={k:v for k,v in os.environ.items() if not k.startswith('ASCIN_')}
+                env.update(ASCIN_CODEX_HEADLESS_WORKERS='1',ASCIN_TEST_CASE_RECORDS='0')
+                if stage=='Scoper':env['ASCIN_TEST_LEASED_CASE']=str(inputs)
+                with subprocess.Popen([sys.executable,'-u',str(PROVIDER.resolve())],cwd=work,env=env,
+                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as child:
+                    def send(value):
+                        child.stdin.write(json.dumps(value)+'\n');child.stdin.flush()
+                    def read():
+                        line=child.stdout.readline()
+                        self.assertTrue(line,'scripted worker could not consume the admitted data contract')
+                        return json.loads(line)
+                    def reply(call,result):
+                        send({'id':call['id'],'result':{'contentItems':[{'text':json.dumps(
+                            {'id':'call-'+str(call['id']),'state':'succeeded','result':result})}]}})
+                    def pointer(name):return {'section':'reviewed/assignment-profile/'+name,'revision':1}
+                    def view(name,content):
+                        call=read();self.assertEqual(call['params']['tool'],'case_record_read_v1')
+                        self.assertEqual(call['params']['arguments'],pointer(name))
+                        reply(call,{**pointer(name),'content':content})
+                    try:
+                        send({'id':1,'method':'thread/start','params':{'ephemeral':False,'model':'fixture',
+                            'config':{'model_reasoning_effort':'medium'}}});read()
+                        label='Scoper' if stage=='Scoper' else 'Batch plan_checks'
+                        inline={'job':'work-profile','task':label+': Read the admitted views.','context':pointer('catalog')}
+                        send({'id':2,'method':'turn/start','params':{'input':[{'text':json.dumps(inline)}]}})
+                        self.assertEqual(read()['result']['turn']['id'],'turn')
+                        if stage=='Scoper':
+                            view('catalog',{'task':pointer('task'),'approved_scope':pointer('scope'),
+                                            'evidence':{'section':'reviewed/test-evidence','revision':2}})
+                            view('task',{'stage':stage,'inputs':{}})
+                            view('scope',{'request':'Prove a disposable lifecycle change.'})
+                            source=read();self.assertEqual(source['params']['tool'],'source_read_v1')
+                            reply(source,{'path':'flow/fresh_disposable.py','content':'# pinned source'})
+                        else:
+                            view('catalog',{'task':pointer('task'),'batch_evidence':pointer('batch-evidence')})
+                            view('task',{'stage':stage,'inputs':{'prior':pointer('prior')}})
+                            view('prior',{'id':'composed'})
+                            view('batch-evidence',{'compose':pointer('compose'),'members':pointer('unneeded-members')})
+                            view('compose','composed')
+                            inspected=read();self.assertEqual(inspected['params']['tool'],'receipt_inspect_v1')
+                            self.assertEqual(inspected['params']['arguments'],{'invocation':'composed'})
+                            reply(inspected,{'id':'composed'})
+                            artifact=read();self.assertEqual(artifact['params']['tool'],'artifact_put_v1')
+                            content=artifact['params']['arguments']['content']
+                            self.assertTrue(json.loads(content)['steps'])
+                            reply(artifact,{'invocation':'recipe','sha256':artifact['params']['arguments']['sha256'],
+                                            'size':len(content.encode())})
+                        report=read();self.assertEqual(report['params']['tool'],'case_report_v1')
+                        self.assertEqual(report['params']['arguments']['outcome'],'passed')
+                        reply(report,{})
+                        self.assertEqual(read()['method'],'turn/completed')
+                    finally:
+                        child.stdin.close();child.wait(timeout=10);diagnostic=child.stderr.read()
+                    self.assertEqual(child.returncode,0,diagnostic)
+
     def test_minimal_scoper_bootstraps_with_pinned_views(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)/'session'
