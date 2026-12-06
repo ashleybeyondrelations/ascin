@@ -117,6 +117,8 @@ def exercise(root):
         for tool in ("case.runtime.read.v1", "case.rehearse.v1"):
             grant = grants["flow-tester-" + tool.replace(".", "-")]
             assert grant["recipient"] == "flow-tester" and grant["revoked_by"] is None
+            specialized = grants["flow-migrator-" + tool.replace(".", "-")]
+            assert specialized["recipient"] == "flow-migrator" and specialized["revoked_by"] is None
         assert admin.call("GET", "/jobs/flow-deployment")["receiver"] == "fixture-native"
         worker = Client(url, (keys/"flow-tester").read_text().strip())
         worker.call("PUT", "/jobs/worker-utility-context", {"receiver":"ascin.coordination", "job_type":"ascin.case.v1"})

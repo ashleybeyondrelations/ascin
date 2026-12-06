@@ -226,6 +226,12 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
     def participant(name,role,receiver):
         secret=credential(keys,name)
         put("/participants/"+name,{"role":role,"receiver":receiver,"token_sha256":hashlib.sha256(secret.encode()).hexdigest()})
+        # Shared and specialized Flow workers use the same granted utility actions.
+        # Existing immutable role definitions and pinned assignments stay valid.
+        if receiver == RECEIVER and ".flow.v" in role:
+            for tool in ("case.runtime.read.v1", "case.rehearse.v1"):
+                put("/grants/"+name+"-"+tool.replace(".", "-"),
+                    {"recipient":name, "tool":tool})
     for profile in enrollment_catalog("maintenance-profiles.json"):
         register(profile)
     put("/connectors/flow/1",{"endpoint":"https://ascin-flow.invalid","credential_ref":"flow","expected_site":"ascin-flow"})
@@ -347,10 +353,6 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
         name="flow-"+role.lower()
         participant(name,ident,RECEIVER)
         put("/dispatch-grants/flow-route/"+name)
-        # Explicit grants add capabilities without rewriting immutable role definitions.
-        for tool in ("case.runtime.read.v1", "case.rehearse.v1"):
-            put("/grants/"+name+"-"+tool.replace(".", "-"),
-                {"recipient":name, "tool":tool})
     if route.get("migration_packages"):
         node = route["steps"]["Migrator"]
         register({"kind":"scoped-role", "id":node["role"], "definition":{
