@@ -11,7 +11,7 @@ use axum::{
     Extension, Json,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -823,6 +823,13 @@ fn decision_id(batch: &Value, step: &str, prior: &str) -> String {
     operation_id(id, step, prior)
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct UtilityDependency {
+    issue: String,
+    assertions: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MissingUtility {
@@ -832,6 +839,13 @@ struct MissingUtility {
     purpose: String,
     #[serde(default)]
     repairs: Option<String>,
+    #[serde(default, deserialize_with="deserialize_dependencies")]
+    dependencies: Option<Vec<UtilityDependency>>,
+}
+
+fn deserialize_dependencies<'de,D:serde::Deserializer<'de>>(de:D)
+    -> Result<Option<Vec<UtilityDependency>>,D::Error> {
+    Vec::<UtilityDependency>::deserialize(de).map(Some)
 }
 
 impl MissingUtility {
@@ -845,13 +859,77 @@ impl MissingUtility {
         if self.repairs.as_deref().is_some_and(|old| !utility_name(old) || old == self.utility) {
             return Err("repairs must name a different versioned utility ID".into());
         }
+        if let Some(selected) = &self.dependencies {
+            validate_dependency_shape(selected)?;
+            if !selected.iter().any(|d| d.issue == self.issue && d.assertions.contains(&self.assertion)) {
+                return Err("utility dependencies must include the origin issue and assertion".into());
+            }
+        }
         Ok(())
+    }
+
+    fn selections(&self, members: &[Value]) -> store::Result<Vec<UtilityDependency>> {
+        let selected = self.dependencies.clone().unwrap_or_else(|| vec![UtilityDependency {
+            issue:self.issue.clone(), assertions:vec![self.assertion.clone()]}]);
+        validate_dependencies(members, &selected)?;
+        Ok(selected)
     }
 
     fn covers(&self, member: &Value) -> bool {
         member["issue"] == self.issue && member["batch_acceptance"]["plan"]["assertions"].as_array()
             .is_some_and(|ids| ids.iter().any(|id| id == &self.assertion))
     }
+}
+
+fn validate_dependency_shape(selected: &[UtilityDependency]) -> store::Result<()> {
+    if selected.is_empty() || selected.len() > 32 { return Err("utility dependencies must select 1 to 32 members".into()); }
+    let mut issues = std::collections::BTreeSet::new();
+    for dependency in selected {
+        let mut assertions = std::collections::BTreeSet::new();
+        if dependency.issue.is_empty() || !issues.insert(&dependency.issue)
+            || dependency.assertions.is_empty() || dependency.assertions.len() > 256
+            || dependency.assertions.iter().any(|a| a.is_empty() || !assertions.insert(a)) {
+            return Err("utility dependencies require distinct members and nonempty distinct assertion IDs".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_dependencies(members: &[Value], selected: &[UtilityDependency]) -> store::Result<()> {
+    validate_dependency_shape(selected)?;
+    for dependency in selected {
+        let member = members.iter().find(|m| m["issue"] == dependency.issue)
+            .ok_or("utility dependency member is outside its frozen parent")?;
+        let assertions = member["batch_acceptance"]["plan"]["assertions"].as_array()
+            .ok_or("utility dependency member lacks an approved assertion plan")?;
+        if dependency.assertions.iter().any(|a| !assertions.contains(&json!(a))) {
+            return Err("utility dependency assertion is outside its frozen approved plan".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_utility_dependency_selections(batch: &Value, request: &Value) -> store::Result<()> {
+    let Some(selected)=request.get("dependencies") else { return Ok(()) };
+    let selected:Vec<UtilityDependency>=serde_json::from_value(selected.clone())?;
+    validate_dependencies(batch["members"].as_array().ok_or("missing frozen members")?,&selected)?;
+    if !selected.iter().any(|d| json!(d.issue)==request["issue"] && d.assertions.iter().any(|a|json!(a)==request["assertion"])) {
+        return Err("utility dependencies omit their origin assertion".into());
+    }
+    Ok(())
+}
+
+// Shared with owner scope projection: missing metadata is supported, malformed
+// present metadata cannot disappear merely because a criterion is waived.
+pub(crate) fn validate_member_utility_requests(member: &Value) -> store::Result<()> {
+    let Some(requests) = member["batch_acceptance"].get("utility_requests") else { return Ok(()) };
+    let requests = requests.as_array().ok_or("invalid utility request in a frozen acceptance plan")?;
+    for value in requests {
+        let request: MissingUtility = serde_json::from_value(value.clone())?;
+        request.validate()?;
+        if !request.covers(member) { return Err("utility request differs from its member or approved assertion".into()); }
+    }
+    Ok(())
 }
 
 fn parse_utility_request(batch: &Value, detail: &Value) -> crate::store::Result<MissingUtility> {
@@ -863,9 +941,7 @@ fn parse_utility_request(batch: &Value, detail: &Value) -> crate::store::Result<
     let request: MissingUtility = serde_json::from_value(value.clone())
         .map_err(|e| format!("utility request: {e}"))?;
     request.validate()?;
-    if !batch["members"].as_array().is_some_and(|members| members.iter().any(|member| request.covers(member))) {
-        return Err("utility request must name a frozen member issue and one of its approved assertions".into());
-    }
+    request.selections(batch["members"].as_array().ok_or("missing frozen members")?)?;
     if !batch["proof"]["utility_requests"][&request.utility].is_null() {
         return Err("this batch already requested that utility ID; use the saved dependency".into());
     }
@@ -932,9 +1008,53 @@ fn available_utility(db: &Connection, batch: &Value, tool: &str) -> Result<Optio
     Ok(Some(approved))
 }
 
-/// Import only the exact recipe already retained by Core for this utility
-/// dependency. A report containing an arbitrary artifact never creates custody.
-/// Run at dispatch as well as initial use so pre-upgrade waiting children recover.
+/// Validate exact content custody, including the receiver's size, before exposing
+/// a frozen artifact. Matching only an invocation or digest is insufficient.
+fn settled_utility_artifact(db: &Connection, reference: &Value) -> store::Result<()> {
+    let id=reference["invocation"].as_str().ok_or("utility evidence lacks invocation")?;
+    if reference.as_object().is_none_or(|fields| fields.len()!=3)
+        || !hex(&reference["sha256"], &[64]) || reference["size"].as_u64().is_none_or(|size| size==0) {
+        return Err("utility evidence has invalid content binding".into());
+    }
+    let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE id=?1
+        AND tool='artifact.put.v1' AND state='succeeded' AND artifact_sha256=?2
+        AND json_extract(result,'$.invocation')=?1 AND json_extract(result,'$.sha256')=?2
+        AND json_extract(result,'$.size')=?3)",
+        params![id,reference["sha256"].as_str(),reference["size"].as_u64()], |row| row.get(0))?;
+    if !valid { return Err("utility evidence is not the settled content-addressed artifact".into()); }
+    Ok(())
+}
+
+// Additive immutable sections also support plans larger than one case-record page.
+fn retain_utility_view(db: &Connection, child: &str, section: &str, content: &Value,
+    receipt: &str) -> store::Result<Value> {
+    let text=content.to_string();
+    let mut retained = if text.len() > 16384 {
+        let mut start=0; let mut pages=0;
+        while start < text.len() {
+            let mut end=(start+7000).min(text.len());
+            while !text.is_char_boundary(end) { end-=1; }
+            retain_utility_view(db,child,&format!("{section}/page-{pages}"),
+                &json!({"text":&text[start..end]}),receipt)?;
+            start=end; pages+=1;
+        }
+        json!({"page_section_prefix":format!("{section}/page-"),"page_revision":1,"pages":pages,
+            "sha256":format!("{:x}",Sha256::digest(text.as_bytes())),
+            "format":"concatenate page text in order, then parse JSON"})
+    } else { content.clone() };
+    // Paging must not hide exact artifact custody in escaped page text. Existing
+    // case/artifact tools inspect the top-level binding on this immutable view.
+    if let Some(artifact)=content.get("artifact") { retained["artifact"]=artifact.clone(); }
+    if let Some(saved)=crate::case_records::read(db,child,section,Some(1))? {
+        if saved["content"] != retained { return Err("utility dependency differs from its retained binding".into()); }
+    } else {
+        crate::case_records::put_validated(db,child,section,0,&retained,"core:utility-dependency",None,"",receipt)?;
+    }
+    Ok(json!({"section":section,"revision":1}))
+}
+
+/// Bind only structured selections from the child's exact frozen parent. Existing
+/// v1 sections and admitted catalogs remain immutable on waiting-child recovery.
 pub(crate) fn retain_utility_parent(db: &Connection, child: &str) -> store::Result<()> {
     let mut query = db.prepare("SELECT b.id,u.key,u.value,b.members,b.proof,b.request FROM production_batches b,
         json_each(b.proof,'$.utility_requests') u
@@ -949,37 +1069,149 @@ pub(crate) fn retain_utility_parent(db: &Connection, child: &str) -> store::Resu
     let (parent, tool, raw, members, proof, request) = &rows[0];
     let dependency: Value = serde_json::from_str(raw)?;
     let members: Vec<Value> = serde_json::from_str(members)?;
-    let member=members.iter().find(|member| member["issue"]==dependency["issue"])
-        .ok_or("utility dependency member is outside its frozen parent")?;
     let proof: Value=serde_json::from_str(proof)?;
     let request: Value=serde_json::from_str(request)?;
-    let mut content = json!({"parent":parent,"utility":tool,
-        "member":dependency["issue"],"assertion":dependency["assertion"],"request_report":dependency["report"],
-        "approved_plan":member["batch_acceptance"]["plan"],"source":proof["source"],"revision":request["revision"]});
-    let mut receipt=child;
-    if let Some(recipe) = dependency.get("recipe").filter(|recipe| !recipe.is_null()) {
-        let id=recipe["invocation"].as_str().ok_or("utility parent recipe lacks invocation")?;
-        if recipe.as_object().is_none_or(|fields| fields.len()!=3)
-            || !hex(&recipe["sha256"], &[64]) || recipe["size"].as_u64().is_none_or(|size| size==0) {
-            return Err("utility parent recipe has invalid content binding".into());
+    let selected = if let Some(selected)=dependency.get("dependencies") {
+        let selected:Vec<UtilityDependency>=serde_json::from_value(selected.clone())?;
+        if dependency["binding"]["source"] != proof["source"]
+            || dependency["binding"]["revision"] != request["revision"]
+            || !request["revision"].is_u64() || !hex(&proof["source"],&[40,64]) {
+            return Err("utility dependencies differ from their frozen revision or candidate".into());
         }
-        let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE id=?1
-            AND tool='artifact.put.v1' AND state='succeeded' AND artifact_sha256=?2
-            AND json_extract(result,'$.invocation')=?1 AND json_extract(result,'$.sha256')=?2
-            AND json_extract(result,'$.size')=?3)",
-            params![id,recipe["sha256"].as_str(),recipe["size"].as_u64()], |row| row.get(0))?;
-        if !valid { return Err("utility parent recipe is not the settled content-addressed artifact".into()); }
-        content["artifact"]=recipe.clone();receipt=id;
+        selected
+    } else { vec![UtilityDependency {
+        issue:dependency["issue"].as_str().ok_or("utility origin missing")?.to_owned(),
+        assertions:vec![dependency["assertion"].as_str().ok_or("utility assertion missing")?.to_owned()]}] };
+    validate_dependencies(&members,&selected)?;
+    if !selected.iter().any(|d| json!(d.issue)==dependency["issue"] && d.assertions.iter().any(|a|json!(a)==dependency["assertion"])) {
+        return Err("utility dependencies omit their origin assertion".into());
     }
-    crate::case_records::ensure_case(db, child)?;
-    let section = format!("reviewed/utility-dependency-{:x}",Sha256::digest(parent.as_bytes()));
-    if let Some(saved) = crate::case_records::read(db, child, &section, Some(1))? {
-        if saved["content"] != content { return Err("utility parent recipe differs from its retained binding".into()); }
+    let recipe=dependency.get("recipe").filter(|r|!r.is_null());
+    if let Some(recipe)=recipe { settled_utility_artifact(db,recipe)?; }
+    // Validate every selected frozen artifact before retaining any read custody.
+    for selection in &selected {
+        let member=members.iter().find(|m|m["issue"]==selection.issue).unwrap();
+        if dependency.get("dependencies").is_some() && !member["case_manifest"].is_null() {
+            let frozen=&member["case_manifest"];
+            if frozen["case"] != selection.issue || !frozen["revision"].is_u64()
+                || !hex(&frozen["sha256"],&[64]) {
+                return Err("utility member evidence differs from its frozen catalog".into());
+            }
+            for entry in frozen["entries"].as_array().ok_or("missing frozen utility evidence catalog")? {
+                settled_utility_artifact(db,&entry["reference"])?;
+            }
+        }
+    }
+    crate::case_records::ensure_case(db,child)?;
+    if dependency.get("dependencies").is_none() {
+        // Preserve the legacy single-member section byte-for-byte.
+        let member=members.iter().find(|m|m["issue"]==dependency["issue"]).unwrap();
+        let mut content=json!({"parent":parent,"utility":tool,"member":dependency["issue"],
+            "assertion":dependency["assertion"],"request_report":dependency["report"],
+            "approved_plan":member["batch_acceptance"]["plan"],"source":proof["source"],"revision":request["revision"]});
+        if let Some(recipe)=recipe { content["artifact"]=recipe.clone(); }
+        let section=format!("reviewed/utility-dependency-{:x}",Sha256::digest(parent.as_bytes()));
+        retain_utility_view(db,child,&section,&content,recipe.and_then(|r|r["invocation"].as_str()).unwrap_or(child))?;
         return Ok(());
     }
-    crate::case_records::put_validated(db, child, &section, 0, &content,
-        "core:utility-dependency", None, "", receipt)?;
+    let binding=json!({"parent":parent,"utility":tool,"source":proof["source"],"revision":request["revision"],
+        "dependencies":selected,"request_report":dependency["report"],"recipe":recipe});
+    let section=format!("reviewed/utility-dependency-v2-{:x}",Sha256::digest(binding.to_string().as_bytes()));
+    let mut index=Vec::new();
+    for (i,selection) in selected.iter().enumerate() {
+        let member=members.iter().find(|m|m["issue"]==selection.issue).unwrap();
+        let mut evidence=Vec::new();
+        if let Some(entries)=member["case_manifest"]["entries"].as_array() {
+            for (n,entry) in entries.iter().enumerate() {
+                let content=json!({"member":selection.issue,"purpose":entry["purpose"],
+                    "artifact":entry["reference"],"frozen_manifest":member["case_manifest"]["sha256"],
+                    "manifest_revision":member["case_manifest"]["revision"],"provenance":entry["provenance"]});
+                let reference=retain_utility_view(db,child,&format!("{section}/member-{i}/evidence-{n}"),
+                    &content,entry["reference"]["invocation"].as_str().unwrap())?;
+                evidence.push(reference);
+            }
+        }
+        let content=json!({"issue":selection.issue,"assertions":selection.assertions,
+            "approved_plan":member["batch_acceptance"]["plan"],"approval":member["batch_acceptance"]["mediator"],
+            "definition":member["definition"],"publication":member["publication"],"evidence":evidence});
+        let reference=retain_utility_view(db,child,&format!("{section}/member-{i}"),&content,child)?;
+        index.push(json!({"issue":selection.issue,"assertions":selection.assertions,"reference":reference}));
+    }
+    let mut content=json!({"schema":"ascin.utility-dependency.v2","binding":binding,"members":index,
+        "guidance":"Read each selected member reference and its evidence through case.record.read.v1 and artifact.read.v1. Plans retain their approved meaning; selection grants no new test scope. Additional interaction checks require normal planning/review against these requirements."});
+    if let Some(recipe)=recipe { content["artifact"]=recipe.clone(); }
+    retain_utility_view(db,child,&section,&content,recipe.and_then(|r|r["invocation"].as_str()).unwrap_or(child))?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UtilityDependencyUpdate {
+    request: String,
+    child: String,
+    revision: u64,
+    source: String,
+    expected_sha256: String,
+    dependencies: Vec<UtilityDependency>,
+}
+
+fn update_utility_dependencies_in(db: &Connection, id: &str, tool: &str,
+    input: &UtilityDependencyUpdate) -> Result<Value,HttpError> {
+    validate_id(&input.request)?;
+    let mut batch=get_in(db,id)?.ok_or_else(missing)?;
+    let dependency=&batch["proof"]["utility_requests"][tool];
+    let proposal=json!({"request":input.request,"child":input.child,"revision":input.revision,
+        "source":input.source,"expected_sha256":input.expected_sha256,"dependencies":input.dependencies});
+    let saved=&dependency["dependency_updates"][&input.request];
+    if !saved.is_null() {
+        if saved["input"] != proposal { return Err(conflict("utility dependency update replay differs from its original input")); }
+        if batch["request"]["revision"] != input.revision || batch["proof"]["source"] != input.source
+            || dependency["case"] != input.child {
+            return Err(conflict("utility dependency update is stale for this frozen batch"));
+        }
+        return Ok(batch);
+    }
+    if dependency.get("dependencies").is_some() {
+        return Err(conflict("utility dependency already has structured context; a new utility child is required for another binding"));
+    }
+    if batch["stage"] != "queued" || batch["proof"]["awaiting_utility"] != tool
+        || dependency["case"] != input.child || batch["request"]["revision"] != input.revision
+        || batch["proof"]["source"] != input.source || !hex(&json!(input.source),&[40,64]) {
+        return Err(conflict("utility dependency update must match the waiting child, frozen revision and source"));
+    }
+    let digest=format!("{:x}",Sha256::digest(dependency.to_string().as_bytes()));
+    if input.expected_sha256 != digest { return Err(conflict("utility dependency changed before this update")); }
+    let active:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM occurrences o JOIN calls a ON a.id=o.id
+        WHERE o.issue=? AND (a.state NOT IN ('succeeded','failed','cancelled','expired') OR EXISTS(
+            SELECT 1 FROM assignment_calls ac JOIN calls c ON c.id=ac.invocation
+            WHERE ac.assignment=o.id AND c.state NOT IN ('succeeded','failed','cancelled','expired'))))",
+        [&input.child],|r|r.get(0)).map_err(internal)?;
+    if active { return Err(conflict("utility child still has an admitted role or unsettled tool effect")); }
+    let mut selected=dependency.clone(); selected["dependencies"]=json!(input.dependencies);
+    validate_utility_dependency_selections(&batch,&selected).map_err(|e|conflict(&e.to_string()))?;
+    selected["binding"]=json!({"revision":input.revision,"source":input.source});
+    let now:String=db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",[],|r|r.get(0)).map_err(internal)?;
+    selected["dependency_updates"][&input.request]=json!({"input":proposal,"previous":dependency,
+        "actor":"operator","at":now});
+    batch["proof"]["utility_requests"][tool]=selected;
+    set(db,&batch,"queued","validated utility dependency context updated; normal child continuation required")?;
+    retain_utility_parent(db,&input.child).map_err(|e|conflict(&e.to_string()))?;
+    get_in(db,id)?.ok_or_else(missing)
+}
+
+/// Explicit context repair for a quiescent pre-upgrade child. This grants no owner
+/// answer, acceptance exception or enrollment bypass; Flow still needs its normal
+/// fresh assignment/continuation and independent utility activation.
+pub async fn update_utility_dependencies(
+    State(hub):State<Hub>, Extension(actor):Extension<Actor>,
+    Path((id,tool)):Path<(String,String)>, Json(input):Json<UtilityDependencyUpdate>,
+) -> Result<Json<Value>,HttpError> {
+    operator(&actor)?;
+    let mut db=hub.db.lock().unwrap();
+    let tx=db.transaction().map_err(internal)?; writable(&tx)?;
+    let batch=update_utility_dependencies_in(&tx,&id,&tool,&input)?;
+    tx.commit().map_err(internal)?;
+    Ok(Json(batch))
 }
 
 fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>, report: &str, utility: MissingUtility,
@@ -992,8 +1224,18 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>,
     if utility.repairs.is_some() && prior.is_some() {
         return Err(conflict("utility repair requires a fresh versioned utility ID"));
     }
+    utility.validate().map_err(|e| conflict(&e.to_string()))?;
+    utility.selections(batch["members"].as_array().ok_or_else(missing)?)
+        .map_err(|e| conflict(&e.to_string()))?;
     let mut dependency = json!({"report":report,"occurrence":occurrence,"issue":utility.issue,"assertion":utility.assertion,
         "purpose":utility.purpose,"recipe":recipe});
+    if let Some(selected) = &utility.dependencies {
+        if !batch["request"]["revision"].is_u64() || !hex(&batch["proof"]["source"], &[40,64]) {
+            return Err(conflict("shared utility dependencies require the exact frozen revision and source"));
+        }
+        dependency["dependencies"] = json!(selected);
+        dependency["binding"] = json!({"revision":batch["request"]["revision"],"source":batch["proof"]["source"]});
+    }
     if let Some(prior) = prior {
         dependency["implementation"] = prior["implementation"].clone();
     } else {
@@ -1010,14 +1252,16 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>,
         } else { format!("utilities/{}/", utility.utility) };
         let source_tool = directory.strip_prefix("utilities/").unwrap().trim_end_matches('/');
         let brief = format!(
-            "Build the reusable Ascin utility {} for the batch assertion {} on case {}. {}\n\n\
+            "Build the reusable Ascin utility {} for the batch dependency anchored by assertion {} on case {}. {}\n\n\
              Use the format in utilities/README.md. Keep all changes in utilities/{}/. It runs in \
              the isolated tool worker for computation. For live setup or observation, include a \
              disposable program with reviewed requirements as documented in that format. The Tester \
              should specify the independent check and Reviewer should verify it against the entry. \
              Flow publishes and validates the reviewed utility separately from a Core release. \
              The case manifest indexes a reviewed/utility-dependency section with the frozen \
-             parent plan, assertion IDs and any exact partial recipe; read that before asking for scope.",
+             parent plans, selected assertion IDs and exact evidence; read that before asking for scope. \
+             Structured selections define access; purpose prose grants no additional authority. \
+             Develop any additional interaction checks through normal planning and review against the selected requirements.",
             utility.utility, utility.assertion, utility.issue, utility.purpose, source_tool);
         let brief = if let Some(old) = utility.repairs.as_deref() {
             format!("{brief}\n\nRepair the existing utility {old} in {directory}. Publish the manifest under the new immutable ID {} while retaining that directory entry path. Preserve its existing contract; retain the original utility binding and all other jobs’ exact pins. The new ID must pass the normal independent review, check, signing and activation lifecycle. Resume the normal combined planner and Batch Test Acceptor with the new ID.", utility.utility)
@@ -1049,14 +1293,15 @@ fn dispatch_member_utility(db: &Connection, batch: &mut Value) -> Result<bool, H
         return Ok(false);
     }
     for member in batch["members"].as_array().ok_or_else(missing)? {
-        let Some(requests) = member["batch_acceptance"].get("utility_requests") else { continue };
-        let Some(requests) = requests.as_array() else {
-            set(db, batch, "rejected", "invalid utility request in a frozen acceptance plan")?;
+        if let Err(error) = validate_member_utility_requests(member) {
+            set(db, batch, "rejected", &error.to_string())?;
             return Ok(true);
-        };
+        }
+        let Some(requests) = member["batch_acceptance"]["utility_requests"].as_array() else { continue };
         for value in requests {
             let request = match serde_json::from_value::<MissingUtility>(value.clone()) {
-                Ok(request) if request.validate().is_ok() && request.covers(member) => request,
+                Ok(request) if request.validate().is_ok() && request.covers(member)
+                    && request.selections(batch["members"].as_array().ok_or_else(missing)?).is_ok() => request,
                 _ => {
                     set(db, batch, "rejected", "utility request differs from its member or approved assertion")?;
                     return Ok(true);
@@ -1497,7 +1742,8 @@ fn batch_evidence(db: &Connection, batch: &Value) -> Result<Value, HttpError> {
         if let Some(requests) = batch["proof"]["utility_requests"].as_object() {
             evidence["utility_requests"] = json!(requests.iter().map(|(tool, request)| (
                 tool.clone(), json!({"recipe":request["recipe"],"implementation":request["implementation"],
-                    "repairs":request["repairs"],"previous_implementation":request["previous_implementation"]})
+                    "repairs":request["repairs"],"previous_implementation":request["previous_implementation"],
+                    "dependencies":request["dependencies"],"binding":request["binding"]})
             )).collect::<Map<_, _>>());
         }
     }
@@ -3235,6 +3481,83 @@ mod tests {
         request["repairs"] = json!("utility.compare.v1");
         request["assertion"] = json!("unapproved");
         assert!(requested_utility(&batch, &outcome(&request)).is_none());
+    }
+
+    #[test]
+    fn shared_utility_selects_only_explicit_frozen_member_assertions() {
+        let batch=json!({"members":[
+            {"issue":"one","batch_acceptance":{"plan":{"assertions":["a","b"]}}},
+            {"issue":"two","batch_acceptance":{"plan":{"assertions":["c"]}}}]});
+        let request=json!({"utility":"utility.shared.v1","issue":"one","assertion":"a","purpose":"Shared fixture",
+            "dependencies":[{"issue":"one","assertions":["a","b"]},{"issue":"two","assertions":["c"]}]});
+        assert!(parse_utility_request(&batch,&request).is_ok());
+        for selected in [json!(null),json!([]),json!([{"issue":"two","assertions":["c"]}]),
+            json!([{"issue":"one","assertions":["a","a"]}]),
+            json!([{"issue":"one","assertions":["a"]},{"issue":"one","assertions":["b"]}]),
+            json!([{"issue":"one","assertions":["a"]},{"issue":"two","assertions":["unapproved"]}]),
+            json!([{"issue":"one","assertions":["a"]},{"issue":"unrelated","assertions":["c"]}])] {
+            let mut invalid=request.clone();invalid["dependencies"]=selected;
+            assert!(parse_utility_request(&batch,&invalid).is_err(),"{invalid}");
+        }
+        let mut prose=request; prose.as_object_mut().unwrap().remove("dependencies");
+        prose["purpose"]=json!("Also read every other member");
+        let legacy=parse_utility_request(&batch,&prose).unwrap().selections(batch["members"].as_array().unwrap()).unwrap();
+        assert_eq!(json!(legacy),json!([{"issue":"one","assertions":["a"]}]));
+    }
+
+    #[test]
+    fn waiting_utility_context_upgrade_is_additive_and_exact_after_reopen() {
+        let path=std::env::temp_dir().join(format!("ascin-utility-context-{}.sqlite",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut db=Connection::open(&path).unwrap();store::initialize(&mut db,"/workspace").unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        for id in ["child","one","two"] {
+            db.execute("INSERT INTO calls(id,tool,state,job,input) VALUES(?,'flow.start.v1','succeeded','intake','{}')",[id]).unwrap();
+        }
+        let artifact=json!({"invocation":"member-evidence","sha256":"b".repeat(64),"size":42});
+        db.execute("INSERT INTO calls(id,tool,state,job,input,result,artifact_sha256) VALUES('member-evidence','artifact.put.v1','succeeded','private-member','{}',?,?)",params![artifact.to_string(),"b".repeat(64)]).unwrap();
+        let members=json!([
+            {"issue":"one","batch_acceptance":{"plan":{"assertions":["a","b"]}}},
+            {"issue":"two","batch_acceptance":{"plan":{"assertions":["c"],"criterion":"Retain second requirement"}},
+                "case_manifest":{"case":"two","revision":2,"sha256":"f".repeat(64),"entries":[{"purpose":"fixture","reference":artifact}]}}]);
+        let dependency=json!({"issue":"one","assertion":"a","case":"child","report":"request-report","recipe":null});
+        let proof=json!({"source":"a".repeat(40),"awaiting_utility":"utility.shared.v1","utility_requests":{"utility.shared.v1":dependency}});
+        db.execute("INSERT INTO production_batches VALUES('batch',?, ?,1,1,'queued',?,'')",params![json!({"revision":5}).to_string(),members.to_string(),proof.to_string()]).unwrap();
+        retain_utility_parent(&db,"child").unwrap();
+        let legacy_section=format!("reviewed/utility-dependency-{:x}",Sha256::digest(b"batch"));
+        let original=crate::case_records::read(&db,"child",&legacy_section,Some(1)).unwrap().unwrap();
+        let old_catalog=crate::case_manifest::refresh(&db,"child","child").unwrap();
+        let input:UtilityDependencyUpdate=serde_json::from_value(json!({"request":"add-two","child":"child","revision":5,
+            "source":"a".repeat(40),"expected_sha256":format!("{:x}",Sha256::digest(dependency.to_string().as_bytes())),
+            "dependencies":[{"issue":"one","assertions":["a","b"]},{"issue":"two","assertions":["c"]}]})).unwrap();
+        db.execute_batch("INSERT INTO calls(id,tool,state,job,input) VALUES('old-worker','agent.provision.v1','succeeded','old-job','{}'),('old-effect','artifact.read.v1','running','old-job','{}');
+            INSERT INTO occurrences(id,issue,definition,dispatcher,worker,request) VALUES('old-worker','child','fixture','flow','reader','{}');
+            INSERT INTO assignment_calls VALUES('old-effect','old-worker');").unwrap();
+        assert!(update_utility_dependencies_in(&db,"batch","utility.shared.v1",&input).unwrap_err().1.contains("unsettled tool effect"));
+        db.execute("UPDATE calls SET state='succeeded' WHERE id='old-effect'",[]).unwrap();
+        let updated=update_utility_dependencies_in(&db,"batch","utility.shared.v1",&input).unwrap();
+        // A closed old worker never acquires the additive artifact authority.
+        db.execute_batch("INSERT INTO calls(id,tool,state,job,input) VALUES('old-read','artifact.read.v1','running','old-job','{}');
+            INSERT INTO assignment_calls VALUES('old-read','old-worker');").unwrap();
+        assert!(!crate::case_records::artifact_readable(&db,"old-read",&artifact).unwrap());
+        assert_eq!(updated["members"],members);
+        assert_eq!(updated["proof"]["utility_requests"]["utility.shared.v1"]["dependency_updates"]["add-two"]["previous"],dependency);
+        assert_eq!(crate::case_records::read(&db,"child",&legacy_section,Some(1)).unwrap().unwrap(),original);
+        let old=crate::case_manifest::catalog(&db,"child",Some(old_catalog["revision"].as_u64().unwrap()),None,0,64).unwrap();
+        assert!(!old.to_string().contains("utility-dependency-v2"));
+        let fresh=crate::case_manifest::refresh(&db,"child","child").unwrap();
+        let fresh=crate::case_manifest::catalog(&db,"child",Some(fresh["revision"].as_u64().unwrap()),None,0,64).unwrap();
+        assert!(fresh.to_string().contains("utility-dependency-v2"));
+        drop(db);let db=Connection::open(&path).unwrap();
+        assert_eq!(update_utility_dependencies_in(&db,"batch","utility.shared.v1",&input).unwrap(),updated);
+        retain_utility_parent(&db,"child").unwrap();
+        let raw:String=db.query_row("SELECT content FROM case_record_revisions WHERE section LIKE 'reviewed/utility-dependency-v2-%/member-1'",[],|r|r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["approved_plan"]["criterion"],"Retain second requirement");
+        db.execute("UPDATE production_batches SET request='{\"revision\":6}'",[]).unwrap();
+        assert!(retain_utility_parent(&db,"child").is_err());
+        assert!(update_utility_dependencies_in(&db,"batch","utility.shared.v1",&input).is_err());
+        db.execute("UPDATE production_batches SET request='{\"revision\":5}',proof=json_set(proof,'$.source',?1)",["c".repeat(40)]).unwrap();
+        assert!(retain_utility_parent(&db,"child").is_err());
+        drop(db);std::fs::remove_file(path).unwrap();
     }
 
     #[test]

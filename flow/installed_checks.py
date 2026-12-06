@@ -215,10 +215,22 @@ def utility_requests(value, issue, assertions):
         raise HandoffError("Tester", "List one request per missing utility, up to 16 per case.")
     tools = set()
     for request in value:
-        if (not isinstance(request, dict) or set(request) not in ({"utility", "issue", "assertion", "purpose"},
-                    {"utility", "issue", "assertion", "purpose", "repairs"})
+        if (not isinstance(request, dict) or not {"utility", "issue", "assertion", "purpose"} <= set(request)
+                or set(request) - {"utility", "issue", "assertion", "purpose", "repairs", "dependencies"}
                 or not issue or request["issue"] != issue or request["assertion"] not in assertions):
             raise HandoffError("Tester", "Tie each utility request to this case's approved assertion.")
+        if "dependencies" in request:
+            selected = request["dependencies"]
+            # Individual Tester knows only its own approved plan. Cross-member
+            # selections are validated later by Core against a frozen batch.
+            if (not isinstance(selected, list) or len(selected) != 1
+                    or not isinstance(selected[0], dict) or set(selected[0]) != {"issue", "assertions"}
+                    or selected[0]["issue"] != issue or not isinstance(selected[0]["assertions"], list)
+                    or not 1 <= len(selected[0]["assertions"]) <= 256
+                    or any(not isinstance(a, str) or a not in assertions for a in selected[0]["assertions"])
+                    or len(set(selected[0]["assertions"])) != len(selected[0]["assertions"])
+                    or request["assertion"] not in selected[0]["assertions"]):
+                raise HandoffError("Tester", "Select distinct approved assertions of this individual case; shared selections require the frozen batch.")
         tool, purpose = request["utility"], request["purpose"]
         if (not isinstance(tool, str) or len(tool) > 80 or
                 not re.fullmatch(r"utility\.[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.v[0-9]+", tool)):

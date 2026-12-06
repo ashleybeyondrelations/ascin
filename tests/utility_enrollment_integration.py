@@ -28,7 +28,7 @@ from scenario_flow import fixture_issue
 
 
 @contextmanager
-def utility_fixture(root, *, manifest=None, program=None, operator_token=None):
+def utility_fixture(root, *, manifest=None, program=None, operator_token=None, shared=False):
     """Admit one frozen utility child and yield its private Core/Flow services."""
     repo,state = root/'repo',root/'state'
     repo.mkdir()
@@ -104,18 +104,28 @@ def utility_fixture(root, *, manifest=None, program=None, operator_token=None):
                  'purpose':'Compare the registered case packet with its frozen expected reference.'}
         member={'issue':issue,'disposable_acceptance':'member-accepted','disposable_verification':'member-observed',
                 'batch_acceptance':{'plan':{'assertions':['notice-preserves-case']},'utility_requests':[request]}}
+        members=[member]
+        if shared:
+            request['dependencies']=[{'issue':issue,'assertions':['notice-preserves-case']},
+                {'issue':'second-frozen-member','assertions':['second-requirement']}]
+            members.append({'issue':'second-frozen-member','disposable_acceptance':'second-accepted','disposable_verification':'member-observed',
+                'batch_acceptance':{'plan':{'criterion':'Preserve the independent second member requirement.',
+                    'assertions':['second-requirement']}}})
         job = 'frozen-test-batch'
         api('/jobs/'+job,{'receiver':'ascin.coordination','job_type':'ascin_maintenance_batch'})
         with closing(sqlite3.connect(state/'coordination.sqlite')) as db,db:
             db.execute("INSERT INTO calls(id,tool,state,job,input,result) VALUES('member-observed','maintenance.observe.v1','succeeded',?,'{}',?)",
                        (author,json.dumps({'installed_checks':{'recipe':None},'probe_result':{}})))
             db.execute('INSERT INTO production_batches(id,request,members,disposable_revision,production_revision,stage,proof) VALUES(?,?,?,?,?,?,?)',
-                ('waiting-batch',json.dumps({'workflow_version':2,'batch_job':job}),json.dumps([member]),1,1,'planning-checks',json.dumps({'compose':{'id':checked['id']},'source':checked['result']['commit']})))
+                ('waiting-batch',json.dumps({'workflow_version':2,'batch_job':job,'revision':5}),json.dumps(members),1,1,'planning-checks',json.dumps({'compose':{'id':checked['id']},'source':checked['result']['commit']})))
         held=flow.call('PUT','/production-batch-queue',{})
         assert held['id']=='waiting-batch' and held['stage']=='queued',held
         assert held['proof']['awaiting_utility']==tool
         dependency=held['proof']['utility_requests'][tool]
         child=dependency['case']
+        if shared:
+            assert dependency['dependencies']==request['dependencies']
+            assert dependency['binding']=={'revision':5,'source':checked['result']['commit']}
         assert dependency['report']=='member-accepted' and dependency['occurrence'] is None
         assert api('/invocations/'+child)['tool']=='flow.start.v1'
         assert api('/invocations/'+child)['job']['id']==intake
@@ -160,7 +170,7 @@ def utility_fixture(root, *, manifest=None, program=None, operator_token=None):
 
 
 def exercise(root):
-    with utility_fixture(root) as fixture:
+    with utility_fixture(root,shared=True) as fixture:
         api=fixture.api
         manager=fixture.manager
         flow=fixture.flow

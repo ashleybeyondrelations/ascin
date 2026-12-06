@@ -157,6 +157,7 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/disposable_program_scope.py",
         "tests/inbox_readiness.py",
         "tests/utility_enrollment_integration.py",
+        "tests/utility_dependencies.py",
         "tests/disposable_tools.py",
         "tests/utility_repair.py",
         "tests/disposable_diagnostics.py",

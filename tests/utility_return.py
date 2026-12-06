@@ -35,6 +35,19 @@ class UtilityReturn(unittest.TestCase):
             with self.subTest(original=original), self.assertRaises(ValueError):
                 utility_requests([{**request, "repairs":original}], "case", ["same"])
 
+    def test_structured_individual_selection_keeps_approved_assertion_boundaries(self):
+        from installed_checks import utility_requests
+        request = {"utility":"utility.compare.v1", "issue":"case", "assertion":"first", "purpose":"Compare both observations",
+                   "dependencies":[{"issue":"case","assertions":["first","second"]}]}
+        self.assertEqual(utility_requests([request], "case", ["first","second"]), [request])
+        for selected in (None, [], [{"issue":"other","assertions":["first"]}],
+                         [{"issue":"case","assertions":["first","first"]}],
+                         [{"issue":"case","assertions":["unapproved"]}],
+                         [{"issue":"case","assertions":["second"]}],
+                         [{"issue":"case","assertions":[{}]}]):
+            with self.subTest(selected=selected), self.assertRaises(ValueError):
+                utility_requests([{**request,"dependencies":selected}], "case", ["first","second"])
+
     def test_tester_retains_request_under_approved_obligation(self):
         request = {"utility":"utility.compare.v1", "issue":"case", "assertion":"same",
                    "purpose":"Compare broker supplied values"}
