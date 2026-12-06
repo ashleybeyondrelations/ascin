@@ -249,11 +249,17 @@ pub fn overlay(db: &Connection, batch: &mut Value) -> Result<(), HttpError> {
             .iter_mut()
             .find(|m| m["issue"] == issue)
             .unwrap();
+        crate::production_batch::validate_member_utility_requests(m)
+            .map_err(|e| conflict(e.to_string()))?;
         m["batch_acceptance"]["plan"]["assertions"]
             .as_array_mut()
             .unwrap()
             .retain(|v| v != criterion);
-        if let Some(requests) = m["batch_acceptance"]["utility_requests"].as_array_mut() {
+        // IndexMut would turn an absent optional field into null. Preserve the
+        // frozen representation; only an existing, validated array is projected.
+        if let Some(requests) = m.get_mut("batch_acceptance")
+            .and_then(|acceptance| acceptance.get_mut("utility_requests"))
+            .and_then(Value::as_array_mut) {
             requests.retain(|r| r["assertion"] != *criterion);
         }
         if m["batch_acceptance"]["owner_assumed"].is_null() {
@@ -321,21 +327,71 @@ fn store_decision(
     batch["proof"]["owner_test_exceptions"][id] = entry.clone();
     Ok(entry)
 }
+// Legacy dependencies omit selections. Present selections must remain a valid
+// explicit list; neither null nor an invalid selection is an empty dependency.
+fn selected_dependencies_remain(request: &Value, issue: &Value, criterion: &Value) -> Result<bool, HttpError> {
+    let Some(dependencies) = request.get("dependencies") else { return Ok(false); };
+    let dependencies = dependencies.as_array()
+        .ok_or_else(|| conflict("invalid selected utility dependencies"))?;
+    if dependencies.is_empty() { return Err(conflict("empty selected utility dependencies")); }
+    let mut remaining = false;
+    for selection in dependencies {
+        let selected_issue = selection["issue"].as_str()
+            .ok_or_else(|| conflict("invalid selected utility member"))?;
+        let assertions = selection["assertions"].as_array()
+            .filter(|ids| !ids.is_empty())
+            .ok_or_else(|| conflict("invalid selected utility assertions"))?;
+        for assertion in assertions {
+            if assertion.as_str().is_none() { return Err(conflict("invalid selected utility assertion")); }
+            remaining |= selected_issue != issue.as_str().unwrap_or("") || assertion != criterion;
+        }
+    }
+    Ok(remaining)
+}
+fn selects_criterion(request: &Value, issue: &Value, criterion: &Value) -> bool {
+    request["dependencies"].as_array().into_iter().flatten().any(|selection|
+        selection["issue"] == *issue && selection["assertions"].as_array()
+            .is_some_and(|ids| ids.contains(criterion)))
+}
 fn resume(db: &Connection, batch: &mut Value, decision: &str) -> Result<(), HttpError> {
     let tool = batch["proof"]["awaiting_utility"]
         .as_str()
         .ok_or_else(|| conflict("missing utility wait"))?
         .to_owned();
     let dep = batch["proof"]["utility_requests"][&tool].clone();
+    // Validate before filtering: a malformed request must not disappear just
+    // because its assertion is the one the owner waived.
+    crate::production_batch::validate_utility_dependency_selections(batch, &dep)
+        .map_err(|e| conflict(e.to_string()))?;
+    for (other_tool, request) in batch["proof"]["utility_requests"].as_object().into_iter().flatten() {
+        crate::production_batch::validate_utility_dependency_selections(batch, request)
+            .map_err(|e| conflict(e.to_string()))?;
+        if other_tool != &tool && selects_criterion(request, &dep["issue"], &dep["assertion"]) {
+            return Err(conflict("another utility selects this criterion; retain its dependency"));
+        }
+    }
+    for m in batch["members"].as_array().into_iter().flatten() {
+        crate::production_batch::validate_member_utility_requests(m)
+            .map_err(|e| conflict(e.to_string()))?;
+    }
     // One tool can support other criteria or members. Do not retire their dependency.
+    if selected_dependencies_remain(&dep, &dep["issue"], &dep["assertion"])? {
+        return Err(conflict("utility is shared by remaining selected dependencies; retain its dependency"));
+    }
     for m in batch["members"].as_array().into_iter().flatten() {
         for request in m["batch_acceptance"]["utility_requests"]
             .as_array()
             .into_iter()
             .flatten()
         {
+            crate::production_batch::validate_utility_dependency_selections(batch, request)
+                .map_err(|e| conflict(e.to_string()))?;
+            if request["utility"] != tool && selects_criterion(request, &dep["issue"], &dep["assertion"]) {
+                return Err(conflict("another utility selects this criterion; retain its dependency"));
+            }
             if request["utility"] == tool
-                && (request["issue"] != dep["issue"] || request["assertion"] != dep["assertion"])
+                && (request["issue"] != dep["issue"] || request["assertion"] != dep["assertion"]
+                    || selected_dependencies_remain(request, &dep["issue"], &dep["assertion"])?)
             {
                 return Err(conflict(
                     "utility is shared by a remaining criterion; retain its dependency",
@@ -351,6 +407,7 @@ fn resume(db: &Connection, batch: &mut Value, decision: &str) -> Result<(), Http
         ));
     }
     // Never cancel the child's shared originating job. Retain its exact source and history.
+    let parent = dep["occurrence"].clone();
     batch["proof"]["owner_deferred_utilities"][&tool] = dep;
     batch["proof"]["utility_requests"]
         .as_object_mut()
@@ -360,8 +417,9 @@ fn resume(db: &Connection, batch: &mut Value, decision: &str) -> Result<(), Http
         .as_object_mut()
         .unwrap()
         .remove("awaiting_utility");
-    let compose = batch["proof"]["compose"]["id"].clone();
-    batch["proof"]["check_plan_replan"] = json!({"epoch":decision,"parent":compose});
+    // Replan follows the blocked planner, not the composition receipt. Member
+    // dependencies discovered before any planner have no predecessor.
+    batch["proof"]["check_plan_replan"] = json!({"epoch":decision,"parent":parent});
     batch["proof"]["test_scope_epoch"] = json!(decision);
     db.execute("UPDATE production_batches SET stage='planning-checks',detail='Owner narrowed one unsupported test; independent plan review remains required',proof=? WHERE id=?",
         params![batch["proof"].to_string(),batch["id"].as_str()]).map_err(internal)?;
@@ -384,6 +442,7 @@ pub async fn approve(
             .query_row("SELECT input FROM calls WHERE id=?", [&id], |r| r.get(0))
             .map_err(internal)?;
         if existing.tool != "owner.test-scope.v1"
+            || existing.result.as_ref().is_none_or(|entry| entry["binding"]["batch"] != batch)
             || existing.caller != Some(actor.label())
             || prior != payload.to_string()
         {
