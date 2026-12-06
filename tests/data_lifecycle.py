@@ -109,7 +109,9 @@ class Lifecycle(unittest.TestCase):
                                                   "delta-two": {"status": "resolved"}}}}
         self.db.execute("UPDATE production_batches SET proof=?", (json.dumps(proof),))
         self.assertEqual(eligible_jobs(self.db, self.flow), {"member-a"})
-        self.assertFalse(analyze(self.db, self.flow)["batches"][0]["cache_cleanup"])
+        result = analyze(self.db, self.flow)
+        self.assertTrue(result["batches"][0]["cache_cleanup"])
+        self.assertTrue(all(row["cache_cleanup"] for row in result["jobs"]))
         proof["source_disposition"]["deltas"]["delta-one"]["status"] = "resolved"
         self.db.execute("UPDATE production_batches SET proof=?", (json.dumps(proof),))
         self.assertEqual(eligible_jobs(self.db, self.flow), {"batch-job", "member-a"})

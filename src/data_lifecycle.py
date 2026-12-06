@@ -127,6 +127,8 @@ def analyze(core, flow=None):
         effect_pending = batch_effect_pending(batch, request, proof)
         # The resolution endpoint consumes this live record after recovery.
         # A backup cannot stand in for an unresolved operator decision.
+        # This accounting hold does not keep reproducible caches; actual
+        # installed/rollback artifact protection belongs to storage consumers.
         source_pending = batch["stage"] == "recovered" and any(
             delta.get("status") == "unresolved"
             for delta in ((proof.get("source_disposition") or {}).get("deltas") or {}).values())
@@ -166,7 +168,7 @@ def analyze(core, flow=None):
         if not checkpoint or effect_pending:
             active_batches.add(batch["id"])
         batch_results.append({"batch": batch["id"], "job": batch_job, "checkpoint": checkpoint,
-                              "explicit_cancel": closed, "cache_cleanup": (test_done or closed) and not (effect_pending or source_pending),
+                              "explicit_cancel": closed, "cache_cleanup": (test_done or closed) and not effect_pending,
                               "resource_cleanup": False, "members": sorted(member_jobs)})
 
     # A placement in an open draft remains a real consumer even if another
@@ -203,7 +205,7 @@ def analyze(core, flow=None):
         entry["retire"] = entry["explicit_cancel"] and not entry["holds"]
         active_reasons = {"invocation is unsettled", "provider turn needs reconciliation",
                           "continuation is pending", "Flow case remains open", "scheduled work remains enabled",
-                          "batch effect needs reconciliation", "published source disposition is unresolved"}
+                          "batch effect needs reconciliation"}
         entry["cache_cleanup"] &= not any(hold["reason"] in active_reasons for hold in entry["holds"])
         # Backups are produced/verified by each data owner before removal. The
         # pure lifecycle analysis never treats a boolean or a pass as a backup.
