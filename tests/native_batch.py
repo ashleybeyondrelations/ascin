@@ -174,6 +174,60 @@ class BatchNative(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"current fixture's placement"):
                     fixture.batch_status(control)
 
+    def test_case_program_uses_registered_rehearsal_without_a_utility_child(self):
+        from ascin_flow import digest
+        import utility_runtime
+        utility_runtime.root()
+        from ascin_rehearsal import operations
+        from acceptance_program import validate_requirements
+        requirements = [{"operation":"rehearsal"}]
+        policy = {"hub":"controller", "identities":{}}
+        with self.assertRaises(ValueError):
+            validate_requirements(requirements, policy, {}, {})
+        self.assertEqual(validate_requirements(requirements, policy, {}, {}, rehearsal=True), requirements)
+        source = """import json,sys
+json.loads(sys.stdin.readline())
+print(json.dumps({'id':'scenario','operation':'rehearsal','program':'print(123)','arguments':{}}),flush=True)
+result=json.loads(sys.stdin.readline())
+assert result['passed'] is True
+print(json.dumps({'assertions':[{'id':'behavior','passed':True,'evidence':['scenario']}]}),flush=True)
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtime = object.__new__(BatchTargets)
+            runtime.core = Mock()
+            runtime.core.call.side_effect = lambda method, path, *body: ([{"id":"case.rehearse.v1"}] if path == "/tools" else {})
+            runtime.open = Mock()
+            runtime.native = Mock()
+            runtime.native.read_probe_artifact.return_value = source.encode()
+            runtime.guest_pool = Mock(return_value=Mock())
+            runtime.program_policy = Mock(return_value=policy)
+            selected = {"fresh_target":"case-test", "target_hub":"guest", "artifact_sha256":"a"*64}
+            guest = Mock()
+            guest.call.return_value = {"hub":"guest"}
+            guest.rpc.side_effect = lambda operation, *args: {} if operation == "batch-program-ready" else self.fail(operation)
+            runtime.installed_target = Mock(return_value=(guest, selected))
+            plan = {"build":"retained-combined-build", "source":"b"*40,
+                    "program_policy_sha256":digest(policy), "recipes":{"members":{
+                        "member":{"program_requirements":requirements}}}}
+            path = root/"plan.json"
+            write_once(path, plan)
+            runtime.plan_path = Mock(return_value=path)
+            batch = {"id":"batch", "members":[{"issue":"member", "batch_acceptance":{
+                "plan":{"assertions":["behavior"]}}}], "proof":{
+                "verify":{"id":"verified", "result":{"deferred_programs":["member"]}},
+                "prepare":{"id":"prepared", "result":{"selected":selected}}}}
+            with patch.object(operations, "rehearse", return_value={"receipt":"registered-rehearsal", "passed":True}) as execute:
+                result = runtime.test_program("run", {"member":"member", "verification":"verified", "recipe":{}}, batch)
+            self.assertTrue(result["passed"])
+            self.assertEqual(execute.call_args.args[1], "retained-combined-build")
+            self.assertEqual(execute.call_args.kwargs["source"], "b"*40)
+            self.assertTrue(execute.call_args.kwargs["job"].startswith("batch-program-"))
+            records = [call for call in runtime.core.call.call_args_list if "/messages/" in call.args[1]]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].args[2]["body"]["criterion"], "behavior")
+            self.assertEqual(guest.rpc.call_args.args[2], [])
+
     def test_program_requirements_check_enrollment_and_broker_scope(self):
         from acceptance_program import FixtureBroker, validate_requirements
         from installed_checks import HandoffError, program_requirements

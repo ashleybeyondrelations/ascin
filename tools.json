@@ -1355,5 +1355,52 @@
     "properties": {},
     "additionalProperties": true
   }
-}
+},
+  {
+    "id": "case.rehearse.v1",
+    "description": "Run a case-authored full-stack rehearsal in rootless Podman against an exact retained executable.",
+    "program": "@ascin",
+    "args": [
+      "project-utility"
+    ],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "program": {
+          "type": "object"
+        },
+        "build": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "program",
+        "build"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "id": "case.runtime.read.v1",
+    "description": "Read this case's bounded runtime position, recent assignments and batch blocker.",
+    "program": "@ascin",
+    "args": [
+      "project-utility"
+    ],
+    "protocol": "tool-revision.v1",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "case": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  }
 ]

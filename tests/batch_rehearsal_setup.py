@@ -72,10 +72,11 @@ def exercise(root):
     repo, bare = root/"source", root/"rehearsal.git"
     subprocess.run(["git","init","-qb","main",repo],check=True)
     shutil.copytree(PROJECT/"flow",repo/"flow",ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(PROJECT/"utilities", repo/"utilities", ignore=shutil.ignore_patterns("__pycache__"))
     (repo/"examples").mkdir()
     for path in ENROLLMENT_CATALOGS:
         shutil.copyfile(PROJECT/path,repo/path)
-    subprocess.run(["git","-C",repo,"add","flow","examples"],check=True)
+    subprocess.run(["git","-C",repo,"add","flow","examples","utilities"],check=True)
     subprocess.run(["git","-C",repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
                     "commit","-qm","fixture"],check=True)
     commit = subprocess.check_output(["git","-C",repo,"rev-parse","HEAD"],text=True).strip()

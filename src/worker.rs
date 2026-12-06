@@ -38,10 +38,10 @@ fn execute(
         cmd.env("ASCIN_RELEASE_PROOF", &proof_path);
         cmd.args(["-IB", "-c", concat!(include_str!("../flow/disposable_vm.py"),
                                       "\n", include_str!("cargo_namespace.py"),
-                                      "\n", include_str!("release_docker_check.py"),
-                                      "\n", include_str!("../flow/container_isolation.py"),
-                                      "\n", include_str!("release_podman_check.py"),
-                                      "\n", include_str!("release_vm_check.py")), id, &commit, image]);
+                                      "\n", include_str!("../utilities/ascin_rehearsal/release_docker_check.py"),
+                                      "\n", include_str!("../utilities/ascin_rehearsal/container_isolation.py"),
+                                      "\n", include_str!("../utilities/ascin_rehearsal/release_podman_check.py"),
+                                      "\n", include_str!("../utilities/ascin_rehearsal/release_vm_check.py")), id, &commit, image]);
         cmd
     } else if tool.program == "@isolated-cargo" {
         let mut cmd = Command::new("/usr/bin/python3");
@@ -226,8 +226,25 @@ pub fn run(
             crate::storage::resume_held(&conn, &state_dir, &settings)?;
             storage_retry = std::time::Instant::now();
         }
-        let next = store::claim_with_storage(&mut *db.lock().expect("database lock"), revisable, &state_dir, &settings)?;
+        let next = store::claim_with_storage(&mut *db.lock().expect("database lock"), revisable, &state_dir, &settings, runtime_settings.worker_count)?;
         if let Some(mut work) = next {
+            if work.tool.id == crate::project_utilities::REHEARSE {
+                // Long rehearsals keep their ordinary invocation, while other
+                // native actions continue serving. Admission bounds concurrency
+                // using the existing central worker count and storage budget.
+                let utility_db = db.clone();
+                let utility_state = state_dir.clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = crate::project_utilities::run(&utility_db, &utility_state, &work) {
+                        if let Ok(connection) = utility_db.lock() {
+                            let _ = connection.execute(
+                                "UPDATE calls SET state='failed',detail=? WHERE id=? AND state='running'",
+                                params![error.to_string(), work.id]);
+                        }
+                    }
+                });
+                continue;
+            }
             let probe_build = work.tool.id == "coordination.build.v1"
                 && crate::scratch_probe::probe_build_id(&work.id);
             let candidate_check = work.tool.id == "coordination.check.v1" && work.tool.program == "cargo"

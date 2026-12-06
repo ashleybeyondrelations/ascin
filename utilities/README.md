@@ -69,3 +69,62 @@ Reads reject symlinks, hardlinked files, special files and path traversal. Missi
 Both diagnostic features default off. A reviewed disposable tool can explicitly declare `{"operation":"diagnostics","name":"shared_test_tool_opportunities"}` or `{"operation":"diagnostics","name":"mediator_decision_logging"}`, then send the same operation with a stable `id`. This enables only the named switch in the assigned disposable guest's private runtime settings, restarts that guest's Core, and verifies its effective settings. It preserves unrelated settings and retains the exact original settings file and existence in `diagnostic-settings-before.json`. Repeating a settled enable does not restart an already enabled service. The normal tool operation journal retains the result. There is no production configuration endpoint or setting-name passthrough.
 
 The opt-in lasts for the assigned disposable slot/batch and ends when its normal reset destroys the private files; separate cases receive separate slots. Within a batch both diagnostic switches are shared by that batch's guest, while log reads remain restricted to the requested member. Container guests write to their private repository volume, not the controller checkout: the normal container launcher mounts the named `repo` volume at the guest repository path. Batch-wide log records bound to the batch generation case are excluded from member reads. Log reads do not enable either switch.
+
+## Registered project and rehearsal tools
+
+The host execution and rehearsal implementations live in `ascin_rehearsal/`.
+Their native registrations are in the root `tools.json` catalog. Core dispatches
+these operations to the utility implementation, and the rehearsal controller runs
+in a separate process outside the test container.
+
+`case.rehearse.v1` accepts a `program` artifact reference, a successful retained
+`build` invocation (or an accessible release publication), and optional `arguments`. Use `artifact.put.v1` for a new Python
+scenario. The script receives the isolated source directory, the exact retained
+executable path, and its JSON arguments as three command-line arguments. It can
+create its own Core instances, Git repositories, workers and test state using the
+existing project helpers. An exit status of zero records `passed: true`. The result
+binds the actual source commit, executable digest, program digest, Podman image and
+bounded diagnostic output. Test acceptance still evaluates the approved assertions
+and retains its operation evidence through the existing results inbox.
+
+The source snapshot and executable enter a fresh rootless Podman container through
+the existing release runner. Host credentials, host services and host files stay
+outside that environment. Runtime/image enrollment comes from the existing release
+profile. Compilation continues through the existing native compiler action. The
+ordinary invocation API tracks the long-running rehearsal and returns its receipt;
+callers collect that same invocation while it is running. A client poll timeout
+keeps the original run available for collection.
+
+`case.runtime.read.v1` reads the current case's compact Flow observation, its latest
+16 role states and tool-call counts, and its batch stage and utility hold. An
+assignment can omit `case`; the authenticated job binds the lookup. A direct caller
+supplies an accessible case ID. This replaces the private watcher's database reads.
+
+Flow enrollment grants these actions explicitly to its reasoning participants.
+New assignments discover those grants through their existing tool catalog. Enrolled
+role definitions and already pinned assignments keep their existing contracts.
+
+A case-specific Batch Test Acceptor program can declare
+`{"operation":"rehearsal"}` in its approved `program_requirements` and call the
+runner directly. Readiness discovers the registered action automatically. This
+script stays an ordinary case artifact and needs no registry entry of its own.
+The disposable environment is removed after execution. Keep the script available
+for acceptance/retries until the case or batch reaches its normal retirement point;
+the existing lifecycle utility then clears its job data. Small results retain their
+exact program and executable digests.
+
+A reviewed disposable tool may also declare `{"operation":"rehearsal"}` in its
+`disposable.requirements`. Its program sends `id`, `operation: "rehearsal"`, Python
+source in `program`, and an `arguments` object. The batch controller submits that
+source with `artifact.put.v1` and invokes the same `case.rehearse.v1` action against
+the retained combined build. It keeps the same receiver attempt open while the run
+is pending, then binds the resulting invocation to the member's normal acceptance
+receipt. The selected executable digest and combined source must match. The normal
+32 KiB protocol message bound applies to inline scenario source.
+
+The existing Flow imports and command paths are compatibility entries to these
+owned utility modules. Signed Flow packages carry `ascin_rehearsal/` alongside their
+entry points, and change detection includes that same package. Version 2 components carry the nested package. The installer updates its standalone
+bootstrap reader before switching components; earlier flat signed components remain
+verifiable. Deploy the new Core actions before activating the updated Flow enrollment. Release and launcher smoke checks retain their existing
+registrations and executable contracts through source compatibility links.

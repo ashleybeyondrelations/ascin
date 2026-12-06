@@ -178,7 +178,11 @@ pub fn prepare(db: &mut Connection, source: &str, recover: bool) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO job_actions VALUES
          ('ascin.case.v1','case.route.v1','',''),
-         ('ascin.case.v1','case.assignment-context.read.v1','','')",
+         ('ascin.case.v1','case.assignment-context.read.v1','',''),
+         ('ascin.case.v1','case.rehearse.v1','coordination-source','read'),
+         ('ascin.case.v1','case.runtime.read.v1','',''),
+         ('ascin.development.v1','case.rehearse.v1','coordination-source','read'),
+         ('ascin.development.v1','case.runtime.read.v1','','')",
         [],
     )?;
     // Receipt-only operation. The owner HTTP boundary authenticates and completes it
@@ -556,16 +560,16 @@ pub struct Work {
 
 #[cfg(test)]
 pub fn claim(db: &mut Connection, revisable: bool) -> Result<Option<Work>> {
-    claim_inner(db, revisable, None)
+    claim_inner(db, revisable, None, 1)
 }
 
 pub(crate) fn claim_with_storage(db: &mut Connection, revisable: bool, state: &std::path::Path,
-                                settings: &crate::runtime_settings::StorageSettings) -> Result<Option<Work>> {
-    claim_inner(db, revisable, Some((state, settings)))
+                                settings: &crate::runtime_settings::StorageSettings, rehearsal_limit: usize) -> Result<Option<Work>> {
+    claim_inner(db, revisable, Some((state, settings)), rehearsal_limit)
 }
 
 fn claim_inner(db: &mut Connection, revisable: bool,
-               storage: Option<(&std::path::Path, &crate::runtime_settings::StorageSettings)>) -> Result<Option<Work>> {
+               storage: Option<(&std::path::Path, &crate::runtime_settings::StorageSettings)>, rehearsal_limit: usize) -> Result<Option<Work>> {
     let tx = db.transaction()?;
     crate::lifetime::expire(&tx)?;
     // Settle invalid work so it cannot block other jobs on the queue.
@@ -582,13 +586,15 @@ fn claim_inner(db: &mut Connection, revisable: bool,
                 "SELECT c.id,t.definition,s.path,COALESCE(r.commit_id,s.commit_id),c.input FROM calls c JOIN tools t ON t.id=c.tool
              LEFT JOIN tool_revisions r ON r.id=c.tool_revision JOIN call_sources s ON s.id=c.id
              WHERE c.state='queued' AND c.tool<>'release.activate.v1' AND (c.tool_revision IS NOT NULL)=?2
+               AND (c.tool<>'case.rehearse.v1' OR (SELECT count(*) FROM calls running
+                    WHERE running.tool='case.rehearse.v1' AND running.state='running')<?3)
                AND (c.detail IS NULL OR c.detail NOT LIKE 'storage admission held:%')
                AND NOT EXISTS (SELECT 1 FROM assignments WHERE invocation=c.id)
                AND (?1=0 OR EXISTS (
                  SELECT 1 FROM assignment_calls ac JOIN calls parent ON parent.id=ac.assignment
                  WHERE ac.invocation=c.id AND parent.state='running'))
              ORDER BY c.rowid LIMIT 1",
-                [crate::rollout::paused(&tx)?,revisable],
+                params![crate::rollout::paused(&tx)?,revisable,rehearsal_limit],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
             )
             .optional()?;
@@ -826,6 +832,25 @@ mod tests {
     }
 
     #[test]
+    fn rehearsal_capacity_preserves_other_native_work() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize(&mut db, "checkout")?;
+        db.execute("UPDATE receiver_bindings SET source_set='ascin.build-sources.v1' WHERE job_type='ascin.maintenance.v1'", [])?;
+        assert!(matches!(open(&mut db, "job", &maintenance())?, Opening::Open(_)));
+        db.execute("INSERT INTO job_actions VALUES('ascin.maintenance.v1','case.rehearse.v1','coordination-source','read')", [])?;
+        let request = serde_json::json!({"program":{},"build":"fixture"});
+        admit(&db, "first-rehearsal", "case.rehearse.v1", Some("job"), &request)?;
+        admit(&db, "second-rehearsal", "case.rehearse.v1", Some("job"), &request)?;
+        admit(&db, "ordinary-check", CHECK, Some("job"), &Null)?;
+        assert_eq!(claim_inner(&mut db, false, None, 1)?.unwrap().id, "first-rehearsal");
+        assert_eq!(claim_inner(&mut db, false, None, 1)?.unwrap().id, "ordinary-check");
+        assert!(claim_inner(&mut db, false, None, 1)?.is_none());
+        db.execute("UPDATE calls SET state='succeeded' WHERE id='first-rehearsal'", [])?;
+        assert_eq!(claim_inner(&mut db, false, None, 1)?.unwrap().id, "second-rehearsal");
+        Ok(())
+    }
+
+    #[test]
     fn storage_admission_holds_before_start_and_keeps_retry_and_cancel_contracts() -> Result<()> {
         let root = std::env::temp_dir().join(format!("ascin-admission-{}-{}",std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
@@ -838,20 +863,20 @@ mod tests {
         let mut settings = crate::runtime_settings::StorageSettings::default();
         settings.admission_bytes = 1;
         settings.free_space_reserve_bytes = u64::MAX-1;
-        assert!(claim_with_storage(&mut db,false,&root,&settings)?.is_none());
+        assert!(claim_with_storage(&mut db,false,&root,&settings,1)?.is_none());
         let receipt=receipt(&db,"blocked")?.ok_or("missing held receipt")?;
         assert_eq!(receipt.state,"queued");
         assert!(receipt.detail.unwrap().starts_with("storage admission held:"));
         assert_eq!(db.query_row("SELECT started_ms FROM call_lifetimes WHERE invocation='blocked'",[],|r|r.get::<_,Option<i64>>(0))?,None);
         assert!(matches!(admit(&db,"blocked",CHECK,Some("job"),&Null)?,Admission::Accepted(_)));
         crate::storage::resume_held(&db,&root,&settings)?;
-        assert!(claim_with_storage(&mut db,false,&root,&settings)?.is_none());
+        assert!(claim_with_storage(&mut db,false,&root,&settings,1)?.is_none());
         settings.free_space_reserve_bytes = 0;
         crate::storage::resume_held(&db,&root,&settings)?;
-        assert_eq!(claim_with_storage(&mut db,false,&root,&settings)?.unwrap().id,"blocked");
+        assert_eq!(claim_with_storage(&mut db,false,&root,&settings,1)?.unwrap().id,"blocked");
         admit(&db,"cancellable",CHECK,Some("job"),&Null)?;
         settings.free_space_reserve_bytes = u64::MAX-2;
-        assert!(claim_with_storage(&mut db,false,&root,&settings)?.is_none());
+        assert!(claim_with_storage(&mut db,false,&root,&settings,1)?.is_none());
         crate::lifetime::cancel(&db,"cancellable",false)?;
         assert_eq!(super::receipt(&db,"cancellable")?.unwrap().state,"cancelled");
         std::fs::remove_dir_all(root)?;

@@ -175,7 +175,7 @@ def program_requirements(value):
         operation = item.get("operation")
         fields = ({"operation", "identity", "method", "route" if "route" in item else "path"} if operation == "request" else
                   {"operation", "name", "receiver", "role"} if operation == "identity" else
-                  {"operation"} if operation == "restart" else
+                  {"operation"} if operation in ("restart", "rehearsal") else
                   {"operation", "tool"} if operation == "utility" else
                   {"operation", "name"} if operation in ("log", "diagnostics") else {"operation", "action"})
         if operation == "log" and "root" in item:
@@ -184,7 +184,7 @@ def program_requirements(value):
             fields.add("stage")
         if operation == "fixture" and item.get("action") == "owner-notice" and "kind" in item:
             fields.add("kind")
-        if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture", "identity", "log", "diagnostics"):
+        if set(item) != fields or operation not in ("request", "restart", "utility", "action", "fixture", "identity", "log", "diagnostics", "rehearsal"):
             raise HandoffError("Tester", "Invalid program operation declaration.")
         if any(not isinstance(v, str) or not v or len(v) > 256 for v in item.values()):
             raise HandoffError("Tester", "Program declarations need bounded string values.")

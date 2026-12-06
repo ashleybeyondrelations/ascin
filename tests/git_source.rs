@@ -152,6 +152,7 @@ fn enrolled_linux_host_validates_composed_tools() {
 fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
     let binary = env!("CARGO_BIN_EXE_ascin");
     for script in [
+        "tests/project_utilities.py",
         "tests/enrollment_reconcile.py",
         "tests/baseline_custody.py",
         "tests/disposable_program_scope.py",

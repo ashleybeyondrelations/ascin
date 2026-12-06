@@ -10,7 +10,7 @@ The original reviews are preserved unchanged: [support programs](archive/archite
 
 ## Direction and refinements
 
-**Next submission, December 5.** B17 is the next case. H06 was canceled after its reviewed source and exact regression were preserved. Deploy the read-contract fix before retrying H06 from that saved work.
+**Current cases, December 6.** B06 and B07 are submitted with concise problem/outcome requests and signed callbacks to the originating thread. Both are confirmed at Scoper on deployed source `0d91095`. B05's source-disposition prerequisite is deployed; B20/B21 are also deployed. Next: follow the two independent cases through acceptance and placement before deciding on delivery. This does not reopen or accept the rejected B04/B05 revision-5 attempt.
 
 **Current maintenance priority, December 5.** The owner paused rollout to address storage. The runtime-only trimming utility and lifecycle cleanup are split into [R01–R06](#runtime-recovery-and-retirement-current-maintenance-priority), with the operating boundary and event rules in the [runtime data retirement plan](RUNTIME-DATA-RETIREMENT-PLAN.txt). R01–R06 have been implemented directly for the authorized storage maintenance rollout; no separate Flow cases were submitted. Preserve compatibility while replacing repeated status storage and retiring canceled job data. Committed source and a small private operational configuration kit reproduce the runtime. Each utility must verify an external backup of its job data before removing it.
 
@@ -262,7 +262,7 @@ Parent: P3-07A.3d. Reuse durable case/batch records and existing recovery eviden
 
 **Outcome.** A later delivery must account for unresolved published deltas and carry the required member checks or a reviewed compensating change. Preserve source history, independent review and exact-candidate acceptance. Unrelated work cannot silently reintroduce the failed behavior.
 
-Parent: P3-07A.2e and P3-07A.3d. Depends on B05; this action adds the delivery guard rather than another rollback executor.
+Parent: P3-07A.2e and P3-07A.3d. Depends on B05; this action adds the delivery guard rather than another rollback executor. Submitted December 6 as `b06-reconcile-rolled-back-source` with this thread's signed callback opt-in. B05 is deployed in `0d91095`; first confirmed stage: Scoper.
 
 ### B07 — Mediate unresolved batch planning handoffs
 
@@ -270,7 +270,7 @@ Parent: P3-07A.2e and P3-07A.3d. Depends on B05; this action adds the delivery g
 
 **Outcome.** Preserve the blocked planning stage and evidence, give Mediator the scoped context, and resume the exact stage after an authorized correction. Use an owner gate only for an unresolved or out-of-authority decision. Existing composition, migration and utility recovery paths continue to work.
 
-Parent: P3-07A.3a.2 and P3-08.7. Limit this action to planning handoffs that lack an existing continuation.
+Parent: P3-07A.3a.2 and P3-08.7. Limit this action to planning handoffs that lack an existing continuation. Submitted December 6 as `b07-batch-planning-mediation` with this thread's signed callback opt-in; first confirmed stage: Scoper.
 
 ### B08 — Resume combined acceptance after a resolvable blocker
 

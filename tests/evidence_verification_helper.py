@@ -66,6 +66,7 @@ class EvidenceVerification(unittest.TestCase):
             repository = root / 'repository'
             (repository / 'flow').mkdir(parents=True)
             (repository / 'examples').mkdir()
+            shutil.copytree(project / 'utilities', repository / 'utilities', ignore=shutil.ignore_patterns('__pycache__'))
             for path in (project / 'flow').iterdir():
                 if path.is_file() and path.suffix in ('.py', '.json'):
                     shutil.copy2(path, repository / 'flow' / path.name)

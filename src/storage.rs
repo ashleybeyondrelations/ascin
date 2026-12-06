@@ -438,6 +438,7 @@ pub(crate) fn costly(tool: &str) -> bool {
             | "launcher.build.v1"
             | "migration.rehearse.v1"
             | "case.check.v1"
+            | "case.rehearse.v1"
             | "tool.validate.v1"
             | "toolset.validate.v1"
             | "toolset.validate.v2"

@@ -210,7 +210,7 @@ def enrolled_routes(policy, item):
             ("route" not in item or route.get("name", route["path"]) == item["route"]))
 
 
-def validate_requirements(requirements, policy, actions, utilities):
+def validate_requirements(requirements, policy, actions, utilities, *, rehearsal=False):
     requirements = program_requirements(requirements)
     for item in requirements:
         operation = item["operation"]
@@ -220,6 +220,8 @@ def validate_requirements(requirements, policy, actions, utilities):
                           for route in enrolled_routes(policy, item))
         elif operation == "restart":
             allowed = bool(policy.get("restart"))
+        elif operation == "rehearsal":
+            allowed = rehearsal
         elif operation == "fixture":
             allowed = item["action"] in policy.get("fixture", {}).get("actions", [])
         elif operation == "action":

@@ -19,6 +19,7 @@ def exercise(root):
     repo = root/"source"
     repo.mkdir()
     shutil.copytree(PROJECT/"flow", repo/"flow", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(PROJECT/"utilities", repo/"utilities", ignore=shutil.ignore_patterns("__pycache__"))
     (repo/"examples").mkdir()
     for name in ("maintenance-profiles.json", "maintenance-role-briefs.json"):
         shutil.copy(PROJECT/"examples"/name, repo/"examples"/name)
@@ -84,6 +85,7 @@ def exercise(root):
         installer_root = root/"installer"
         installer_root.mkdir()
         (installer_root/"versions").mkdir()
+        (installer_root/"launch.py").write_text("# prior flat-package bootstrap\n")
         shutil.copytree(runtime, installer_root/"versions"/component["sha256"])
         (installer_root/"current").symlink_to(installer_root/"versions"/component["sha256"])
         token_file = root/"control.token"
@@ -101,6 +103,7 @@ def exercise(root):
             "source":component["source"],"hub":"fixture-hub","generation":1})
         installer = Installer(installer_root,"fixture.service","fixture-hub",Service())
         first = installer.activate("fixture-activation",component["sha256"],1)
+        assert (installer_root/"launch.py").read_bytes() == (PROJECT/"flow/runtime_install.py").read_bytes()
         assert first["phase"] == "confirmed" and first["enrollment"]["native_receiver"] == "fixture-native"
         assert installer.activate("fixture-activation",component["sha256"],1) == first
         before = {p.name:p.read_bytes() for p in keys.iterdir()}
@@ -111,7 +114,25 @@ def exercise(root):
             grant = grants["flow-native-"+operation]
             assert grant["job"] == "flow-deployment" and grant["revoked_by"] is None
         assert "flow-migrator" in before and "flow-compile" in before
+        for tool in ("case.runtime.read.v1", "case.rehearse.v1"):
+            grant = grants["flow-tester-" + tool.replace(".", "-")]
+            assert grant["recipient"] == "flow-tester" and grant["revoked_by"] is None
         assert admin.call("GET", "/jobs/flow-deployment")["receiver"] == "fixture-native"
+        worker = Client(url, (keys/"flow-tester").read_text().strip())
+        worker.call("PUT", "/jobs/worker-utility-context", {"receiver":"ascin.coordination", "job_type":"ascin.case.v1"})
+        marker = invoke(worker, "worker-marker", "worker-utility-context", "artifact.put.v1",
+                        {"content":"worker context", "sha256":hashlib.sha256(b"worker context").hexdigest()})
+        assert marker["state"] == "succeeded"
+        status = invoke(worker, "worker-runtime", "worker-utility-context", "case.runtime.read.v1", {"case":"worker-marker"})
+        assert status["result"]["case"] == "worker-marker"
+        advertised = worker.call("GET", "/resolve/actions/worker-utility-context")
+        assert {"case.runtime.read.v1", "case.rehearse.v1"} <= {item["tool"]["id"] for item in advertised}
+        try:
+            invoke(worker, "worker-foreign-runtime", "worker-utility-context", "case.runtime.read.v1", {"case":legacy})
+        except RuntimeError as error:
+            assert "case outside job authority" in str(error)
+        else:
+            raise AssertionError("worker read a different owner's runtime")
         for invalid in ({"production_receiver":"same"}, {"native_receiver":"same", "production_receiver":"same"},
                         {"automatic_disposable":"true"}, {"unexpected":True}):
             try:

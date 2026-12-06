@@ -66,7 +66,7 @@ def declarations(requirements):
                 raise ValueError("project logs require an enrolled root and safe JSONL basename")
             if not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", item["name"]):
                 raise ValueError("test tool logs require registered names")
-        elif item["operation"] not in ("identity", "restart"):
+        elif item["operation"] not in ("identity", "restart", "rehearsal"):
             raise ValueError("test tools use API requests, identities and restart operations")
     return requirements
 

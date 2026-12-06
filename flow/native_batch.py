@@ -26,7 +26,7 @@ OPERATIONS = {
     "production": {"batch-generation", "batch-runtime", "batch-publish", "batch-promote", "batch-recover", "batch-clean"},
 }
 MAIN = "refs/heads/main"
-FLOW_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json", *runtime.ENROLLMENT_CATALOGS)
+FLOW_PATHS = runtime.COMPONENT_PATHS
 
 
 class ProbeMismatch(ValueError):
@@ -377,6 +377,11 @@ class BatchTargets:
             verification = read(Path(config["verification_config"]))
             callback["verification"] = {key:verification[key] for key in ("brief","expected")}
         return callback
+
+    def rehearsal_available(self, requirements):
+        if not any(item["operation"] == "rehearsal" for item in requirements or []):
+            return False
+        return any(tool["id"] == "case.rehearse.v1" for tool in self.core.call("GET", "/tools"))
 
     def require_guest_programs(self, recipes):
         pool = self.guest_pool()
@@ -1199,7 +1204,7 @@ class BatchTargets:
                     requirements = requirements_by_member[issue]
                     binding["program_requirements"] = acceptance_program.validate_requirements(
                         requirements, policy, recipes.get("program_actions", {}),
-                        recipes.get("program_utilities", {}))
+                        recipes.get("program_utilities", {}), rehearsal=self.rehearsal_available(requirements))
                     if not self.guest_pool():
                         acceptance_program.check_fixture_readiness(policy, requirements)
                         if unit := self.program_restart_unit(policy, requirements):
@@ -1671,7 +1676,8 @@ class BatchTargets:
         binding = {"issue":issue,"batch":batch["id"],"hub":observed["hub"],"target":selection,"recipe":ref}
         if requirements is not None:
             acceptance_program.validate_requirements(requirements, policy,
-                plan["recipes"].get("program_actions", {}), plan["recipes"].get("program_utilities", {}))
+                plan["recipes"].get("program_actions", {}), plan["recipes"].get("program_utilities", {}),
+                rehearsal=self.rehearsal_available(requirements))
             if not isolated:
                 acceptance_program.check_fixture_readiness(policy, requirements)
         original = batch["proof"].get("program_retries", {}).get(issue)
@@ -1687,7 +1693,8 @@ class BatchTargets:
                 from peer_rehearsal import ACTIONS
                 peer_actions = ACTIONS
             guest_requirements = [item for item in requirements
-                                  if item["operation"] != "fixture" or item["action"] not in peer_actions]
+                                  if item["operation"] != "rehearsal"
+                                  and (item["operation"] != "fixture" or item["action"] not in peer_actions)]
             for item in guest_requirements:
                 if item["operation"] == "request":
                     routes.setdefault(item["identity"],[]).extend(acceptance_program.enrolled_routes(policy,item))
@@ -1711,6 +1718,15 @@ class BatchTargets:
                                           restart_unit=restart_unit,
                                           actions=plan["recipes"].get("program_actions"), requirements=requirements)
             execute = broker.execute
+        guest_execute = execute
+        def execute(ident, request):
+            if request.get("operation") == "rehearsal":
+                acceptance_program.require_operation(requirements, request)
+                import utility_runtime
+                utility_runtime.root()
+                from ascin_rehearsal.operations import rehearse
+                return rehearse(self.core, plan["build"], binding, ident, request, job=job, source=plan["source"])
+            return guest_execute(ident, request)
         utilities = plan["recipes"].get("program_utilities", {})
         def utility(ident, request, completed):
             acceptance_program.require_operation(requirements, request)
@@ -1722,6 +1738,13 @@ class BatchTargets:
                 tool_binding = {**binding, "tool":entry["implementation"], "call":ident,
                                 "arguments":request["arguments"]}
                 def tool_operation(operation_id, operation):
+                    if operation.get("operation") == "rehearsal":
+                        import utility_runtime
+                        utility_runtime.root()
+                        from ascin_rehearsal.operations import rehearse
+                        if {"operation":"rehearsal"} not in entry["disposable"]["requirements"]:
+                            raise ValueError("rehearsal operation was not independently reviewed")
+                        return rehearse(self.core, plan["build"], tool_binding, operation_id, operation, job=job, source=plan["source"])
                     result = api.rpc("batch-tool-step", tool_binding, entry["disposable"]["requirements"],
                                      operation_id, operation)
                     return acceptance_program.guest_result(result)

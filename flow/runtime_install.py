@@ -16,7 +16,9 @@ import fcntl
 ENROLLMENT_CATALOGS = ("examples/maintenance-profiles.json","examples/maintenance-role-briefs.json")
 
 
-COMPONENT_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json", *ENROLLMENT_CATALOGS)
+UTILITY_PATH = "utilities/ascin_rehearsal/"
+COMPONENT_PATHS = (":(glob)flow/*.py", ":(glob)flow/*.json",
+                   ":(glob)utilities/ascin_rehearsal/*.py", *ENROLLMENT_CATALOGS)
 
 
 def enrolled_command(program):
@@ -70,10 +72,12 @@ def atomic_record(path, value, *, private=False):
 
 
 def validate_files(files):
-    if (not 1 <= len(files) <= 64 or "ascin_flow.py" not in files or "component.json" in files
-            or any(not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:py|json)",name)
+    if (not 1 <= len(files) <= 96 or "ascin_flow.py" not in files or "component.json" in files
+            or any(not re.fullmatch(r"(?:ascin_rehearsal/)?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:py|json)", name)
                    for name in files)):
-        raise ValueError("Flow component must contain its entry point and flat Python or JSON files")
+        raise ValueError("Flow component needs its entry point and supported Python or JSON utility files")
+    if "utility_runtime.py" in files and "ascin_rehearsal/__init__.py" not in files:
+        raise ValueError("Flow utility compatibility entries require their owned utility package")
 
 
 def package(repository, commit, destination):
@@ -86,7 +90,7 @@ def package(repository, commit, destination):
         return subprocess.check_output(["git","-C",repository,*args],env=env,timeout=20)
 
     files = {}
-    for item in git("ls-tree","-rz",commit,"--","flow/",*ENROLLMENT_CATALOGS).split(b"\0"):
+    for item in git("ls-tree","-rz",commit,"--","flow/",UTILITY_PATH,*ENROLLMENT_CATALOGS).split(b"\0"):
         if not item:
             continue
         meta, name = item.decode().split("\t",1)
@@ -95,7 +99,9 @@ def package(repository, commit, destination):
             continue
         if kind != "blob" or mode not in ("100644","100755"):
             raise ValueError("Flow component paths must be ordinary tracked files")
-        key = Path(name).name if name in ENROLLMENT_CATALOGS else name.removeprefix("flow/")
+        key = (Path(name).name if name in ENROLLMENT_CATALOGS else
+               "ascin_rehearsal/" + name.removeprefix(UTILITY_PATH) if name.startswith(UTILITY_PATH) else
+               name.removeprefix("flow/"))
         if key in files:
             raise ValueError("Flow runtime duplicates an enrollment catalog")
         files[key] = oid
@@ -115,9 +121,10 @@ def package(repository, commit, destination):
             body = git("cat-file","blob",oid)
             if len(body) != size:
                 raise ValueError("Flow component object changed while packaging")
+            (temp/name).parent.mkdir(parents=True, exist_ok=True)
             (temp/name).write_bytes(body)
             hashes[name] = digest(body)
-        manifest = {"version":1,"source":commit,"files":hashes}
+        manifest = {"version":2 if any("/" in name for name in hashes) else 1,"source":commit,"files":hashes}
         sha = digest(encode(manifest))
         (temp/"component.json").write_bytes(encode(manifest))
         target = destination/sha
@@ -129,14 +136,16 @@ def package(repository, commit, destination):
 
 def verify(directory, expected):
     manifest = read(directory/"component.json")
-    if (manifest["version"] != 1 or digest(encode(manifest)) != expected
+    if (manifest["version"] not in (1, 2) or digest(encode(manifest)) != expected
             or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}",manifest["source"])):
         raise ValueError("Flow runtime manifest differs from the requested component")
     files = manifest["files"]
+    if manifest["version"] == 1 and any("/" in name for name in files):
+        raise ValueError("nested utility files require Flow component version 2")
     validate_files(files)
     for name, sha in files.items():
         path = directory/name
-        if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024 or digest(path.read_bytes()) != sha:
+        if (path.is_symlink() or path.parent.is_symlink() or path.stat().st_size > 2 * 1024 * 1024 or digest(path.read_bytes()) != sha):
             raise ValueError("Flow runtime file differs from the requested component")
     return manifest
 
@@ -264,6 +273,17 @@ class Installer:
         verify(self.versions/sha,sha)
         record = self.root/("activation-"+request+".json")
         with self.lock():
+            # Upgrade the existing standalone reader before it starts a component
+            # carrying nested utilities. It continues to accept flat components.
+            bootstrap = self.root/"launch.py"
+            if bootstrap.is_symlink():
+                raise ValueError("Flow bootstrap must be an owned ordinary file")
+            if bootstrap.is_file() and bootstrap.read_bytes() != Path(__file__).read_bytes():
+                with tempfile.TemporaryDirectory(dir=self.root) as folder:
+                    staged = Path(folder)/"launch.py"
+                    staged.write_bytes(Path(__file__).read_bytes())
+                    staged.chmod(0o600)
+                    staged.replace(bootstrap)
             selection = self.root/"current"
             current = None if fresh and not selection.exists() and not selection.is_symlink() else self.selected()
             if record.exists():

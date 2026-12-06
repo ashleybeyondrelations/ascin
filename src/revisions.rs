@@ -418,6 +418,7 @@ fn activate(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
 
 pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
     match work.tool.id.as_str() {
+        crate::project_utilities::REHEARSE | crate::project_utilities::STATUS => crate::project_utilities::run(db, state, work),
         "release.stage.v1" => crate::staging::stage(db, state, work),
         "release.deliver.v1" => crate::staging::deliver(db, state, work),
         "scratch.write.v1" | "scratch.read.v1" | "scratch.clear.v1" => {

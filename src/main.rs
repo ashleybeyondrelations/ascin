@@ -1,3 +1,5 @@
+#[path = "../utilities/ascin_rehearsal/dispatch.rs"]
+mod project_utilities;
 mod allowances;
 mod artifacts;
 mod authoring;

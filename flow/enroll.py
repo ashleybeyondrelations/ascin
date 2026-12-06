@@ -347,6 +347,10 @@ def enroll(url,keys,route, *, thread_relay_digest=None, provisioner_wake=False, 
         name="flow-"+role.lower()
         participant(name,ident,RECEIVER)
         put("/dispatch-grants/flow-route/"+name)
+        # Explicit grants add capabilities without rewriting immutable role definitions.
+        for tool in ("case.runtime.read.v1", "case.rehearse.v1"):
+            put("/grants/"+name+"-"+tool.replace(".", "-"),
+                {"recipient":name, "tool":tool})
     if route.get("migration_packages"):
         node = route["steps"]["Migrator"]
         register({"kind":"scoped-role", "id":node["role"], "definition":{
