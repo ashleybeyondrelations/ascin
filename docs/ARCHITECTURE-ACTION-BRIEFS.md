@@ -144,6 +144,42 @@ Parent: B03–B04 effect reconciliation, B09 deferrals and R05 owning-utility cl
 
 **Status.** Implemented with B17/B18 for the next rollout. Regression coverage reproduces the nested diagnostic failure, verifies resumed manifest projection and exact approved assertions, and rejects unrelated-case access, changed content bindings and ambiguous parents. Utility authoring, independent review, signing and activation remain required; this change does not create the missing live deployment controls or waive a test.
 
+### B20 — Carry every approved member dependency into a shared utility child
+
+**Source status.** Implemented in the authorized integration rollout. Explicit selected dependencies, bounded legacy repair, paged custody, registered-tool reads and same-parent utility activation are covered by targeted regressions. Existing single-member inputs remain supported. Normal future requests declare their full selection at admission; the recovery endpoint allows one guarded legacy v1-to-v2 repair and exact replay.
+
+**Submission.** Let a generated utility child work for several members of the same frozen batch. Give it durable, scoped access to the approved plans, assertion IDs and exact evidence required by its request, so it can proceed without an owner copying missing criteria into a handoff. Preserve existing tools, single-member children, authority boundaries and required acceptance checks.
+
+**Problem.** A utility request can describe work for several members, while its structured dependency and child view name only one member. The child then asks the owner for criteria that already exist in the frozen batch. More prose in the request does not supply validated access to those records.
+
+**Outcome.** Represent the requested member/assertion dependencies explicitly and validate them against the same frozen revision and candidate. Expose the selected approved plans and exact authorized evidence through the child's durable catalog. Keep shared instructions concise and retrieve the case data through registered tools. Free text must not expand authority, change acceptance scope or substitute an approved plan. Link approved interaction criteria when present; otherwise let the normal planning/review path develop interaction checks against the existing member requirements without claiming a new product requirement was approved.
+
+Add the provider and compatible readers before new requests depend on them. Preserve current single-member requests and admitted snapshots. Recover a waiting child through a new validated binding/assignment rather than overwriting its immutable earlier view. Utility authoring, independent review, signing and activation must still precede automatic resumption of the same parent batch.
+
+**Evidence of completion.** A shared child finds the two selected members' criteria and required evidence without an owner export, survives a return/restart, and lets the frozen parent resume after normal utility activation. Changed revisions, mismatched artifacts, unapproved assertions and unrelated members remain denied. Existing single-member children and their tools continue to work. Update the affected regressions, scripted workers and rehearsal setup together; Tester chooses the checks.
+
+**Case example.** B04/B05 revision 5 composed at `13dc002`. Implementer requested `utility.compare-observation.v1` for eight B04 and six B05 assertions. The child received B04's plan through B19, while the approved B05 plan remained in the parent. Scoper correctly requested clarification. This example motivates the general dependency fix; its fourteen assertions are not the new brief's prescribed test plan. Run evidence: `.ascin/retained/batch-runs/b04-b05-r5/utility-context-gap.json`.
+
+Parent: B19 and the frozen batch evidence/utility-enrollment path. Implemented directly for the authorized rollout, not submitted as a new coding case. No test is waived by this brief or its temporary owner clarification.
+
+### B21 — Resume an owner-narrowed batch without corrupting optional plan data
+
+**Source status.** Implemented in the authorized integration rollout. The projection preserves missing optional fields; replacement planning follows the blocked planner occurrence, or no parent for a member-origin dependency. Real HTTP regressions cover dispatch, replay/restart, frozen records, malformed metadata, shared dependencies and authority checks. The historical revision-5 rejection is not reopened or rewritten.
+
+**Submission.** Let a batch continue through independent planning after the owner accepts responsibility for one unsupported test. Preserve optional plan data, the original frozen members and the exact owner decision so the continuation cannot reject a valid plan or silently change other acceptance requirements. Keep existing tools and already admitted cases compatible.
+
+**Problem.** A valid owner waiver can be recorded successfully, then its effective-scope projection introduces an invalid optional field. Utility discovery rejects that projected plan before the replacement planner can run. The owner decision exists, but the managed continuation has failed.
+
+**Outcome.** Derive the effective plan without changing the original frozen records or manufacturing malformed optional metadata. Keep the meaning of absent, empty and supported legacy optional forms consistent across scope projection, utility discovery and downstream readers. A waiver removes only its exact bound criterion from the required checks and labels it owner-assumed and unproven. Preserve every other member, assertion, source/evidence binding, shared utility dependency and unresolved-effect hold. Genuinely invalid data must still be diagnosed rather than accepted as an empty dependency list.
+
+The same authenticated decision should resume the normal independent planning/review path once, with consistent results after restart and replay. Keep case-only decisions bound to their named candidate and revision; do not silently reuse them for a changed attempt or create a standing exception. Historical rejected attempts remain attributable; any supported recovery must retain their failure and require the appropriate fresh admission/authority rather than rewriting terminal records.
+
+**Evidence of completion.** A planner-generated utility request can be waived when its frozen member has no member-level utility-request array, and the replacement planner is dispatched without a false format rejection. Existing explicit request arrays and supported legacy representations still work. Check unchanged frozen records, the remaining required criteria, exact decision replay, restart, and dependencies shared with another criterion. Update affected source regressions, scripted responses and rehearsal setup together. Tester chooses the concrete checks.
+
+**Case example.** In B04/B05 revision 5 at `13dc002`, the owner waived only `hold-original-publication` through the authenticated Core interface. The scope projection turned B04's absent `utility_requests` into `null`; discovery then rejected the batch with `invalid utility request in a frozen acceptance plan`. The decision remains owner-assumed and unproven, and thirteen assertions remain required. Diagnostic evidence: `.ascin/retained/batch-runs/b04-b05-r5/waiver-resumption-failure.json`. The affected owners are `owner_test_scope::overlay` and `production_batch::dispatch_member_utility`; the example is context, not a pre-built acceptance plan.
+
+Parent: B14 owner test scope and the batch utility discovery/continuation path. Separate from B20's multi-member child access. Install before another waiver-dependent batch attempt. Implemented directly for the authorized rollout, not submitted as a new coding case.
+
 ### B14 — Apply owner-signed responsibility for a specific unsupported test
 
 **Status.** Source is implemented, pushed and qualified with the imported batch features. Remaining production Flow rollout is owner-paused. R01–R06 are now the operational maintenance priority. Manual source integration did not mark the original blocked managed batch accepted; preserve B14's unproven/owner-assumed distinction.
@@ -202,6 +238,8 @@ Parent: P3-07A.3c. This action covers disposable preparation only.
 
 ### B04 — Reconcile admitted publication before completing cancellation
 
+**Source status.** Passed individual acceptance and joined B04/B05 revision 5. Its exact composition `13dc002` is imported into local main for the authorized B20/B21 integration rollout. One runtime assertion is owner-assumed and unproven for that failed attempt; the other seven remain pending. Source integration does not mark the managed batch accepted.
+
 **Problem.** A canceled batch can release its state while its admitted publisher still advances main.
 
 **Outcome.** Reconcile the original publication before declaring cancellation complete. Record whether the candidate was published, prevent unapproved installation, and retain the source disposition for later recovery. A canceled request not yet admitted produces no publication.
@@ -209,6 +247,8 @@ Parent: P3-07A.3c. This action covers disposable preparation only.
 Parent: P3-07A.3b–3c. Depends on B02; separate from B03's disposable-target effect.
 
 ### B05 — Retain the source disposition after installed rollback
+
+**Source status.** Passed independent review after correction and individual acceptance, then joined B04/B05 revision 5. Its exact composition `13dc002` is imported into local main for the authorized B20/B21 rollout. All six combined runtime assertions remain pending; the old attempt rejected during waiver continuation.
 
 **Problem.** Restoring an installed release does not remove already published code from main.
 
