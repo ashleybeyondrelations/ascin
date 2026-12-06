@@ -575,7 +575,7 @@ fn smoke_candidate(state: &Path, work: &Work, digest: &str, schema: Option<u64>,
             Command::new("/usr/bin/python3")
         };
         let output = command
-            .args(["-I", "-c", include_str!("release_check.py")])
+            .args(["-I", "-c", include_str!("../utilities/ascin_rehearsal/release_check.py")])
             .arg(if isolate {
                 Path::new("/candidate")
             } else {

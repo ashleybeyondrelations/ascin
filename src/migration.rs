@@ -241,7 +241,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<Value> {
                 concat!(
                     include_str!("migration_snapshot.py"),
                     "\n",
-                    include_str!("migration_check.py")
+                    include_str!("../utilities/ascin_rehearsal/migration_check.py")
                 ),
             ])
             .current_dir(&dir)

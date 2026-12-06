@@ -109,6 +109,37 @@ class BootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"signed package"):
             bootstrap.command("--automatic")
 
+    def test_owned_utilities_and_compatibility_imports_survive_source_staging(self):
+        utilities = self.repo/"utilities/ascin_rehearsal"
+        shutil.copytree(PROJECT/"utilities/ascin_rehearsal", utilities,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(PROJECT/"src/release_podman_check.py", self.repo/"src/release_podman_check.py")
+        shutil.copy2(PROJECT/"flow/utility_runtime.py", self.repo/"flow/utility_runtime.py")
+        shutil.copy2(PROJECT/"flow/container_isolation.py", self.repo/"flow/container_isolation.py")
+        self.select(self.commit(), 2, schema=49)
+        bootstrap = RuntimeBootstrap(self.host)
+        runtime, _ = bootstrap.stage()
+        subprocess.run([sys.executable, "-IB", "-c",
+            'import sys;sys.path[:0]=sys.argv[1:];import release_podman_check,container_isolation;'
+            'assert release_podman_check.__name__=="ascin_rehearsal.release_podman_check";'
+            'assert container_isolation.__name__=="ascin_rehearsal.container_isolation"',
+            str(runtime/"src"), str(runtime/"flow")], check=True)
+        self.assertEqual(self.git("-C", str(runtime), "status", "--porcelain"), "")
+        utility = runtime/"utilities/ascin_rehearsal/release_podman_check.py"
+        utility.chmod(0o600)
+        utility.write_text("# tampered utility\n")
+        utility.chmod(0o400)
+        with self.assertRaisesRegex(ValueError, "signed package"):
+            bootstrap.command("--automatic")
+
+    def test_owned_utility_symlinks_are_still_rejected(self):
+        utility = self.repo/"utilities/ascin_rehearsal/escape.py"
+        utility.parent.mkdir(parents=True)
+        utility.symlink_to("../../../src/helper.py")
+        self.select(self.commit(), 2)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            RuntimeBootstrap(self.host).stage()
+
     def test_future_selected_source_stages_automatically_and_bounds_code_versions(self):
         bootstrap=RuntimeBootstrap(self.host)
         bootstrap.stage()

@@ -60,7 +60,7 @@ def service(env, stack, host, side, commit, binary, repo, vm_profile):
         shutil.copy2(repo/"src"/name,host/"bootstrap"/name)
     shutil.copy2(repo/"host"/"launcher_bootstrap.py",host/"bootstrap"/"launcher_bootstrap.py")
     for name in ("host_journal.py","host_launcher.py","rollout_host.py","release_check.py","migration_snapshot.py"):
-        shutil.copy2(repo/"src"/name,host/"launcher"/name)
+        shutil.copy2(launcher_bundle.component_source(repo/"src", name),host/"launcher"/name)
     with closing(socket.socket()) as listener:
         listener.bind(("127.0.0.1",0))
         port = listener.getsockname()[1]

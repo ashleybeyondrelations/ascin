@@ -28,8 +28,14 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def component_source(source, name):
+    """Package standalone utility code while keeping source imports compatible."""
+    owned = source.parent / "utilities/ascin_rehearsal" / name
+    return owned if name == "release_check.py" and owned.is_file() else source / name
+
+
 def build(source, destination):
-    contents = {name: (source / name).read_bytes() for name in COMPONENTS}
+    contents = {name: component_source(source, name).read_bytes() for name in COMPONENTS}
     catalog = (source / "store.rs").read_text()
     current = re.search(r"const MIGRATIONS: .*?; (\d+)\] = \[",catalog)
     if current is None or not 5 <= int(current[1]) <= 1024:

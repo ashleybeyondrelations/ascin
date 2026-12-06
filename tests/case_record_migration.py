@@ -153,6 +153,8 @@ class CaseRecordMigration(unittest.TestCase):
         manifest = verified_files(files)
         self.assertEqual(manifest['coordinator_schemas'], list(range(5, 50)))
         self.assertEqual(files['migration_snapshot.py'], (ROOT / 'src/migration_snapshot.py').read_bytes())
+        self.assertEqual(files['release_check.py'],
+                         (ROOT / 'utilities/ascin_rehearsal/release_check.py').read_bytes())
 
     def test_custom_registration_is_not_normalized_into_seed(self):
         path, db, scripts = self.fixture()

@@ -20,6 +20,7 @@ project = Path(__file__).resolve().parents[1]
 source = project
 sys.path[:0] = [str(source / "src"), str(source / "examples")]
 from host_journal import durable_json, read_json
+from launcher_bundle import component_source
 from host_launcher import Launcher, Systemd, checksum, manifest_checksum
 from receiver import cycle
 from migration_snapshot import backup_database
@@ -93,7 +94,7 @@ def scenario(root, fixtures):
     mirror = root / "second-repository"
     subprocess.run(["git", "clone", "--quiet", "--no-local", repo, mirror], check=True)
     for name in ("host_journal.py","host_launcher.py","rollout_host.py","release_check.py","migration_snapshot.py"):
-        shutil.copy2(inventory if name == "migration_snapshot.py" else source/"src"/name,root/"launcher"/name)
+        shutil.copy2(inventory if name == "migration_snapshot.py" else component_source(source/"src", name),root/"launcher"/name)
     for path in ("src/host_journal.py","src/launcher_bundle.py","host/launcher_bootstrap.py"):
         shutil.copy2(source/path,root/"bootstrap")
     # Faults are injected only into the disposable installed launcher package.

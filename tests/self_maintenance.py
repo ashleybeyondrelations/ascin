@@ -20,6 +20,7 @@ from urllib.request import Request,urlopen
 from git_pin import PROJECT,HUB
 sys.path.insert(0,str(PROJECT/"src"))
 from host_journal import durable_json
+from launcher_bundle import component_source
 from host_launcher import Launcher,manifest_checksum
 
 CASE={"before":"one\ntwo\n","patch":"--- a/document.txt\r\n+++ b/document.txt\r\n@@ -1,2 +1,2 @@\r\n one\r\n-two\r\n+three\r\n","expected":"one\nthree\n"}
@@ -71,7 +72,7 @@ def run(root, live=False):
     initial=git("rev-parse","HEAD")
     for name in ("launcher","bootstrap","approvals","releases","artifacts"): (host/name).mkdir()
     for name in ("host_journal.py","host_launcher.py","rollout_host.py","release_check.py","migration_snapshot.py"):
-        shutil.copy2(PROJECT/"src"/name,host/"launcher"/name)
+        shutil.copy2(component_source(PROJECT/"src", name),host/"launcher"/name)
     for name in ("src/host_journal.py","src/launcher_bundle.py","host/launcher_bootstrap.py"):
         shutil.copy2(PROJECT/name,host/"bootstrap")
     with socket.socket() as sock:sock.bind(("127.0.0.1",0));port=sock.getsockname()[1]

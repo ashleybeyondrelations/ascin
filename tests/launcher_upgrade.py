@@ -17,6 +17,7 @@ from git_pin import PROJECT, HUB, hub
 sys.path.insert(0, str(PROJECT / "src"))
 sys.path.insert(0, str(PROJECT / "host"))
 from host_journal import durable_json
+from launcher_bundle import component_source
 from host_launcher import Launcher, Systemd, checksum, manifest_checksum
 from launcher_bootstrap import Bootstrap
 from launcher_bundle import build
@@ -54,7 +55,7 @@ def check(root, systemd=False, registered=None):
     for name in ("launcher_bootstrap.py","launcher_trial.py"):
         shutil.copy2(PROJECT/"host"/name,root/"bootstrap"/name)
     for name in ("host_journal.py","host_launcher.py","rollout_host.py","release_check.py","migration_snapshot.py"):
-        shutil.copy2(PROJECT/"src"/name,root/"launcher"/name)
+        shutil.copy2(component_source(PROJECT/"src", name),root/"launcher"/name)
     with closing(socket.socket()) as sock:
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]

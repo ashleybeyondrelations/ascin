@@ -162,7 +162,7 @@ class RuntimeBootstrap:
             meta, name = raw.split(b"\t", 1)
             mode, kind, blob = meta.decode("ascii").split()
             name = name.decode("utf-8")
-            if not (name.startswith(("src/", "flow/", "examples/")) or name == CONTRACT):
+            if not (name.startswith(("src/", "flow/", "examples/", "utilities/ascin_rehearsal/")) or name == CONTRACT):
                 continue
             require(kind == "blob" and mode in ("100644", "100755") and ".." not in Path(name).parts,
                     "owner utility source contains a symlink, submodule or unsafe path")
