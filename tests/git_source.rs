@@ -214,6 +214,11 @@ fn enrolled_linux_host_flow_rehearses_a_feature() {
         .expect("native batch handoff fixture")
         .success());
     assert!(Command::new("python3")
+        .args(["-B", "tests/source_disposition.py"])
+        .status()
+        .expect("source disposition and resolution fixture")
+        .success());
+    assert!(Command::new("python3")
         .args(["-B", "tests/role_thread_adapter.py"])
         .status()
         .expect("role thread adapter fixture")

@@ -53,7 +53,8 @@ class SourceDisposition(unittest.TestCase):
                        (batch["id"], json.dumps(batch["request"]), json.dumps(batch["members"]), json.dumps(proof)))
             db.commit()
             def execute(delta, resolution):
-                return db.execute(transition, (batch["id"], delta, json.dumps(resolution))).rowcount
+                return db.execute(transition, {"1": batch["id"], "2": delta,
+                                               "3": json.dumps(resolution)}).rowcount
             self.assertEqual(execute(delta1, decision), 1)
             db.commit()
             expected = copy.deepcopy(proof)
