@@ -1072,7 +1072,9 @@ class Flow:
 
     def advance_production(self):
         batch = self.delivery.call("PUT", "/production-batch-queue")
-        self.batch_uses_disposable = bool(batch and batch["stage"] in ("migration-baselines","planning-migration","migration-source","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","acceptance-testing","planning-disposable-repair"))
+        self.batch_uses_disposable = bool(batch and (
+            batch["stage"] in ("migration-baselines","planning-migration","migration-source","disposable-readiness","planning-review","prepare","disposable-runtime","verify","combined-accepting","acceptance-testing","planning-disposable-repair")
+            or (batch.get("proof", {}).get("cancelled_preparation") or {}).get("held")))
         if not batch:
             return
         self.settle_owner_deferred_utilities(batch)
@@ -1254,14 +1256,37 @@ class Flow:
             if decision["step"] == "repair" or (decision["step"] == "migrator"
                     and decision["prior"]["result"].get("migration_review")):
                 body["mediate_blocked"] = True
-            if len(body["instructions"].encode()) > 4096 and "batch_evidence" in context:
-                body["handoff_overflow"] = context.copy()
-                context.pop("batch_evidence")
-                context.pop("members")
-                context["handoff_overflow"] = decision["occurrence"]
-                context["instruction"] += " Read the handoff_overflow occurrence via receipt.inspect.v1 before deciding."
-                body["instructions"] = encode(context)
-            self.core.call("PUT","/occurrences/"+decision["occurrence"],body)
+            # Reuse the admission-only context envelope used by individual cases.
+            # The provider sees only the task and the sealed case-record catalog.
+            ident = decision["occurrence"]
+            body["individual_context"] = context
+            body["instructions"] = encode({
+                "job": "work-" + ident,
+                "task": "Batch " + decision["step"] + ": read the pinned catalog with "
+                        "case.record.read.v1, then the task view and relevant input references. "
+                        "Read individual member evidence and programs only as needed. "
+                        "Follow the exact stage instruction and report contract.",
+                "context": {"section": "reviewed/assignment-" + ident + "/catalog", "revision": 1},
+            })
+            path = "/occurrences/" + ident
+            try:
+                self.core.call("PUT", path, body)
+            except HTTPError as error:
+                # Already admitted legacy occurrences must replay their exact original
+                # request, not be converted or re-admitted with different instructions.
+                if error.code != 409 or error.read().decode() != "occurrence ID already has a different request":
+                    raise
+                legacy = {k: v for k, v in body.items() if k != "individual_context"}
+                inline = context.copy()
+                legacy["instructions"] = encode(inline)
+                if len(legacy["instructions"].encode()) > 4096 and "batch_evidence" in inline:
+                    legacy["handoff_overflow"] = inline.copy()
+                    inline.pop("batch_evidence")
+                    inline.pop("members")
+                    inline["handoff_overflow"] = ident
+                    inline["instruction"] += " Read the handoff_overflow occurrence via receipt.inspect.v1 before deciding."
+                    legacy["instructions"] = encode(inline)
+                self.core.call("PUT", path, legacy)
             return
         if batch["stage"] != "accepting":
             return
@@ -2801,6 +2826,7 @@ def minimal_individual_handoff(ident, stage):
         "job": "work-" + ident,
         "task": stage + ": " + INDIVIDUAL_TASKS[stage] + (
             " Read context with case.record.read.v1 using its section and revision."
+            " For assignment views omit purpose, offset and limit; follow any page references."
             " Read the task view first, then only relevant scope, plan, decisions and evidence."
             " Follow the pinned role and exact report contract."),
         "context": {"section": "reviewed/assignment-" + ident + "/catalog", "revision": 1},

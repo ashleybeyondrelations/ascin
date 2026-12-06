@@ -696,6 +696,41 @@ mod tests {
     }
 
     #[test]
+    fn linked_utility_recipe_has_exact_custody_after_owner_continuation() {
+        let db=Connection::open_in_memory().unwrap();fixture(&db);
+        db.execute_batch("CREATE TABLE production_batches(id TEXT,stage TEXT,proof TEXT,members TEXT,request TEXT);
+            UPDATE jobs SET owner=id;
+            UPDATE calls SET tool='flow.start.v1' WHERE id='case';
+            INSERT INTO calls VALUES('member','flow.start.v1','origin','succeeded','{}',NULL,NULL);
+            INSERT INTO jobs VALUES('parent-work','parent-owner');").unwrap();
+        let recipe=json!({"invocation":"parent-recipe","sha256":"a".repeat(64),"size":42});
+        db.execute("INSERT INTO calls VALUES('parent-recipe','artifact.put.v1','parent-work','succeeded','{}',?1,?2)",
+            params![recipe.to_string(),"a".repeat(64)]).unwrap();
+        let proof=json!({"utility_requests":{"utility.compare.v1":{"case":"case","issue":"member",
+            "recipe":recipe,"report":"parent-plan","assertion":"held"}}});
+        let members=json!([{"issue":"member","batch_acceptance":{"plan":{"criterion":"Keep the held target",
+            "assertions":["held","reconcile"]}}}]);
+        db.execute("INSERT INTO production_batches VALUES('parent','queued',?1,?2,'{\"revision\":3}')",
+            params![proof.to_string(),members.to_string()]).unwrap();
+        call(&db,"mediator-report","case.report.v1",json!({"outcome":"clarification",
+            "detail":json!({"diagnostic":{"recipe":recipe}}).to_string()}),None);
+        assert!(refresh(&db,"case","mediator-report").unwrap_err().to_string().contains("lacks settled custody"));
+        assert!(!crate::capabilities::accessible(&db,"jr","parent-recipe").unwrap());
+        crate::production_batch::retain_utility_parent(&db,"case").unwrap();
+        refresh(&db,"case","mediator-report").unwrap();
+        assert!(retained_artifact(&db,"jr",&recipe).unwrap());
+        assert!(!retained_artifact(&db,"jo",&recipe).unwrap());
+        let raw:String=db.query_row("SELECT content FROM case_record_revisions WHERE section LIKE 'reviewed/utility-dependency-%'",[],|r|r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["approved_plan"]["assertions"],json!(["held","reconcile"]));
+        let count=db.query_row("SELECT count(*) FROM case_record_revisions WHERE section LIKE 'reviewed/utility-dependency-%'",[],|r|r.get::<_,i64>(0)).unwrap();
+        crate::production_batch::retain_utility_parent(&db,"case").unwrap();
+        assert_eq!(count,db.query_row("SELECT count(*) FROM case_record_revisions WHERE section LIKE 'reviewed/utility-dependency-%'",[],|r|r.get::<_,i64>(0)).unwrap());
+        assert!(!retained_artifact(&db,"jr",&json!({"invocation":"parent-recipe","sha256":"a".repeat(64),"size":43})).unwrap());
+        db.execute("UPDATE production_batches SET proof=json_set(proof,'$.utility_requests.\"utility.compare.v1\".recipe.size',43)",[]).unwrap();
+        assert!(crate::production_batch::retain_utility_parent(&db,"case").is_err());
+    }
+
+    #[test]
     fn native_verify_proof_is_retained_and_frozen_without_assignment_origin() {
         let (db,_,proof)=accepted_native_proof();
         assert!(!project(&db,"case").unwrap()["entries"].as_array().unwrap().iter()

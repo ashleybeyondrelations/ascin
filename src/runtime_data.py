@@ -282,6 +282,19 @@ def lifecycle_selection(db, retire_jobs):
         for row in db.execute("SELECT rowid,spec FROM grant_requests"):
             if json.loads(row[1]).get("job") in retire_jobs:
                 removed["grant_requests"].add(row[0])
+    # Closed membership is historical data of the retiring case, even when
+    # its former draft is still owned by another job. Keeping that stale FK
+    # would resurrect the canceled case during parent closure. Live consumers
+    # remain protected by _eligible and by exact retained batch references.
+    retiring_issues = {row[0] for row in db.execute("SELECT id FROM calls WHERE job IN ("
+        + ",".join("?" for _ in retire_jobs) + ")", tuple(sorted(retire_jobs)))} if retire_jobs else set()
+    for table in ("batch_placements", "batch_deferrals", "batch_member_manifests"):
+        if table not in result.names:
+            continue
+        predicate = " WHERE removed_revision IS NOT NULL" if table == "batch_placements" else ""
+        for row in db.execute("SELECT rowid,issue FROM " + ident(table) + predicate):
+            if row[1] in retiring_issues:
+                removed[table].add(row[0])
     # Ownership follows child references into retired work, never into retained
     # runtime definitions. This removes case/stage/retry/packet history together.
     changed = True

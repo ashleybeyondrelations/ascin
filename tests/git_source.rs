@@ -168,6 +168,7 @@ fn reviewed_batch_programs_reach_the_installed_acceptance_gate() {
         "tests/case_facts.py",
         "tests/composition_repair.py",
         "tests/batch_case_transport.py",
+        "tests/batch_discard.py",
         "tests/owner_test_scope.py",
     ] {
         let status = Command::new("python3")

@@ -37,7 +37,15 @@ const TERMINAL: &str = "'accepted','recovered','rejected'";
 
 pub(crate) fn disposable_reserved(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT EXISTS(SELECT 1 FROM production_batches
-        WHERE stage IN ('migration-baselines','planning-migration','migration-source','disposable-readiness','planning-review','prepare','disposable-runtime','verify','combined-accepting','acceptance-testing','planning-disposable-repair') AND json_type(request,'$.batch_job')='text')",
+        WHERE json_type(request,'$.batch_job')='text' AND (
+          stage IN ('migration-baselines','planning-migration','migration-source','disposable-readiness','planning-review','prepare','disposable-runtime','verify','combined-accepting','acceptance-testing','planning-disposable-repair')
+          OR (stage='rejected' AND (
+            json_extract(proof,'$.cancelled_preparation.held')=1
+            OR (json_type(proof,'$.cancelled_preparation') IS NULL
+                AND detail='selected issue cancelled before production dispatch'
+                AND json_type(proof,'$.prepare.id')='text'
+                AND json_type(proof,'$.prepare.state') IS NULL)
+          ))) )",
         [], |r| r.get(0))
 }
 
@@ -696,6 +704,16 @@ pub(crate) fn flow_status(db: &Connection, draft: Value, id: &str) -> Result<Val
     let delivery = json!({"id":id,"request":{"batch_job":draft["job"],"revision":draft["revision"]},
         "stage":batch["stage"],"detail":batch["detail"],"members":members,
         "proof":{"acceptances":proof["acceptances"],"production":production}});
+    let mut delivery = delivery;
+    if !proof["cancelled_preparation"].is_null() {
+        let hold = &proof["cancelled_preparation"];
+        delivery["proof"]["cancelled_preparation"] = json!({
+            "held":hold["held"], "invocation":hold["invocation"],
+            "operation_state":hold["operation"]["state"],
+            "observation":hold["observation"]["id"],
+            "observation_state":hold["observation"]["state"]
+        });
+    }
     Ok(json!({"draft":draft,"batch":delivery,"receipts":receipts}))
 }
 
@@ -843,7 +861,8 @@ pub(crate) fn validate_utility_report(db: &Connection, assignment: &str, detail:
     let Ok(detail) = serde_json::from_str::<Value>(detail) else { return Ok(()) };
     if detail.get("utility").is_none() && detail.get("utility_requests").is_none() { return Ok(()); }
     let row: Option<(String, String, String)> = db.query_row(
-        "SELECT json_extract(request,'$.role'),issue,json_extract(request,'$.instructions')
+        "SELECT json_extract(request,'$.role'),issue,
+            coalesce(json_extract(request,'$.individual_context'),json_extract(request,'$.instructions'))
          FROM occurrences WHERE id=? AND json_extract(request,'$.role') IN
          ('batch-implementer.flow.v2','batch-test-acceptor.flow.v1','batch-test-acceptor.flow.v2')",
         [assignment], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -889,6 +908,56 @@ fn available_utility(db: &Connection, batch: &Value, tool: &str) -> Result<Optio
     Ok(Some(approved))
 }
 
+/// Import only the exact recipe already retained by Core for this utility
+/// dependency. A report containing an arbitrary artifact never creates custody.
+/// Run at dispatch as well as initial use so pre-upgrade waiting children recover.
+pub(crate) fn retain_utility_parent(db: &Connection, child: &str) -> store::Result<()> {
+    let mut query = db.prepare("SELECT b.id,u.key,u.value,b.members,b.proof,b.request FROM production_batches b,
+        json_each(b.proof,'$.utility_requests') u
+        JOIN calls child ON child.id=json_extract(u.value,'$.case') AND child.tool='flow.start.v1'
+        JOIN calls origin ON origin.id=json_extract(u.value,'$.issue') AND origin.job=child.job
+        WHERE child.id=? AND b.stage NOT IN ('rejected','recovered')")?;
+    let rows = query.query_map([child], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
+        row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() { return Ok(()); }
+    if rows.len() != 1 { return Err("utility child has ambiguous parent dependency".into()); }
+    let (parent, tool, raw, members, proof, request) = &rows[0];
+    let dependency: Value = serde_json::from_str(raw)?;
+    let members: Vec<Value> = serde_json::from_str(members)?;
+    let member=members.iter().find(|member| member["issue"]==dependency["issue"])
+        .ok_or("utility dependency member is outside its frozen parent")?;
+    let proof: Value=serde_json::from_str(proof)?;
+    let request: Value=serde_json::from_str(request)?;
+    let mut content = json!({"parent":parent,"utility":tool,
+        "member":dependency["issue"],"assertion":dependency["assertion"],"request_report":dependency["report"],
+        "approved_plan":member["batch_acceptance"]["plan"],"source":proof["source"],"revision":request["revision"]});
+    let mut receipt=child;
+    if let Some(recipe) = dependency.get("recipe").filter(|recipe| !recipe.is_null()) {
+        let id=recipe["invocation"].as_str().ok_or("utility parent recipe lacks invocation")?;
+        if recipe.as_object().is_none_or(|fields| fields.len()!=3)
+            || !hex(&recipe["sha256"], &[64]) || recipe["size"].as_u64().is_none_or(|size| size==0) {
+            return Err("utility parent recipe has invalid content binding".into());
+        }
+        let valid: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE id=?1
+            AND tool='artifact.put.v1' AND state='succeeded' AND artifact_sha256=?2
+            AND json_extract(result,'$.invocation')=?1 AND json_extract(result,'$.sha256')=?2
+            AND json_extract(result,'$.size')=?3)",
+            params![id,recipe["sha256"].as_str(),recipe["size"].as_u64()], |row| row.get(0))?;
+        if !valid { return Err("utility parent recipe is not the settled content-addressed artifact".into()); }
+        content["artifact"]=recipe.clone();receipt=id;
+    }
+    crate::case_records::ensure_case(db, child)?;
+    let section = format!("reviewed/utility-dependency-{:x}",Sha256::digest(parent.as_bytes()));
+    if let Some(saved) = crate::case_records::read(db, child, &section, Some(1))? {
+        if saved["content"] != content { return Err("utility parent recipe differs from its retained binding".into()); }
+        return Ok(());
+    }
+    crate::case_records::put_validated(db, child, &section, 0, &content,
+        "core:utility-dependency", None, "", receipt)?;
+    Ok(())
+}
+
 fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>, report: &str, utility: MissingUtility,
     recipe: Option<Value>) -> Result<(), HttpError>
 {
@@ -922,7 +991,9 @@ fn request_utility(db: &Connection, batch: &mut Value, occurrence: Option<&str>,
              the isolated tool worker for computation. For live setup or observation, include a \
              disposable program with reviewed requirements as documented in that format. The Tester \
              should specify the independent check and Reviewer should verify it against the entry. \
-             Flow publishes and validates the reviewed utility separately from a Core release.",
+             Flow publishes and validates the reviewed utility separately from a Core release. \
+             The case manifest indexes a reviewed/utility-dependency section with the frozen \
+             parent plan, assertion IDs and any exact partial recipe; read that before asking for scope.",
             utility.utility, utility.assertion, utility.issue, utility.purpose, source_tool);
         let brief = if let Some(old) = utility.repairs.as_deref() {
             format!("{brief}\n\nRepair the existing utility {old} in {directory}. Publish the manifest under the new immutable ID {} while retaining that directory entry path. Preserve its existing contract; retain the original utility binding and all other jobs’ exact pins. The new ID must pass the normal independent review, check, signing and activation lifecycle. Resume the normal combined planner and Batch Test Acceptor with the new ID.", utility.utility)
@@ -995,13 +1066,9 @@ fn utility_operation_id(batch: &Value, id: &str, stage: &str, suffix: &str) -> S
     operation_id(id, stage, &suffix)
 }
 
-fn call(
-    db: &Connection,
-    batch: &Value,
-    stage: &str,
-    tool: &str,
-    input: Value,
-) -> Result<Option<Value>, HttpError> {
+// Derive cancellation's original invocation with exactly the admission identity,
+// including retry and utility-return epochs.
+fn invocation_for(batch: &Value, stage: &str) -> Result<String, HttpError> {
     let id = batch["id"].as_str().ok_or_else(missing)?;
     let suffix = if stage == "recover" {
         batch["proof"]["recovery_request"].as_str().unwrap_or("")
@@ -1012,6 +1079,8 @@ fn call(
     } else if matches!(stage,"prepare"|"verify") {
         batch["proof"]["disposable_retries"][stage].as_str().or_else(||
             batch["proof"]["migration_mediation"]["report"].as_str()).unwrap_or("")
+    } else if stage == "cancelled-prepare-observation" {
+        batch["proof"]["cancelled_preparation"]["invocation"].as_str().ok_or_else(missing)?
     } else if stage=="cleanup" {
         batch["proof"]["cleanup_request"].as_str().unwrap_or("")
     } else if stage == "acceptance-testing" {
@@ -1026,11 +1095,21 @@ fn call(
                 && retry["recipe"] == batch["proof"]["program_request"]["recipe"]
                 && retry["verification"] == batch["proof"]["verify"]["id"]
         });
-    let invocation = if retrying_program {
+    Ok(if retrying_program {
         utility_operation_id(batch, id, stage, &format!("{suffix}:read-retry"))
     } else {
         utility_operation_id(batch, id, stage, suffix)
-    };
+    })
+}
+
+fn call(
+    db: &Connection,
+    batch: &Value,
+    stage: &str,
+    tool: &str,
+    input: Value,
+) -> Result<Option<Value>, HttpError> {
+    let invocation = invocation_for(batch, stage)?;
     if let Some(receipt) = store::receipt(db, &invocation).map_err(internal)? {
         return match receipt.state.as_str() {
             "remote-queued" | "remote-running" => Ok(None),
@@ -1250,8 +1329,9 @@ pub(crate) fn repair_case_context(db:&Connection, issue:&str, instructions:&str)
 fn member_cancelled(db: &Connection, stage: &str, args: &Value) -> Result<bool, HttpError> {
     let cancelled: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM json_each(?1) m JOIN calls c ON c.id=json_extract(m.value,'$.issue')
-           JOIN cancelled_jobs j ON j.job=c.job)",
-        [args["members"].to_string()], |r| r.get(0),
+           JOIN cancelled_jobs j ON j.job=c.job)
+         OR EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=?2)",
+        params![args["members"].to_string(),args["request"]["batch_job"].as_str()], |r| r.get(0),
     ).map_err(internal)?;
     if !cancelled {
         return Ok(false);
@@ -1608,9 +1688,75 @@ fn recover_program_readiness(db: &Connection, batch: &mut Value, receipt: &Value
     Ok(true)
 }
 
+const PREPARATION_CANCELLED: &str = "selected issue cancelled before production dispatch";
+
+fn cancel_preparation(db: &Connection, batch: &mut Value) -> Result<(), HttpError> {
+    let invocation = invocation_for(batch, "prepare")?;
+    if let Some(receipt) = store::receipt(db, &invocation).map_err(internal)? {
+        // The receipt may have settled between advances. Cancellation must not
+        // consume it as successful preparation or assume a failed call had no effect.
+        if receipt.tool != PREPARE {
+            return Err(conflict("cancelled preparation invocation has a different tool"));
+        }
+        batch["proof"]["cancelled_preparation"] = json!({
+            "held":true,"invocation":invocation,"state_at_cancellation":receipt.state
+        });
+    }
+    set(db, batch, "rejected", PREPARATION_CANCELLED)
+}
+
+fn reconcile_cancelled_preparation(db: &Connection, batch: &mut Value) -> Result<(), HttpError> {
+    // Preserve the original proof. An older explicitly linked, unconsumed
+    // preparation can be adopted without changing its identity or receipt.
+    if batch["proof"]["cancelled_preparation"].is_null() {
+        let invocation = batch["proof"]["prepare"]["id"].as_str().ok_or_else(missing)?.to_owned();
+        batch["proof"]["cancelled_preparation"] = json!({"held":true,"invocation":invocation});
+    }
+    let invocation = batch["proof"]["cancelled_preparation"]["invocation"]
+        .as_str().ok_or_else(missing)?.to_owned();
+    let Some(receipt) = store::receipt(db, &invocation).map_err(internal)? else {
+        return set(db, batch, "rejected", PREPARATION_CANCELLED);
+    };
+    if receipt.tool != PREPARE {
+        return Err(conflict("cancelled preparation invocation has a different tool"));
+    }
+    if !matches!(receipt.state.as_str(), "succeeded" | "failed" | "interrupted" | "cancelled" | "expired") {
+        return set(db, batch, "rejected", PREPARATION_CANCELLED);
+    }
+    batch["proof"]["cancelled_preparation"]["operation"] = json!({
+        "id":invocation, "state":receipt.state, "result":receipt.result, "detail":receipt.detail
+    });
+    // Use the already enrolled disposable observation contract. The receiver
+    // recognizes the held cancellation and observes/resets that exact target,
+    // never runs preparation again. Persist the settled original before dispatch.
+    set(db, batch, "rejected", PREPARATION_CANCELLED)?;
+    let args = json!({"batch":batch["id"],"source":batch["proof"]["source"]});
+    let Some(observation) = call(db, batch, "cancelled-prepare-observation", BASELINES, args)? else {
+        return Ok(());
+    };
+    let result = &observation["result"];
+    let reconciled = observation["state"] == "succeeded" && result["batch"] == batch["id"]
+        && result["original"] == invocation && result["target"].is_object()
+        && match result["resolution"].as_str() {
+            Some("installed" | "unchanged") => selected(&result["target"]["selected"]),
+            Some("reset") => result["target"]["reset"]["released"] == true
+                && result["target"]["reset"]["baseline"] == "empty",
+            Some("not-allocated") => result["target"]["allocated"] == false,
+            _ => false,
+        };
+    batch["proof"]["cancelled_preparation"]["observation"] = observation;
+    if reconciled {
+        batch["proof"]["cancelled_preparation"]["held"] = json!(false);
+    }
+    set(db, batch, "rejected", PREPARATION_CANCELLED)
+}
+
 fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Result<(), HttpError> {
     let id = batch["id"].as_str().ok_or_else(missing)?.to_owned();
     let stage = batch["stage"].as_str().ok_or_else(missing)?.to_owned();
+    if stage == "rejected" {
+        return reconcile_cancelled_preparation(db, batch);
+    }
     if stage == "queued" {
         if crate::owner_test_scope::apply_remembered(db,batch)? { return Ok(()); }
         if let Some(tool) = batch["proof"]["awaiting_utility"].as_str().map(str::to_owned) {
@@ -1661,7 +1807,10 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
     if matches!(stage.as_str(), "generation" | "planning-source" | "compose" | "planning-repair" | "planning-checks" | "migration-baselines" | "planning-migration" | "planning-migration-support" | "migration-source" | "disposable-readiness" | "planning-review" | "prepare" | "disposable-runtime" | "verify" | "planning-disposable-repair" | "combined-accepting" | "acceptance-testing" | "publication-readiness" | "publish" | "promote")
         && member_cancelled(db, &stage, batch)?
     {
-        return set(db, batch, "rejected", "selected issue cancelled before production dispatch");
+        if stage == "prepare" && batch["request"]["batch_job"].is_string() {
+            return cancel_preparation(db, batch);
+        }
+        return set(db, batch, "rejected", PREPARATION_CANCELLED);
     }
     if let Some((key,role,prior))=decision_role(batch) {
         let reference=batch["proof"][prior]["id"].as_str().ok_or_else(missing)?.to_owned();
@@ -2170,10 +2319,25 @@ fn progress(db: &Connection, state: &std::path::Path, batch: &mut Value) -> Resu
 }
 
 fn next(db: &Connection) -> Result<Option<String>, HttpError> {
+    // Rejected batches normally leave the queue. A preparation cancellation
+    // with an unreconciled target takes priority over all new batches.
+    let held: Option<String> = db.query_row(
+        "SELECT id FROM production_batches WHERE stage='rejected'
+         AND json_type(request,'$.batch_job')='text' AND (
+            json_extract(proof,'$.cancelled_preparation.held')=1
+            OR (json_type(proof,'$.cancelled_preparation') IS NULL
+                AND detail='selected issue cancelled before production dispatch'
+                AND json_type(proof,'$.prepare.id')='text'
+                AND json_type(proof,'$.prepare.state') IS NULL))
+         ORDER BY rowid LIMIT 1", [], |row| row.get(0)).optional().map_err(internal)?;
+    if held.is_some() {
+        return Ok(held);
+    }
     let mut statement = db.prepare(&format!(
         "SELECT id,json_extract(proof,'$.awaiting_utility'),EXISTS(
             SELECT 1 FROM json_each(members) m JOIN calls c ON c.id=json_extract(m.value,'$.issue')
-            JOIN cancelled_jobs j ON j.job=c.job) FROM production_batches
+            JOIN cancelled_jobs j ON j.job=c.job)
+            OR EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=json_extract(request,'$.batch_job')) FROM production_batches
          WHERE stage NOT IN ({TERMINAL}) ORDER BY stage='queued',rowid")).map_err(internal)?;
     let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?,
         row.get::<_, Option<String>>(1)?, row.get::<_, bool>(2)?))).map_err(internal)?;
@@ -2247,7 +2411,9 @@ pub async fn advance(
     if updated["stage"] == "accepting" {
         member_work(&tx, &mut updated)?;
     }
-    if matches!(updated["stage"].as_str(), Some("accepted" | "recovered" | "rejected")) {
+    if matches!(updated["stage"].as_str(), Some("accepted" | "recovered" | "rejected"))
+        && updated["proof"]["cancelled_preparation"]["held"] != true
+    {
         if let Some(case) = updated["request"]["batch_job"].as_str() {
             crate::provision_wake::settled(&tx, case, Some(&id));
         }
@@ -2380,25 +2546,37 @@ pub(crate) fn decision_context(
     definition:&str,
     instructions: &str,
     overflow: Option<&Value>,
+    minimal: Option<&Value>,
 ) -> Result<Option<String>,HttpError> {
-    let context: Value=decode(instructions)?;
+    let inline: Value=decode(instructions)?;
+    let context = minimal.unwrap_or(&inline);
     let id=context["batch"].as_str().ok_or_else(forbidden)?;
     let batch=get_in(db,id)?.ok_or_else(forbidden)?;
     let (key,expected,prior)=decision_role(&batch).ok_or_else(forbidden)?;
     if role!=expected || definition!=batch["request"]["definition"]
         || occurrence!=decision_id(&batch,key,issue) || batch["proof"][prior]["id"]!=issue
         || context["revision"]!=batch["request"]["revision"]
+        || (minimal.is_some() && context["stage"] != key)
         || if versioned(&batch) { context["prior"] != json!({"id":issue}) }
            else { context["prior"]!=batch["proof"][prior] }
     {
         return Err(forbidden());
+    }
+    // The summary is also used by the selective view. Check it against the
+    // frozen membership rather than allowing a caller-provided list to drift.
+    if minimal.is_some() {
+        let members = context["members"].as_array().ok_or_else(forbidden)?;
+        let expected: Vec<Value> = batch["members"].as_array().ok_or_else(missing)?.iter()
+            .map(|member| json!({"issue":member["issue"],"publication":member["publication_receipt"],
+                "disposable_acceptance":member["disposable_acceptance"]})).collect();
+        if members != &expected { return Err(forbidden()); }
     }
     if !versioned(&batch) {
         return Ok(None);
     }
     let evidence = batch_evidence(db, &batch)?;
     let evidence_in_handoff = overflow.filter(|_| context["handoff_overflow"] == occurrence)
-        .unwrap_or(&context);
+        .unwrap_or(context);
     if evidence_in_handoff["batch_evidence"] != evidence {
         return Err(forbidden());
     }
@@ -2622,6 +2800,50 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_preparation_holds_queue_and_disposable_until_reconciled() {
+        let db = test_db();
+        let proof = json!({"prepare":{"id":"original"},"cancelled_preparation":{
+            "held":true,"invocation":"original"}});
+        db.execute("INSERT INTO production_batches VALUES
+            ('first','{\"batch_job\":\"draft-one\"}','[]',1,2,'rejected',?1,?2),
+            ('second','{\"batch_job\":\"draft-two\"}','[]',1,2,'queued','{}','')",
+            params![proof.to_string(),PREPARATION_CANCELLED]).unwrap();
+        assert!(disposable_reserved(&db).unwrap());
+        assert_eq!(next(&db).unwrap().as_deref(), Some("first"));
+        let mut batch = get_in(&db,"first").unwrap().unwrap();
+        batch["proof"]["cancelled_preparation"]["operation"] = json!({"id":"original","state":"failed"});
+        set(&db,&batch,"rejected",PREPARATION_CANCELLED).unwrap();
+        assert!(disposable_reserved(&db).unwrap());
+        assert_eq!(next(&db).unwrap().as_deref(), Some("first"));
+        batch["proof"]["cancelled_preparation"]["held"] = json!(false);
+        set(&db,&batch,"rejected",PREPARATION_CANCELLED).unwrap();
+        assert!(!disposable_reserved(&db).unwrap());
+        assert_eq!(next(&db).unwrap().as_deref(), Some("second"));
+        assert_eq!(get_in(&db,"first").unwrap().unwrap()["proof"]["prepare"]["id"],"original");
+    }
+
+    #[test]
+    fn canceling_delivery_stops_the_parent_without_canceling_accepted_members() {
+        let db=test_db();
+        db.execute("INSERT INTO cancelled_jobs VALUES('delivery-job')",[]).unwrap();
+        let batch=json!({"id":"delivery","request":{"batch_job":"delivery-job"},
+            "members":[{"issue":"accepted-member"}]});
+        assert!(member_cancelled(&db,"queued",&batch).unwrap());
+        assert_eq!(db.query_row("SELECT count(*) FROM cancelled_jobs",[],|row|row.get::<_,i64>(0)).unwrap(),1);
+        let another=json!({"request":{"batch_job":"other-delivery"},"members":[]});
+        assert!(!member_cancelled(&db,"queued",&another).unwrap());
+    }
+
+    #[test]
+    fn preparation_cancellation_uses_exact_retry_and_epoch_identity() {
+        let batch = json!({"id":"batch","proof":{"disposable_retries":{"prepare":"retry"},
+            "utility_acceptance_return":"epoch","migration_mediation":{"report":"prior"}}});
+        assert_eq!(invocation_for(&batch,"prepare").unwrap(),
+            utility_operation_id(&batch,"batch","prepare","retry"));
+        assert_ne!(invocation_for(&batch,"prepare").unwrap(),operation_id("batch","prepare",""));
+    }
+
+    #[test]
     fn acceptance_utility_return_refreshes_disposable_receipts_and_preserves_source() {
         let before = json!({"proof":{}});
         let returned = json!({"proof":{"utility_acceptance_return":"missing-comparison"}});
@@ -2792,7 +3014,23 @@ mod tests {
         let instructions=json!({"batch":"custody-batch","revision":8,"prior":{"id":"custody-verify"},
             "batch_evidence":batch_evidence(&db,&batch).unwrap()}).to_string();
         assert_eq!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2",
-            "frozen-route",&instructions,None).unwrap(),Some("custody-compose".into()));
+            "frozen-route",&instructions,None,None).unwrap(),Some("custody-compose".into()));
+        let mut minimal: Value = decode(&instructions).unwrap();
+        minimal["stage"] = json!("accept_combined");
+        minimal["members"] = json!([{"issue":"custody-member","publication":null,
+            "disposable_acceptance":null}]);
+        let initial = json!({"job":format!("work-{occurrence}"),"task":"Accept the batch",
+            "context":{"section":format!("reviewed/assignment-{occurrence}/catalog"),"revision":1}}).to_string();
+        assert_eq!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2",
+            "frozen-route",&initial,None,Some(&minimal)).unwrap(),Some("custody-compose".into()));
+        let mut changed = minimal.clone();
+        changed["members"][0]["issue"] = json!("other-member");
+        assert!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2",
+            "frozen-route",&initial,None,Some(&changed)).is_err());
+        changed = minimal.clone();
+        changed["batch_evidence"]["programs"]["custody-member"]["program"] = json!("altered");
+        assert!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2",
+            "frozen-route",&initial,None,Some(&changed)).is_err());
         // occurrences::dispatch immediately adds this exact prior-receipt handoff
         // after decision_context; this is the ordinary role custody rule, not a grant.
         db.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?1,'custody-verify')",[&occurrence]).unwrap();
@@ -2803,13 +3041,13 @@ mod tests {
             assert!(!crate::capabilities::accessible(&db,"custody-worker",id).unwrap(),"unrelated receipt leaked: {id}");
         }
         let count:i64=db.query_row("SELECT count(*) FROM occurrence_handoffs WHERE assignment=?1",[&occurrence],|r|r.get(0)).unwrap();
-        decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2","frozen-route",&instructions,None).unwrap();
+        decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2","frozen-route",&instructions,None,None).unwrap();
         assert_eq!(db.query_row("SELECT count(*) FROM occurrence_handoffs WHERE assignment=?1",[&occurrence],|r|r.get::<_,i64>(0)).unwrap(),count);
         for id in ["other-member-artifact","other-batch-program"] {
             assert!(!crate::capabilities::accessible(&db,"custody-worker",id).unwrap());
         }
         // A different frozen route cannot obtain the same custody through context replay.
-        assert!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2","another-route",&instructions,None).is_err());
+        assert!(decision_context(&db,&occurrence,"custody-verify","batch-test-acceptor.flow.v2","another-route",&instructions,None,None).is_err());
     }
 
     #[test]

@@ -51,6 +51,49 @@ class IsolatedBatchCore:
 
 
 class TestBatchFlow(unittest.TestCase):
+    def test_batch_handoff_replays_exact_legacy_overflow(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from ascin_flow import batch_definitions, digest
+
+        route = ROUTE
+        definition = batch_definitions()[2]
+        ident = "legacy-batch-occurrence"
+        core = IsolatedBatchCore()
+        core.batch = {"id":"batch-legacy","stage":"decision",
+            "request":{"definition":digest(definition),"revision":6,"workflow_version":3},
+            "proof":{},"members":[{"issue":"one","publication_receipt":"publication-one",
+                "disposable_acceptance":"acceptance-one"}],
+            "decision":{"step":"implementer","occurrence":ident,"prior":{"id":"generation","result":{}},
+                "evidence":{"history":"x"*6000}}}
+        # Use the legacy request shape and the old exact overflow calculation.
+        attempts = []
+        original_call = core.call
+        def call(method, path, body=None):
+            if method == "PUT" and path == "/occurrences/"+ident:
+                attempts.append(copy.deepcopy(body))
+                if "individual_context" in body:
+                    raise HTTPError(path, 409, "Conflict", None,
+                        BytesIO(b"occurrence ID already has a different request"))
+            return original_call(method, path, body)
+
+        core.call = call
+        db = open_store(":memory:")
+        try:
+            flow = Flow(db, core, core, route, None)
+            flow.delivery = core
+            flow.advance_production()
+            flow.advance_production()
+        finally:
+            db.close()
+        self.assertEqual(attempts[0], attempts[2])
+        self.assertEqual(attempts[1], attempts[3])
+        control = attempts[0]["individual_context"]
+        legacy = attempts[1]
+        self.assertEqual(legacy["handoff_overflow"], control)
+        self.assertNotIn("individual_context", legacy)
+        self.assertEqual(json.loads(legacy["instructions"])["handoff_overflow"], ident)
+
     def test_batcher_can_place_from_saved_overflow_without_refreshing_the_choice(self):
         from ascin_flow import compact_handoff
         context = {"issue":"case", "stage":"Batcher", "instruction":"Place the accepted change.",

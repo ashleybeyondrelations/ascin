@@ -28,7 +28,7 @@ from scenario_flow import fixture_issue
 
 
 @contextmanager
-def utility_fixture(root, *, manifest=None, program=None):
+def utility_fixture(root, *, manifest=None, program=None, operator_token=None):
     """Admit one frozen utility child and yield its private Core/Flow services."""
     repo,state = root/'repo',root/'state'
     repo.mkdir()
@@ -47,7 +47,7 @@ def utility_fixture(root, *, manifest=None, program=None):
     host = root/'disposable-host'
     host.mkdir()
     os.environ['ASCIN_HOST_ROOT'] = str(host)
-    with hub(repo,state) as api:
+    with hub(repo,state,operator_token=operator_token) as api:
         class Manager:
             def call(self,method,path,body=None):
                 assert method in ('GET','PUT')

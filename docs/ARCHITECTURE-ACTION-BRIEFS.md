@@ -10,6 +10,8 @@ The original reviews are preserved unchanged: [support programs](archive/archite
 
 ## Direction and refinements
 
+**Next submission, December 5.** B17 is the next case. H06 was canceled after its reviewed source and exact regression were preserved. Deploy the read-contract fix before retrying H06 from that saved work.
+
 **Current maintenance priority, December 5.** The owner paused rollout to address storage. The runtime-only trimming utility and lifecycle cleanup are split into [R01–R06](#runtime-recovery-and-retirement-current-maintenance-priority), with the operating boundary and event rules in the [runtime data retirement plan](RUNTIME-DATA-RETIREMENT-PLAN.txt). R01–R06 have been implemented directly for the authorized storage maintenance rollout; no separate Flow cases were submitted. Preserve compatibility while replacing repeated status storage and retiring canceled job data. Committed source and a small private operational configuration kit reproduce the runtime. Each utility must verify an external backup of its job data before removing it.
 
 **B14 source status.** [Owner-signed responsibility for a specific unsupported test](#b14--apply-owner-signed-responsibility-for-a-specific-unsupported-test) and the imported batch features are in pushed source. Production Core completed the prior cutover before the pause. The owner has now authorized the storage maintenance rollout and retired the obsolete integrated batch jobs. B14 keeps an excluded test unproven. This status does not mark the old blocked managed batch accepted.
@@ -93,6 +95,54 @@ Each submission below is a small problem statement. The linked plan supplies ope
 **Suggested delivery groups.** R01 and R02 can be prepared together. R03 precedes R04. R05 and R06 follow the deployed retirement providers. Every intermediate release must keep the existing case/tool route usable; no brief is submitted by this plan.
 
 ## Batch correctness: Phase 3 extensions
+
+### B17 — Make pinned case-read contracts consistent and recoverable
+
+**Status.** Implemented in the B03/H06 source integration for the next rollout. Assignment-local guidance preserves immutable v1 registrations. Matching redundant selectors remain compatible; field-specific errors preserve authorization and pinned views. H06's compact-context compatibility checks are updated with its source.
+
+**Submission.** Make reading pinned case-data views reliable through the existing tools. Keep the advertised read contract, shared agent guidance and Core validation consistent so authorized workers can retrieve their current assignment's evidence and correct invalid arguments locally. Preserve snapshot boundaries, permissions and replay behavior, and distinguish malformed calls from missing or forbidden evidence.
+
+**Problem.** An authorized Deployer can repeatedly fail to read an existing recovery view because it adds a `purpose` selector that Core rejects for assignment snapshots. The tool reports the generic message `case view outside admitted snapshot`. Mediator interprets that message as a missing-authority problem, and repeated owner approvals and corrected routing instructions leave the read failing. The worker cannot inspect the actual deployment failure or reconcile its original target.
+
+**Outcome.** Give each supported read mode a clear contract that workers can derive from the admitted context and advertised tool guidance. A valid current-assignment reference must remain usable through the ordinary reader. Handle optional fields consistently with the selected read mode. Identify an incompatible field precisely and provide a bounded, actionable correction while the assignment can still continue. Preserve existing purpose-based selective views and calls already admitted under the current contract.
+
+Keep guidance, validation and diagnostics aligned across Deployer, Mediator and the other roles that use the same reader. A corrected read uses a fresh invocation identity and retains the failed call as evidence. Distinguish malformed arguments, unavailable records, wrong revisions and actual permission failures. Preserve the exact assignment/case/source binding, immutable snapshot, cross-case restrictions and independent evidence requirements. Owner authority already granted to the same case remains recorded as the format error is corrected.
+
+**Evidence of completion.** Fresh and reused workers can discover and read their own pinned views, including deployment recovery, after a malformed call and across a return or restart. Genuine unauthorized reads remain denied. A recovery worker can then inspect the referenced bounded release-check log and original deployment receipt through existing tools, keeping target reconciliation and the case's required acceptance checks authoritative. Tester chooses the concrete checks.
+
+**Case example.** Canceled H06 used deployed source `e9667d2`. Its recovery records existed at revision 1. Deployer repeatedly submitted `purpose` with `section` and `revision`, and Core rejected the request before the authority check. Mediator supplied the correct two-field procedure, but subsequent Deployer turns repeated the invalid selector and returned to an owner gate. The saved release also failed compatibility checks in `tests/compact_context.py`, which still expected inline batch context. Those release failures remain separate work for the H06 retry. Retained source, regression and bounded evidence are under `.ascin/retained/deferred/h06-minimal-batch-handoff/`; the external copy is under `bey/agents/ascin/deferred-code/h06-minimal-batch-handoff/`. These historical details explain the problem. The new case should work for arbitrary authorized assignments.
+
+Parent: H03–H06 and P3-08.7 recovery. Install before the next managed retry. Preserve H06's original regression and eight open combined-build checks. Source implementation replaces the planned standalone submission; installed proof remains due.
+
+### B18 — Discard cleared batch work without requeueing its members
+
+**Status.** Implemented for the next rollout. The operator's explicit `Discard` disposition atomically cancels a case-owned intake and removes its placement. Cancellation also reconciles already-relocated open drafts; active frozen attempts and unresolved holds remain authoritative. Shared intakes are rejected for individual discard rather than canceling another case. Normal deferral remains available. Owning retirement removes closed membership references after backup, retaining replay fences and genuine consumers.
+
+**Submission.** Make owner-requested batch discard and cleanup reliable while preserving intentional deferral. Clearing canceled or already-integrated work must close its live batch memberships and prevent automatic follow-ups from placing it in another draft. Preserve other active members, unresolved operation holds and the evidence needed for recovery. Keep the result consistent across concurrent scheduling, retries, restart and data retirement.
+
+**Problem.** The current revision API expresses member removal as a deferral with a next owner. A `Batcher` deferral automatically relocates accepted work into a fresh draft. When clearing a batch and canceling its member jobs in separate steps, the follow-up consumer can relocate a member between those steps. Removing the original batch then leaves the replacement placement active. That placement can also keep the canceled case data held against retirement.
+
+**Outcome.** Give clearing/discarding work a durable disposition that the coordinator and owning cleanup utilities honor throughout the lifecycle. Prevent eligibility or follow-up admission for the affected discarded work before a replacement placement can appear. Close or remove its applicable live memberships, deferrals, follow-up state and parent/child links as a consistent, recoverable operation. Retained historical records expose their terminal disposition and remain excluded from ready drafts and scheduling.
+
+Preserve deliberate deferral and relocation for work the owner intends to continue. Canceling a parent delivery by itself preserves unrelated accepted member work unless the owner's instruction also discards those members. A canceled member must not acquire a fresh live placement from an earlier queued or replayed follow-up. Respect still-running preparation, publication, deployment and shared-dependency reconciliation before releasing their holds or deleting their data. Keep other jobs and the frozen membership of an active unrelated batch intact.
+
+Apply the same disposition during normal execution and owning-utility pruning. Cleanup and foreign-key preservation must retain genuine active consumers while allowing discarded membership and follow-up data to settle. Restart, duplicate requests and delayed callbacks preserve one discard result. Expose any remaining reconciliation hold and its reason so the operator can tell why cleanup is incomplete.
+
+**Evidence of completion.** Clear a draft while a follow-up is eligible to run, including a concurrent scheduling attempt and restart between disposition and cleanup. Discarded members remain absent from new ready drafts and cannot be silently requeued. Existing replacement placements for already-canceled work can be reconciled and closed. A deliberately deferred member can still relocate normally, and unrelated accepted or active work remains usable. Tester chooses the concrete checks.
+
+**Case example.** The earlier B11/B12 batch was cleared by a revision with `next_owner=Batcher`, followed by job cancellations. The live follow-up records contain the clear reason and completed relocation groups for both members. B11 was placed in the new draft later joined by B03; B12 entered another new draft. Both origin jobs are canceled, and the original batch job is retired. This demonstrates replacement placement during the clear sequence. Diagnostic evidence is under `.ascin/retained/diagnostics/batch-clear-requeue-20261205/finding.json`. Use this history as context for the general lifecycle fix.
+
+Parent: B03–B04 effect reconciliation, B09 deferrals and R05 owning-utility cleanup. Integrate and install alongside B17/B19. Source implementation replaces the planned standalone submission; live workflow verification remains due.
+
+### B19 — Retain exact parent evidence for a utility child
+
+**Submission.** Give a generated utility child durable access to the exact parent plan and recipe it needs, without copying them into every handoff or authorizing unrelated batch data. Preserve the link through mediation, owner continuation and restart. Repair waiting children created before this binding existed.
+
+**Problem.** B03's utility Mediator included the parent partial recipe in a diagnostic proposal. The next assignment failed with HTTP 500 because manifest projection could not establish custody for that parent artifact. The child had also needed an owner clarification for assertion IDs already present in the frozen parent plan.
+
+**Outcome.** Core materializes a reviewed dependency section from its own stored parent/child link and frozen member plan. Import only the exact settled recipe's invocation, digest and size. Make the section discoverable through the child manifest and preserve it immutably. Report text alone must never create access to another case's artifact.
+
+**Status.** Implemented with B17/B18 for the next rollout. Regression coverage reproduces the nested diagnostic failure, verifies resumed manifest projection and exact approved assertions, and rejects unrelated-case access, changed content bindings and ambiguous parents. Utility authoring, independent review, signing and activation remain required; this change does not create the missing live deployment controls or waive a test.
 
 ### B14 — Apply owner-signed responsibility for a specific unsupported test
 

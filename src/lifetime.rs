@@ -215,18 +215,22 @@ pub async fn cancel_job(
             }
         }
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO cancelled_jobs VALUES(?,?)",
-        params![id, actor.label()],
-    )
-    .map_err(internal)?;
-    tx.execute("UPDATE invocation_waits SET state='cancelled' WHERE job=? AND state IN ('held','released')",[&id]).map_err(internal)?;
-    tx.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation IN(SELECT id FROM calls WHERE job=?)",[&id]).map_err(internal)?;
-    tx.execute("UPDATE calls SET state='cancelled',detail='Job cancelled before dispatch' WHERE job=? AND state IN('queued','remote-queued')",[&id]).map_err(internal)?;
-    withdraw_owner_notices(&tx, &id).map_err(internal)?;
-    crate::provision_wake::settled(&tx, &id, None);
+    cancel_job_in(&tx, &id, &actor.label()).map_err(internal)?;
     tx.commit().map_err(internal)?;
     Ok(Json(json!({"job":id,"cancelled":true})))
+}
+
+/// Caller authenticates ownership first. Commit the cancellation fence and
+/// removal of stale draft consumers before follow-ups can relocate this work.
+pub(crate) fn cancel_job_in(tx: &Connection, id: &str, owner: &str) -> store::Result<()> {
+    tx.execute("INSERT OR IGNORE INTO cancelled_jobs VALUES(?,?)", params![id,owner])?;
+    tx.execute("UPDATE invocation_waits SET state='cancelled' WHERE job=? AND state IN ('held','released')",[id])?;
+    tx.execute("UPDATE call_lifetimes SET cancel_requested=1 WHERE invocation IN(SELECT id FROM calls WHERE job=?)",[id])?;
+    tx.execute("UPDATE calls SET state='cancelled',detail='Job cancelled before dispatch' WHERE job=? AND state IN('queued','remote-queued')",[id])?;
+    crate::batch_jobs::remove_cancelled_placements(tx,id)?;
+    withdraw_owner_notices(tx,id)?;
+    crate::provision_wake::settled(tx,id,None);
+    Ok(())
 }
 pub async fn timing(
     State(hub): State<Hub>,

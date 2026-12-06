@@ -14,6 +14,7 @@ mod approved_views;
 
 pub(crate) const ASSIGNMENT_CONTEXT: &str = "case.assignment-context.read.v1";
 const TEST_EVIDENCE: &str = "reviewed/test-evidence";
+const READ_GUIDANCE: &str = "Read your case's versioned data. For reviewed/assignment-* views pass the exact section and revision from your admitted catalog (revision 1); omit purpose, offset and limit. Follow page references when supplied. Only reviewed/manifest and reviewed/test-evidence support purpose filtering and paging. Correct an invalid field with a fresh invocation ID; a format error does not request wider permissions.";
 
 /// Idempotent admission binding, retaining the original intake and source pins once.
 pub fn ensure_case(db: &Connection, issue: &str) -> Result<()> {
@@ -28,6 +29,13 @@ pub fn attach(db: &Connection, assignment: &str) -> Result<()> {
         db.execute("UPDATE assignments SET settings=json_insert(settings,'$.tools[#]',json((SELECT definition FROM tools WHERE id=?2)))
           WHERE invocation=?1 AND NOT EXISTS(SELECT 1 FROM json_each(settings,'$.tools') WHERE json_extract(value,'$.id')=?2)",params![assignment,tool])?;
     }
+    // Assignment-local guidance can evolve without mutating an enrolled v1
+    // tool definition, existing jobs or their pinned schemas and permissions.
+    db.execute("UPDATE assignments SET settings=json_set(settings,
+        '$.tools['||(SELECT t.key FROM json_each(settings,'$.tools') t
+            WHERE json_extract(t.value,'$.id')='case.record.read.v1')||'].description',?2)
+        WHERE invocation=?1 AND EXISTS(SELECT 1 FROM json_each(settings,'$.tools') t
+            WHERE json_extract(t.value,'$.id')='case.record.read.v1')", params![assignment,READ_GUIDANCE])?;
     Ok(())
 }
 
@@ -113,6 +121,28 @@ struct Read {
     limit: Option<usize>,
     purpose: Option<String>,
 }
+
+fn snapshot_read(req: &Read, occurrence: &str) -> Result<()> {
+    let prefix = approved_views::prefix(occurrence);
+    if !req.section.starts_with(&prefix) {
+        return Err("section is outside this assignment's admitted snapshot; use the exact section from your context catalog".into());
+    }
+    if req.revision.is_some_and(|revision| revision != 1) {
+        return Err("revision must be 1 for an admitted assignment snapshot".into());
+    }
+    if req.offset.is_some() || req.limit.is_some() {
+        return Err("offset and limit do not apply to assignment snapshots; read the section and revision, then its page references if present".into());
+    }
+    // Older callers add the view name as a redundant selector. Accept only
+    // that exact spelling; it cannot select a different view or widen custody.
+    if req.purpose.as_deref().is_some_and(|purpose| {
+        req.section.strip_prefix(&prefix) != Some(purpose)
+            && req.section.strip_prefix(&prefix).and_then(|name| name.strip_prefix("task-input/")) != Some(purpose)
+    }) {
+        return Err("purpose conflicts with the assignment section; omit purpose and use the catalog's exact section and revision".into());
+    }
+    Ok(())
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Update {
@@ -137,12 +167,7 @@ pub fn run(db: &Mutex<Connection>, state: &Path, work: &Work) -> Result<()> {
             return Err("restricted case section is machine owned".into());
         }
         if req.section.starts_with(approved_views::PREFIX) {
-            if !req.section.starts_with(&approved_views::prefix(&occurrence))
-                || req.revision.is_some_and(|revision| revision != 1)
-                || req.offset.is_some() || req.limit.is_some() || req.purpose.is_some()
-            {
-                return Err("case view outside admitted snapshot".into());
-            }
+            snapshot_read(&req, &occurrence)?;
             let job: String = tx.query_row(
                 "SELECT job FROM calls WHERE id=? AND caller='assignment:'||?",
                 params![work.id, occurrence], |r| r.get(0),
@@ -229,8 +254,11 @@ pub(crate) fn valid_minimal_handoff(occurrence: &str, role: &str, instructions: 
         && inline["job"] == format!("work-{occurrence}")
         && inline["context"] == json!({"section":format!("{}catalog", approved_views::prefix(occurrence)), "revision":1})
         && inline["task"].as_str().is_some_and(|task| !task.trim().is_empty())
-        && supported.iter().any(|stage| context["stage"] == *stage
+        && (supported.iter().any(|stage| context["stage"] == *stage
             && role == format!("{}.flow.v1", stage.to_ascii_lowercase()))
+            || (crate::production_batch::is_batch_role(role)
+                && context["batch"].is_string() && context["revision"].is_u64()
+                && context["stage"].is_string() && context["members"].is_array()))
         && context["instruction"].as_str().is_some_and(|task| !task.trim().is_empty())
 }
 
@@ -295,11 +323,17 @@ fn assignment_context(db: &Connection, work: &Work, case: &str, occurrence: &str
         let intake: String = db.query_row("SELECT initial_request FROM logical_cases WHERE case_id=?",
             [case], |row| row.get(0))?;
         let intake: Value = serde_json::from_str(&intake)?;
-        if let Some(objective) = intake["request"].as_str().or_else(|| intake.as_str()) {
-            result["objective"] = json!(objective);
+        if !request["role"].as_str().is_some_and(crate::production_batch::is_batch_role) {
+            if let Some(objective) = intake["request"].as_str().or_else(|| intake.as_str()) {
+                result["objective"] = json!(objective);
+            }
         }
         result["views"]["task"] = saved["task"].clone();
         result["views"]["start_here"] = saved["start_here"].clone();
+        if crate::production_batch::is_batch_role(request["role"].as_str().unwrap_or("")) {
+            result["views"]["members"] = saved["members"].clone();
+            result["views"]["batch_evidence"] = saved["batch_evidence"].clone();
+        }
     }
     Ok(result)
 }
@@ -351,6 +385,21 @@ pub fn artifact_readable(db: &Connection, call: &str, reference: &Value) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshot_selectors_report_corrections_without_widening_scope() {
+        let parse = |value| serde_json::from_value::<Read>(value).unwrap();
+        let reference = json!({"section":"reviewed/assignment-worker/task-input/deployment_recovery","revision":1});
+        assert!(snapshot_read(&parse(reference.clone()),"worker").is_ok());
+        let mut redundant=reference.clone(); redundant["purpose"]=json!("deployment_recovery");
+        assert!(snapshot_read(&parse(redundant),"worker").is_ok());
+        for (field,value,message) in [("purpose",json!("another_view"),"purpose conflicts"),
+            ("limit",json!(1),"offset and limit"),("revision",json!(2),"revision must be 1")] {
+            let mut malformed=reference.clone();malformed[field]=value;
+            assert!(snapshot_read(&parse(malformed),"worker").unwrap_err().to_string().contains(message));
+            assert!(snapshot_read(&parse(reference.clone()),"worker").is_ok());
+        }
+        assert!(snapshot_read(&parse(reference),"another-worker").unwrap_err().to_string().contains("outside this assignment"));
+    }
     fn fixture(db: &Connection) {
         db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY,job TEXT,input TEXT,state TEXT,tool TEXT,result TEXT);
             CREATE TABLE job_source_commits(job TEXT,role TEXT,commit_id TEXT);

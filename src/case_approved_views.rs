@@ -98,6 +98,90 @@ impl Snapshot<'_> {
     }
 }
 
+fn retain_batch_evidence(snapshot: &Snapshot<'_>, frozen: &Value) -> Result<Value> {
+    let receipt = snapshot.occurrence;
+    let mut evidence = serde_json::Map::new();
+    if let Some(fields) = frozen.as_object() {
+        for (index, (key, value)) in fields.iter().enumerate() {
+            let view = format!("batch-evidence-{index}");
+            let pointer = if key == "members" {
+                let mut entries = Vec::new();
+                for (n, member) in value.as_array().ok_or("missing frozen member evidence")?.iter().enumerate() {
+                    entries.push(json!({"issue":member["issue"], "reference":
+                        snapshot.retain(&format!("{view}/member-{n}"), member, receipt)?}));
+                }
+                snapshot.retain(&view, &json!(entries), receipt)?
+            } else if matches!(key.as_str(), "programs" | "program_results") && value.is_object() {
+                let mut entries = serde_json::Map::new();
+                for (n, (issue, item)) in value.as_object().unwrap().iter().enumerate() {
+                    entries.insert(issue.clone(), snapshot.retain(&format!("{view}/member-{n}"), item, receipt)?);
+                }
+                snapshot.retain(&view, &json!(entries), receipt)?
+            } else {
+                snapshot.retain(&view, value, receipt)?
+            };
+            evidence.insert(key.clone(), pointer);
+        }
+    }
+    snapshot.retain("batch-evidence", &json!(evidence), receipt)
+}
+
+/// The frozen batch remains the admission authority. Project its validated
+/// envelope into independent reads, without merging different members' programs,
+/// criteria, manifests, or results. No new receipt or artifact grants are made here.
+fn batch_snapshot(snapshot: &Snapshot<'_>, job: &str, request: &Value,
+    context: &Value, manifest: &Value) -> Result<Value> {
+    let receipt = snapshot.occurrence;
+    let mut inputs = serde_json::Map::new();
+    let fields = context.as_object().ok_or("missing batch control context")?;
+    for (key, value) in fields {
+        if matches!(key.as_str(), "instruction" | "stage" | "evidence" |
+            "assignment" | "batch_evidence" | "members") {
+            continue;
+        }
+        inputs.insert(key.clone(), snapshot.retain(&format!("task-input/{key}"), value, receipt)?);
+    }
+    let members = context["members"].as_array().ok_or("missing frozen membership")?;
+    let mut membership = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        membership.push(json!({"issue":member["issue"],
+            "reference":snapshot.retain(&format!("member-{index}"), member, receipt)?}));
+    }
+    let membership = snapshot.retain("members", &json!(membership), receipt)?;
+    inputs.insert("members".into(), membership.clone());
+
+    let evidence = retain_batch_evidence(snapshot, &context["batch_evidence"])?;
+    inputs.insert("batch_evidence".into(), evidence.clone());
+    let scope = snapshot.retain("scope", &json!({"batch":context["batch"],
+        "revision":context["revision"], "members":membership}), receipt)?;
+    let plan = snapshot.retain("plan", &json!({"definition":request["definition"],
+        "stage":context["stage"], "source":context["source"], "prior":inputs["prior"],
+        "batch_evidence":evidence}), receipt)?;
+    let criteria = snapshot.retain("criteria", &json!({"members":membership,
+        "batch_evidence":evidence, "purpose":"Read each member's approved batch_acceptance and its scoped results; no pending criterion is waived."}), receipt)?;
+    let decision = snapshot.retain("decision", &json!({"prior":inputs["prior"],
+        "batch_evidence":evidence}), receipt)?;
+    let task = snapshot.retain("task", &json!({"stage":context["stage"],
+        "instruction":context["instruction"], "inputs":inputs,
+        "lookup":"Read only the named input references needed for the task. batch_evidence is a catalog of references by field name. Its members view lists individual member evidence references; programs and program_results give references by member issue. Read the exact receipt or artifact with the existing tools. A paged view gives the format and immutable page references."}), receipt)?;
+    let bound = crate::jobs::lookup(snapshot.db, job)?.ok_or("admitted batch context job unavailable")?;
+    let worker: String = snapshot.db.query_row("SELECT worker FROM occurrences WHERE id=?", [receipt],
+        |row| row.get(0))?;
+    let hints = crate::jobs::durable_start_here(snapshot.db,
+        &crate::participants::Actor::Participant(worker), &bound)?;
+    let start_here = snapshot.retain("start-here", &json!(hints), receipt)?;
+    let mut catalog = json!({"task":task, "start_here":start_here, "approved_scope":scope,
+        "plan":plan, "decision":decision, "criteria":criteria, "members":membership,
+        "batch_evidence":evidence, "manifest":manifest,
+        "evidence":{"section":"reviewed/test-evidence","revision":manifest["revision"],"limit":8}});
+    if request["role"].as_str().is_some_and(|role| role.contains("mediator")) {
+        catalog["owner_test_exceptions"] = json!({"section":crate::owner_test_scope::VIEW, "current":true,
+            "purpose":"Check authenticated standing owner exceptions before escalating; Core must validate each application."});
+    }
+    snapshot.retain("catalog", &catalog, receipt)?;
+    Ok(catalog)
+}
+
 pub(super) fn materialize(
     db: &Connection, case: &str, occurrence: &str, job: &str,
     request: &Value, context: &Value, manifest: Option<&Value>,
@@ -115,6 +199,10 @@ pub(super) fn materialize(
     )?;
     let intake: Value = serde_json::from_str(&intake)?;
     let snapshot = Snapshot { db, case, occurrence, prefix, pin };
+    if let Some(manifest) = manifest.filter(|_| request["role"].as_str()
+        .is_some_and(crate::production_batch::is_batch_role)) {
+        return batch_snapshot(&snapshot, job, request, context, manifest);
+    }
     let (decision, history) = snapshot.decisions()?;
     let applied = &context["applied_scope"];
     let addendum = context["case_addenda"].as_array().and_then(|entries| entries.last());
@@ -210,4 +298,48 @@ pub(super) fn materialize(
     }
     snapshot.retain("catalog", &catalog, occurrence)?;
     Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_evidence_is_split_by_field_and_frozen_member() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(id TEXT PRIMARY KEY); CREATE TABLE tools(id TEXT);
+            CREATE TABLE job_actions(job TEXT, tool TEXT, role TEXT, operation TEXT);")?;
+        db.execute_batch(include_str!("case_records.sql"))?;
+        db.execute_batch("INSERT INTO calls VALUES('generation'),('assignment');
+            INSERT INTO logical_cases VALUES('generation','{}','{}');")?;
+        let snapshot = Snapshot { db: &db, case: "generation", occurrence: "assignment",
+            prefix: prefix("assignment"), pin: "{}".into() };
+        let frozen = json!({"members":[
+            {"issue":"one","batch_acceptance":{"plan":{"assertions":["first"]},"program":{"invocation":"p1"}}},
+            {"issue":"two","batch_acceptance":{"plan":{"assertions":["second"]},"program":{"invocation":"p2"}}}
+        ], "programs":{"one":{"program":{"invocation":"p1"}},"two":{"program":{"invocation":"p2"}}},
+            "program_results":{"one":{"id":"result-one"},"two":{"id":"result-two"}},
+            "history":"x".repeat(9000)});
+        let lookup = |reference: &Value| -> Result<Value> {
+            Ok(read(&db, "generation", reference["section"].as_str().unwrap(), Some(1))?
+                .unwrap()["content"].clone())
+        };
+        let catalog = lookup(&retain_batch_evidence(&snapshot, &frozen)?)?;
+        assert!(!catalog.to_string().contains("result-one"));
+        assert!(!catalog.to_string().contains("first"));
+        let members = lookup(&catalog["members"])?;
+        for (index, expected) in frozen["members"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(lookup(&members[index]["reference"])?, *expected);
+        }
+        let programs = lookup(&catalog["programs"])?;
+        assert_eq!(lookup(&programs["two"])?, frozen["programs"]["two"]);
+        let results = lookup(&catalog["program_results"])?;
+        assert_eq!(lookup(&results["one"])?, frozen["program_results"]["one"]);
+        // A later attempted re-projection cannot replace the admitted revision.
+        let mut changed = frozen.clone();
+        changed["members"][0]["batch_acceptance"]["plan"]["assertions"] = json!(["draft"]);
+        retain_batch_evidence(&snapshot, &changed)?;
+        assert_eq!(lookup(&members[0]["reference"])?, frozen["members"][0]);
+        Ok(())
+    }
 }

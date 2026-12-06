@@ -289,6 +289,31 @@ struct Deferral {
     next_owner: String,
 }
 
+/// Canceled origins no longer consume open drafts. Active frozen attempts keep
+/// their exact membership and outstanding preparation/reconciliation holds.
+pub(crate) fn remove_cancelled_placements(db: &Connection, job: &str) -> store::Result<()> {
+    let mut query = db.prepare("SELECT DISTINCT d.job FROM batch_drafts d
+        JOIN batch_placements p ON p.job=d.job JOIN calls origin ON origin.id=p.issue
+        WHERE origin.job=? AND p.removed_revision IS NULL AND (d.attempt IS NULL OR EXISTS(
+            SELECT 1 FROM production_batches b WHERE b.id=d.attempt
+            AND b.stage IN ('accepted','rejected','recovered')
+            AND coalesce(json_extract(b.proof,'$.cancelled_preparation.held'),0)=0
+            AND NOT (json_type(b.proof,'$.cancelled_preparation') IS NULL
+                AND b.detail='selected issue cancelled before production dispatch'
+                AND json_type(b.proof,'$.prepare.id')='text'
+                AND json_type(b.proof,'$.prepare.state') IS NULL)))")?;
+    let drafts = query.query_map([job], |row| row.get::<_,String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    for draft in drafts {
+        let revision: u64 = db.query_row("UPDATE batch_drafts SET revision=revision+1
+            WHERE job=? RETURNING revision", [&draft], |row| row.get(0))?;
+        db.execute("UPDATE batch_placements SET removed_revision=?1 WHERE job=?2 AND removed_revision IS NULL
+            AND issue IN (SELECT id FROM calls WHERE job=?3)", params![revision,draft,job])?;
+    }
+    Ok(())
+}
+
 pub async fn revise(
     State(hub): State<Hub>,
     Extension(actor): Extension<Actor>,
@@ -301,6 +326,31 @@ pub async fn revise(
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
     writable(&tx)?;
+    let mut unique = std::collections::HashSet::new();
+    if input.defer.iter().any(|member| !unique.insert(&member.issue)) {
+        return Err(conflict("a revised member may appear only once"));
+    }
+    // Repeating the exact discard is a replay, never another membership revision.
+    if !input.defer.is_empty() && input.defer.iter().all(|member| member.next_owner == "Discard") {
+        let current: Option<(u64,Option<String>)> = tx.query_row(
+            "SELECT revision,attempt FROM batch_drafts WHERE job=?", [&batch],
+            |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(internal)?;
+        if let Some(next) = input.expected_revision.checked_add(1) {
+            if current == Some((next,None)) {
+                let rows: i64 = tx.query_row("SELECT count(*) FROM batch_deferrals WHERE job=? AND revision=?",
+                    params![batch,next], |row| row.get(0)).map_err(internal)?;
+                let mut matches = rows == input.defer.len() as i64;
+                for member in &input.defer {
+                    matches &= tx.query_row("SELECT EXISTS(SELECT 1 FROM batch_deferrals WHERE job=?1 AND revision=?2
+                        AND issue=?3 AND reason=?4 AND next_owner='Discard')",
+                        params![batch,next,member.issue,member.reason], |row| row.get::<_,bool>(0)).map_err(internal)?;
+                }
+                if matches {
+                    return Ok(Json(json!({"job":batch,"revision":next,"issues":snapshot(&tx,&batch,next)?})));
+                }
+            }
+        }
+    }
     if input.defer.is_empty() && input.supersedes.is_none() {
         return Err(conflict(
             "an open revision needs a named deferral to change its membership",
@@ -315,10 +365,10 @@ pub async fn revise(
     for member in input.defer {
         if member.reason.trim().is_empty()
             || member.reason.len() > 4096
-            || !matches!(member.next_owner.as_str(), "Batcher" | "Coder" | "Mediator")
+            || !matches!(member.next_owner.as_str(), "Batcher" | "Coder" | "Mediator" | "Discard")
         {
             return Err(conflict(
-                "each deferred member needs a reason and a recognized next owner",
+                "each member needs a reason and next_owner Batcher, Coder, Mediator or Discard",
             ));
         }
         let changed = tx
@@ -342,6 +392,15 @@ pub async fn revise(
             ],
         )
         .map_err(internal)?;
+        if member.next_owner == "Discard" {
+            let origin: String = tx.query_row("SELECT job FROM calls WHERE id=?", [&member.issue],
+                |row| row.get(0)).map_err(internal)?;
+            let shared: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM calls WHERE job=?1
+                AND tool='flow.start.v1' AND id<>?2 AND id NOT LIKE 'batch-utility-case-%')",
+                params![origin,member.issue], |row| row.get(0)).map_err(internal)?;
+            if shared { return Err(conflict("discard requires a case-owned intake job; shared intake still contains other cases")); }
+            crate::lifetime::cancel_job_in(&tx,&origin,&actor.label()).map_err(internal)?;
+        }
     }
     let issues = snapshot(&tx, &batch, revision)?;
     tx.commit().map_err(internal)?;
@@ -698,12 +757,31 @@ pub async fn advance_followup(State(hub):State<Hub>,Extension(actor):Extension<A
     let mut db = hub.db.lock().unwrap();
     let tx = db.transaction().map_err(internal)?;
     writable(&tx)?;
+    // Repair replacement placements left by a pre-upgrade cancellation. This
+    // uses the same guarded cleanup as a new cancellation and preserves holds.
+    let cancelled = {
+        let mut query = tx.prepare("SELECT DISTINCT c.job FROM cancelled_jobs c
+            JOIN calls origin ON origin.job=c.job JOIN batch_placements p ON p.issue=origin.id
+            JOIN batch_drafts d ON d.job=p.job LEFT JOIN production_batches b ON b.id=d.attempt
+            WHERE p.removed_revision IS NULL AND (d.attempt IS NULL OR (
+                b.stage IN ('accepted','rejected','recovered')
+                AND coalesce(json_extract(b.proof,'$.cancelled_preparation.held'),0)=0
+                AND NOT (json_type(b.proof,'$.cancelled_preparation') IS NULL
+                    AND b.detail='selected issue cancelled before production dispatch'
+                    AND json_type(b.proof,'$.prepare.id')='text'
+                    AND json_type(b.proof,'$.prepare.state') IS NULL))) LIMIT 64").map_err(internal)?;
+        let rows=query.query_map([], |row| row.get::<_,String>(0)).map_err(internal)?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+        rows
+    };
+    for job in cancelled { remove_cancelled_placements(&tx,&job).map_err(internal)?; }
     let deferred: Option<(String,String,String,i64,String)> = tx.query_row(
         "SELECT d.issue,d.next_owner,d.reason,d.revision,d.job FROM batch_deferrals d
           JOIN production_eligibility e ON e.issue=d.issue
           JOIN calls origin ON origin.id=d.issue
           JOIN occurrences a ON a.id=json_extract(e.member,'$.disposable_occurrence')
-          WHERE a.dispatcher=? AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=origin.job)
+          WHERE a.dispatcher=? AND d.next_owner<>'Discard'
+            AND NOT EXISTS(SELECT 1 FROM cancelled_jobs WHERE job=origin.job)
             AND NOT EXISTS(SELECT 1 FROM batch_followup_groups g WHERE g.parent=d.issue)
             AND NOT EXISTS(SELECT 1 FROM batch_placements p WHERE p.issue=d.issue AND p.removed_revision IS NULL)
             AND NOT EXISTS(SELECT 1 FROM batch_deferrals later WHERE later.issue=d.issue AND later.rowid>d.rowid)
@@ -725,11 +803,15 @@ pub async fn advance_followup(State(hub):State<Hub>,Extension(actor):Extension<A
     }
     let ready: Option<(String,String,String)> = tx.query_row(
         "SELECT g.id,g.parent,g.kind FROM batch_followup_groups g WHERE g.dispatcher=? AND g.completed=0
+        AND NOT EXISTS(SELECT 1 FROM calls origin JOIN cancelled_jobs c ON c.job=origin.job WHERE origin.id=g.parent)
         AND NOT EXISTS(SELECT 1 FROM batch_followup_children c LEFT JOIN production_eligibility e ON e.issue=c.child
                        WHERE c.group_id=g.id AND e.issue IS NULL)
         ORDER BY g.rowid LIMIT 1",[owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
         .optional().map_err(internal)?;
-    let Some((group,parent,kind))=ready else { return Ok(Json(Value::Null)); };
+    let Some((group,parent,kind))=ready else {
+        tx.commit().map_err(internal)?;
+        return Ok(Json(Value::Null));
+    };
     let units = {
         let mut query=tx.prepare("SELECT child,scope,dependencies FROM batch_followup_children WHERE group_id=? ORDER BY position").map_err(internal)?;
         let rows = query.query_map([&group],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))
@@ -751,4 +833,41 @@ pub async fn advance_followup(State(hub):State<Hub>,Extension(actor):Extension<A
     tx.execute("UPDATE batch_followup_groups SET completed=1 WHERE id=?",[&group]).map_err(internal)?;
     tx.commit().map_err(internal)?;
     Ok(Json(json!({"group":group,"parent":parent,"batch":batch,"revision":revision,"children":children,"completed":true})))
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_removes_relocated_drafts_but_keeps_frozen_effect_holds() {
+        let mut db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE calls(id TEXT,job TEXT);
+            CREATE TABLE production_batches(id TEXT,stage TEXT,proof TEXT,detail TEXT DEFAULT '');
+            CREATE TABLE batch_drafts(job TEXT PRIMARY KEY,revision INTEGER,attempt TEXT);
+            CREATE TABLE batch_placements(issue TEXT,job TEXT,removed_revision INTEGER);
+            INSERT INTO calls VALUES('canceled','origin'),('unrelated','another-origin');
+            INSERT INTO production_batches(id,stage,proof) VALUES('active','prepare','{}'),
+                ('held','rejected','{\"cancelled_preparation\":{\"held\":true}}'),
+                ('settled','rejected','{\"cancelled_preparation\":{\"held\":false}}');
+            INSERT INTO batch_drafts VALUES('replacement',2,NULL),('active-draft',3,'active'),
+                ('held-draft',4,'held'),('settled-draft',5,'settled');
+            INSERT INTO batch_placements VALUES('canceled','replacement',NULL),('unrelated','replacement',NULL),
+                ('canceled','active-draft',NULL),('canceled','held-draft',NULL),('canceled','settled-draft',NULL);").unwrap();
+        {
+            let tx=db.transaction().unwrap();
+            remove_cancelled_placements(&tx,"origin").unwrap();
+            // An interrupted transaction must not partially remove consumers.
+        }
+        assert_eq!(db.query_row("SELECT count(*) FROM batch_placements WHERE removed_revision IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let tx=db.transaction().unwrap();remove_cancelled_placements(&tx,"origin").unwrap();tx.commit().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM batch_placements WHERE removed_revision IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(db.query_row("SELECT revision FROM batch_drafts WHERE job='replacement'",[],|r|r.get::<_,u64>(0)).unwrap(),3);
+        assert!(db.query_row("SELECT removed_revision IS NULL FROM batch_placements WHERE issue='unrelated'",[],|r|r.get::<_,bool>(0)).unwrap());
+        remove_cancelled_placements(&db,"origin").unwrap();
+        assert_eq!(db.query_row("SELECT revision FROM batch_drafts WHERE job='replacement'",[],|r|r.get::<_,u64>(0)).unwrap(),3);
+        db.execute("UPDATE production_batches SET proof='{\"cancelled_preparation\":{\"held\":false}}' WHERE id='held'",[]).unwrap();
+        remove_cancelled_placements(&db,"origin").unwrap();
+        assert_eq!(db.query_row("SELECT removed_revision FROM batch_placements WHERE job='held-draft'",[],|r|r.get::<_,u64>(0)).unwrap(),5);
+    }
 }

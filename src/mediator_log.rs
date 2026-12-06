@@ -78,6 +78,8 @@ fn entry(db: &Connection, assignment: &str) -> Result<Option<Value>> {
          'role',json_extract(o.request,'$.role'),'principal',o.worker,'dispatcher',o.dispatcher,
          'definition',o.definition,'assignment_state',c.state,'diagnostic',c.detail,
          'instructions',json_extract(o.request,'$.instructions'),
+         'batch_context',CASE WHEN json_extract(o.request,'$.role')='batch-migration-mediator.flow.v1'
+             THEN json_extract(o.request,'$.individual_context') END,
          'report_receipt',o.report,'report',CASE WHEN r.state='succeeded' THEN json(r.result) END,
          'prior_detail',coalesce(json_extract(pr.result,'$.detail'),p.detail,i.detail),
          'prior_role',json_extract(po.request,'$.role'),
@@ -92,7 +94,11 @@ fn entry(db: &Connection, assignment: &str) -> Result<Option<Value>> {
     let mut value: Value = serde_json::from_str(&raw)?;
     if !value["role"].as_str().is_some_and(mediator) { return Ok(None); }
     let instructions = value.as_object_mut().unwrap().remove("instructions").unwrap_or_default();
-    let context = instructions.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let batch_context = value.as_object_mut().unwrap().remove("batch_context");
+    let context = batch_context.and_then(|value| {
+        if value.is_object() { Some(value) }
+        else { value.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) }
+    }).or_else(|| instructions.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()));
     value["batch"] = context.as_ref().map(|c| c["batch"].clone()).unwrap_or_default();
     value["stage_before"] = context.as_ref().and_then(|c| c["stage"].as_str())
         .map(|s| json!(s)).unwrap_or_else(|| value["role"].clone());

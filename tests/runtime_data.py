@@ -182,6 +182,33 @@ class RetirementTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT enrollment FROM originating_threads").fetchone()[0], '{"origin":"signed-owner"}')
         data.validate(dest)
 
+    def test_closed_membership_does_not_resurrect_canceled_case_through_draft_fk(self):
+        with closing(sqlite3.connect(self.core)) as db,db:
+            db.executescript("""
+                CREATE TABLE production_eligibility(issue TEXT PRIMARY KEY REFERENCES calls(id));
+                CREATE TABLE batch_drafts(job TEXT PRIMARY KEY REFERENCES jobs(id),attempt TEXT);
+                CREATE TABLE batch_placements(issue TEXT REFERENCES production_eligibility(issue),
+                    job TEXT REFERENCES batch_drafts(job),revision INTEGER,removed_revision INTEGER);
+                CREATE TABLE batch_deferrals(job TEXT REFERENCES batch_drafts(job),revision INTEGER,
+                    issue TEXT REFERENCES production_eligibility(issue),reason TEXT,next_owner TEXT);
+                CREATE TABLE batch_member_manifests(job TEXT,placement_revision INTEGER,
+                    issue TEXT REFERENCES calls(id),manifest TEXT);
+                INSERT INTO production_eligibility VALUES('unneeded-old');
+                INSERT INTO batch_drafts VALUES('active',NULL);
+                INSERT INTO batch_placements VALUES('unneeded-old','active',1,2);
+                INSERT INTO batch_deferrals VALUES('active',2,'unneeded-old','Owner discarded recovered source.','Discard');
+                INSERT INTO batch_member_manifests VALUES('active',1,'unneeded-old','{}');
+            """)
+        dest,_=self.build('lifecycle')
+        with closing(sqlite3.connect(dest/'coordination.sqlite')) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM calls WHERE id='unneeded-old'").fetchone())
+            self.assertEqual(db.execute('SELECT count(*) FROM batch_placements').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM batch_deferrals').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM batch_member_manifests').fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT job FROM batch_drafts").fetchone()[0],'active')
+            self.assertIsNotNone(db.execute("SELECT 1 FROM calls WHERE id='active-proof'").fetchone())
+        data.validate(dest)
+
     def test_pending_effect_and_stale_preview_fail_without_source_change(self):
         first = data.preview(self.core, self.flow)
         with closing(sqlite3.connect(self.core)) as db:

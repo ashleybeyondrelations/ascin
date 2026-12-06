@@ -90,6 +90,10 @@ class BatchNative(unittest.TestCase):
             runtime.core.call.return_value = {"stage":"acceptance-testing"}
             runtime.reclaim_guests()
             pool.release.assert_not_called()
+            runtime.core.call.return_value = {"stage":"rejected","proof":{
+                "cancelled_preparation":{"held":True,"invocation":"prepare"}}}
+            runtime.reclaim_guests()
+            pool.release.assert_not_called()
             runtime.core.call.return_value = {"stage":"rejected"}
             runtime.reclaim_guests()
             pool.release.assert_called_once_with("test-batch","compose")
@@ -98,6 +102,45 @@ class BatchNative(unittest.TestCase):
                 "accept_combined":{"outcome":{"outcome":"passed"}}}}
             runtime.reclaim_guests()
             pool.release.assert_called_once_with("test-batch","compose")
+
+    def test_cancelled_shared_preparation_observes_original_switch_without_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = object.__new__(BatchTargets)
+            runtime.ledger = runtime.host = Path(directory)
+            runtime.config = {"host_id":"disposable"}
+            runtime.install = Mock(side_effect=AssertionError("must not install again"))
+            source, artifact = "a"*40, "b"*64
+            baseline = {"release":"baseline","commit":"c"*40,"artifact_sha256":"d"*64,
+                        "generation":4,"deployment":"baseline-op","dataset_id":"data","schema_version":35}
+            selected = {**baseline,"release":"candidate","commit":source,"artifact_sha256":artifact,
+                        "generation":5,"deployment":"prepare"}
+            batch = {"id":"test-batch","proof":{"source":source}}
+            hold = {"held":True,"invocation":"prepare","operation":{
+                "id":"prepare","state":"failed","detail":"lost acknowledgement"}}
+            write_once(runtime.plan_path(batch), {"source":source,"artifact_sha256":artifact,
+                "targets":{"disposable":{"stage":{"publication":"candidate"},"baseline":baseline}}})
+            journal = runtime.host/"journal.json"
+            transaction = runtime.transaction("prepare")
+            switched = {"phase":"confirmed","target":{"release_id":"candidate"}}
+            journal.write_text(json.dumps({"pending":None,"selected":switched["target"],
+                                           "transactions":{transaction:switched}}))
+            runtime.current = Mock(return_value=(None,selected))
+            result = runtime.observe_cancelled_preparation({"source":source},batch,hold)
+            self.assertEqual(result["resolution"],"installed")
+            self.assertEqual(result["original"],"prepare")
+            self.assertEqual(result["target"]["selected"],selected)
+            hold["operation"] = {"id":"prepare","state":"succeeded","result":{"selected":selected}}
+            self.assertEqual(runtime.observe_cancelled_preparation({"source":source},batch,hold),result)
+            hold["operation"] = {"id":"prepare","state":"failed"}
+            journal.write_text(json.dumps({"pending":transaction,"selected":switched["target"],
+                                           "transactions":{transaction:switched}}))
+            with self.assertRaises(TimeoutError):
+                runtime.observe_cancelled_preparation({"source":source},batch,hold)
+            journal.write_text(json.dumps({"pending":None,"selected":{},"transactions":{}}))
+            runtime.current.return_value = (None,baseline)
+            self.assertEqual(runtime.observe_cancelled_preparation({"source":source},batch,hold)["resolution"],
+                             "unchanged")
+            runtime.install.assert_not_called()
 
     def test_batch_status_observation_uses_only_the_started_fixture(self):
         from scenario_flow import Fixture

@@ -583,7 +583,9 @@ pub async fn start(
         }
         if parent["awaiting_owner"] == true
             && !crate::production_batch::authorized_utility_replan(
-                &tx, &id, &req.issue, &req.role, prev, &req.instructions)?
+                &tx, &id, &req.issue, &req.role, prev,
+                &req.individual_context.as_ref().map(Value::to_string)
+                    .unwrap_or_else(|| req.instructions.clone()))?
         {
             return Err(conflict("issue owner continuation required"));
         }
@@ -617,9 +619,11 @@ pub async fn start(
         req.handoff_overflow.as_ref().filter(|_| inline["handoff_overflow"] == id));
     let control_context = retained.unwrap_or(&inline);
     let control_instructions = retained.map(Value::to_string).unwrap_or_else(|| req.instructions.clone());
+    crate::production_batch::retain_utility_parent(&tx,&req.issue).map_err(internal)?;
     let batch_source = if crate::production_batch::is_batch_role(&req.role) {
         let source = crate::production_batch::decision_context(
-            &tx,&id,&req.issue,&req.role,&req.definition,&req.instructions,req.handoff_overflow.as_ref())?;
+            &tx,&id,&req.issue,&req.role,&req.definition,
+            &req.instructions,req.handoff_overflow.as_ref(), req.individual_context.as_ref())?;
         tx.execute("INSERT OR IGNORE INTO occurrence_handoffs VALUES(?,?)", params![id, req.issue])
             .map_err(internal)?;
         source
@@ -820,8 +824,13 @@ pub async fn start(
     crate::case_records::attach(&tx, &id).map_err(internal)?;
     let handoff = crate::case_manifest::bind_handoff(&tx,&id,&req.instructions).map_err(internal)?;
     if let Some(context) = &req.individual_context {
+        // Batch admission already bound the occurrence to its validated frozen
+        // generation. Use that same case identity for the catalog and its reads.
+        let case: String = tx.query_row(
+            "SELECT COALESCE((SELECT case_id FROM batch_case_occurrences WHERE occurrence=?1),?2)",
+            params![id, req.issue], |row| row.get(0)).map_err(internal)?;
         crate::case_records::retain_individual_context(
-            &tx, &req.issue, &id, &newjob, &raw, context, &handoff["content"]["manifest"],
+            &tx, &case, &id, &newjob, &raw, context, &handoff["content"]["manifest"],
         ).map_err(internal)?;
     }
     let response = status(&tx, &id).map_err(internal)?.unwrap();

@@ -314,7 +314,18 @@ class BatchTargets:
             "batch-promote": self.promote, "batch-recover": self.recover, "batch-clean": self.clean,
         }[operation]
         try:
-            if operation == "batch-publish":
+            hold = batch.get("proof", {}).get("cancelled_preparation") or {}
+            if (operation == "batch-baselines" and batch["stage"] == "rejected"
+                    and hold.get("held") and hold.get("operation")):
+                # This is an observation of the original, terminal preparation,
+                # not a second preparation or a migration-baseline request.
+                try:
+                    result = self.observe_cancelled_preparation(input, batch, hold)
+                except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+                    # Keep the same receiver attempt open while actual state
+                    # is uncertain. Do not cache an unconfirmed reconciliation.
+                    raise TimeoutError(str(error)) from error
+            elif operation == "batch-publish":
                 result = action(work["id"], input, batch, attempt=work["attempt"])
             else:
                 result = action(work["id"], input, batch)
@@ -484,6 +495,12 @@ class BatchTargets:
                     continue
                 raise
             proof = batch.get("proof", {})
+            hold = proof.get("cancelled_preparation") or {}
+            if hold.get("held") or (batch["stage"] == "rejected"
+                    and not hold and batch.get("detail") == "selected issue cancelled before production dispatch"
+                    and (proof.get("prepare") or {}).get("id")
+                    and not (proof.get("prepare") or {}).get("state")):
+                continue
             acceptance = proof.get("accept_combined") or {}
             combined_passed = (acceptance.get("outcome", {}).get("outcome") == "passed"
                                and batch["stage"] != "combined-accepting")
@@ -771,6 +788,102 @@ class BatchTargets:
     def starting_migration_catalogs(self, starts):
         return {baseline["release"]:migrations.catalog(self.git.repository,baseline["commit"],baseline["schema_version"])
                 for baseline in starts}
+
+    def observe_cancelled_preparation(self, input, batch, hold):
+        original = identifier(hold["invocation"])
+        receipt = hold["operation"]
+        if (receipt["id"] != original or receipt["state"] not in
+                ("succeeded", "failed", "interrupted", "cancelled", "expired")
+                or input["source"] != batch["proof"]["source"]):
+            raise ValueError("cancellation must reconcile the original settled preparation")
+        prepared = (receipt.get("result") or {}).get("selected")
+        plan_path = self.plan_path(batch)
+        plan = read(plan_path) if plan_path.exists() else None
+        if plan is not None and plan["source"] != input["source"]:
+            raise ValueError("cancellation plan belongs to a different candidate")
+        lease_path = self.lease_record(batch)
+        if lease_path.exists():
+            pool = self.guest_pool()
+            if pool is None:
+                raise ValueError("the original disposable pool is not enrolled")
+            lease = read(lease_path)
+            binding = lease["binding"]
+            composition = binding["composition"]
+            if (binding["batch"] != batch["id"] or composition != batch["proof"]["compose"]["id"]
+                    or binding["source"] != input["source"]):
+                raise ValueError("cancellation belongs to a different disposable lease")
+            slot = pool.slot(batch["id"], composition)
+            host = pool.root/slot
+            observed_path = lease_path.parent/("cancelled-prepare-"+digest(original)[:26]+".json")
+            if observed_path.exists():
+                evidence = read(observed_path)
+                if evidence["original"] != original or evidence["slot"] != slot:
+                    raise ValueError("saved cancellation evidence belongs to a different preparation")
+            elif host.exists():
+                reservation = read(host/"reservation.json")
+                pool.verify_backend(reservation)
+                if ((reservation["issue"], reservation["publication"], reservation["slot"],
+                     reservation.get("purpose")) != (batch["id"], composition, slot, "batch")):
+                    raise ValueError("cancellation may only reconcile the original reservation")
+                snapshot = self.native.deployment_snapshot(host, self.transaction(lease["activation"]))
+                if receipt["state"] == "succeeded":
+                    observed = self.guest_selection(pool.vm(host), host, lease)
+                    if observed != prepared:
+                        raise ValueError("serving guest differs from the original preparation receipt")
+                    snapshot["selection"] = observed
+                evidence = {"original":original, "slot":slot, "reservation":reservation,
+                            "activation":lease["activation"], "observed":snapshot}
+                # The reset can complete before its acknowledgement. Retain
+                # the observed identity and state before destroying the guest.
+                write_once(observed_path, evidence)
+            elif pool.release_record(slot).exists() or receipt["state"] == "succeeded":
+                raise ValueError("original disposable reservation is missing without retained observation")
+            else:
+                # The lease was written before reserve; no allocation was made.
+                # If external state is present without its reservation, fail closed.
+                storage = Path((pool.vm_config or pool.container_config)["root"])
+                if (storage/slot).exists():
+                    raise ValueError("disposable guest exists without its retained reservation")
+                return {"original":original, "resolution":"not-allocated",
+                        "target":{"slot":slot,"allocated":False,"activation":lease["activation"]}}
+            reset = pool.release(batch["id"], composition)
+            if not reset["released"] or reset["baseline"] != "empty":
+                raise ResetPending("cancelled preparation reset is not confirmed")
+            return {"original":original, "resolution":"reset", "target":{**evidence,"reset":reset}}
+
+        # Shared disposable: observe the actual serving selection and the
+        # original signed transaction only. Never submit or retry an install.
+        if prepared and prepared.get("fresh_target"):
+            raise ValueError("original guest lease evidence is missing")
+        activation = plan.get("activation", original) if plan else original
+        transaction = self.transaction(activation)
+        journal = read(self.host/"journal.json")
+        if journal["pending"]:
+            raise TimeoutError("cancelled preparation activation is still pending")
+        switch = journal["transactions"].get(transaction)
+        _, observed = self.current(self.host, activation)
+        if read(self.host/"journal.json") != journal:
+            raise TimeoutError("disposable journal changed during cancellation observation")
+        target = {"host":self.config["host_id"], "activation":activation,
+                  "transaction":transaction, "switch":switch, "selected":observed}
+        if switch and switch["phase"] == "confirmed":
+            if (not plan or switch["target"] != journal["selected"]
+                    or observed["release"] != plan["targets"]["disposable"]["stage"]["publication"]
+                    or observed["artifact_sha256"] != plan["artifact_sha256"]):
+                raise ValueError("original transaction differs from the serving disposable")
+            if receipt["state"] == "succeeded" and observed != prepared:
+                raise ValueError("serving disposable differs from the original preparation receipt")
+            return {"original":original, "resolution":"installed", "target":target}
+        if receipt["state"] == "succeeded":
+            raise ValueError("successful preparation has no confirmed activation")
+        if switch and switch["phase"] not in ("aborted", "failed", "restored", "rolled-back"):
+            raise TimeoutError("original disposable transaction is not settled")
+        baseline = (plan["targets"]["disposable"]["baseline"] if plan else
+                    (batch["proof"].get("disposable-readiness") or {}).get("result", {}).get("disposable"))
+        if baseline is not None and any(observed[key] != baseline[key] for key in
+                ("release", "commit", "artifact_sha256", "dataset_id", "schema_version")):
+            raise ValueError("serving disposable does not match the original baseline")
+        return {"original":original, "resolution":"unchanged", "target":target}
 
     def baselines(self, ident, input, batch):
         _, disposable = self.current(self.host, ident)

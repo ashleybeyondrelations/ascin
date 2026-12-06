@@ -96,6 +96,8 @@ Depends on deployed H01–H04. Limit the switch to individual-case prompts. Use 
 
 ## H06 / P3-08.8.5f — Use the same lookup pattern for batch agents
 
+**Run disposition, December 5.** The first case was canceled after preserving reviewed source `eb3ec32`, its exact 29,770-byte patch, original regression and bounded evidence. Independent review, Compile and schema inspection passed. Release compatibility failed and recovery was blocked by malformed pinned-view reads. The saved source is now integrated with [B17](ARCHITECTURE-ACTION-BRIEFS.md#b17--make-pinned-case-read-contracts-consistent-and-recoverable) and corrected compact-context expectations for the next rollout. Individual installed acceptance and all eight combined-build assertions remain open.
+
 **Submission.** Give batch agents the same minimal handoff and selective durable-data access as individual-case agents. Preserve frozen membership, case-generated test programs, approved criteria and separate member evidence. Existing tools and access controls must keep working across restart and scratch cleanup.
 
 The following is planning context, not additional submission text.

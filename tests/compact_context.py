@@ -64,8 +64,11 @@ class CompactContext(unittest.TestCase):
                 assignment = core.acceptances['occ-'+step]
                 self.assertEqual(assignment['brief_revision'], BATCH_IMPLEMENTER_BRIEF)
                 context = json.loads(assignment['instructions'])
-                self.assertEqual(context['stage'],step)
-                self.assertEqual(context['required_references'],['checkpoint'])
+                self.assertEqual(set(context), {'job', 'task', 'context'})
+                self.assertEqual(context['job'], 'work-occ-'+step)
+                self.assertEqual(context['context'], {'section':'reviewed/assignment-occ-'+step+'/catalog','revision':1})
+                self.assertEqual(assignment['individual_context']['stage'],step)
+                self.assertEqual(assignment['individual_context']['required_references'],['checkpoint'])
             finally:
                 db.close()
 
