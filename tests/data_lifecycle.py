@@ -72,6 +72,48 @@ class Lifecycle(unittest.TestCase):
         self.db.execute("UPDATE calls SET state='succeeded' WHERE id='unknown'")
         self.assertEqual(eligible_jobs(self.db, self.flow), {"batch-job", "member-b"})
 
+    def test_canceled_batch_keeps_effect_consumers_until_exact_reconciliation(self):
+        self.batch("batch", "batch-job", "rejected")
+        self.db.execute("ALTER TABLE production_batches ADD COLUMN detail TEXT DEFAULT ''")
+        self.db.executemany("INSERT INTO cancelled_jobs VALUES(?)", [("batch-job",), ("member-a",)])
+        request = json.dumps({"batch_job": "batch-job", "expected_main": "b" * 40})
+        detail = "selected issue cancelled before production dispatch"
+        cases = [
+            ("cancelled-publication", {}),
+            ("rejected", {"cancelled_publication": {"held": True}}),
+            ("rejected", {"cancelled_preparation": {"held": True}}),
+            ("rejected", {"publish": {"id": "original"}}),
+            ("rejected", {"accept_combined": {"report": "accepted"}}),
+            ("rejected", {"prepare": {"id": "original"}}),
+        ]
+        for stage, proof in cases:
+            with self.subTest(stage=stage, proof=proof):
+                self.db.execute("UPDATE production_batches SET stage=?,request=?,proof=?,detail=?",
+                                (stage, request, json.dumps(proof), detail))
+                first = analyze(self.db, self.flow)
+                self.assertEqual(first, analyze(self.db, self.flow))
+                self.assertEqual(eligible_jobs(self.db, self.flow), set())
+                self.assertFalse(first["batches"][0]["cache_cleanup"])
+                self.assertTrue(all(not row["cache_cleanup"] for row in first["jobs"]))
+                # Explicit non-held receipts suppress legacy adoption even while
+                # the old cancellation detail and frozen inputs remain.
+                resolved = {**proof, "cancelled_publication": {"held": False},
+                            "cancelled_preparation": {"held": False}}
+                self.db.execute("UPDATE production_batches SET stage='rejected',proof=?", (json.dumps(resolved),))
+                self.assertEqual(eligible_jobs(self.db, self.flow), {"batch-job", "member-a"})
+
+    def test_unresolved_source_disposition_retains_only_its_operational_batch(self):
+        self.batch("batch", "batch-job", "recovered")
+        self.db.executemany("INSERT INTO cancelled_jobs VALUES(?)", [("batch-job",), ("member-a",)])
+        proof = {"source_disposition": {"deltas": {"delta-one": {"status": "unresolved"},
+                                                  "delta-two": {"status": "resolved"}}}}
+        self.db.execute("UPDATE production_batches SET proof=?", (json.dumps(proof),))
+        self.assertEqual(eligible_jobs(self.db, self.flow), {"member-a"})
+        self.assertFalse(analyze(self.db, self.flow)["batches"][0]["cache_cleanup"])
+        proof["source_disposition"]["deltas"]["delta-one"]["status"] = "resolved"
+        self.db.execute("UPDATE production_batches SET proof=?", (json.dumps(proof),))
+        self.assertEqual(eligible_jobs(self.db, self.flow), {"batch-job", "member-a"})
+
     def test_shared_job_with_open_child_is_held_until_explicit_cancel(self):
         self.batch("done", "batch-job", "accepted")
         self.flow.execute("INSERT INTO issues VALUES('utility-child','member-a','waiting')")

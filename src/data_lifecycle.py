@@ -29,6 +29,23 @@ def exists(db, table):
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
 
+def batch_effect_pending(batch, request, proof):
+    """Match Core's explicit and pre-upgrade cancellation reservations."""
+    if (batch["stage"] == "cancelled-publication"
+            or (proof.get("cancelled_publication") or {}).get("held")
+            or (proof.get("cancelled_preparation") or {}).get("held")):
+        return True
+    if batch["stage"] != "rejected" or batch.get("detail") != "selected issue cancelled before production dispatch":
+        return False
+    if (proof.get("cancelled_publication") is None and isinstance(request.get("expected_main"), str)
+            and (isinstance((proof.get("publish") or {}).get("id"), str)
+                 or isinstance((proof.get("accept_combined") or {}).get("report"), str))):
+        return True
+    prepare = proof.get("prepare") or {}
+    return (proof.get("cancelled_preparation") is None
+            and isinstance(prepare.get("id"), str) and prepare.get("state") is None)
+
+
 def analyze(core, flow=None):
     jobs = {row["id"]: {"job": row["id"], "issues": [], "checkpoint": None,
                          "retire": False, "explicit_cancel": False, "cache_cleanup": False,
@@ -104,8 +121,15 @@ def analyze(core, flow=None):
     batch_results = []
     delivered = set()
     active_batches = set()
-    for batch in rows(core, "production_batches", "id,request,members,stage,proof"):
+    for batch in rows(core, "production_batches"):
         request = decode(batch["request"], {})
+        proof = decode(batch["proof"], {})
+        effect_pending = batch_effect_pending(batch, request, proof)
+        # The resolution endpoint consumes this live record after recovery.
+        # A backup cannot stand in for an unresolved operator decision.
+        source_pending = batch["stage"] == "recovered" and any(
+            delta.get("status") == "unresolved"
+            for delta in ((proof.get("source_disposition") or {}).get("deltas") or {}).values())
         members = decode(batch["members"], [])
         if isinstance(members, dict):
             members = list(members.values())
@@ -122,21 +146,27 @@ def analyze(core, flow=None):
             if job not in jobs:
                 continue
             member_jobs.add(job)
+            if effect_pending:
+                hold(job, batch["id"], "batch effect needs reconciliation", "original batch effect reconciled")
             if accepted or closed:
                 delivered.add(job)
             else:
                 hold(job, batch["id"], "frozen batch still consumes member inputs", "batch delivered or canceled")
         if batch_job in jobs:
+            if effect_pending:
+                hold(batch_job, batch["id"], "batch effect needs reconciliation", "original batch effect reconciled")
+            if source_pending:
+                hold(batch_job, batch["id"], "published source disposition is unresolved", "source deltas explicitly resolved")
             jobs[batch_job]["checkpoint"] = checkpoint or ("batch-test-accepted" if test_done else None)
             jobs[batch_job]["cache_cleanup"] = test_done or closed
             if accepted or closed:
                 delivered.add(batch_job)
             else:
                 hold(batch_job, batch["id"], "batch delivery is outstanding", "batch delivered or canceled")
-        if not checkpoint:
+        if not checkpoint or effect_pending:
             active_batches.add(batch["id"])
         batch_results.append({"batch": batch["id"], "job": batch_job, "checkpoint": checkpoint,
-                              "explicit_cancel": closed, "cache_cleanup": test_done or closed,
+                              "explicit_cancel": closed, "cache_cleanup": (test_done or closed) and not (effect_pending or source_pending),
                               "resource_cleanup": False, "members": sorted(member_jobs)})
 
     # A placement in an open draft remains a real consumer even if another
@@ -172,7 +202,8 @@ def analyze(core, flow=None):
         # Canceling a batch releases its holds; it never cancels its members.
         entry["retire"] = entry["explicit_cancel"] and not entry["holds"]
         active_reasons = {"invocation is unsettled", "provider turn needs reconciliation",
-                          "continuation is pending", "Flow case remains open", "scheduled work remains enabled"}
+                          "continuation is pending", "Flow case remains open", "scheduled work remains enabled",
+                          "batch effect needs reconciliation", "published source disposition is unresolved"}
         entry["cache_cleanup"] &= not any(hold["reason"] in active_reasons for hold in entry["holds"])
         # Backups are produced/verified by each data owner before removal. The
         # pure lifecycle analysis never treats a boolean or a pass as a backup.

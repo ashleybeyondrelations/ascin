@@ -209,6 +209,64 @@ class RetirementTests(unittest.TestCase):
             self.assertIsNotNone(db.execute("SELECT 1 FROM calls WHERE id='active-proof'").fetchone())
         data.validate(dest)
 
+    def test_pruning_keeps_cancelled_batch_reservations_and_source_decisions_until_reconciled(self):
+        detail = "selected issue cancelled before production dispatch"
+        cases = [
+            ("cancelled-publication", {"cancelled_publication": {"held": True}}),
+            ("rejected", {"cancelled_preparation": {"held": True}}),
+            ("rejected", {"publish": {"id": "active-proof"}}),
+            ("rejected", {"accept_combined": {"report": "active-proof"}}),
+            ("rejected", {"prepare": {"id": "active-proof"}}),
+            ("recovered", {"source_disposition": {"deltas": {"delta-one": {"status": "unresolved"}}}}),
+        ]
+        for index, (stage, proof) in enumerate(cases):
+            with self.subTest(stage=stage, proof=proof):
+                root = self.root / str(index)
+                root.mkdir()
+                core, flow = fixture(root)
+                request = {"batch_job": "batch-job", "expected_main": "b" * 40}
+                members = [{"issue": "unneeded-old"}]
+                with closing(sqlite3.connect(core)) as db, db:
+                    db.executescript("""
+                        CREATE TABLE production_batches(id TEXT PRIMARY KEY,request TEXT,members TEXT,stage TEXT,proof TEXT,detail TEXT);
+                        INSERT INTO jobs VALUES('batch-job','owner'),('other-cancelled','owner');
+                        INSERT INTO cancelled_jobs VALUES('batch-job','participant:owner'),('other-cancelled','participant:owner');
+                        INSERT INTO calls VALUES('other-old','probe.echo.v1','other-cancelled','participant:owner','succeeded','{}','{}');
+                    """)
+                    db.execute("INSERT INTO production_batches VALUES('held',?,?,?,?,?)",
+                               (data.encode(request), data.encode(members), stage, data.encode(proof), detail))
+                for mode in ("lifecycle", "runtime"):
+                    with self.assertRaisesRegex(ValueError, "holds"):
+                        data.preview(core, flow, mode=mode, retire_jobs=["batch-job"])
+                before = data.file_digest(core), data.file_digest(flow)
+                preview = data.preview(core, flow, mode="lifecycle")
+                candidate = root / "held-candidate"
+                data.build(core, flow, candidate, mode="lifecycle", expected_preview=preview["preview_sha256"])
+                self.assertEqual(before, (data.file_digest(core), data.file_digest(flow)))
+                with closing(sqlite3.connect(candidate / "coordination.sqlite")) as db:
+                    retained = db.execute("SELECT request,members,stage,proof,detail FROM production_batches WHERE id='held'").fetchone()
+                    self.assertEqual(retained, (data.encode(request), data.encode(members), stage, data.encode(proof), detail))
+                    self.assertIsNotNone(db.execute("SELECT 1 FROM jobs WHERE id='batch-job'").fetchone())
+                    self.assertIsNotNone(db.execute("SELECT 1 FROM calls WHERE id='unneeded-old'").fetchone())
+                    self.assertIsNone(db.execute("SELECT 1 FROM calls WHERE id='other-old'").fetchone())
+                data.validate(candidate)
+                resolved = {**proof, "cancelled_publication": {"held": False},
+                            "cancelled_preparation": {"held": False}}
+                if stage == "recovered":
+                    resolved["source_disposition"] = {"deltas": {"delta-one": {"status": "resolved"}}}
+                with closing(sqlite3.connect(core)) as db, db:
+                    db.execute("UPDATE production_batches SET stage=?,proof=?",
+                               ("recovered" if stage == "recovered" else "rejected", data.encode(resolved)))
+                preview = data.preview(core, flow, mode="lifecycle")
+                self.assertIn("batch-job", preview["retire_jobs"])
+                candidate = root / "resolved-candidate"
+                data.build(core, flow, candidate, mode="lifecycle", expected_preview=preview["preview_sha256"])
+                with closing(sqlite3.connect(candidate / "coordination.sqlite")) as db:
+                    self.assertIsNone(db.execute("SELECT 1 FROM production_batches WHERE id='held'").fetchone())
+                    self.assertIsNone(db.execute("SELECT 1 FROM calls WHERE id='unneeded-old'").fetchone())
+                    self.assertIsNotNone(db.execute("SELECT 1 FROM calls WHERE id='active-proof'").fetchone())
+                data.validate(candidate)
+
     def test_pending_effect_and_stale_preview_fail_without_source_change(self):
         first = data.preview(self.core, self.flow)
         with closing(sqlite3.connect(self.core)) as db:
