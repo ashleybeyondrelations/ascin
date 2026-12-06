@@ -262,7 +262,7 @@ Parent: P3-07A.3d. Reuse durable case/batch records and existing recovery eviden
 
 **Outcome.** A later delivery must account for unresolved published deltas and carry the required member checks or a reviewed compensating change. Preserve source history, independent review and exact-candidate acceptance. Unrelated work cannot silently reintroduce the failed behavior.
 
-Parent: P3-07A.2e and P3-07A.3d. Depends on B05; this action adds the delivery guard rather than another rollback executor. Submitted December 6 as `b06-reconcile-rolled-back-source` with this thread's signed callback opt-in. B05 is deployed in `0d91095`; first confirmed stage: Scoper.
+Parent: P3-07A.2e and P3-07A.3d. Depends on B05; this action adds the delivery guard rather than another rollback executor. Submitted December 6 as `b06-reconcile-rolled-back-source` with this thread's signed callback opt-in. B05 is deployed in `0d91095`. The B06 source from accepted commit `324d719` is now imported through exact composition `635781e`; combined runtime assertions remain open.
 
 ### B07 — Mediate unresolved batch planning handoffs
 
@@ -270,7 +270,7 @@ Parent: P3-07A.2e and P3-07A.3d. Depends on B05; this action adds the delivery g
 
 **Outcome.** Preserve the blocked planning stage and evidence, give Mediator the scoped context, and resume the exact stage after an authorized correction. Use an owner gate only for an unresolved or out-of-authority decision. Existing composition, migration and utility recovery paths continue to work.
 
-Parent: P3-07A.3a.2 and P3-08.7. Limit this action to planning handoffs that lack an existing continuation. Submitted December 6 as `b07-batch-planning-mediation` with this thread's signed callback opt-in; first confirmed stage: Scoper.
+Parent: P3-07A.3a.2 and P3-08.7. Limit this action to planning handoffs that lack an existing continuation. Submitted December 6 as `b07-batch-planning-mediation` with this thread's signed callback opt-in. B07 source from accepted commit `c27f376` is now imported through exact composition `635781e`; combined runtime assertions remain open.
 
 ### B08 — Resume combined acceptance after a resolvable blocker
 
