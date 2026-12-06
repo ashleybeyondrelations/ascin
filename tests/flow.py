@@ -108,7 +108,7 @@ def verify_repair_transport(admin, root, batch, candidate, failed_composition):
         blocked = []
         for occurrence, raw, report in rows:
             request = json.loads(raw)
-            context = json.loads(request["instructions"])
+            context = request.get("individual_context") or json.loads(request["instructions"])
             if context["stage"] != "repair":
                 continue
             settings = admin.call("GET", "/assignments/" + occurrence)["settings"]
@@ -119,6 +119,10 @@ def verify_repair_transport(admin, root, batch, candidate, failed_composition):
         assert len(repaired) == len(blocked) == 1, (repaired, blocked)
         reads = db.execute("SELECT c.state,c.input,c.result,c.detail FROM assignment_calls a JOIN calls c ON c.id=a.invocation WHERE a.assignment=? AND c.tool='source.read.v1'", repaired).fetchall()
         assert reads and all(state == "succeeded" for state, *_ in reads), reads
+        context_reads=db.execute("SELECT c.input FROM assignment_calls a JOIN calls c ON c.id=a.invocation\n"
+            "WHERE a.assignment=? AND c.tool='case.record.read.v1' AND c.state='succeeded'",repaired).fetchall()
+        assert any(json.loads(row[0]).get('section')==f'reviewed/assignment-{repaired[0]}/task'
+                   for row in context_reads),context_reads
         retrieved = sum(len(json.loads(result)["content"].encode()) for _,_,result,_ in reads)
         assert 0 < retrieved <= 65536, retrieved
         denied = db.execute("SELECT c.detail FROM assignment_calls a JOIN calls c ON c.id=a.invocation WHERE a.assignment=? AND c.tool='receipt.inspect.v1' AND c.state='failed'", blocked).fetchall()

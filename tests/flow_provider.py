@@ -70,6 +70,26 @@ TASK_INPUTS = {
     "Acceptor": ("disposable_candidate", "owner_decision", "operation_history", "installed_verification",
                  "reviewed_build_receipt", "reviewed_release_suite"),
 }
+BATCH_INPUTS = {
+    "implementer": ("prior",),
+    "repair": ("prior", "source", "previous", "repair_contract"),
+    "migration_mediation": ("prior", "source", "previous"),
+    "plan_checks": ("prior",),
+    "migrator": ("prior", "previous"),
+    "review": ("prior", "source"),
+    "test_deployer": ("prior",),
+    "accept_combined": ("prior",),
+}
+BATCH_EVIDENCE = {
+    "implementer": ("members",),
+    "repair": ("compose", "migration_hold"),
+    "migration_mediation": ("compose", "migration_hold"),
+    "plan_checks": ("compose",),
+    "migrator": ("compose",),
+    "review": ("compose", "migration", "repairs"),
+    "test_deployer": ("compose",),
+    "accept_combined": ("compose",),
+}
 
 
 def read_minimal_context(context, lease_case):
@@ -78,6 +98,33 @@ def read_minimal_context(context, lease_case):
     current = yield from read_view(catalog["task"])
     stage = context["stage"]
     assert current["stage"] == stage, current
+    if stage in BATCH_INPUTS:
+        # Exercise the same selective reads available to a real batch worker.
+        # The fixture never receives the admission-only individual_context.
+        for key in BATCH_INPUTS[stage]:
+            if key in current["inputs"]:
+                context[key] = yield from read_view(current["inputs"][key])
+        evidence = yield from read_view(catalog["batch_evidence"])
+        context["batch_evidence"] = {}
+        wanted=list(BATCH_EVIDENCE[stage])
+        if lease_case and stage in ("plan_checks", "accept_combined"):
+            wanted.extend(("members", "programs", "program_results"))
+        for key in dict.fromkeys(wanted):
+            if key not in evidence:
+                continue
+            value = yield from read_view(evidence[key])
+            if key == "members":
+                members=[]
+                for member in value:
+                    members.append((yield from read_view(member["reference"])))
+                value=members
+            elif key in ("programs", "program_results"):
+                entries={}
+                for issue,reference in value.items():
+                    entries[issue]=yield from read_view(reference)
+                value=entries
+            context["batch_evidence"][key]=value
+        return
     scope = yield from read_view(catalog["approved_scope"])
     context["request"] = scope["request"]
     context["evidence_lookup"] = catalog["evidence"]
@@ -500,8 +547,8 @@ def assignment_program(context, lease_case):
         busy.mkdir(exist_ok=True)
         (busy/thread_id).touch()
     if lease_case and context["stage"] not in ("implementer","migrator","review","test_deployer"):
-        from leased_case_worker import perform as leased_case
-        yield from leased_case(context, Path(lease_case))
+        from leased_case_worker import perform as perform_leased_case
+        yield from perform_leased_case(context, Path(lease_case))
     else:
         yield from perform(context)
 
@@ -599,8 +646,8 @@ for line in sys.stdin:
         minimal = set(context) == {"job", "task", "context"}
         if minimal:
             assert len(raw[:end].encode()) <= 1024
-            context["stage"] = context["task"].split(": ", 1)[0]
-            assert context["stage"] in TASK_INPUTS, context
+            context["stage"] = context["task"].split(": ", 1)[0].removeprefix("Batch ")
+            assert context["stage"] in TASK_INPUTS or context["stage"] in BATCH_INPUTS, context
         if os.environ.get("ASCIN_TEST_COMPOSITION_REPAIR") == "1" and context["stage"] == "repair":
             assert "During repair" in developer_instructions and "not a completed candidate" in developer_instructions, developer_instructions
         # The lost-reply scenario deliberately cannot read tools before turn
